@@ -4,7 +4,7 @@
 //! CLI verb, role visibility, JSON schema, argument validation, and structured error code. Both
 //! `cf4 mcp` and parity tests read from this single table so CLI and MCP can never drift apart.
 
-use cf_proto::{BoardCall, MemberRole, TaskOutcome, Tier};
+use cf_proto::{BoardCall, BoardTaskFilter, MemberRole, TaskOutcome, Tier};
 use serde_json::{json, Value};
 
 /// Structured error returned when validating or dispatching a catalog operation.
@@ -316,36 +316,49 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }),
         "board_show" => json!({
             "name": "board_show",
-            "description": "See the team members, their live status, and the tasks.",
-            "inputSchema": nothing
+            "description": "See the team members, their live status, and the tasks. Pass `tasks: \"active\"` for open tasks or `tasks: \"waiting\"` for tasks waiting on work or review.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tasks": {
+                        "type": "string",
+                        "enum": ["active", "waiting"],
+                        "description": "Optional task filter: \"active\" (open tasks) or \"waiting\" (backlog, lined, queued, waiting, or done tasks)"
+                    }
+                }
+            }
         }),
         "history" => {
             if role.is_counsel() {
                 json!({
                     "name": "history",
-                    "description": "Read your own or any teammate's saved conversations (newest page first). Pass `of` with a teammate's handle to inspect their transcript, `find` to search, or `tools` to include tool calls.",
+                    "description": "Read your own or any teammate's saved conversations (newest page first), or read any permitted project log message in full by `message_id` without `of`. Pass `of` with a teammate's handle to inspect their transcript, `participant` or `dialogue` to filter, `find` to search, or `tools` to include tool calls.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "of": text_prop("Optional team member handle whose conversation transcript to read; omit for your own"),
-                            "message_id": text_prop("Read one board message (m-<n>) in full, without page, find or tools"),
+                            "of": text_prop("Optional team member handle whose conversation transcript to read; omit for your own, or omit with `message_id` to read any permitted project log message"),
+                            "message_id": text_prop("Read one board message (m-<n>) in full, without page, find, tools, participant, or dialogue. Omit `of` to read any permitted project log message by ID"),
                             "page": { "type": "integer", "minimum": 1, "description": "Page number (1 is the most recent)" },
                             "find": text_prop("Search words to filter matching conversation entries"),
-                            "tools": { "type": "boolean", "description": "Include compact one-line tool-call summaries (tool name and arguments only; tool outputs are never included)" }
+                            "tools": { "type": "boolean", "description": "Include compact one-line tool-call summaries (tool name and arguments only; tool outputs are never included); cannot be combined with `dialogue`" },
+                            "participant": text_prop("Optional party filter: a team member handle, \"user\", or \"board\""),
+                            "dialogue": { "type": "boolean", "description": "Keep only human/agent dialogue (excludes tool calls, reasoning, compactions, and board hand-overs/nudges); cannot be combined with `tools`" }
                         }
                     }
                 })
             } else {
                 json!({
                     "name": "history",
-                    "description": "Read your past and current conversations (newest page first), search them with `find`, or include tool calls with `tools`.",
+                    "description": "Read your past and current conversations (newest page first), filter them with `participant` or `dialogue`, search them with `find`, include tool calls with `tools`, or read one message in full with `message_id`.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "message_id": text_prop("Read one board message (m-<n>) in full, without page, find or tools"),
+                            "message_id": text_prop("Read one board message (m-<n>) in full, without page, find, tools, participant, or dialogue"),
                             "page": { "type": "integer", "minimum": 1, "description": "Page number (1 is the most recent)" },
                             "find": text_prop("Search words to filter matching conversation entries"),
-                            "tools": { "type": "boolean", "description": "Include compact one-line tool-call summaries (tool name and arguments only; tool outputs are never included)" }
+                            "tools": { "type": "boolean", "description": "Include compact one-line tool-call summaries (tool name and arguments only; tool outputs are never included); cannot be combined with `dialogue`" },
+                            "participant": text_prop("Optional party filter: a team member handle, \"user\", or \"board\""),
+                            "dialogue": { "type": "boolean", "description": "Keep only human/agent dialogue (excludes tool calls, reasoning, compactions, and board hand-overs/nudges); cannot be combined with `tools`" }
                         }
                     }
                 })
@@ -353,14 +366,16 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }
         "messages_log" => json!({
             "name": "messages_log",
-            "description": "Read one page of the project's message history (newest messages, rendered oldest-first; read-only). Defaults to the latest 50 messages; pass `task_id`, `before_id`, or `limit` (up to 500) to filter or paginate, or `find` for a case-insensitive substring search of message bodies.",
+            "description": "Read one page of the project's message history (newest messages, rendered oldest-first; read-only). Defaults to the latest 50 messages; pass `task_id`, `before_id`, or `limit` (up to 500) to filter or paginate, `find` for a case-insensitive substring search of message bodies, `compact: true` for single-line ~120-char previews, or `message_id` alone to read one permitted message in full.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "task_id": text_prop("Optional task (T-<n>) to restrict messages to"),
                     "before_id": text_prop("Optional cursor (m-<n>) to read messages strictly older than it"),
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum messages to return (default 50, max 500)" },
-                    "find": text_prop("Optional case-insensitive text substring to filter message bodies by")
+                    "find": text_prop("Optional case-insensitive text substring to filter message bodies by"),
+                    "compact": { "type": "boolean", "description": "Return compact single-line previews (~120 chars) with id, kind, participants, task, and read/unread status" },
+                    "message_id": text_prop("Read one permitted project message (m-<n>) in full; cannot be combined with task_id, before_id, limit, find, or compact")
                 }
             }
         }),
@@ -746,22 +761,59 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
     Ok(match name {
         "inbox_read" => BoardCall::Inbox,
         "role_read" => BoardCall::RoleBrief,
-        "board_show" => BoardCall::Show,
-        "history" => BoardCall::History {
-            message_id: may("message_id")?,
-            of: if role.is_counsel() { may("of")? } else { None },
-            page: may_page("page")?,
-            find: may("find")?,
-            tools: may_bool("tools")?,
-            before: None,
-            limit: None,
-        },
-        "messages_log" => BoardCall::LogPage {
-            task_id: may("task_id")?,
-            before_id: may("before_id")?,
-            limit: may_pos_u32("limit")?,
-            find: may("find")?,
-        },
+        "board_show" => {
+            let tasks = may("tasks")?
+                .map(|word| {
+                    BoardTaskFilter::from_word(&word).ok_or_else(|| {
+                        CatalogError::new(
+                            CatalogError::INVALID_ARGUMENT,
+                            format!("board_show's tasks must be active or waiting, not {word}"),
+                        )
+                    })
+                })
+                .transpose()?;
+            BoardCall::Show { tasks }
+        }
+        "history" => {
+            let message_id = may("message_id")?;
+            let of = may("of")?;
+            let page = may_page("page")?;
+            let find = may("find")?;
+            let tools = may_bool("tools")?;
+            let participant = may("participant")?;
+            let dialogue = may_bool("dialogue")?;
+            if message_id.is_some() && (page.is_some() || find.is_some() || tools || participant.is_some() || dialogue)
+            {
+                return Err(CatalogError::new(
+                    CatalogError::INVALID_ARGUMENT,
+                    "history's message_id cannot be combined with page, find, tools, participant, or dialogue",
+                ));
+            }
+            if dialogue && tools {
+                return Err(CatalogError::new(
+                    CatalogError::INVALID_ARGUMENT,
+                    "history's dialogue cannot be combined with tools",
+                ));
+            }
+            BoardCall::History { message_id, of, page, find, tools, before: None, limit: None, participant, dialogue }
+        }
+        "messages_log" => {
+            let task_id = may("task_id")?;
+            let before_id = may("before_id")?;
+            let limit = may_pos_u32("limit")?;
+            let find = may("find")?;
+            let compact = may_bool("compact")?;
+            let message_id = may("message_id")?;
+            if message_id.is_some()
+                && (task_id.is_some() || before_id.is_some() || limit.is_some() || find.is_some() || compact)
+            {
+                return Err(CatalogError::new(
+                    CatalogError::INVALID_ARGUMENT,
+                    "messages_log's message_id cannot be combined with task_id, before_id, limit, find, or compact",
+                ));
+            }
+            BoardCall::LogPage { task_id, before_id, limit, find, compact, message_id }
+        }
         "task_new" => BoardCall::TaskNew {
             title: need("title")?,
             brief: need("brief")?,
@@ -847,12 +899,27 @@ mod tests {
             ("inbox_read", MemberRole::Worker, vec!["inbox"], json!({})),
             ("role_read", MemberRole::Worker, vec!["role"], json!({})),
             ("board_show", MemberRole::Chief, vec!["board"], json!({})),
+            ("board_show", MemberRole::Chief, vec!["board", "--active"], json!({ "tasks": "active" })),
+            ("board_show", MemberRole::Counsel, vec!["board", "--waiting"], json!({ "tasks": "waiting" })),
             (
                 "history",
                 MemberRole::Chief,
                 vec!["history", "--page", "2", "--find", "sql", "--tools"],
                 json!({ "page": 2, "find": "sql", "tools": true }),
             ),
+            (
+                "history",
+                MemberRole::Chief,
+                vec!["history", "--participant", "user", "--dialogue"],
+                json!({ "participant": "user", "dialogue": true }),
+            ),
+            (
+                "history",
+                MemberRole::Counsel,
+                vec!["history", "--of", "chief", "--participant", "user", "--dialogue"],
+                json!({ "of": "chief", "participant": "user", "dialogue": true }),
+            ),
+            ("history", MemberRole::Counsel, vec!["history", "--message", "m-7"], json!({ "message_id": "m-7" })),
             (
                 "history",
                 MemberRole::Counsel,
@@ -986,6 +1053,13 @@ mod tests {
             ),
             ("ask", MemberRole::Worker, vec!["ask", "Which port?"], json!({ "question": "Which port?" })),
             ("messages_log", MemberRole::Counsel, vec!["messages", "--all"], json!({})),
+            ("messages_log", MemberRole::Counsel, vec!["messages", "--all", "--compact"], json!({ "compact": true })),
+            (
+                "messages_log",
+                MemberRole::Counsel,
+                vec!["messages", "--all", "--message", "m-12"],
+                json!({ "message_id": "m-12" }),
+            ),
             (
                 "say",
                 MemberRole::Chief,
@@ -1015,7 +1089,7 @@ mod tests {
                 crate::args::parse(&cli_args, cwd).unwrap_or_else(|e| panic!("CLI parse failed for {mcp_name}: {e}"));
             let cli_call = match cli_inv.command {
                 crate::args::Command::Call(call) => call,
-                crate::args::Command::Board { watch: false } => BoardCall::Show,
+                crate::args::Command::Board { watch: false, tasks } => BoardCall::Show { tasks },
                 other => panic!("unexpected command for {mcp_name}: {other:?}"),
             };
             let mcp_call = call_for(role, mcp_name, &mcp_args)
@@ -1043,7 +1117,9 @@ mod tests {
                 task_id: Some("T-3".to_owned()),
                 before_id: Some("m-9".to_owned()),
                 limit: Some(25),
-                find: None
+                find: None,
+                compact: false,
+                message_id: None,
             }
         );
         // `messages_log` with `find` matches identically on CLI and MCP.
@@ -1056,7 +1132,14 @@ mod tests {
         assert_eq!(cli_call, mcp_call);
         assert_eq!(
             cli_call,
-            BoardCall::LogPage { task_id: None, before_id: None, limit: Some(5), find: Some("Hello World".to_owned()) }
+            BoardCall::LogPage {
+                task_id: None,
+                before_id: None,
+                limit: Some(5),
+                find: Some("Hello World".to_owned()),
+                compact: false,
+                message_id: None,
+            }
         );
         // `limit: 0` is refused on MCP with INVALID_ARGUMENT.
         let err = call_for(MemberRole::Counsel, "messages_log", &json!({ "limit": 0 })).unwrap_err();
@@ -1343,6 +1426,116 @@ mod tests {
             let err = call_for(role, tool, &args).unwrap_err();
             assert_eq!(err.code, CatalogError::INVALID_ARGUMENT, "{tool}: {err:?}");
             assert!(err.message.contains("success, partial or blocked"), "{tool}: {err:?}");
+        }
+    }
+
+    /// `ITCS-02`: MCP schemas and argument validation for `board_show` (`tasks`), `messages_log`
+    /// (`compact`, `message_id`), and `history` (`participant`, `dialogue`, Counsel `message_id`
+    /// without `of`).
+    #[test]
+    fn mcp_inspection_tools_schemas_and_validation_match_cli() {
+        // `board_show`: enum ["active", "waiting"] on every standing role, invalid value refused.
+        for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel] {
+            let schema = tool_schema(role, "board_show");
+            assert_eq!(schema["inputSchema"]["properties"]["tasks"]["enum"], json!(["active", "waiting"]), "{role:?}");
+            assert_eq!(
+                call_for(role, "board_show", &json!({ "tasks": "active" })).unwrap(),
+                BoardCall::Show { tasks: Some(BoardTaskFilter::Active) }
+            );
+            assert_eq!(
+                call_for(role, "board_show", &json!({ "tasks": "waiting" })).unwrap(),
+                BoardCall::Show { tasks: Some(BoardTaskFilter::Waiting) }
+            );
+            for bad in [json!({ "tasks": "all" }), json!({ "tasks": "done" }), json!({ "tasks": 42 })] {
+                let err = call_for(role, "board_show", &bad).unwrap_err();
+                assert_eq!(err.code, CatalogError::INVALID_ARGUMENT, "{role:?} {bad}: {err:?}");
+            }
+        }
+
+        // `messages_log`: `compact` and `message_id` schema, valid calls, and invalid combinations.
+        let log_schema = tool_schema(MemberRole::Counsel, "messages_log");
+        assert_eq!(log_schema["inputSchema"]["properties"]["compact"]["type"], "boolean");
+        assert_eq!(log_schema["inputSchema"]["properties"]["message_id"]["type"], "string");
+        assert_eq!(
+            call_for(MemberRole::Counsel, "messages_log", &json!({ "compact": true, "find": "alpha", "limit": 20 }))
+                .unwrap(),
+            BoardCall::LogPage {
+                task_id: None,
+                before_id: None,
+                limit: Some(20),
+                find: Some("alpha".to_owned()),
+                compact: true,
+                message_id: None,
+            }
+        );
+        assert_eq!(
+            call_for(MemberRole::Counsel, "messages_log", &json!({ "message_id": "m-9" })).unwrap(),
+            BoardCall::LogPage {
+                task_id: None,
+                before_id: None,
+                limit: None,
+                find: None,
+                compact: false,
+                message_id: Some("m-9".to_owned()),
+            }
+        );
+        for bad in [
+            json!({ "compact": "yes" }),
+            json!({ "message_id": 9 }),
+            json!({ "message_id": "m-9", "compact": true }),
+            json!({ "message_id": "m-9", "task_id": "T-1" }),
+            json!({ "message_id": "m-9", "before_id": "m-10" }),
+            json!({ "message_id": "m-9", "limit": 1 }),
+            json!({ "message_id": "m-9", "find": "x" }),
+        ] {
+            let err = call_for(MemberRole::Counsel, "messages_log", &bad).unwrap_err();
+            assert_eq!(err.code, CatalogError::INVALID_ARGUMENT, "{bad}: {err:?}");
+        }
+
+        // `history`: `participant` and `dialogue` on BOTH Counsel and non-Counsel standing roles;
+        // Counsel's `message_id` description says `of` is optional.
+        for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel] {
+            let schema = tool_schema(role, "history");
+            let props = &schema["inputSchema"]["properties"];
+            assert_eq!(props["participant"]["type"], "string", "{role:?}");
+            assert_eq!(props["dialogue"]["type"], "boolean", "{role:?}");
+            if role.is_counsel() {
+                let msg_desc = props["message_id"]["description"].as_str().unwrap();
+                assert!(msg_desc.contains("Omit `of`"), "{msg_desc}");
+            }
+            for bad in [
+                json!({ "dialogue": true, "tools": true }),
+                json!({ "message_id": "m-1", "participant": "user" }),
+                json!({ "message_id": "m-1", "dialogue": true }),
+                json!({ "message_id": "m-1", "page": 1 }),
+                json!({ "message_id": "m-1", "find": "hi" }),
+                json!({ "message_id": "m-1", "tools": true }),
+                json!({ "dialogue": "yes" }),
+                json!({ "participant": 123 }),
+                json!({ "of": 123 }),
+            ] {
+                let err = call_for(role, "history", &bad).unwrap_err();
+                assert_eq!(err.code, CatalogError::INVALID_ARGUMENT, "{role:?} {bad}: {err:?}");
+            }
+            // NB-1 (`T-1380`): non-Counsel `of` is passed through to `BoardCall::History` (never
+            // silently dropped to `None`) so the host refuses identically to CLI/raw RPC.
+            if !role.is_counsel() {
+                assert_eq!(
+                    call_for(role, "history", &json!({ "of": "chief" })).unwrap(),
+                    BoardCall::History {
+                        message_id: None,
+                        of: Some("chief".to_owned()),
+                        page: None,
+                        find: None,
+                        tools: false,
+                        before: None,
+                        limit: None,
+                        participant: None,
+                        dialogue: false,
+                    },
+                    "{role:?} must forward `of` instead of silently dropping it"
+                );
+            }
         }
     }
 }

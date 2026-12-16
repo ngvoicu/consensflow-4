@@ -30,4 +30,8 @@ unreached?: boolean,
  * written). The person approves the revision reviewed ([`BoardCall::MessageApprove`]'s
  * `reviewed`). Left out for every other message, and by a host from before (`T-606`).
  */
-revision?: number, };
+revision?: number, 
+/**
+ * True when the server compacted `body` into a short preview for compact log mode (`ITCS-01`).
+ */
+truncated?: boolean, };

@@ -163,7 +163,7 @@ fn looking_at_the_board_changes_nothing_and_announces_nothing() {
         tokio::time::sleep(Duration::from_millis(600)).await;
         while events.try_recv().is_ok() {}
         for call in [
-            cf_proto::BoardCall::Show,
+            cf_proto::BoardCall::Show { tasks: None },
             cf_proto::BoardCall::TaskShow { task_id: Some("T-1".to_owned()) },
             cf_proto::BoardCall::ProjectList,
         ] {

@@ -677,7 +677,7 @@ mod member_calls {
         };
         check(BoardCall::QuestionDismiss { message_id: "m-1".into() }, "not-allowed");
         team.unassign(&pane);
-        check(BoardCall::Show, "scope-mismatch");
+        check(BoardCall::Show { tasks: None }, "scope-mismatch");
         team.rt.board.ledger().task_set_assignee(pane.key.task.unwrap(), Some(pane.key.member), 3).unwrap();
         let conn = rusqlite::Connection::open(db).unwrap();
         conn.execute_batch("ALTER TABLE run_grants RENAME TO missing_grants").unwrap();
@@ -902,7 +902,7 @@ mod member_calls {
             ("close", BoardCall::Inbox, "connection-replaced"),
             ("replace", BoardCall::RoleBrief, "connection-replaced"),
             ("role", BoardCall::Started, "scope-mismatch"),
-            ("reassign", BoardCall::Show, "scope-mismatch"),
+            ("reassign", BoardCall::Show { tasks: None }, "scope-mismatch"),
             ("shutdown", ask(), "pane-gone"),
         ] {
             let tmp = project_scratch();

@@ -45,7 +45,8 @@ async fn unavailable_model_refusal_records_cooldown_shown_in_member_view_and_cle
     rt.board.record_cooldown(w1.id, until, &refused.reason).unwrap();
 
     // BoardView exposes cooldown_reason and cooldown_until_ms on MemberView.
-    let BoardReply::Board { board } = rt.handle(None, Some("p"), None, None, BoardCall::Show).unwrap() else {
+    let BoardReply::Board { board } = rt.handle(None, Some("p"), None, None, BoardCall::Show { tasks: None }).unwrap()
+    else {
         panic!("expected Board");
     };
     let view = board.members.iter().find(|m| m.name == "w1").unwrap();
@@ -54,7 +55,8 @@ async fn unavailable_model_refusal_records_cooldown_shown_in_member_view_and_cle
 
     // "Try again now" (MemberStart) clears the cooldown immediately.
     rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: "w1".to_owned() }).unwrap();
-    let BoardReply::Board { board } = rt.handle(None, Some("p"), None, None, BoardCall::Show).unwrap() else {
+    let BoardReply::Board { board } = rt.handle(None, Some("p"), None, None, BoardCall::Show { tasks: None }).unwrap()
+    else {
         panic!("expected Board");
     };
     let view = board.members.iter().find(|m| m.name == "w1").unwrap();
@@ -3955,7 +3957,7 @@ mod qm06_live {
             By::Message => {
                 let pass = writer(&e);
                 let said = say(&e, pass.as_deref());
-                let BoardReply::Message { message } = &said else { panic!("{case}: {said:?}") };
+                let BoardReply::Message { message, .. } = &said else { panic!("{case}: {said:?}") };
                 ids.push(message.id.strip_prefix("m-").unwrap().parse().unwrap());
                 e.passes();
                 e.until(|e| {

@@ -225,6 +225,8 @@ async fn counsel_history_of_chief_holds_no_sibling_quote_after_a_chief_switch() 
                 tools: false,
                 before: None,
                 limit: Some(100),
+                participant: None,
+                dialogue: false,
             },
         )
         .unwrap()
@@ -289,7 +291,7 @@ async fn counsel_revises_its_draft_through_the_host_and_the_person_approves_only
     drop(sql);
 
     let reply = rt.handle(Some("rg-counsel1"), Some("p"), None, op, revise("Second words.")).unwrap();
-    let BoardReply::Message { message } = &reply else { panic!("expected the revised draft") };
+    let BoardReply::Message { message, .. } = &reply else { panic!("expected the revised draft") };
     assert_eq!(
         (message.id.as_str(), message.body.as_str(), message.revision, message.withheld),
         (label.as_str(), "Second words.", Some(1), Some(cf_proto::Withheld::Pending))
@@ -381,6 +383,8 @@ async fn counsel_revises_its_draft_through_the_host_and_the_person_approves_only
             tools: false,
             before: None,
             limit: None,
+            participant: None,
+            dialogue: false,
         };
         match rt.handle(member, Some("p"), None, None, call).unwrap() {
             BoardReply::History { text, .. } => text,
@@ -403,6 +407,8 @@ async fn counsel_revises_its_draft_through_the_host_and_the_person_approves_only
         tools: false,
         before: None,
         limit: None,
+        participant: None,
+        dialogue: false,
     };
     assert!(matches!(rt.handle(None, Some("p"), None, None, call), Err(BoardError::NotFound(_))));
 

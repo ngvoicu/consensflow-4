@@ -588,6 +588,7 @@ impl Board {
             read_at_ms: message.read_at_ms,
             unreached: message_unreached(message),
             revision: revision_shown(message),
+            truncated: false,
         })
     }
 
@@ -618,6 +619,7 @@ impl Board {
                 read_at_ms: message.read_at_ms,
                 unreached: message_unreached(message),
                 revision: revision_shown(message),
+                truncated: false,
             });
         }
         Ok(out)

@@ -13,6 +13,7 @@ use super::*;
 
 mod delivery;
 mod failover;
+mod inspection;
 mod leads;
 mod messages;
 mod projects;

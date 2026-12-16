@@ -251,6 +251,34 @@ pub enum TaskState {
     Cancelled,
 }
 
+/// Filter restricting which tasks [`BoardCall::Show`] returns (`ITCS-01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum BoardTaskFilter {
+    /// All unfinished tasks (`Backlog | Lined | Queued | Working | Waiting | Done | Reopened`).
+    Active,
+    /// Open tasks currently waiting on dispatch, read, answer, or acceptance
+    /// (`Backlog | Lined | Queued | Waiting | Done`; excludes `Working`, `Reopened`,
+    /// `Finished`, `Checked`, `Cancelled`).
+    Waiting,
+}
+
+impl BoardTaskFilter {
+    pub const ALL: [BoardTaskFilter; 2] = [Self::Active, Self::Waiting];
+
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Waiting => "waiting",
+        }
+    }
+
+    pub fn from_word(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|filter| filter.word() == word)
+    }
+}
+
 /// How a task's work came out, as whoever finished or decided on it said (`TO-01`): apart from
 /// its [`TaskState`], which says where it stands. Never read out of the result's words. A
 /// finished task of which nobody said is a success.
@@ -1054,6 +1082,10 @@ pub struct MessageView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub revision: Option<u32>,
+    /// True when the server compacted `body` into a short preview for compact log mode (`ITCS-01`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1238,6 +1270,14 @@ pub enum BoardCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         limit: Option<u32>,
+        /// Filter history entries to those involving this participant (`ITCS-01`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        participant: Option<String>,
+        /// Restrict history to conversational dialogue without tool/thinking/compaction/notice noise (`ITCS-01`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        dialogue: bool,
     },
     /// A member's work tier, changed at once: what it is given from now. Refused where another
     /// member holds one of its roles at that tier (`slot-taken`). The person's alone.
@@ -1284,7 +1324,11 @@ pub enum BoardCall {
     MemberStart {
         name: String,
     },
-    Show,
+    Show {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        tasks: Option<BoardTaskFilter>,
+    },
     Say {
         to: String,
         body: String,
@@ -1415,6 +1459,14 @@ pub enum BoardCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         find: Option<String>,
+        /// Return compact single-line previews instead of full message bodies (`ITCS-01`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        compact: bool,
+        /// Fetch one specific message in full under the same log authorization scope (`ITCS-01`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        message_id: Option<String>,
     },
     /// A question about the work the caller holds: `task_id`, or with none the one in its
     /// hand. A lead names the feature when one was sent back to it beside another.
@@ -1527,6 +1579,15 @@ pub enum BoardCall {
         #[ts(optional)]
         task_id: Option<String>,
     },
+    /// Sends an explicit user-initiated copy of a snippet or conversation to a Counsel seat.
+    /// Strictly the person's alone (`ITCS-01`).
+    CounselCopy {
+        to: String,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        source: Option<String>,
+    },
 }
 
 impl BoardCall {
@@ -1569,7 +1630,8 @@ impl BoardCall {
             | Self::QuestionDismiss { .. }
             | Self::MessageApprove { .. }
             | Self::MessageRevise { .. }
-            | Self::MessageDecline { .. } => true,
+            | Self::MessageDecline { .. }
+            | Self::CounselCopy { .. } => true,
             // Change the board, yet keep no receipt: each leaves the board as it finds it when
             // sent again (a stopped member stays stopped, a started one started, a flushed team
             // notice has nothing left to send, and an already-executed pending switch is gone),
@@ -1584,7 +1646,7 @@ impl BoardCall {
             | Self::Harnesses
             | Self::Models { .. }
             | Self::History { .. }
-            | Self::Show
+            | Self::Show { .. }
             | Self::TaskShow { .. }
             | Self::ForYou
             | Self::Started
@@ -1605,7 +1667,7 @@ impl BoardCall {
     /// added to [`BoardCall`] is decided here.
     pub const fn is_read_only(&self) -> bool {
         match self {
-            Self::Show
+            Self::Show { .. }
             | Self::ProjectLookup { .. }
             | Self::ProjectList
             | Self::Harnesses
@@ -1659,7 +1721,8 @@ impl BoardCall {
             | Self::QuestionDismiss { .. }
             | Self::MessageApprove { .. }
             | Self::MessageRevise { .. }
-            | Self::MessageDecline { .. } => false,
+            | Self::MessageDecline { .. }
+            | Self::CounselCopy { .. } => false,
         }
     }
 }
@@ -1802,6 +1865,11 @@ pub enum BoardReply {
     },
     Message {
         message: MessageView,
+        /// Transient send-time indicator that the recipient was mid-turn (`Hold::Working`),
+        /// so the message is queued until the current turn ends or before finish (`ITCS-01`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        queued_while_working: bool,
     },
     /// What [`BoardCall::ForYou`] lists.
     ForYou {
@@ -2035,6 +2103,8 @@ mod tests {
                 tools: false,
                 before: None,
                 limit: None,
+                participant: None,
+                dialogue: false,
             },
             BoardCall::MemberTier { name: s(), tier: Tier::Standard },
             BoardCall::MemberBackup {
@@ -2049,7 +2119,7 @@ mod tests {
             BoardCall::MemberRemove { name: s(), handover_to: None },
             BoardCall::MemberStop { name: s() },
             BoardCall::MemberStart { name: s() },
-            BoardCall::Show,
+            BoardCall::Show { tasks: None },
             BoardCall::Say { to: s(), body: s(), task_id: None },
             BoardCall::TaskNew {
                 title: s(),
@@ -2073,7 +2143,14 @@ mod tests {
             BoardCall::ForYou,
             BoardCall::Started,
             BoardCall::TeamNews { told: None },
-            BoardCall::LogPage { task_id: None, before_id: None, limit: None, find: None },
+            BoardCall::LogPage {
+                task_id: None,
+                before_id: None,
+                limit: None,
+                find: None,
+                compact: false,
+                message_id: None,
+            },
             BoardCall::Ask { question: s(), task_id: None },
             BoardCall::Answer { message_id: s(), body: s() },
             BoardCall::RoleBrief,
@@ -2092,6 +2169,7 @@ mod tests {
             BoardCall::MessageRevise { message_id: s(), body: s() },
             BoardCall::MessageDecline { message_id: s(), reason: None },
             BoardCall::Screen { member: s(), task_id: None },
+            BoardCall::CounselCopy { to: s(), body: s(), source: None },
         ]
     }
 
@@ -2242,11 +2320,13 @@ mod tests {
             read_at_ms: None,
             unreached: false,
             revision: None,
+            truncated: false,
         };
         let value = serde_json::to_value(&base).unwrap();
         assert!(value.get("readAtMs").is_none(), "{value}");
         assert!(value.get("unreached").is_none(), "{value}");
         assert!(value.get("revision").is_none(), "{value}");
+        assert!(value.get("truncated").is_none(), "{value}");
 
         let read = MessageView { read_at_ms: Some(2_000), unreached: true, ..base.clone() };
         let value = serde_json::to_value(&read).unwrap();
@@ -2914,5 +2994,134 @@ mod tests {
         for tag in ["deferred", "handoverQueued", "spawned", "notStarted", "startFailed"] {
             assert!(start_ts.contains(&format!("\"{tag}\"")), "{start_ts}");
         }
+    }
+
+    /// `ITCS-01`: Protocol 22 additive inspection & counsel-copy wire contract.
+    /// Every new field omits cleanly when `None`/`false` and legacy payloads deserialize identically.
+    #[test]
+    fn protocol_22_inspection_and_counsel_copy_wire_contract() {
+        use serde_json::{from_value, json, to_value};
+        let config = ts_rs::Config::new();
+
+        // `BoardTaskFilter` words and round-trip.
+        for (filter, word) in [(BoardTaskFilter::Active, "active"), (BoardTaskFilter::Waiting, "waiting")] {
+            assert_eq!((filter.word(), BoardTaskFilter::from_word(word)), (word, Some(filter)));
+            assert_eq!(to_value(filter).unwrap(), json!(word));
+            assert_eq!(from_value::<BoardTaskFilter>(json!(word)).unwrap(), filter);
+        }
+        assert_eq!(BoardTaskFilter::from_word("all"), None);
+        assert!(from_value::<BoardTaskFilter>(json!("all")).is_err());
+
+        // `BoardCall::Show { tasks: None }` is 100% wire-compatible with unit `{"call":"show"}`.
+        let show_plain = BoardCall::Show { tasks: None };
+        let show_wire = json!({"call": "show"});
+        assert_eq!(to_value(&show_plain).unwrap(), show_wire);
+        assert_eq!(from_value::<BoardCall>(show_wire).unwrap(), show_plain);
+        assert_eq!(from_value::<BoardCall>(json!({"call": "show", "tasks": null})).unwrap(), show_plain);
+        assert!(show_plain.is_read_only() && !show_plain.is_durable_mutation());
+        for (filter, word) in [(BoardTaskFilter::Active, "active"), (BoardTaskFilter::Waiting, "waiting")] {
+            let filtered = BoardCall::Show { tasks: Some(filter) };
+            let wire = json!({"call": "show", "tasks": word});
+            assert_eq!(to_value(&filtered).unwrap(), wire);
+            assert_eq!(from_value::<BoardCall>(wire).unwrap(), filtered);
+        }
+
+        // `BoardCall::LogPage`: old payload without `compact`/`message_id` round-trips identically.
+        let old_log = json!({"call": "logPage", "limit": 50});
+        let parsed_log: BoardCall = from_value(old_log.clone()).unwrap();
+        assert_eq!(
+            parsed_log,
+            BoardCall::LogPage {
+                task_id: None,
+                before_id: None,
+                limit: Some(50),
+                find: None,
+                compact: false,
+                message_id: None,
+            }
+        );
+        assert_eq!(to_value(&parsed_log).unwrap(), old_log);
+        let compact_log = BoardCall::LogPage {
+            task_id: Some("T-5".to_owned()),
+            before_id: None,
+            limit: Some(25),
+            find: Some("auth".to_owned()),
+            compact: true,
+            message_id: Some("m-42".to_owned()),
+        };
+        let compact_wire = json!({"call": "logPage", "task_id": "T-5", "limit": 25, "find": "auth", "compact": true, "message_id": "m-42"});
+        assert_eq!(to_value(&compact_log).unwrap(), compact_wire);
+        assert_eq!(from_value::<BoardCall>(compact_wire).unwrap(), compact_log);
+
+        // `BoardCall::History`: `participant` and `dialogue` omit when unset and round-trip when set.
+        let old_hist = json!({"call": "history", "of": "chief", "page": 1, "find": null, "tools": false});
+        let parsed_hist: BoardCall = from_value(old_hist.clone()).unwrap();
+        assert!(matches!(parsed_hist, BoardCall::History { participant: None, dialogue: false, .. }));
+        assert_eq!(to_value(&parsed_hist).unwrap(), old_hist);
+        let filtered_hist = BoardCall::History {
+            message_id: None,
+            of: Some("chief".to_owned()),
+            page: None,
+            find: None,
+            tools: false,
+            before: None,
+            limit: Some(50),
+            participant: Some("you".to_owned()),
+            dialogue: true,
+        };
+        let hist_wire = to_value(&filtered_hist).unwrap();
+        assert_eq!(hist_wire["participant"], json!("you"));
+        assert_eq!(hist_wire["dialogue"], json!(true));
+        assert_eq!(from_value::<BoardCall>(hist_wire).unwrap(), filtered_hist);
+
+        // `BoardCall::CounselCopy`: durable mutation, optional `source`.
+        let bare_copy =
+            BoardCall::CounselCopy { to: "counsel2".to_owned(), body: "Check this.".to_owned(), source: None };
+        let bare_wire = json!({"call": "counselCopy", "to": "counsel2", "body": "Check this."});
+        assert_eq!(to_value(&bare_copy).unwrap(), bare_wire);
+        assert_eq!(from_value::<BoardCall>(bare_wire).unwrap(), bare_copy);
+        assert!(bare_copy.is_durable_mutation() && !bare_copy.is_read_only());
+        let sourced_copy = BoardCall::CounselCopy {
+            to: "counsel2".to_owned(),
+            body: "Check this.".to_owned(),
+            source: Some("from @counsel1".to_owned()),
+        };
+        let sourced_wire =
+            json!({"call": "counselCopy", "to": "counsel2", "body": "Check this.", "source": "from @counsel1"});
+        assert_eq!(to_value(&sourced_copy).unwrap(), sourced_wire);
+        assert_eq!(from_value::<BoardCall>(sourced_wire).unwrap(), sourced_copy);
+
+        // `MessageView::truncated` and `BoardReply::Message.queued_while_working`: additive & omitted when false.
+        let legacy_msg = json!({
+            "id": "m-9", "from": "chief", "fromRole": "chief", "to": "w1", "taskId": "T-1",
+            "kind": "note", "body": "hello", "replyTo": null, "createdAtMs": 42
+        });
+        let view: MessageView = from_value(legacy_msg.clone()).unwrap();
+        assert!(!view.truncated);
+        assert!(to_value(&view).unwrap().get("truncated").is_none());
+        let trunc = MessageView { truncated: true, ..view.clone() };
+        let trunc_wire = to_value(&trunc).unwrap();
+        assert_eq!(trunc_wire["truncated"], json!(true));
+        assert_eq!(from_value::<MessageView>(trunc_wire).unwrap(), trunc);
+
+        let legacy_reply = json!({"reply": "message", "message": legacy_msg});
+        let reply: BoardReply = from_value(legacy_reply).unwrap();
+        assert_eq!(reply, BoardReply::Message { message: view.clone(), queued_while_working: false });
+        let reply_wire = to_value(&reply).unwrap();
+        assert!(reply_wire.get("queued_while_working").is_none(), "{reply_wire}");
+        assert_eq!(reply_wire, json!({"reply": "message", "message": to_value(&view).unwrap()}));
+        let queued_reply = BoardReply::Message { message: view, queued_while_working: true };
+        let queued_wire = to_value(&queued_reply).unwrap();
+        assert_eq!(queued_wire["queued_while_working"], json!(true));
+        assert_eq!(from_value::<BoardReply>(queued_wire).unwrap(), queued_reply);
+
+        // TS declarations expose the new optional fields cleanly.
+        let call_ts = BoardCall::decl(&config);
+        assert!(call_ts.contains("tasks?: BoardTaskFilter"), "{call_ts}");
+        assert!(call_ts.contains("\"call\": \"counselCopy\""), "{call_ts}");
+        let msg_ts = MessageView::decl(&config);
+        assert!(msg_ts.contains("truncated?: boolean"), "{msg_ts}");
+        let reply_ts = BoardReply::decl(&config);
+        assert!(reply_ts.contains("queued_while_working?: boolean"), "{reply_ts}");
     }
 }

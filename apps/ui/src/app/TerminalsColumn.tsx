@@ -58,6 +58,7 @@ export function TerminalsColumn({
   onChanged: () => void;
 }) {
   const stackRef = useRef<HTMLDivElement>(null);
+  const counsels = board.members.filter((m) => m.role === "counsel" && m.backupOf === null);
   const shownSet = new Set(shown);
   const mountedLeads = leads.filter((lead) => lead.backupOf === null && (shownSet.has(lead.name) || lead.paneId !== null));
   const visibleLeadCount = mountedLeads.filter((lead) => shownSet.has(lead.name)).length;
@@ -107,6 +108,7 @@ export function TerminalsColumn({
             project={board.project.slug}
             paused={board.project.paused}
             member={lead}
+            counsels={counsels}
             hidden={!shownSet.has(lead.name)}
             since={since}
             hostId={hostId}
@@ -128,6 +130,7 @@ export function TerminalsColumn({
             project={board.project.slug}
             paused={board.project.paused}
             member={member}
+            counsels={counsels}
             terminal={terminal}
             since={since}
             hostId={hostId}

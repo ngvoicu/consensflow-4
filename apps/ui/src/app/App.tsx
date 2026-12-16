@@ -786,6 +786,7 @@ export function App({
                   project={board.project.slug}
                   paused={board.project.paused}
                   chief={chief}
+                  counsels={counsels}
                   since={latched.since}
                   hostId={latched.hostId}
                   bootId={latched.bootId}

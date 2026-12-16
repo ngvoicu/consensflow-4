@@ -53,7 +53,12 @@ not_started: Array<NotStarted>, } | { "reply": "projectResumed", project: Projec
  * Whether everything its terminal started is seen to be gone. When not, something
  * could not be ended, or the board could not tell.
  */
-all_ended: boolean, } | { "reply": "memberRemoved", name: string, backup: string | null, handed_over_to?: string, handed_over_tasks: number, handed_over_messages: number, } | { "reply": "memberStarted", member: MemberView, failed: string | null, } | { "reply": "board", board: BoardView, } | { "reply": "task", task: TaskView, } | { "reply": "message", message: MessageView, } | { "reply": "forYou", messages: Array<MessageView>, } | { "reply": "heard" } | { "reply": "teamNews", news?: string, revision?: string, } | { "reply": "logPage", messages: Array<MessageView>, has_more: boolean, } | { "reply": "inbox", messages: Array<MessageView>, 
+all_ended: boolean, } | { "reply": "memberRemoved", name: string, backup: string | null, handed_over_to?: string, handed_over_tasks: number, handed_over_messages: number, } | { "reply": "memberStarted", member: MemberView, failed: string | null, } | { "reply": "board", board: BoardView, } | { "reply": "task", task: TaskView, } | { "reply": "message", message: MessageView, 
+/**
+ * Transient send-time indicator that the recipient was mid-turn (`Hold::Working`),
+ * so the message is queued until the current turn ends or before finish (`ITCS-01`).
+ */
+queued_while_working?: boolean, } | { "reply": "forYou", messages: Array<MessageView>, } | { "reply": "heard" } | { "reply": "teamNews", news?: string, revision?: string, } | { "reply": "logPage", messages: Array<MessageView>, has_more: boolean, } | { "reply": "inbox", messages: Array<MessageView>, 
 /**
  * The member's place on the board, given with the first read of a pane whose harness
  * could not be handed it at launch.

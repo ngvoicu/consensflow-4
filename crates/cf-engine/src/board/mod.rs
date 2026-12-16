@@ -1,6 +1,8 @@
 //! The board: who may do what, and what each step does to a task.
 
 mod handover;
+pub mod inspection;
+pub use inspection::{compact_preview, task_matches_filter, COMPACT_PREVIEW_CHARS, COUNSEL_COPY_MAX_BYTES};
 mod members;
 mod messages;
 mod projects;

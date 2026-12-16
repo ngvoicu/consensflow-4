@@ -238,6 +238,65 @@ fn a_line_sent_during_a_task_blocks_finish_until_read_and_never_leaks_past_accep
 }
 
 #[test]
+fn unread_before_finish_wording_distinguishes_single_and_multiple_notes() {
+    let demo = demo();
+    let task = given(&demo);
+    assert_eq!(demo.board.inbox(&demo.worker, &demo.project).unwrap()[0].kind, MessageKind::Task);
+
+    // Single unread follow-up note keeps the established prefix and single-note phrasing.
+    let first = demo.board.say(&demo.chief, &demo.project, "w1", "First correction.").unwrap();
+    let single = demo.board.task_finish(&demo.worker, None, "done").unwrap_err();
+    assert_eq!(single.code(), "refused");
+    assert!(
+        matches!(
+            &single,
+            BoardError::UnreadBeforeFinish(msg)
+                if msg == &format!(
+                    "{} has 1 unread message ({}) — read your inbox before finishing so you do not miss follow-up instructions",
+                    task_label(task.id),
+                    message_label(first.id),
+                )
+        ),
+        "{single:?}"
+    );
+
+    // Multiple unread follow-up notes clarify one-per-turn delivery so the worker ends its turn
+    // after reading the first note without retrying task finish prematurely.
+    let second = demo.board.say(&demo.chief, &demo.project, "w1", "Second correction.").unwrap();
+    let multi = demo.board.task_finish(&demo.worker, None, "done").unwrap_err();
+    assert_eq!(multi.code(), "refused");
+    assert!(
+        matches!(
+            &multi,
+            BoardError::UnreadBeforeFinish(msg)
+                if msg == &format!(
+                    "{} has 2 unread messages ({}, {}) — read your inbox before finishing. Notes are delivered one per turn: after reading the first note, end your turn without calling task finish so the next note arrives cleanly",
+                    task_label(task.id),
+                    message_label(first.id),
+                    message_label(second.id),
+                )
+        ),
+        "{multi:?}"
+    );
+
+    // Reading the first note drops back to the single-note wording for the remaining second note.
+    assert_eq!(demo.board.inbox(&demo.worker, &demo.project).unwrap()[0].id, first.id);
+    let remaining = demo.board.task_finish(&demo.worker, None, "done").unwrap_err();
+    assert!(
+        matches!(
+            &remaining,
+            BoardError::UnreadBeforeFinish(msg)
+                if msg.starts_with(&format!(
+                    "{} has 1 unread message ({}) — read your inbox before finishing",
+                    task_label(task.id),
+                    message_label(second.id),
+                ))
+        ),
+        "{remaining:?}"
+    );
+}
+
+#[test]
 fn a_chief_is_said_to_have_read_when_it_reads_what_had_not_arrived() {
     // A worker's line waits at a Chief that does not read, and the person is told.
     // The person writes to the Chief; that goes ahead, and the Chief reads it. What

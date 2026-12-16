@@ -25,6 +25,7 @@ mod failover;
 mod global_rules;
 mod held_assignment;
 mod history;
+mod inspection;
 mod move_receipts;
 mod own_args;
 mod projects;

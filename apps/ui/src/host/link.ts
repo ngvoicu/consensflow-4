@@ -99,6 +99,7 @@ const DURABLE_BOARD_MUTATIONS = new Set([
   "messageApprove",
   "messageRevise",
   "messageDecline",
+  "counselCopy",
 ]);
 
 /** A call bound to a draft's revision (`T-606`): sent only to a host that advertises "message-revise". */

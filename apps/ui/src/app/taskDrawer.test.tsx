@@ -1410,3 +1410,48 @@ describe("a task's refused attempt in its drawer", () => {
     });
   });
 });
+
+describe("Discussion header bar unread count (ITCS-03)", () => {
+  it("shows · N unread alongside pending approval and unreached with zero extra fetches", async () => {
+    const log: MessageView[] = [
+      msg(1, { kind: "question", from: "w1", to: "chief", body: "Ready?", readAtMs: BASE + 10_000 }),
+      msg(2, { kind: "answer", from: "chief", to: "w1", body: "Queued answer 1" }),
+      msg(3, { kind: "note", from: "you", to: "w1", body: "Queued note 2" }),
+      msg(4, { kind: "note", from: "counsel1", to: "chief", body: "Pending draft", withheld: "pending" }),
+      msg(5, { kind: "note", from: "you", to: "w1", body: "Did not arrive", unreached: true }),
+      msg(6, { kind: "note", from: "counsel1", to: "chief", body: "Declined draft", withheld: "declined" }),
+    ];
+    const host = makeHost(log);
+    const one = task("T-1");
+    const page = mount(<TaskDrawer bridge={host.bridge} board={makeBoard([one])} task={one} onClose={() => undefined} onChanged={() => undefined} />);
+    await settle();
+
+    // Reuses the existing logPage thread state with zero extra board calls.
+    expect(host.logCalls()).toBe(1);
+    expect(host.asked()).toEqual([]);
+
+    const hint = page.querySelector("[data-section='discussion'] .thread-bar-hint");
+    expect(hint?.querySelector("[data-tone='pending']")?.textContent).toBe(" · 1 pending approval");
+    expect(hint?.querySelector("[data-tone='unread']")?.textContent).toBe(" · 2 unread");
+    expect(hint?.querySelector("[data-tone='unreached']")?.textContent).toBe(" · 1 unreached");
+    expect(hint?.textContent).toContain("6 messages · local time · 1 pending approval · 2 unread · 1 unreached");
+  });
+
+  it("omits · N unread when there are zero unread messages", async () => {
+    const log: MessageView[] = [
+      msg(1, { kind: "question", from: "w1", to: "chief", body: "Done?", readAtMs: BASE + 10_000 }),
+      msg(2, { kind: "note", from: "you", to: "w1", body: "Unreached only", unreached: true }),
+      msg(3, { kind: "note", from: "counsel1", to: "chief", body: "Pending draft", withheld: "pending" }),
+    ];
+    const host = makeHost(log);
+    const one = task("T-1");
+    const page = mount(<TaskDrawer bridge={host.bridge} board={makeBoard([one])} task={one} onClose={() => undefined} onChanged={() => undefined} />);
+    await settle();
+
+    const hint = page.querySelector("[data-section='discussion'] .thread-bar-hint");
+    expect(hint?.querySelector("[data-tone='unread']")).toBeNull();
+    expect(hint?.textContent).not.toContain("unread");
+    expect(hint?.querySelector("[data-tone='pending']")?.textContent).toBe(" · 1 pending approval");
+    expect(hint?.querySelector("[data-tone='unreached']")?.textContent).toBe(" · 1 unreached");
+  });
+});

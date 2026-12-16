@@ -63,6 +63,7 @@ export function TerminalCard({
   project,
   paused = false,
   member: whole,
+  counsels,
   terminal = null,
   hidden = false,
   since,
@@ -80,6 +81,8 @@ export function TerminalCard({
   project: string;
   paused?: boolean | undefined;
   member: MemberView;
+  /** Active Counsel seats on the board; enables explicit copy-to-Counsel from History (`ITCS-03`). */
+  counsels?: MemberView[] | undefined;
   terminal?: TerminalSlot | null;
   /** CSS-hides unshown running Lead cards without unmounting `TerminalPane` (`#17`, `#30`). */
   hidden?: boolean | undefined;
@@ -389,7 +392,7 @@ export function TerminalCard({
           onClose={() => setSwitching(false)}
         />
       ) : null}
-      {reading ? <HistoryDialog bridge={bridge} project={project} member={member} onClose={() => setReading(false)} /> : null}
+      {reading ? <HistoryDialog bridge={bridge} project={project} member={member} counsels={counsels} onClose={() => setReading(false)} /> : null}
       {paneId ? (
         <TerminalPane
           bridge={bridge}

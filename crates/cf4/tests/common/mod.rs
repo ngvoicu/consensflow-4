@@ -1263,7 +1263,7 @@ impl Scene {
                 let req = HostRequest::Board {
                     member: None,
                     project: Some(project),
-                    call: cf_proto::BoardCall::Show,
+                    call: cf_proto::BoardCall::Show { tasks: None },
                     session: None,
                     op_id: None,
                 };

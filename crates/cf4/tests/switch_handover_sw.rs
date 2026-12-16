@@ -847,7 +847,7 @@ fn sw_a7_8_scoped_access_counsel_and_lead_handovers_never_leak_private_material(
     let (ok, declined_json, err) =
         scene.cf4_as_raw("counsel1", &["--json", "say", "chief", "COUNSEL1_DECLINED_DRAFT_SECRET"]);
     assert!(ok, "counsel1 second draft failed: {err}");
-    let BoardReply::Message { message: to_decline } = parse_reply(&declined_json) else {
+    let BoardReply::Message { message: to_decline, .. } = parse_reply(&declined_json) else {
         panic!("expected Message reply: {declined_json}");
     };
     scene.cf4(&["message", "decline", &to_decline.id, "keep private"]);

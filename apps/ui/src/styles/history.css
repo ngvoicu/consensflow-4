@@ -137,6 +137,32 @@ dialog.history-viewer:not([open]) { display: none; }
 .history-icon-btn:hover { color: var(--text); border-color: var(--accent); }
 .history-icon-btn:disabled { opacity: .45; cursor: default; }
 
+.history-select-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line-soft);
+  background: rgba(124, 58, 237, .08);
+  font-size: 12px;
+}
+.history-select-count {
+  font: 600 11.5px var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--violet);
+}
+.history-select-hint { color: var(--muted); }
+.history-select-actions {
+  margin-left: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.history-select-actions > button { padding: 4px 11px; font-size: 12px; }
+.history-shell > .counsel-copy-banner { margin: 10px 16px 0; }
+
 .history-stream {
   flex: 1;
   min-height: 0;
@@ -230,6 +256,49 @@ dialog.history-viewer:not([open]) { display: none; }
   padding: 8px 14px;
   background: rgba(255, 255, 255, .02);
   border: 1px solid var(--line-soft);
+}
+.history-item[data-selected="true"] {
+  border-color: var(--violet);
+  box-shadow: 0 0 0 1px rgba(167, 139, 250, .35);
+}
+.history-select-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.history-select-check input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--violet);
+  cursor: pointer;
+}
+.history-text-select-head {
+  margin-bottom: 6px;
+}
+.history-item-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 6px;
+}
+.history-copy-btn {
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--line-soft);
+  background: transparent;
+  color: var(--muted);
+  font: 500 11px/1.4 var(--ui);
+  cursor: pointer;
+  transition: color .12s, border-color .12s, background .12s;
+}
+.history-copy-btn:hover,
+.history-copy-btn:focus-visible {
+  color: var(--text);
+  border-color: rgba(232, 121, 249, .5);
+  background: rgba(232, 121, 249, .08);
 }
 
 /* Thinking (dimmed italic foldable) */

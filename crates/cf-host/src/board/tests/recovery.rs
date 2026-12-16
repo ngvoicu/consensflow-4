@@ -318,7 +318,7 @@ async fn a11_08_a_host_opening_the_store_revokes_every_grant_an_earlier_host_iss
     .unwrap();
     assert_eq!(rt.board.ledger().run_grant_lookup("rg-earlier-host").unwrap().unwrap().revoked_at_ms, Some(2_000));
     assert!(matches!(
-        rt.handle(Some("rg-earlier-host"), Some("old"), None, None, BoardCall::Show),
+        rt.handle(Some("rg-earlier-host"), Some("old"), None, None, BoardCall::Show { tasks: None }),
         Err(BoardError::NotAllowed(_))
     ));
 }

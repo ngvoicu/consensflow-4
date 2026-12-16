@@ -75,7 +75,7 @@ fn in_p(rt: &Arc<BoardRuntime>, call: BoardCall) -> BoardReply {
 }
 
 fn view_of(rt: &Arc<BoardRuntime>, name: &str) -> cf_proto::MemberView {
-    let BoardReply::Board { board } = in_p(rt, BoardCall::Show) else { panic!("expected Board") };
+    let BoardReply::Board { board } = in_p(rt, BoardCall::Show { tasks: None }) else { panic!("expected Board") };
     board.members.into_iter().find(|member| member.name == name).unwrap()
 }
 

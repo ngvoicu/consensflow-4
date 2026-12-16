@@ -1607,13 +1607,19 @@ impl Board {
             .map(|m| cf_proto::board::message_label(m.id))
             .collect();
         if !unread_followups.is_empty() {
-            return Err(BoardError::UnreadBeforeFinish(format!(
-                "{} has {} unread message{} ({}) — read your inbox before finishing so you do not miss follow-up instructions",
-                task_label(task.id),
-                unread_followups.len(),
-                if unread_followups.len() == 1 { "" } else { "s" },
-                unread_followups.join(", "),
-            )));
+            let label = task_label(task.id);
+            let ids = unread_followups.join(", ");
+            let message = if unread_followups.len() == 1 {
+                format!(
+                    "{label} has 1 unread message ({ids}) — read your inbox before finishing so you do not miss follow-up instructions"
+                )
+            } else {
+                format!(
+                    "{label} has {} unread messages ({ids}) — read your inbox before finishing. Notes are delivered one per turn: after reading the first note, end your turn without calling task finish so the next note arrives cleanly",
+                    unread_followups.len(),
+                )
+            };
+            return Err(BoardError::UnreadBeforeFinish(message));
         }
         // Only clear unread board reminders (`Nudge`) so a concurrent rework instruction (`Task`)
         // is never swallowed silently (`T-132 #1`).

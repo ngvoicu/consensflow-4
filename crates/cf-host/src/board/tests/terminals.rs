@@ -161,7 +161,7 @@ async fn a_team_change_is_told_with_a_coordinators_next_read_and_writes_no_messa
     assert_eq!(messages(), before, "a team change writes no message");
     assert!(rt.board.ledger().unread_for_member(chief.id).unwrap().is_empty());
     // Looking at the board takes nothing of what its next read tells.
-    rt.handle(Some("rg-chief"), Some("p"), None, None, BoardCall::Show).unwrap();
+    rt.handle(Some("rg-chief"), Some("p"), None, None, BoardCall::Show { tasks: None }).unwrap();
 
     // Its next read carries it, beside the message it is brought.
     rt.board.say(&Caller::Person, &p, "chief", "Look at the team.").unwrap();
@@ -2180,7 +2180,7 @@ async fn link_transitions_follow_table() {
     assert_eq!((ready.0.state, ready.1, ready.2), (State::Ready, FirstAttempt::NotNeeded, None));
     for (pass, call, code) in [
         (pane.pass.as_str(), BoardCall::QuestionDismiss { message_id: "m-1".into() }, "not-allowed"),
-        ("wrong", BoardCall::Show, "scope-mismatch"),
+        ("wrong", BoardCall::Show { tasks: None }, "scope-mismatch"),
     ] {
         let result = publishes(rt, false, || rt.handle_member(&current, Some(pass), None, None, None, call));
         assert_eq!(result.unwrap_err().code(), code);

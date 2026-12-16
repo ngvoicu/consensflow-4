@@ -195,7 +195,12 @@ export function TaskDrawer({
   const loaded = log.messages !== null;
   const showDiscussion = !loaded || !!log.problem || log.hasMore || thread.length > 0;
   const pending = thread.filter((message) => deliveryStatusOf(message) === "pending").length;
+  const unread = thread.filter((message) => deliveryStatusOf(message) === "unread").length;
   const unreached = thread.filter((message) => deliveryStatusOf(message) === "unreached").length;
+  const counsels = useMemo(
+    () => board.members.filter((m) => m.role === "counsel" && m.backupOf === null),
+    [board.members],
+  );
   const inboxLink = onOpenTeamInbox ? (
     <button type="button" className="quiet-button drawer-section-link" onClick={() => onOpenTeamInbox(task.id)}>
       Open in Team inbox
@@ -477,6 +482,7 @@ export function TaskDrawer({
                     </span>{" "}
                     · local time
                     {pending > 0 ? <span data-tone="pending"> · {pending} pending approval</span> : null}
+                    {unread > 0 ? <span data-tone="unread"> · {unread} unread</span> : null}
                     {unreached > 0 ? <span data-tone="unreached"> · {unreached} unreached</span> : null}
                   </span>
                 ) : null}
@@ -540,7 +546,7 @@ export function TaskDrawer({
         </div>
       </aside>
       {/* Beside the drawer, not in it: Esc in the History dialog closes the dialog alone. */}
-      {readingHistory && holder ? <HistoryDialog bridge={bridge} project={project} member={holder} onClose={() => setReadingHistory(false)} /> : null}
+      {readingHistory && holder ? <HistoryDialog bridge={bridge} project={project} member={holder} counsels={counsels} onClose={() => setReadingHistory(false)} /> : null}
     </>
   );
 }

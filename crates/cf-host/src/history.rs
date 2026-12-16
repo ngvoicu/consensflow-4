@@ -17,7 +17,7 @@ use cf_harness::scan::{SessionFacts, SessionLayout, SessionName, SessionScan};
 use cf_harness::Harness;
 use cf_ledger::{EarlierConversation, Message, Party, SaidConversation, SaidLine, Sayer};
 use cf_proto::board::{message_label, task_label, HistoryItemKind, HistoryItemMeta, HistoryItemView};
-use cf_proto::Withheld;
+use cf_proto::{MessageKind, Withheld};
 
 /// Default maximum structured items returned in one cursor page.
 pub const DEFAULT_HISTORY_LIMIT: u32 = 120;
@@ -624,6 +624,14 @@ pub(crate) fn record_path(harness: &dyn Harness, place: &RecordPlace<'_>, name: 
 pub struct AssembledEntry {
     pub view: HistoryItemView,
     pub plain: String,
+    /// Header prefix (`"<header>: "`) kept ONLY when `plain` was clipped to `MESSAGE_MOST` or
+    /// `REASONING_MOST`, so full-body search matches past the clip limit can build a bounded
+    /// excerpt window preserving the exact header (`T-1380`).
+    pub(crate) plain_prefix: Option<String>,
+    /// Whether this entry is a withheld board message (`Withheld::Pending | Declined | Replaced`).
+    pub(crate) withheld: bool,
+    /// Board message kind when this entry came from `messages`; `None` for terminal `said` lines.
+    pub(crate) message_kind: Option<MessageKind>,
 }
 
 /// One conversation section assembled once for both structured UI cursor paging and plain CLI/MCP paging.
@@ -664,6 +672,7 @@ fn assemble_said_line(
     let said = line.text.trim().to_owned();
     let id = if line.id > 0 { format!("s-{}", line.id) } else { format!("s-{conv_tag}-{idx}") };
     let task_id = task_label_opt.map(str::to_owned);
+    let mut plain_prefix = None;
     let (kind, plain_label, plain_text, meta) = match line.who {
         Sayer::Person => (
             HistoryItemKind::Prompt,
@@ -689,13 +698,16 @@ fn assemble_said_line(
             (HistoryItemKind::Tool, format!("{agent}'s tool call"), said.clone(), m)
         }
         Sayer::Reasoning if !said.is_empty() => {
+            let clipped = said.chars().count() > REASONING_MOST;
             let mut held: String = said.chars().take(REASONING_MOST).collect();
-            if said.chars().count() > REASONING_MOST {
+            if clipped {
                 held.push_str(" …");
             }
+            let label = format!("{agent}'s reasoning");
+            plain_prefix = clipped.then(|| format!("{label}: "));
             (
                 HistoryItemKind::Thinking,
-                format!("{agent}'s reasoning"),
+                label,
                 held,
                 HistoryItemMeta { from: Some(who.to_owned()), task_id, ..Default::default() },
             )
@@ -705,7 +717,7 @@ fn assemble_said_line(
     let meta = (meta != HistoryItemMeta::default()).then_some(meta);
     let view = HistoryItemView { id, kind, text: said, at_ms: line.at_ms, meta };
     let plain = format!("{plain_label}: {plain_text}");
-    Some(AssembledEntry { view, plain })
+    Some(AssembledEntry { view, plain, plain_prefix, withheld: false, message_kind: None })
 }
 
 /// An active conversation a member is in now, as its history heads it.
@@ -738,12 +750,12 @@ pub(crate) fn assemble_board_message(
         Some(_) => format!("to {to}"),
     };
     let head = format!("On the board, {msg_lbl} {way}{about}");
-    let (plain, kind, view_text) = if message.withheld == Some(Withheld::Declined) && to_it {
+    let (plain, plain_prefix, kind, view_text) = if message.withheld == Some(Withheld::Declined) && to_it {
         let s = format!("{head}: the user declined it, and it was never brought");
-        (s.clone(), HistoryItemKind::Notice, s)
+        (s.clone(), None, HistoryItemKind::Notice, s)
     } else if message.withheld == Some(Withheld::Pending) && to_it {
         let s = format!("{head}: awaiting the user's approval (not delivered yet)");
-        (s.clone(), HistoryItemKind::Notice, s)
+        (s.clone(), None, HistoryItemKind::Notice, s)
     } else {
         let note = match message.withheld {
             Some(Withheld::Declined) => " (the user declined it: never brought)",
@@ -751,11 +763,22 @@ pub(crate) fn assemble_board_message(
             Some(Withheld::Replaced) => " (a later Switch replaced this hand-over before it was read: never brought)",
             None => "",
         };
-        let plain = if !full && message.body.chars().nth(MESSAGE_MOST).is_some() {
-            let short: String = message.body.chars().take(MESSAGE_MOST).collect();
-            format!("{head}{note}: {short} …")
+        let status = if full && message.withheld.is_none() {
+            if message.read_at_ms.is_some() {
+                " (read)"
+            } else {
+                " (unread)"
+            }
         } else {
-            format!("{head}{note}: {}", message.body)
+            ""
+        };
+        let clipped = !full && message.body.chars().nth(MESSAGE_MOST).is_some();
+        let plain_prefix = clipped.then(|| format!("{head}{note}: "));
+        let plain = if let Some(prefix) = &plain_prefix {
+            let short: String = message.body.chars().take(MESSAGE_MOST).collect();
+            format!("{prefix}{short} …")
+        } else {
+            format!("{head}{note}{status}: {}", message.body)
         };
         let kind = if message.withheld.is_some() {
             HistoryItemKind::Notice
@@ -766,7 +789,7 @@ pub(crate) fn assemble_board_message(
         };
         let body = if full { message.body.as_str() } else { message.body.trim() };
         let view_text = if note.is_empty() { body.to_owned() } else { format!("{body}{note}") };
-        (plain, kind, view_text)
+        (plain, plain_prefix, kind, view_text)
     };
     let meta = Some(HistoryItemMeta {
         message_id: Some(msg_lbl),
@@ -782,7 +805,7 @@ pub(crate) fn assemble_board_message(
         at_ms: Some(message.created_at_ms),
         meta,
     };
-    AssembledEntry { view, plain }
+    AssembledEntry { view, plain, plain_prefix, withheld: message.withheld.is_some(), message_kind: Some(message.kind) }
 }
 
 struct SectionSpec<'a> {
@@ -1065,6 +1088,231 @@ pub fn assemble(
     sections
 }
 
+/// Resolved participant filter for `BoardCall::History` (`ITCS-02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParticipantFilter {
+    /// The human user (terminal prompts, the inspected seat's terminal replies, and board
+    /// messages to or from the user).
+    User,
+    /// Board-generated messages (notices, hand-overs, nudges).
+    Board,
+    /// A specific team member handle (active or former), storing the canonical `@<name>`
+    /// handle and whether it matches the inspected seat itself.
+    Member { handle: String, is_inspected_seat: bool },
+}
+
+impl ParticipantFilter {
+    /// Human-readable label used in explicit empty-result filter summaries.
+    pub fn label(&self) -> &str {
+        match self {
+            Self::User => "user",
+            Self::Board => "board",
+            Self::Member { handle, .. } => handle.as_str(),
+        }
+    }
+}
+
+fn entry_is_dialogue(entry: &AssembledEntry) -> bool {
+    if entry.message_kind.is_some() {
+        if entry.withheld || matches!(entry.message_kind, Some(MessageKind::Handover | MessageKind::Nudge)) {
+            return false;
+        }
+        let from = entry.view.meta.as_ref().and_then(|m| m.from.as_deref());
+        let to = entry.view.meta.as_ref().and_then(|m| m.to.as_deref());
+        from != Some("the board") && to != Some("the board")
+    } else {
+        matches!(entry.view.kind, HistoryItemKind::Prompt | HistoryItemKind::Text)
+    }
+}
+
+fn entry_matches_participant(entry: &AssembledEntry, who: &str, filter: &ParticipantFilter) -> bool {
+    let is_board = entry.message_kind.is_some();
+    let from = entry.view.meta.as_ref().and_then(|m| m.from.as_deref());
+    let to = entry.view.meta.as_ref().and_then(|m| m.to.as_deref());
+    match filter {
+        ParticipantFilter::User => {
+            if is_board {
+                from == Some("the user") || to == Some("the user")
+            } else {
+                (entry.view.kind == HistoryItemKind::Prompt && from == Some("the user"))
+                    || entry.view.kind == HistoryItemKind::Text
+            }
+        }
+        ParticipantFilter::Board => from == Some("the board") || to == Some("the board"),
+        ParticipantFilter::Member { handle, is_inspected_seat } => {
+            if is_board {
+                from.is_some_and(|f| f.eq_ignore_ascii_case(handle))
+                    || to.is_some_and(|t| t.eq_ignore_ascii_case(handle))
+            } else {
+                *is_inspected_seat && entry.view.kind == HistoryItemKind::Text && from == Some(who)
+            }
+        }
+    }
+}
+
+fn entry_matches_find(entry: &AssembledEntry, needle_lower: &str) -> bool {
+    if entry.view.kind == HistoryItemKind::Compaction {
+        return false;
+    }
+    if entry.view.text.to_lowercase().contains(needle_lower) {
+        return true;
+    }
+    let real_plain_match = match &entry.plain_prefix {
+        // Clipped entry: check only the real header prefix, never the synthetic `" …"` clip marker.
+        Some(prefix) => prefix.to_lowercase().contains(needle_lower),
+        // Unclipped entry: `plain` holds only real label/header + real text without synthetic markers.
+        None => entry.plain.to_lowercase().contains(needle_lower),
+    };
+    if real_plain_match {
+        return true;
+    }
+    entry.view.meta.as_ref().is_some_and(|m| {
+        m.tool.as_deref().is_some_and(|t| t.to_lowercase().contains(needle_lower))
+            || m.detail.as_deref().is_some_and(|d| d.to_lowercase().contains(needle_lower))
+            || m.message_id.as_deref().is_some_and(|id| id.to_lowercase().contains(needle_lower))
+            || m.task_id.as_deref().is_some_and(|t| t.to_lowercase().contains(needle_lower))
+            || m.from.as_deref().is_some_and(|f| f.to_lowercase().contains(needle_lower))
+            || m.to.as_deref().is_some_and(|t| t.to_lowercase().contains(needle_lower))
+    })
+}
+
+/// Locates `(start_char, end_char)` of a match for `needle_lower` inside `body` using Rust's
+/// exact whole-string `str::to_lowercase()` semantics (handling context-sensitive Unicode casing
+/// such as Greek final sigma `ΚΟΣΜΟΣ` -> `κοσμος`).
+fn find_char_match(body: &str, needle_lower: &str) -> Option<(usize, usize)> {
+    if needle_lower.is_empty() {
+        return Some((0, 0));
+    }
+    if !body.to_lowercase().contains(needle_lower) {
+        return None;
+    }
+    let char_starts: Vec<usize> = body.char_indices().map(|(i, _)| i).collect();
+    let total = char_starts.len();
+    let byte_of = |idx: usize| if idx < total { char_starts[idx] } else { body.len() };
+
+    // Largest `start` in `0..total` where `body[byte_of(start)..].to_lowercase().contains(needle_lower)`.
+    let mut lo = 0usize;
+    let mut hi = total;
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if body[byte_of(mid)..].to_lowercase().contains(needle_lower) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let start = lo;
+
+    // Smallest `end` in `(start + 1)..=total` where
+    // `body[byte_of(start)..byte_of(end)].to_lowercase().contains(needle_lower)`.
+    let mut lo = start + 1;
+    let mut hi = total;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if body[byte_of(start)..byte_of(mid)].to_lowercase().contains(needle_lower) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    Some((start, lo))
+}
+
+/// Extracts a bounded character window of at most `budget` chars (or the full match when the
+/// match span itself exceeds `budget`) around `start_char..end_char` with `"… "` / `" …"` markers.
+fn excerpt_window(body: &str, start_char: usize, end_char: usize, budget: usize) -> String {
+    let total = body.chars().count();
+    if total <= budget {
+        return body.to_owned();
+    }
+    let match_chars = end_char.saturating_sub(start_char).max(1);
+    let (win_start, win_end) = if match_chars >= budget {
+        (start_char, end_char.min(total))
+    } else {
+        let lead = (budget - match_chars) / 3;
+        let mut s = start_char.saturating_sub(lead);
+        let e = (s + budget).min(total);
+        if e == total {
+            s = total.saturating_sub(budget);
+        }
+        (s, e)
+    };
+    let start_byte = body.char_indices().nth(win_start).map_or(body.len(), |(b, _)| b);
+    let end_byte = body.char_indices().nth(win_end).map_or(body.len(), |(b, _)| b);
+    let slice = &body[start_byte..end_byte];
+    let mut out = String::with_capacity(slice.len() + 8);
+    if win_start > 0 {
+        out.push_str("… ");
+    }
+    out.push_str(slice);
+    if win_end < total {
+        out.push_str(" …");
+    }
+    out
+}
+
+/// Filters assembled history sections in one unified pass by optional participant, dialogue-only
+/// mode, and case-insensitive `find` query (`ITCS-02`, `T-1380`, `T-1385`).
+///
+/// - When `find` is present, matches once using whole-string `.to_lowercase()` against unclipped
+///   source fields (`view.text`, real headers/metadata, excluding `Compaction` and synthetic clip
+///   markers), and rewrites clipped `plain` lines whose match lies past `MESSAGE_MOST` /
+///   `REASONING_MOST` into a bounded excerpt window around the match so CLI/MCP `text` and UI
+///   `items`/`earlier` stay 100% consistent.
+/// - Drops empty sections whenever any filter or search is active.
+pub fn filter_sections(
+    sections: Vec<AssembledSection>,
+    who: &str,
+    participant: Option<&ParticipantFilter>,
+    dialogue: bool,
+    find: Option<&str>,
+) -> Vec<AssembledSection> {
+    let needle = find.map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase);
+    let active = participant.is_some() || dialogue || needle.is_some();
+    if !active {
+        return sections;
+    }
+    sections
+        .into_iter()
+        .filter_map(|mut section| {
+            section.entries.retain_mut(|entry| {
+                if dialogue && !entry_is_dialogue(entry) {
+                    return false;
+                }
+                if let Some(filter) = participant {
+                    if !entry_matches_participant(entry, who, filter) {
+                        return false;
+                    }
+                }
+                if let Some(ref needle_lower) = needle {
+                    if !entry_matches_find(entry, needle_lower) {
+                        return false;
+                    }
+                    if let Some(prefix) = &entry.plain_prefix {
+                        let budget = if entry.message_kind.is_some() { MESSAGE_MOST } else { REASONING_MOST };
+                        if !prefix.to_lowercase().contains(needle_lower) {
+                            if let Some((start_char, end_char)) = find_char_match(&entry.view.text, needle_lower) {
+                                if end_char > budget {
+                                    let excerpt = excerpt_window(&entry.view.text, start_char, end_char, budget);
+                                    entry.plain = format!("{prefix}{excerpt}");
+                                }
+                            }
+                        }
+                    }
+                }
+                true
+            });
+            if section.entries.is_empty() {
+                return None;
+            }
+            if dialogue {
+                section.heading_text = section.heading.text.clone();
+            }
+            Some(section)
+        })
+        .collect()
+}
+
 /// Converts assembled sections into plain-text [`Told`] records for CLI/MCP pagination. A search
 /// (`searching`) reads no compaction: a harness's summary repeats what the history already says.
 pub fn sections_to_told(sections: &[AssembledSection], searching: bool) -> Vec<Told> {
@@ -1100,19 +1348,8 @@ pub fn slice_items(
                 flat.extend(section.entries.iter().map(|e| e.view.clone()));
             }
             Some(needle) => {
-                let matched: Vec<HistoryItemView> = section
-                    .entries
-                    .iter()
-                    .filter(|e| {
-                        e.view.kind != HistoryItemKind::Compaction
-                            && (e.view.text.to_lowercase().contains(needle)
-                                || e.view.meta.as_ref().is_some_and(|m| {
-                                    m.tool.as_deref().is_some_and(|t| t.to_lowercase().contains(needle))
-                                        || m.detail.as_deref().is_some_and(|d| d.to_lowercase().contains(needle))
-                                }))
-                    })
-                    .map(|e| e.view.clone())
-                    .collect();
+                let matched: Vec<HistoryItemView> =
+                    section.entries.iter().filter(|e| entry_matches_find(e, needle)).map(|e| e.view.clone()).collect();
                 if !matched.is_empty() {
                     flat.push(section.heading.clone());
                     flat.extend(matched);

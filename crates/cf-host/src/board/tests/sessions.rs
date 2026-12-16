@@ -664,7 +664,7 @@ async fn a_session_heard_again_under_the_same_name_is_not_written_again() {
     live.session_slot = Some((None, "mock".to_owned()));
     rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
     let heard = |session: &str| {
-        rt.handle(Some("rg-chief"), Some("p"), Some(session), None, BoardCall::Show).unwrap();
+        rt.handle(Some("rg-chief"), Some("p"), Some(session), None, BoardCall::Show { tasks: None }).unwrap();
         let ledger = rt.board.ledger();
         (
             ledger.conversation_of(chief.id, None).unwrap(),
@@ -1868,6 +1868,8 @@ fn check_fresh_history(missing: bool) {
             tools: false,
             before: None,
             limit: Some(50),
+            participant: None,
+            dialogue: false,
         };
         let BoardReply::History { text, items, .. } = rt.handle(None, Some("p"), None, None, call).unwrap() else {
             panic!("expected history");
@@ -2161,6 +2163,8 @@ mod standing_resume {
             tools: false,
             before: None,
             limit: Some(50),
+            participant: None,
+            dialogue: false,
         };
         let BoardReply::History { text, items, .. } = rt.handle(None, Some("p"), None, None, call).unwrap() else {
             panic!("expected history");
@@ -2331,6 +2335,8 @@ mod standing_resume {
             tools: false,
             before: None,
             limit: Some(50),
+            participant: None,
+            dialogue: false,
         };
         let BoardReply::History { text, items, .. } = rt.handle(None, Some(project), None, None, call).unwrap() else {
             panic!("expected history");
@@ -2550,6 +2556,8 @@ mod standing_resume {
             tools: false,
             before: None,
             limit: None,
+            participant: None,
+            dialogue: false,
         }
     }
 
@@ -2824,7 +2832,9 @@ mod codex_thread_proof {
         );
 
         // Bound call on ready line proves root-1 and records conn1.id.
-        team.rt.handle_member(&scope1, Some(&pane.pass), None, Some("root-1"), None, BoardCall::Show).unwrap();
+        team.rt
+            .handle_member(&scope1, Some(&pane.pass), None, Some("root-1"), None, BoardCall::Show { tasks: None })
+            .unwrap();
         {
             let slots = team.rt.slots();
             let live = slots[&pane.key].live.as_ref().unwrap();
@@ -2845,7 +2855,9 @@ mod codex_thread_proof {
 
         // Bound call on conn2 naming a NEW root thread (switching from ledger's saved "root-1"
         // to "root-2") archives "root-1" AND preserves the fresh proof for "root-2".
-        team.rt.handle_member(&scope2, Some(&pane.pass), None, Some("root-2"), None, BoardCall::Show).unwrap();
+        team.rt
+            .handle_member(&scope2, Some(&pane.pass), None, Some("root-2"), None, BoardCall::Show { tasks: None })
+            .unwrap();
         let sel = {
             let slots = team.rt.slots();
             let live = slots[&pane.key].live.as_ref().unwrap();
@@ -2952,12 +2964,14 @@ mod codex_thread_proof {
         assert!(actions(&team.rt, pane.key).is_empty(), "saved/taken-up name must never prove");
 
         // 2. Unbound non-Started call even with a valid root rollout only hears.
-        team.rt.handle(Some(&pane.pass), None, Some("root-ok"), None, BoardCall::Show).unwrap();
+        team.rt.handle(Some(&pane.pass), None, Some("root-ok"), None, BoardCall::Show { tasks: None }).unwrap();
         assert!(!team.rt.slots()[&pane.key].live.as_ref().unwrap().telling.thread_fresh());
 
         // 3. Sub-agent rollouts, missing rollout, and .zst-only rollout never prove on bound call or hook.
         for bad in ["sub-source", "sub-parent", "missing-rollout", "zst-only"] {
-            team.rt.handle_member(&scope, Some(&pane.pass), None, Some(bad), None, BoardCall::Show).unwrap();
+            team.rt
+                .handle_member(&scope, Some(&pane.pass), None, Some(bad), None, BoardCall::Show { tasks: None })
+                .unwrap();
             assert!(!team.rt.slots()[&pane.key].live.as_ref().unwrap().telling.thread_fresh(), "bound {bad}");
             team.rt.handle(Some(&pane.pass), None, Some(bad), None, BoardCall::Started).unwrap();
             assert!(!team.rt.slots()[&pane.key].live.as_ref().unwrap().telling.thread_fresh(), "hook {bad}");
@@ -2994,7 +3008,9 @@ mod codex_thread_proof {
 
         // Touch the pane, then prove root-a and dispatch one Run.
         team.rt.slots().get_mut(&pane.key).unwrap().live.as_mut().unwrap().telling.keys(0, b"\x1b[B");
-        team.rt.handle_member(&scope, Some(&pane.pass), None, Some("root-a"), None, BoardCall::Show).unwrap();
+        team.rt
+            .handle_member(&scope, Some(&pane.pass), None, Some("root-a"), None, BoardCall::Show { tasks: None })
+            .unwrap();
         let after_quiet = UptimeMs(PERSON_QUIET_MS + 1);
         team.rt.step_at(pane.key, || after_quiet);
         assert_eq!(actions(&team.rt, pane.key).len(), 1);
@@ -3006,8 +3022,8 @@ mod codex_thread_proof {
         };
 
         // Hear root-b then root-a again while command is in flight: proof voided (A -> B -> A).
-        team.rt.handle(Some(&pane.pass), None, Some("root-b"), None, BoardCall::Show).unwrap();
-        team.rt.handle(Some(&pane.pass), None, Some("root-a"), None, BoardCall::Show).unwrap();
+        team.rt.handle(Some(&pane.pass), None, Some("root-b"), None, BoardCall::Show { tasks: None }).unwrap();
+        team.rt.handle(Some(&pane.pass), None, Some("root-a"), None, BoardCall::Show { tasks: None }).unwrap();
         assert!(!team.rt.slots()[&pane.key].live.as_ref().unwrap().telling.thread_fresh());
 
         // Late callback from first root-a command: clears in-flight dispatch, keeps reminder row,
@@ -3016,7 +3032,9 @@ mod codex_thread_proof {
         assert!(team.rt.board.ledger().reminder_of(pane.key.member, pane.key.task).unwrap().is_some());
 
         // Bound call re-proves root-a, yet the standing reminder row STILL blocks any new Run.
-        team.rt.handle_member(&scope, Some(&pane.pass), None, Some("root-a"), None, BoardCall::Show).unwrap();
+        team.rt
+            .handle_member(&scope, Some(&pane.pass), None, Some("root-a"), None, BoardCall::Show { tasks: None })
+            .unwrap();
         assert!(team.rt.slots()[&pane.key].live.as_ref().unwrap().telling.thread_fresh());
         team.rt.step_at(pane.key, || UptimeMs(after_quiet.as_u64() + 50_000));
         assert_eq!(actions(&team.rt, pane.key).len(), 1, "standing reminder must still block Run");
@@ -3081,7 +3099,9 @@ mod codex_thread_proof {
             let (scope, _conn) = team.ready(&pane);
             let calls_from = |root: &str| {
                 write_rollout(tmp.path(), root, "/work/demo", r#","source":"cli""#);
-                team.rt.handle_member(&scope, Some(&pane.pass), None, Some(root), None, BoardCall::Show).unwrap();
+                team.rt
+                    .handle_member(&scope, Some(&pane.pass), None, Some(root), None, BoardCall::Show { tasks: None })
+                    .unwrap();
             };
             if proven_before {
                 calls_from("root-1");

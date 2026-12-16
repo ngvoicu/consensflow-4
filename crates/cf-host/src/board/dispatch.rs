@@ -38,7 +38,82 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
             | BoardCall::MessageApprove { .. }
             | BoardCall::MessageRevise { .. }
             | BoardCall::MessageDecline { .. }
+            | BoardCall::CounselCopy { .. }
     )
+}
+
+/// Resolves and authorizes `BoardCall::History`'s optional `participant` filter BEFORE reading,
+/// filtering, searching, or paginating history (`ITCS-02`, `T-1380`).
+///
+/// - Normalizes whitespace (empty/whitespace-only or lone `"@"` becomes `None`).
+/// - When prefixed explicitly with `@` (e.g. `"@user"`), checks `all_members` (including former
+///   members) for a real team member handle FIRST before falling back to `"user"` / `"board"`
+///   aliases. Unprefixed `"user" | "you" | "person" | "the user"` and `"board" | "the board"`
+///   map directly to `User` / `Board`.
+/// - Strict Counsel isolation: if `caller` is a Counsel and any matching member row (active or
+///   former) is a sibling Counsel, returns `Refused("Counsel does not read another Counsel")`
+///   immediately before any history data is read or searched.
+fn resolve_participant(
+    caller: &Caller,
+    all_members: &[Member],
+    inspected: &Member,
+    raw: Option<&str>,
+) -> Result<Option<crate::history::ParticipantFilter>, BoardError> {
+    let Some(raw_trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let explicit_handle = raw_trimmed.starts_with('@');
+    let trimmed = raw_trimmed.trim_start_matches('@').trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let find_member = || -> Result<Option<crate::history::ParticipantFilter>, BoardError> {
+        let matching: Vec<&Member> = all_members.iter().filter(|m| m.name.eq_ignore_ascii_case(trimmed)).collect();
+        if let Caller::Member(c) = caller {
+            if c.role.is_counsel() && matching.iter().any(|m| m.role.is_counsel() && m.id != c.id) {
+                return Err(refused("Counsel does not read another Counsel"));
+            }
+        }
+        let found = matching.iter().copied().find(|m| !m.left).or_else(|| matching.first().copied());
+        Ok(found.map(|m| crate::history::ParticipantFilter::Member {
+            handle: format!("@{}", m.name),
+            is_inspected_seat: inspected.name.eq_ignore_ascii_case(&m.name),
+        }))
+    };
+    if explicit_handle {
+        if let Some(member_filter) = find_member()? {
+            return Ok(Some(member_filter));
+        }
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "user" | "you" | "person" | "the user" => return Ok(Some(crate::history::ParticipantFilter::User)),
+        "board" | "the board" => return Ok(Some(crate::history::ParticipantFilter::Board)),
+        _ => {}
+    }
+    if !explicit_handle {
+        if let Some(member_filter) = find_member()? {
+            return Ok(Some(member_filter));
+        }
+    }
+    Err(BoardError::NotFound(format!("no team member is named {trimmed}")))
+}
+
+fn format_history_filter_summary(
+    participant: Option<&crate::history::ParticipantFilter>,
+    dialogue: bool,
+    find: Option<&str>,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(p) = participant {
+        parts.push(format!("participant={}", p.label()));
+    }
+    if dialogue {
+        parts.push("dialogue".to_owned());
+    }
+    if let Some(words) = find {
+        parts.push(format!("find=\"{words}\""));
+    }
+    parts.join(", ")
 }
 
 /// The global rules as the window and `cf4 rules` are given them, with the cap on each block
@@ -495,6 +570,11 @@ impl BoardRuntime {
             return Err(BoardError::NotAllowed(
                 "only the Counsel that wrote a draft to the Chief may revise it".to_owned(),
             ));
+        }
+        // Explicit user-initiated copy to Counsel is strictly the person's alone (`ITCS-01`/`ITCS-02`):
+        // refuse any member before checking terminal slots or recording a session.
+        if matches!(call, BoardCall::CounselCopy { .. }) && caller != Caller::Person {
+            return Err(BoardError::NotAllowed("only the user may send a copy to Counsel".to_owned()));
         }
         let looks = only_looks(&call);
         let receipt_key = (!looks)
@@ -1367,8 +1447,32 @@ impl BoardRuntime {
         parse_label('T', text).ok_or_else(|| BoardError::NotFound(format!("{text:?} does not name a task (T-<n>)")))
     }
 
+    /// Whether `msg`'s recipient terminal is currently mid-turn (`Hold::Working`), so the newly
+    /// queued message will wait until the current turn ends or before finish (`ITCS-02`).
+    ///
+    /// Obeys strict lock order (`ledger` -> `slots()`): resolves the recipient member before
+    /// acquiring `self.slots()`.
+    fn recipient_is_working(&self, msg: &cf_ledger::Message) -> bool {
+        if msg.withheld.is_some() {
+            return false;
+        }
+        let Party::Member(member_id) = msg.to else {
+            return false;
+        };
+        let Ok(Some(member)) = self.board.ledger().member(member_id) else {
+            return false;
+        };
+        let key =
+            if member.standing() { PaneKey::own(member_id) } else { PaneKey { member: member_id, task: msg.task_id } };
+        let now_ms = self.uptime_ms().as_u64();
+        self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| {
+            live.telling.held(now_ms, Some(msg.id)) == Some(cf_engine::Hold::Working)
+                || (live.telling.in_turn() && live.telling.state() == Some(ProgramState::Working))
+        })
+    }
+
     /// One board message, without opening a harness record or acknowledging the inbox.
-    /// Only the person may look across the project without naming a member.
+    /// The person and Counsel may look across the project without naming a member.
     fn history_message(
         &self,
         caller: &Caller,
@@ -1379,22 +1483,7 @@ impl BoardRuntime {
     ) -> Result<cf_ledger::Message, BoardError> {
         let id = parse_label('m', raw)
             .ok_or_else(|| BoardError::NotFound(format!("{raw:?} does not name a message (m-<n>)")))?;
-        let label = cf_proto::board::message_label(id);
-        let missing = || BoardError::NotFound(format!("{label} is not in {who}'s history"));
-        let msg =
-            self.board.ledger().history_message(id)?.filter(|m| m.project_id == project.id).ok_or_else(missing)?;
-        if let Some(member) = member {
-            let party = Party::Member(member.id);
-            if msg.from != party {
-                let must_have_read = matches!(caller, Caller::Member(m) if !m.role.is_counsel());
-                if msg.to != party || msg.withheld.is_some() || (must_have_read && msg.read_at_ms.is_none()) {
-                    return Err(missing());
-                }
-            }
-        } else if caller != &Caller::Person {
-            return Err(missing());
-        }
-        self.board.without_sibling_counsels(caller, project.id, vec![msg])?.pop().ok_or_else(missing)
+        self.board.authorize_message_by_id(caller, project, member, id, who)
     }
 
     fn in_project(
@@ -1407,8 +1496,9 @@ impl BoardRuntime {
         changes: &mut Changes,
     ) -> Result<BoardReply, BoardError> {
         let board = &self.board;
-        let message =
-            |m| -> Result<BoardReply, BoardError> { Ok(BoardReply::Message { message: board.message_view(&m)? }) };
+        let message = |m| -> Result<BoardReply, BoardError> {
+            Ok(BoardReply::Message { message: board.message_view(&m)?, queued_while_working: false })
+        };
         let task = |t| -> Result<BoardReply, BoardError> { Ok(BoardReply::Task { task: board.task_view(&t)? }) };
         // `task show`'s alone: who owns the task, and whether its caller does, so that the next
         // step it may take is said (`BCC-04`).
@@ -1555,12 +1645,24 @@ impl BoardRuntime {
                 self.change_when_at_rest(&member);
                 Ok(BoardReply::MemberChanged { member: self.member_view(&member, Viewer::Person)? })
             }
-            BoardCall::History { of, page, find, tools, before, limit, message_id } => {
+            BoardCall::History { of, page, find, tools, before, limit, message_id, participant, dialogue } => {
                 if message_id.is_some()
-                    && (find.is_some() || page.is_some() || tools || before.is_some() || limit.is_some())
+                    && (find.is_some()
+                        || page.is_some()
+                        || tools
+                        || before.is_some()
+                        || limit.is_some()
+                        || participant.is_some()
+                        || dialogue)
                 {
-                    return Err(refused("message_id cannot be combined with find, page, tools, before or limit"));
+                    return Err(refused(
+                        "message_id cannot be combined with find, page, tools, before, limit, participant or dialogue",
+                    ));
                 }
+                if dialogue && tools {
+                    return Err(refused("dialogue cannot be combined with tools"));
+                }
+                let find_words = find.as_deref().map(str::trim).filter(|s| !s.is_empty());
                 let ledger = board.ledger();
                 // Recheck the grant and the original caller, even on a read-only call.
                 // IDs and project slugs can be reused during off-turn file I/O.
@@ -1581,6 +1683,7 @@ impl BoardRuntime {
                         return Err(changed());
                     }
                     Ok(match (caller, of.as_deref()) {
+                        (caller, None) if message_id.is_some() && Board::can_read_project_log(caller, project) => None,
                         (Caller::Member(member), None) => Some(member.clone()),
                         (Caller::Member(m), Some(_)) if !m.role.is_counsel() => {
                             return Err(refused("a team member reads only its own history"));
@@ -1590,9 +1693,7 @@ impl BoardRuntime {
                                 .ledger()
                                 .member_by_name(project.id, name)?
                                 .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
-                            if matches!(caller, Caller::Member(m) if target.id != m.id && target.role.is_counsel()) {
-                                return Err(refused("Counsel does not read another Counsel"));
-                            }
+                            board.can_inspect_member_history(caller, project, &target)?;
                             Some(target)
                         }
                         (Caller::Person, None) => None,
@@ -1600,6 +1701,17 @@ impl BoardRuntime {
                 };
                 let (member, copies) = ledger.atomic(|| -> Result<_, BoardError> {
                     let member = target()?;
+                    if message_id.is_none() {
+                        let Some(inspected) = &member else {
+                            return Err(refused("say whose history: cf4 history --of <name>"));
+                        };
+                        // Authorize and validate `participant` BEFORE copying records,
+                        // filtering, searching, or paginating (`ITCS-02`).
+                        if participant.is_some() {
+                            let all_members = ledger.all_members_in_project(project.id)?;
+                            let _ = resolve_participant(caller, &all_members, inspected, participant.as_deref())?;
+                        }
+                    }
                     let copies = match (&member, &message_id) {
                         (Some(m), None) => self.said_conversations(m.id),
                         _ => Vec::new(),
@@ -1614,29 +1726,31 @@ impl BoardRuntime {
                 self.copy_said(&copies);
                 // Everything used to render the reply, including names of former members,
                 // comes from one authorized snapshot. No ledger reads during rendering.
-                let (names, messages, history) = ledger.atomic(|| -> Result<_, BoardError> {
+                let (names, messages, participant_filter, history) = ledger.atomic(|| -> Result<_, BoardError> {
                     let current = target()?;
                     if current.as_ref().map(said::Owner::of) != member.as_ref().map(said::Owner::of)
                         || current.as_ref().map(|m| (m.id, m.role)) != member.as_ref().map(|m| (m.id, m.role))
                     {
                         return Err(changed());
                     }
-                    let names: HashMap<_, _> =
-                        ledger.all_members_in_project(project.id)?.into_iter().map(|m| (m.id, m.name)).collect();
+                    let all_members = ledger.all_members_in_project(project.id)?;
+                    let names: HashMap<_, _> = all_members.iter().map(|m| (m.id, m.name.clone())).collect();
                     if let Some(raw) = &message_id {
                         let message = self.history_message(caller, project, member.as_ref(), who, raw)?;
-                        return Ok((names, vec![message], None));
+                        return Ok((names, vec![message], None, None));
                     }
                     let member = current.ok_or_else(|| refused("say whose history: cf4 history --of <name>"))?;
+                    let participant_filter =
+                        resolve_participant(caller, &all_members, &member, participant.as_deref())?;
                     let messages =
-                        board.without_sibling_counsels(caller, project.id, ledger.history_of(project.id)?)?;
+                        board.visible_history_messages(caller, project, &member, ledger.history_of(project.id)?)?;
                     let rows = (
                         ledger.conversations_of_member(member.id)?,
                         ledger.history_earlier_conversations(member.id)?,
                         ledger.said_of(member.id)?,
                         member,
                     );
-                    Ok((names, messages, Some(rows)))
+                    Ok((names, messages, participant_filter, Some(rows)))
                 })?;
                 let name_of = |party: Party| match party {
                     Party::Person => "the user".to_owned(),
@@ -1707,9 +1821,24 @@ impl BoardRuntime {
                 };
                 let sections =
                     crate::history::assemble(who, member.id, &earlier, &currents, &said, &messages, &name_of, tools);
+                let filters_active = participant_filter.is_some() || dialogue;
+                let sections =
+                    crate::history::filter_sections(sections, who, participant_filter.as_ref(), dialogue, find_words);
+                if (filters_active || find_words.is_some()) && sections.is_empty() {
+                    let text = if filters_active {
+                        let summary = format_history_filter_summary(participant_filter.as_ref(), dialogue, find_words);
+                        format!("No history entries matched your filters for {who} ({summary}).\n")
+                    } else {
+                        let words = find_words.unwrap_or_default();
+                        format!("Nothing in {who}'s history says \"{words}\".\n")
+                    };
+                    return Ok(BoardReply::History { text, page: 1, pages: 1, items: Vec::new(), earlier: None });
+                }
+                // `sections` is already filtered by `participant`, `dialogue`, and `find_words` in one
+                // unified pass against full unclipped entries (with bounded excerpts for clipped hits).
                 let (items, earlier_cursor) = crate::history::slice_items(
                     &sections,
-                    find.as_deref(),
+                    None,
                     before.as_deref(),
                     limit,
                     crate::history::MAX_HISTORY_FRAME_BYTES,
@@ -1717,11 +1846,8 @@ impl BoardRuntime {
                 let (text, page_num, total_pages) = if before.is_some() {
                     (String::new(), 1, 1)
                 } else {
-                    let told = crate::history::sections_to_told(&sections, find.is_some());
-                    let pages = match find.as_deref() {
-                        Some(words) => cf_engine::history::found(who, &told, words),
-                        None => cf_engine::history::pages(who, &told),
-                    };
+                    let told = crate::history::sections_to_told(&sections, find_words.is_some());
+                    let pages = cf_engine::history::pages(who, &told);
                     let at = usize::try_from(page.unwrap_or(1)).unwrap_or(usize::MAX);
                     let text = pages.get(at.saturating_sub(1)).cloned().ok_or_else(|| {
                         refused(format!(
@@ -2155,7 +2281,13 @@ impl BoardRuntime {
             }
             // What changed of the team is told with a coordinator's next read alone (`BFR-08`):
             // looking at the board takes nothing of it.
-            BoardCall::Show => Ok(BoardReply::Board { board: self.view(project, caller)? }),
+            BoardCall::Show { tasks } => {
+                let mut board = self.view(project, caller)?;
+                if let Some(filter) = tasks {
+                    board.tasks.retain(|t| cf_engine::task_matches_filter(t.state, filter));
+                }
+                Ok(BoardReply::Board { board })
+            }
             // The session it names was heard above, with the call.
             BoardCall::Started => Ok(BoardReply::Heard),
             // A Chief's, a lead's or a Counsel's hook, as a turn starts in its terminal: what of its
@@ -2228,7 +2360,8 @@ impl BoardRuntime {
                 match board.say_or_tell(caller, project, &to, &body, tid)? {
                     cf_engine::Said::Message(m) => {
                         changes.held_wake = self.held_wake_of(&m)?;
-                        message(m)
+                        let queued_while_working = self.recipient_is_working(&m);
+                        Ok(BoardReply::Message { message: board.message_view(&m)?, queued_while_working })
                     }
                     cf_engine::Said::Brief(t) => task(t),
                 }
@@ -2441,7 +2574,28 @@ impl BoardRuntime {
                 let messages = board.message_views(project.id, &raw)?;
                 Ok(BoardReply::ForYou { messages })
             }
-            BoardCall::LogPage { task_id, before_id, limit, find } => {
+            BoardCall::LogPage { task_id, before_id, limit, find, compact, message_id } => {
+                if let Some(raw) = message_id {
+                    if task_id.is_some() || before_id.is_some() || limit.is_some() || find.is_some() || compact {
+                        return Err(refused(
+                            "message_id cannot be combined with task_id, before_id, limit, find or compact",
+                        ));
+                    }
+                    if !Board::can_read_project_log(caller, project) {
+                        return Err(BoardError::NotAllowed(
+                            "only the user or Counsel may read every message of the project".to_owned(),
+                        ));
+                    }
+                    let id = parse_label('m', &raw)
+                        .ok_or_else(|| BoardError::NotFound(format!("{raw:?} does not name a message (m-<n>)")))?;
+                    let msg = board.authorize_message_by_id(caller, project, None, id, "the project")?;
+                    return Ok(BoardReply::LogPage { messages: vec![board.message_view(&msg)?], has_more: false });
+                }
+                if !Board::can_read_project_log(caller, project) {
+                    return Err(BoardError::NotAllowed(
+                        "only the user or Counsel may read every message of the project".to_owned(),
+                    ));
+                }
                 let task_id = task_id.as_deref().map(Self::task_id).transpose()?;
                 let before_id = before_id
                     .as_deref()
@@ -2451,7 +2605,15 @@ impl BoardRuntime {
                     })
                     .transpose()?;
                 let (raw, has_more) = board.log_page(caller, project, task_id, before_id, limit, find.as_deref())?;
-                let messages = board.message_views(project.id, &raw)?;
+                let mut messages = board.message_views(project.id, &raw)?;
+                if compact {
+                    for view in &mut messages {
+                        let (preview, truncated) =
+                            cf_engine::compact_preview(&view.body, cf_engine::COMPACT_PREVIEW_CHARS);
+                        view.body = preview;
+                        view.truncated = truncated;
+                    }
+                }
                 Ok(BoardReply::LogPage { messages, has_more })
             }
             BoardCall::Inbox => {
@@ -2740,6 +2902,12 @@ impl BoardRuntime {
                 }
                 text.push('\n');
                 Ok(BoardReply::Screen { member: target.name, task: tid.map(cf_proto::board::task_label), text })
+            }
+            BoardCall::CounselCopy { to, body, source } => {
+                let sent = board.counsel_copy(caller, project, &to, &body, source.as_deref())?;
+                changes.held_wake = self.held_wake_of(&sent)?;
+                let queued_while_working = self.recipient_is_working(&sent);
+                Ok(BoardReply::Message { message: board.message_view(&sent)?, queued_while_working })
             }
         }
     }

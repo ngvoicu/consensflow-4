@@ -554,6 +554,8 @@ pub fn read_whole_log(mut page: impl FnMut(BoardCall) -> Result<BoardReply, Stri
             before_id: before.as_ref().map(|(id, _)| id.clone()),
             limit: None,
             find: None,
+            compact: false,
+            message_id: None,
         };
         let (messages, has_more) = match page(call)? {
             BoardReply::LogPage { messages, has_more } => (messages, has_more),
@@ -1345,7 +1347,14 @@ pub fn run(
             }
         }
         Command::MessagesFull => {
-            let call = BoardCall::LogPage { task_id: None, before_id: None, limit: None, find: None };
+            let call = BoardCall::LogPage {
+                task_id: None,
+                before_id: None,
+                limit: None,
+                find: None,
+                compact: false,
+                message_id: None,
+            };
             // A page's failure as the host gave it; the paging's own (a host that pages badly) in
             // `read_whole_log`'s fixed words, which name no id as the host gave it.
             let mut page_failed = None;
@@ -1403,13 +1412,14 @@ pub fn run(
                 1
             }
         },
-        Command::Board { watch } => {
+        Command::Board { watch, tasks } => {
             let mut events = line.client().subscribe();
             let mut last = String::new();
+            let call = BoardCall::Show { tasks };
             loop {
-                match runtime.block_on(line.call(BoardCall::Show)) {
+                match runtime.block_on(line.call(call.clone())) {
                     Ok(reply) => {
-                        let text = show(&BoardCall::Show, &reply);
+                        let text = show(&call, &reply);
                         if text != last {
                             let _ = write!(out, "{text}");
                             if watch {
@@ -1506,13 +1516,14 @@ mod tests {
             read_at_ms: None,
             unreached: false,
             revision: None,
+            truncated: false,
         }
     }
 
     /// A host's log of `m-1`..`m-<count>`, paged `size` at a time as `Board::log_page` pages it.
     fn paged_host(count: i64, size: usize) -> impl FnMut(BoardCall) -> Result<BoardReply, String> {
         move |call| {
-            let BoardCall::LogPage { task_id: None, before_id, limit: None, find: None } = call else {
+            let BoardCall::LogPage { task_id: None, before_id, limit: None, find: None, .. } = call else {
                 return Err(format!("not a whole-log page: {call:?}"));
             };
             let before = before_id.map_or(count + 1, |id| cf_proto::board::parse_label('m', &id).unwrap());
@@ -1633,8 +1644,15 @@ mod tests {
             assert!(call.is_durable_mutation(), "{call:?} changes the board");
         }
         let looks = [
-            BoardCall::Show,
-            BoardCall::LogPage { task_id: None, before_id: None, limit: None, find: None },
+            BoardCall::Show { tasks: None },
+            BoardCall::LogPage {
+                task_id: None,
+                before_id: None,
+                limit: None,
+                find: None,
+                compact: false,
+                message_id: None,
+            },
             BoardCall::ForYou,
             BoardCall::ProjectList,
             BoardCall::GlobalRulesGet,
@@ -2074,7 +2092,7 @@ mod tests {
         let bound: member_mcp::Bound = Rc::new(std::cell::Cell::new(None));
         let mut line =
             Line { member: Some("rg-pass".to_owned()), bound: Some(Rc::clone(&bound)), ..Line::new(client, None) };
-        for call in [BoardCall::Inbox, BoardCall::Show] {
+        for call in [BoardCall::Inbox, BoardCall::Show { tasks: None }] {
             let kept = within_typed(&line, call).await.unwrap_err();
             assert_eq!((kept.code(), kept.host_code()), ("LINK_NOT_READY", None), "{kept}");
             assert_eq!(kept.kind, CallErrorKind::Local { code: "LINK_NOT_READY" });
@@ -2101,9 +2119,9 @@ mod tests {
         // The very same request, its `op_id` with it.
         assert_eq!(asked[0], asked[1]);
         // A later call goes on the new connection, made no more.
-        assert_eq!(within(&line, BoardCall::Show).await, Ok(BoardReply::Heard));
+        assert_eq!(within(&line, BoardCall::Show { tasks: None }).await, Ok(BoardReply::Heard));
         assert_eq!(made.get(), 1);
-        assert!(matches!(&all(&mut heard)[..], [HostRequest::Board { call: BoardCall::Show, op_id: None, .. }]));
+        assert!(matches!(&all(&mut heard)[..], [HostRequest::Board { call: BoardCall::Show { .. }, op_id: None, .. }]));
     }
 
     #[tokio::test]
@@ -2123,15 +2141,15 @@ mod tests {
         // A read keeps its usual retry behavior even if a different host answers.
         let (line, made, mut heard) =
             line_between((Does::Drops, "h1", "b1", &[]), (Does::Answers, "h2", "b2", &[])).await;
-        assert_eq!(within(&line, BoardCall::Show).await, Ok(BoardReply::Heard));
+        assert_eq!(within(&line, BoardCall::Show { tasks: None }).await, Ok(BoardReply::Heard));
         assert_eq!(made.get(), 1);
         let asked = all(&mut heard);
         assert!(
             matches!(
                 &asked[..],
                 [
-                    HostRequest::Board { call: BoardCall::Show, op_id: None, .. },
-                    HostRequest::Board { call: BoardCall::Show, op_id: None, .. }
+                    HostRequest::Board { call: BoardCall::Show { .. }, op_id: None, .. },
+                    HostRequest::Board { call: BoardCall::Show { .. }, op_id: None, .. }
                 ]
             ),
             "{asked:?}"
@@ -2139,7 +2157,7 @@ mod tests {
         assert_eq!(asked[0], asked[1]);
         // Closed under twice: not asked a third time.
         let (line, made, mut heard) = line_on(Does::Drops, Does::Drops).await;
-        assert!(within(&line, BoardCall::Show).await.unwrap_err().contains("host connection closed"));
+        assert!(within(&line, BoardCall::Show { tasks: None }).await.unwrap_err().contains("host connection closed"));
         assert_eq!(made.get(), 1);
         assert_eq!(all(&mut heard).len(), 2);
     }
@@ -2816,7 +2834,10 @@ mod tests {
             let asked = all(&mut heard);
             assert_eq!((made.get(), asked.len()), (1, 2), "{code}: {asked:?}");
             assert!(matches!(&asked[0], HostRequest::Board { op_id: Some(_), .. }) && asked[0] == asked[1]);
-            assert_eq!(within_typed(&line, BoardCall::Show).await.map(|_| ()).unwrap_err().code(), served);
+            assert_eq!(
+                within_typed(&line, BoardCall::Show { tasks: None }).await.map(|_| ()).unwrap_err().code(),
+                served
+            );
             assert_eq!(all(&mut heard).len(), 1, "a later call goes on the new connection, once");
         }
         // The board's genuine refusal of the call sent once more: as it is.
@@ -2826,7 +2847,7 @@ mod tests {
         assert_eq!(all(&mut heard).len(), 2);
         // A call that only looks: refused on the new connection, said of that try alone.
         let (line, _, mut heard) = line_on(Does::Drops, Does::Errs { code: "grant-invalid", message: SECRET }).await;
-        let failed = within_typed(&line, BoardCall::Show).await.unwrap_err();
+        let failed = within_typed(&line, BoardCall::Show { tasks: None }).await.unwrap_err();
         assert_eq!(failed.code(), "GRANT_INVALID");
         truthful(&failed, false);
         assert_eq!(all(&mut heard).len(), 2);
@@ -2837,7 +2858,7 @@ mod tests {
             (CallError::from_host("grant-invalid", SECRET.to_owned()), "GRANT_INVALID"),
             (CallError::transport(TransportKind::Unavailable, "the connection to the host failed"), "HOST_UNAVAILABLE"),
         ] {
-            for (call, durable) in [(BoardCall::Inbox, true), (BoardCall::Show, false)] {
+            for (call, durable) in [(BoardCall::Inbox, true), (BoardCall::Show { tasks: None }, false)] {
                 let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
                 let client = made_up_host(Does::Drops, tell).await.unwrap();
                 let tried = Rc::new(std::cell::Cell::new(0));

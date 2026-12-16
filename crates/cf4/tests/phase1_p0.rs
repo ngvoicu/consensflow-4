@@ -211,7 +211,7 @@ async fn op_id_replays_after_reconnect_and_refuses_digest_mismatch() {
     }
 
     // Verify only one task exists on the board.
-    let shown = board_call(&client2, None, Some(&slug), None, BoardCall::Show).await;
+    let shown = board_call(&client2, None, Some(&slug), None, BoardCall::Show { tasks: None }).await;
     match shown {
         HostResponse::Board { reply } => match *reply {
             BoardReply::Board { board } => assert_eq!(board.tasks.len(), 1),

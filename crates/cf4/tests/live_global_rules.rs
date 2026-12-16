@@ -68,7 +68,7 @@ fn wait_for_chief<T>(
 
 fn ask_codeword(scene: &Scene, id: &str, expected: &str, turns: &mut usize) {
     let sent = scene.cf4(&["--json", "say", "chief", QUESTION]);
-    let BoardReply::Message { message } = serde_json::from_str(&sent).unwrap() else {
+    let BoardReply::Message { message, .. } = serde_json::from_str(&sent).unwrap() else {
         panic!("unexpected message receipt: {sent}");
     };
     let answer = wait_for_chief(scene, id, expected, turns, |log| {

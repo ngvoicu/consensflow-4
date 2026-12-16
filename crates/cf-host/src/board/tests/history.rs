@@ -74,6 +74,8 @@ async fn a2_16_worker_history_reads_archived_and_active_tasks_with_cursor_pagina
                 tools: true,
                 before: None,
                 limit: Some(2),
+                participant: None,
+                dialogue: false,
             },
         )
         .unwrap()
@@ -99,6 +101,8 @@ async fn a2_16_worker_history_reads_archived_and_active_tasks_with_cursor_pagina
                 tools: true,
                 before: earlier.clone(),
                 limit: Some(20),
+                participant: None,
+                dialogue: false,
             },
         )
         .unwrap()
@@ -246,6 +250,8 @@ async fn a2_worker_history_continued_tasks_via_after_never_duplicate_replies() {
                 tools: false,
                 before: None,
                 limit: Some(100),
+                participant: None,
+                dialogue: false,
             },
         )
         .unwrap()
@@ -291,6 +297,8 @@ async fn a2_worker_history_continued_tasks_via_after_never_duplicate_replies() {
                     tools: false,
                     before: cursor,
                     limit: Some(2),
+                    participant: None,
+                    dialogue: false,
                 },
             )
             .unwrap()
@@ -352,6 +360,8 @@ async fn history_find_skips_compactions_in_text_and_items() {
             tools: false,
             before: None,
             limit: Some(50),
+            participant: None,
+            dialogue: false,
         };
         let BoardReply::History { text, items, .. } = rt.handle(None, Some("p"), None, None, call).unwrap() else {
             panic!("expected History reply");
@@ -380,6 +390,8 @@ fn by_message(id: i64, of: Option<&str>) -> BoardCall {
         tools: false,
         before: None,
         limit: None,
+        participant: None,
+        dialogue: false,
     }
 }
 
@@ -406,7 +418,7 @@ async fn history_recovers_a_whole_question_even_after_task_deletion() {
             panic!("expected one message");
         };
         assert!(text.contains(&format!("m-{} from @w1", msg.id)), "{text}");
-        assert!(text.contains(&format!(" on {id}: ")), "{text}");
+        assert!(text.contains(&format!(" on {id} (read): ")), "{text}");
         assert!(text.ends_with(&body));
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, format!("m-{}", msg.id));
@@ -430,6 +442,8 @@ async fn history_recovers_a_whole_question_even_after_task_deletion() {
         tools: false,
         before: None,
         limit: None,
+        participant: None,
+        dialogue: false,
     };
     let BoardReply::History { text, .. } = rt.handle(None, Some("p"), None, None, worker_history).unwrap() else {
         panic!("expected w1's history");
@@ -510,6 +524,8 @@ async fn history_by_message_excludes_search_tools_and_paging() {
             tools: i == 2,
             before: (i == 3).then(|| "m-9".into()),
             limit: (i == 4).then_some(1),
+            participant: None,
+            dialogue: false,
         };
         let error = rt.handle(None, Some("p"), None, None, call).unwrap_err();
         assert!(matches!(error, BoardError::Refused(_)));
@@ -674,6 +690,8 @@ mod delayed_export {
                 tools: false,
                 before: None,
                 limit: Some(50),
+                participant: None,
+                dialogue: false,
             };
             let BoardReply::History { text, items, .. } = rt.handle(None, Some("p"), None, None, call).unwrap() else {
                 panic!("expected History")
@@ -980,6 +998,8 @@ mod delayed_export {
                 tools: false,
                 before: None,
                 limit: Some(50),
+                participant: None,
+                dialogue: false,
             };
             let BoardReply::History { text, items, .. } = rt.handle(None, Some("p"), None, None, call).unwrap() else {
                 panic!("expected History")
@@ -1045,6 +1065,8 @@ mod delayed_export {
                 tools: false,
                 before: None,
                 limit: Some(50),
+                participant: None,
+                dialogue: false,
             };
             let BoardReply::History { text, items, .. } = rt.handle(None, Some("p"), None, None, call).unwrap() else {
                 panic!("expected History")

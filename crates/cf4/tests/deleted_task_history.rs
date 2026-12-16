@@ -150,7 +150,7 @@ async fn a_deleted_task_keeps_its_log(with_every_finished: bool) {
     let log = team.ok(None, &["messages", "--all", "--task", "T-1"]).await;
     let approval = id_of(&log, "answer");
     let result = id_of(&log, "result");
-    assert!(log.contains(&format!("{approval} · answer from chief to w1 · T-1\n{APPROVAL}")), "{log}");
+    assert!(log.contains(&format!("{approval} · answer from chief to w1 · T-1 · read\n{APPROVAL}")), "{log}");
     assert!(log.contains(&format!("{question} · question from w1 to chief · T-1")), "{log}");
     assert!(log.contains("Review complete"), "{log}");
     let was = the_log_of_t1(&team, &approval, &result).await;
@@ -169,10 +169,16 @@ async fn a_deleted_task_keeps_its_log(with_every_finished: bool) {
 
     let board = team.ok(None, &["board"]).await;
     assert!(!board.contains("Review"), "deleted tasks stay off the board: {board}");
-    assert_eq!(the_log_of_t1(&team, &approval, &result).await, was);
-    assert_eq!(team.ok(None, &["messages", "--all"]).await, whole);
+    // Deleting T-1 marks its remaining unread result (`m-3`) read so it is never delivered again,
+    // while preserving every message's ID, headers, order, and body verbatim.
+    let unread_result = format!("{result} · result from w1 to chief · T-1 · unread");
+    let read_result = format!("{result} · result from w1 to chief · T-1 · read");
+    assert!(whole.contains(&unread_result), "result should be unread before delete:\n{whole}");
+    let expected_after: Vec<String> = was.iter().map(|s| s.replace(&unread_result, &read_result)).collect();
+    assert_eq!(the_log_of_t1(&team, &approval, &result).await, expected_after);
+    assert_eq!(team.ok(None, &["messages", "--all"]).await, whole.replace(&unread_result, &read_result));
     let elsewhere = team.host.run_cf4(&["--project", &team.other, "messages", "--all", "--task", "T-1"], &[], "").await;
-    assert_eq!((elsewhere.0, elsewhere.1.as_str()), (0, "Nothing was written here yet.\n"), "{}", elsewhere.2);
+    assert_eq!((elsewhere.0, elsewhere.1.as_str()), (0, "No messages matched task T-1.\n"), "{}", elsewhere.2);
     // Not on the board: the person is pointed at its log.
     let (code, _, err) = team.cli(None, &["task", "show", "T-1"]).await;
     assert!(code != 0 && err.contains("in the project's message log: read it by task T-1"), "{err}");

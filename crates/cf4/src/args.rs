@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use cf_proto::{BoardCall, MemberRole, TaskOutcome, Tier};
+use cf_proto::{BoardCall, BoardTaskFilter, MemberRole, TaskOutcome, Tier};
 
 pub const USAGE: &str = "\
 cf4: the ConsensFlow board from the command line
@@ -40,7 +40,9 @@ For Counsel
                                       waiting; nothing is delivered until the person approves
 
 For the Chief, a lead, and for you
-  cf4 board [--watch]                 the team, its live status, and tasks
+  cf4 board [--watch] [--active | --waiting]
+                                      the team, its live status, and tasks (--active shows open
+                                      tasks; --waiting shows tasks waiting on work or review)
   cf4 task new \"<title>\" [--brief \"<text>\"|- | --file <path>]
                [--to <name> | --role lead | --role designer | --tier <tier> [--role <role>]]
                [--needs <T-12,T-19>] [--after <T-n>] [--for <T-n>]
@@ -156,13 +158,14 @@ You only, from a terminal of your own
                                       now; --refresh reads anew (Pi's updates its catalog)
   cf4 messages                        everything written to you in this project, read or not;
                                       nothing is marked read
-  cf4 messages --all [--task <T-n>] [--before <m-n>] [--limit <n>] [--find \"<words>\"] [--full]
-                                      one page of every message in this project, to anyone
+  cf4 messages --all [--task <T-n>] [--before <m-n>] [--limit <n>] [--find \"<words>\"] [--compact] [--full]
+  cf4 messages --all --message <m-n>  one page of every message in this project, to anyone
                                       (latest 50 by default; --task restricts to one task,
                                       --before reads strictly older messages, --limit caps the
                                       page (max 500), --find filters by case-insensitive
-                                      substring of the message body; --full walks every
-                                      page back to the start)
+                                      substring of the message body, --compact returns single-line
+                                      ~120-char previews; --message reads one message in full;
+                                      --full walks every page back to the start)
   cf4 team add <name> --harness <harness> [--role <role>] [--tier <tier>] [--model <model>]
                [--effort <effort>] [-- <your own arguments for the harness>]
                                       role: chief, lead, counsel (your read-only advisor), worker (the default), frontend,
@@ -187,12 +190,15 @@ You only, from a terminal of your own
                                       on the new model, once it is at rest. Another harness for
                                       either is a Switch
   cf4 history --message <m-n> [--of <name>]
-                                      read one board message in full
-  cf4 history [--page <n>] [--find <words>] [--of <name>] [--tools]
+                                      read one board message in full (Counsel and the user may
+                                      omit --of for any permitted project log message)
+  cf4 history [--page <n>] [--find <words>] [--of <name>] [--participant <name|user|board>] [--dialogue] [--tools]
                                       a Chief's, a lead's or a Counsel's conversations, the one it is in and the
                                       earlier ones: what you and it said, kept by the board from its
                                       harness's record, its reasoning where its harness wrote it,
                                       and what was written on the board, the newest page first;
+                                      --participant filters to one party (member, user, or board),
+                                      --dialogue keeps only human/agent dialogue (not with --tools),
                                       --tools tells its tool calls too; a member reads its own
                                       (Counsel names any but another Counsel's), you name whose
   cf4 team switch <name> --harness <harness> [--model <model>] [--effort <effort>] [--now] [--fresh]
@@ -260,6 +266,7 @@ pub enum Command {
     },
     Board {
         watch: bool,
+        tasks: Option<BoardTaskFilter>,
     },
     /// What a member's terminal shows now: its oldest task's, or the one of the task named
     /// (`T-<n>`).
@@ -417,13 +424,13 @@ struct Shape {
 fn shape_of(verb: &[&str]) -> Shape {
     match verb {
         [] => Shape { switches: &["--version"], ..Shape::default() },
-        ["board" | "status", ..] => Shape { switches: &["--watch"], ..Shape::default() },
+        ["board" | "status", ..] => Shape { switches: &["--watch", "--active", "--waiting"], ..Shape::default() },
         ["session-role", ..] => {
             Shape { switches: &["--quiet", "--notify", "--turn", "--guard", "--stop"], ..Shape::default() }
         }
         ["messages", ..] => Shape {
-            values: &["--task", "--before", "--limit", "--find"],
-            switches: &["--all", "--full"],
+            values: &["--task", "--before", "--limit", "--find", "--message"],
+            switches: &["--all", "--full", "--compact"],
             ..Shape::default()
         },
         ["models", ..] => Shape { switches: &["--refresh"], ..Shape::default() },
@@ -438,9 +445,11 @@ fn shape_of(verb: &[&str]) -> Shape {
         ["team", "change"] => Shape { values: &["--harness", "--model", "--effort", "--name"], ..Shape::default() },
         ["team", "backup"] => Shape { values: &["--harness", "--model", "--effort", "--name"], ..Shape::default() },
         ["team", "remove"] => Shape { values: &["--handover"], ..Shape::default() },
-        ["history", ..] => {
-            Shape { values: &["--page", "--find", "--of", "--message"], switches: &["--tools"], ..Shape::default() }
-        }
+        ["history", ..] => Shape {
+            values: &["--page", "--find", "--of", "--message", "--participant"],
+            switches: &["--tools", "--dialogue"],
+            ..Shape::default()
+        },
         ["team", "switch"] => {
             Shape { values: &["--harness", "--model", "--effort"], switches: &["--now", "--fresh"], ..Shape::default() }
         }
@@ -863,7 +872,20 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         }
         ["board" | "status", ..] => {
             no_more(&all, 1, verb[0])?;
-            Command::Board { watch: line.switch("--watch") }
+            let watch = line.switch("--watch");
+            let active = line.switch("--active");
+            let waiting = line.switch("--waiting");
+            if active && waiting {
+                return Err("choose either --active or --waiting, not both".to_owned());
+            }
+            let tasks = if active {
+                Some(BoardTaskFilter::Active)
+            } else if waiting {
+                Some(BoardTaskFilter::Waiting)
+            } else {
+                None
+            };
+            Command::Board { watch, tasks }
         }
         ["screen", ..] => {
             no_more(&all, 3, "screen")?;
@@ -888,9 +910,11 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             no_more(&all, 1, "messages")?;
             let all_flag = line.switch("--all");
             let full = line.switch("--full");
+            let compact = line.switch("--compact");
             let task_id = line.option("--task");
             let before_id = line.option("--before");
             let find = line.option("--find");
+            let message_id = line.option("--message");
             let limit = match line.option("--limit") {
                 Some(raw) => {
                     Some(raw.parse::<u32>().ok().filter(|n| *n > 0).ok_or("--limit takes a positive integer")?)
@@ -898,17 +922,44 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 None => None,
             };
             if !all_flag {
-                if full || task_id.is_some() || before_id.is_some() || limit.is_some() || find.is_some() {
-                    return Err("--task, --before, --limit, --find, and --full require --all".to_owned());
+                if full
+                    || compact
+                    || task_id.is_some()
+                    || before_id.is_some()
+                    || limit.is_some()
+                    || find.is_some()
+                    || message_id.is_some()
+                {
+                    return Err(
+                        "--task, --before, --limit, --find, --compact, --message, and --full require --all".to_owned()
+                    );
                 }
                 Command::Call(BoardCall::ForYou)
+            } else if message_id.is_some() {
+                if full || compact || task_id.is_some() || before_id.is_some() || limit.is_some() || find.is_some() {
+                    return Err(
+                        "--message cannot be combined with --full, --task, --before, --limit, --find, or --compact"
+                            .to_owned(),
+                    );
+                }
+                Command::Call(BoardCall::LogPage {
+                    task_id: None,
+                    before_id: None,
+                    limit: None,
+                    find: None,
+                    compact: false,
+                    message_id,
+                })
             } else if full {
-                if task_id.is_some() || before_id.is_some() || limit.is_some() || find.is_some() {
-                    return Err("--full cannot be combined with --task, --before, --limit, or --find".to_owned());
+                if compact || task_id.is_some() || before_id.is_some() || limit.is_some() || find.is_some() {
+                    return Err(
+                        "--full cannot be combined with --task, --before, --limit, --find, --compact, or --message"
+                            .to_owned(),
+                    );
                 }
                 Command::MessagesFull
             } else {
-                Command::Call(BoardCall::LogPage { task_id, before_id, limit, find })
+                Command::Call(BoardCall::LogPage { task_id, before_id, limit, find, compact, message_id: None })
             }
         }
         ["ask", ..] => {
@@ -1215,15 +1266,30 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 ),
                 None => None,
             };
+            let message_id = line.option("--message");
+            let of = line.option("--of");
+            let find = line.option("--find");
+            let participant = line.option("--participant");
             let tools = line.switch("--tools");
+            let dialogue = line.switch("--dialogue");
+            if message_id.is_some() && (page.is_some() || find.is_some() || tools || participant.is_some() || dialogue)
+            {
+                return Err("--message cannot be combined with --page, --find, --tools, --participant, or --dialogue"
+                    .to_owned());
+            }
+            if dialogue && tools {
+                return Err("--dialogue cannot be combined with --tools".to_owned());
+            }
             Command::Call(BoardCall::History {
-                message_id: line.option("--message"),
-                of: line.option("--of"),
+                message_id,
+                of,
                 page,
-                find: line.option("--find"),
+                find,
                 tools,
                 before: None,
                 limit: None,
+                participant,
+                dialogue,
             })
         }
         ["team", "switch"] => {
@@ -1552,7 +1618,7 @@ mod tests {
         }
         assert_eq!(parsed(&["--socket=/tmp/a b.sock", "board"]).unwrap().socket, Some(PathBuf::from("/tmp/a b.sock")));
         assert!(parsed(&["--json", "say", "w1", "hello", "there"]).unwrap().json);
-        assert_eq!(parsed(&["board", "--watch"]).unwrap().command, Command::Board { watch: true });
+        assert_eq!(parsed(&["board", "--watch"]).unwrap().command, Command::Board { watch: true, tasks: None });
 
         // An option's value is the word after it, whatever that word looks like: a brief
         // about a flag is a brief, and what follows it is read as before.
@@ -1717,7 +1783,14 @@ mod tests {
         assert_eq!(call(&["messages"]), BoardCall::ForYou);
         assert_eq!(
             call(&["messages", "--all"]),
-            BoardCall::LogPage { task_id: None, before_id: None, limit: None, find: None }
+            BoardCall::LogPage {
+                task_id: None,
+                before_id: None,
+                limit: None,
+                find: None,
+                compact: false,
+                message_id: None,
+            }
         );
         assert_eq!(
             call(&["messages", "--all", "--task", "T-3", "--before", "m-9", "--limit", "25"]),
@@ -1725,16 +1798,32 @@ mod tests {
                 task_id: Some("T-3".to_owned()),
                 before_id: Some("m-9".to_owned()),
                 limit: Some(25),
-                find: None
+                find: None,
+                compact: false,
+                message_id: None,
             }
         );
         assert_eq!(
             call(&["messages", "--all", "--limit", "5"]),
-            BoardCall::LogPage { task_id: None, before_id: None, limit: Some(5), find: None }
+            BoardCall::LogPage {
+                task_id: None,
+                before_id: None,
+                limit: Some(5),
+                find: None,
+                compact: false,
+                message_id: None,
+            }
         );
         assert_eq!(
             call(&["messages", "--all", "--find", "Hello World"]),
-            BoardCall::LogPage { task_id: None, before_id: None, limit: None, find: Some("Hello World".to_owned()) }
+            BoardCall::LogPage {
+                task_id: None,
+                before_id: None,
+                limit: None,
+                find: Some("Hello World".to_owned()),
+                compact: false,
+                message_id: None,
+            }
         );
         assert_eq!(
             call(&["messages", "--all", "--task", "T-3", "--find", "needle", "--limit", "5"]),
@@ -1742,7 +1831,9 @@ mod tests {
                 task_id: Some("T-3".to_owned()),
                 before_id: None,
                 limit: Some(5),
-                find: Some("needle".to_owned())
+                find: Some("needle".to_owned()),
+                compact: false,
+                message_id: None,
             }
         );
         assert_eq!(parsed(&["messages", "--all", "--full"]).unwrap().command, Command::MessagesFull);
@@ -1949,7 +2040,9 @@ mod tests {
                 find: None,
                 tools: false,
                 before: None,
-                limit: None
+                limit: None,
+                participant: None,
+                dialogue: false,
             }
         );
         assert_eq!(
@@ -1961,7 +2054,9 @@ mod tests {
                 find: None,
                 tools: true,
                 before: None,
-                limit: None
+                limit: None,
+                participant: None,
+                dialogue: false,
             }
         );
         assert_eq!(
@@ -1974,6 +2069,8 @@ mod tests {
                 tools: false,
                 before: None,
                 limit: None,
+                participant: None,
+                dialogue: false,
             }
         );
         assert!(parsed(&["history", "--page", "0"]).is_err());
@@ -2211,7 +2308,7 @@ mod tests {
         assert!(it.json);
         assert_eq!(it.project.as_deref(), Some("demo"));
         assert_eq!(it.socket, Some(PathBuf::from("/tmp/h.sock")));
-        assert_eq!(it.command, Command::Board { watch: true });
+        assert_eq!(it.command, Command::Board { watch: true, tasks: None });
         assert_eq!(parsed(&[]).unwrap().command, Command::Help);
         assert_eq!(parsed(&["screen", "w1"]).unwrap().command, Command::Screen { member: "w1".to_owned(), task: None });
         assert_eq!(
@@ -2468,5 +2565,143 @@ mod tests {
         // `--outcome` is not accepted on unrelated commands like `task rework` or `answer`.
         assert!(parsed(&["task", "rework", "T-1", "--outcome", "blocked", "fix"]).is_err());
         assert!(parsed(&["answer", "m-1", "--outcome", "success", "yes"]).is_err());
+    }
+
+    /// `ITCS-02`: `messages --all` (`--compact`, `--message`), `history` (`--participant`,
+    /// `--dialogue`), and `board`/`status` (`--active`, `--waiting`) parse cleanly and reject
+    /// invalid flag combinations before hitting the host.
+    #[test]
+    fn inspection_tools_flags_parse_and_validate() {
+        // `messages --all --compact` and valid combinations with filters/paging.
+        assert_eq!(
+            call(&["messages", "--all", "--compact"]),
+            BoardCall::LogPage {
+                task_id: None,
+                before_id: None,
+                limit: None,
+                find: None,
+                compact: true,
+                message_id: None,
+            }
+        );
+        assert_eq!(
+            call(&["messages", "--all", "--compact", "--task", "T-4", "--find", "needle", "--limit", "10"]),
+            BoardCall::LogPage {
+                task_id: Some("T-4".to_owned()),
+                before_id: None,
+                limit: Some(10),
+                find: Some("needle".to_owned()),
+                compact: true,
+                message_id: None,
+            }
+        );
+        // `messages --all --message <m-n>` standalone.
+        assert_eq!(
+            call(&["messages", "--all", "--message", "m-42"]),
+            BoardCall::LogPage {
+                task_id: None,
+                before_id: None,
+                limit: None,
+                find: None,
+                compact: false,
+                message_id: Some("m-42".to_owned()),
+            }
+        );
+        // `--compact` and `--message` require `--all`.
+        for line in [&["messages", "--compact"][..], &["messages", "--message", "m-42"]] {
+            let err = parsed(line).unwrap_err();
+            assert!(err.contains("require --all"), "{line:?}: {err}");
+        }
+        // `--message` cannot be combined with `--full`, `--task`, `--before`, `--limit`, `--find`, or `--compact`.
+        for line in [
+            &["messages", "--all", "--message", "m-1", "--full"][..],
+            &["messages", "--all", "--message", "m-1", "--task", "T-1"],
+            &["messages", "--all", "--message", "m-1", "--before", "m-9"],
+            &["messages", "--all", "--message", "m-1", "--limit", "5"],
+            &["messages", "--all", "--message", "m-1", "--find", "abc"],
+            &["messages", "--all", "--message", "m-1", "--compact"],
+        ] {
+            let err = parsed(line).unwrap_err();
+            assert!(err.contains("--message cannot be combined"), "{line:?}: {err}");
+        }
+        // `--full` cannot be combined with `--compact`.
+        let err = parsed(&["messages", "--all", "--full", "--compact"]).unwrap_err();
+        assert!(err.contains("--full cannot be combined"), "{err}");
+
+        // `history` `--participant` and `--dialogue`.
+        assert_eq!(
+            call(&["history", "--of", "chief", "--participant", "user", "--dialogue"]),
+            BoardCall::History {
+                message_id: None,
+                of: Some("chief".to_owned()),
+                page: None,
+                find: None,
+                tools: false,
+                before: None,
+                limit: None,
+                participant: Some("user".to_owned()),
+                dialogue: true,
+            }
+        );
+        assert_eq!(
+            call(&["history", "--participant", "lead1", "--find", "spec", "--page", "2"]),
+            BoardCall::History {
+                message_id: None,
+                of: None,
+                page: Some(2),
+                find: Some("spec".to_owned()),
+                tools: false,
+                before: None,
+                limit: None,
+                participant: Some("lead1".to_owned()),
+                dialogue: false,
+            }
+        );
+        assert_eq!(
+            call(&["history", "--message", "m-12"]),
+            BoardCall::History {
+                message_id: Some("m-12".to_owned()),
+                of: None,
+                page: None,
+                find: None,
+                tools: false,
+                before: None,
+                limit: None,
+                participant: None,
+                dialogue: false,
+            }
+        );
+        // `--dialogue` conflicts with `--tools`; `--message` conflicts with `--page`/`--find`/`--tools`/`--participant`/`--dialogue`.
+        let err = parsed(&["history", "--dialogue", "--tools"]).unwrap_err();
+        assert!(err.contains("--dialogue cannot be combined with --tools"), "{err}");
+        for line in [
+            &["history", "--message", "m-1", "--page", "1"][..],
+            &["history", "--message", "m-1", "--find", "hi"],
+            &["history", "--message", "m-1", "--tools"],
+            &["history", "--message", "m-1", "--participant", "user"],
+            &["history", "--message", "m-1", "--dialogue"],
+        ] {
+            let err = parsed(line).unwrap_err();
+            assert!(err.contains("--message cannot be combined"), "{line:?}: {err}");
+        }
+
+        // `board` / `status` `--active` and `--waiting` (with or without `--watch`).
+        assert_eq!(
+            parsed(&["board", "--active"]).unwrap().command,
+            Command::Board { watch: false, tasks: Some(BoardTaskFilter::Active) }
+        );
+        assert_eq!(
+            parsed(&["status", "--waiting", "--watch"]).unwrap().command,
+            Command::Board { watch: true, tasks: Some(BoardTaskFilter::Waiting) }
+        );
+        let err = parsed(&["board", "--active", "--waiting"]).unwrap_err();
+        assert!(err.contains("--active") && err.contains("--waiting"), "{err}");
+        let err = parsed(&["status", "--active", "--waiting"]).unwrap_err();
+        assert!(err.contains("--active") && err.contains("--waiting"), "{err}");
+
+        // Help text documents the new inspection flags cleanly.
+        for snippet in ["--active", "--waiting", "--compact", "--message <m-n>", "--participant", "--dialogue"] {
+            assert!(USAGE.contains(snippet), "USAGE missing {snippet:?}");
+        }
     }
 }

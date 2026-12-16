@@ -156,6 +156,17 @@ function makeHost(options: { log?: MessageView[] | "defer" | string } = {}) {
       if (request.call.call === "taskAccept") {
         return Promise.resolve({ kind: "board", reply: { reply: "accept", task: request.call.task_id } as never });
       }
+      if (request.call.call === "counselCopy") {
+        const { to, body, source } = request.call;
+        const formatted = source ? `[Copy shared by the user — ${source}]\n\n${body}` : `[Copy shared by the user]\n\n${body}`;
+        return Promise.resolve({
+          kind: "board",
+          reply: {
+            reply: "message",
+            message: msg(99, { from: "you", fromRole: null, to, taskId: null, kind: "note", body: formatted }),
+          },
+        });
+      }
       return Promise.resolve({ kind: "ok" });
     },
   };
@@ -1340,5 +1351,191 @@ describe("the standalone preview's made-up host", () => {
     expect(await page({ before_id: "m-12", limit: 3 })).toMatchObject({ ids: ["m-9", "m-10", "m-11"], more: true });
     // A task with no messages.
     expect(await page({ task_id: "T-7" })).toMatchObject({ ids: [], more: false });
+  });
+
+  it("handles counselCopy cleanly in the standalone preview host", async () => {
+    const { FIXTURE_BOARD, fixtureLink } = await import("../host/fixture");
+    const link = fixtureLink();
+    const ok = await link.request({
+      op: "board",
+      member: null,
+      project: FIXTURE_BOARD.project.slug,
+      call: { call: "counselCopy", to: "counsel2", body: "  Key excerpt  ", source: "m-4 (chief -> w1)" },
+      session: null,
+    });
+    expect(ok.kind).toBe("board");
+    if (ok.kind !== "board" || ok.reply.reply !== "message") throw new Error("expected message reply");
+    expect(ok.reply.message).toMatchObject({
+      from: "you",
+      to: "counsel2",
+      kind: "note",
+      body: "[Copy shared by the user — m-4 (chief -> w1)]\n\nKey excerpt",
+    });
+
+    const empty = await link.request({
+      op: "board",
+      member: null,
+      project: FIXTURE_BOARD.project.slug,
+      call: { call: "counselCopy", to: "counsel2", body: "   " },
+      session: null,
+    });
+    expect(empty.kind).toBe("error");
+  });
+});
+
+describe("copying a board message to Counsel from Team inbox (ITCS-03)", () => {
+  const counsel1 = member("counsel", { role: "counsel", harness: "claude", model: "opus" });
+  const counsel2 = member("counsel2", { role: "counsel", harness: "codex", model: "gpt-5" });
+
+  it("opens preview and sends counselCopy on non-withheld messages, and never shows Copy to Counsel on withheld drafts", async () => {
+    const host = makeHost({
+      log: [
+        ...LOG,
+        msg(11, { from: "counsel", fromRole: "counsel", to: "chief", taskId: null, kind: "note", body: "Approved counsel note", readAtMs: BASE + 800_000 }),
+      ],
+    });
+    const board = makeBoard(
+      [task("T-1"), task("T-2")],
+      1,
+      [member("chief", { role: "chief" }), member("w1"), member("w2"), counsel1, counsel2],
+    );
+    const page = mount(<TeamInboxDialog bridge={host.bridge} board={board} onClose={() => undefined} />);
+    await settle();
+
+    // Withheld messages (pending m-6, replaced m-7, declined m-8) MUST NOT offer Copy to Counsel
+    expect(page.querySelector("[data-id='m-6'] .board-message-copy")).toBeNull();
+    expect(page.querySelector("[data-id='m-7'] .board-message-copy")).toBeNull();
+    expect(page.querySelector("[data-id='m-8'] .board-message-copy")).toBeNull();
+
+    // Non-withheld board message m-1 (chief -> w1) offers Copy to Counsel…
+    const copyM1 = page.querySelector<HTMLButtonElement>("[data-id='m-1'] .board-message-copy")!;
+    expect(copyM1.textContent).toBe("Copy to Counsel…");
+
+    act(() => copyM1.click());
+    const form = page.querySelector(".counsel-copy-form")!;
+    expect(form).not.toBeNull();
+    const targetSelect = form.querySelector<HTMLSelectElement>("select[aria-label='Target Counsel']")!;
+    expect([...targetSelect.options].map((o) => o.value)).toEqual(["counsel", "counsel2"]);
+    expect(form.querySelector<HTMLTextAreaElement>("textarea[aria-label='Snippet to copy']")?.value).toBe("Build the parser");
+    expect(form.querySelector(".counsel-copy-preview")?.textContent).toBe(
+      "[Copy shared by the user — m-1 (chief -> w1)]\n\nBuild the parser",
+    );
+
+    choose(targetSelect, "counsel2");
+    expect(form.querySelector(".counsel-copy-isolation")?.textContent).toBe(
+      "Sends only this copy from you to @counsel2. Does not grant access to other Counsel histories or drafts.",
+    );
+
+    await act(async () => button(form, "Send copy")?.click());
+    expect(host.calls.filter((c) => c.call === "counselCopy")).toEqual([
+      {
+        call: "counselCopy",
+        to: "counsel2",
+        body: "Build the parser",
+        source: "m-1 (chief -> w1)",
+      },
+    ]);
+    expect(page.querySelector(".counsel-copy-form")).toBeNull();
+    const banner = page.querySelector(".counsel-copy-banner")!;
+    expect(banner.textContent).toContain("Sent copy m-99 to @counsel2.");
+
+    // Dismissible confirmation banner
+    act(() => banner.querySelector<HTMLButtonElement>("button[aria-label='Dismiss copy confirmation']")?.click());
+    expect(page.querySelector(".counsel-copy-banner")).toBeNull();
+
+    // Non-withheld message from @counsel excludes @counsel itself and offers only @counsel2
+    const copyM11 = page.querySelector<HTMLButtonElement>("[data-id='m-11'] .board-message-copy")!;
+    act(() => copyM11.click());
+    const form2 = page.querySelector(".counsel-copy-form")!;
+    expect(form2.querySelector("select[aria-label='Target Counsel']")).toBeNull();
+    expect(form2.querySelector(".counsel-copy-target-badge")?.textContent).toBe("@counsel2");
+  });
+
+  it("hides Copy to Counsel when no eligible Counsel exists on the board", async () => {
+    const host = makeHost();
+    const page = mount(<TeamInboxDialog bridge={host.bridge} board={makeBoard([task("T-1")])} onClose={() => undefined} />);
+    await settle();
+    expect(page.querySelector(".board-message-copy")).toBeNull();
+  });
+
+  it("keeps chosen target pinned across live board rerenders and warns when targets disappear", async () => {
+    const host = makeHost();
+    const baseMembers = [member("chief", { role: "chief" }), member("w1"), member("w2")];
+    const tasksList = [task("T-1"), task("T-2")];
+    const page = mount(
+      <TeamInboxDialog
+        bridge={host.bridge}
+        board={makeBoard(tasksList, 1, [...baseMembers, counsel1, counsel2])}
+        onClose={() => undefined}
+      />,
+    );
+    await settle();
+
+    act(() => page.querySelector<HTMLButtonElement>("[data-id='m-1'] .board-message-copy")!.click());
+    const form = page.querySelector<HTMLFormElement>(".counsel-copy-form")!;
+    choose(form.querySelector<HTMLSelectElement>("select[aria-label='Target Counsel']"), "counsel2");
+
+    // Live board refresh removes @counsel2, leaving only @counsel.
+    act(() =>
+      root?.render(
+        <TeamInboxDialog
+          bridge={host.bridge}
+          board={makeBoard(tasksList, 2, [...baseMembers, counsel1])}
+          onClose={() => undefined}
+        />,
+      ),
+    );
+    await settle();
+
+    expect(button(form, "Send copy")?.disabled).toBe(true);
+    expect(form.querySelector("[role='alert']")?.textContent).toContain("@counsel2");
+    expect(form.querySelector("[role='alert']")?.textContent).toContain("no longer available");
+    expect(form.querySelector(".counsel-copy-preview-group .counsel-copy-field-label")?.textContent).not.toContain("@counsel");
+    expect(form.querySelector(".counsel-copy-isolation")?.textContent).not.toContain("@counsel");
+    const selectAfterLoss = form.querySelector<HTMLSelectElement>("select[aria-label='Target Counsel']")!;
+    expect(selectAfterLoss.value).toBe("");
+    expect([...selectAfterLoss.options].map((o) => o.value)).toEqual(["", "counsel"]);
+    expect(selectAfterLoss.options[0]?.disabled).toBe(true);
+
+    // Live board refresh removes all remaining Counsel targets — dialog stays open with clear warning and disabled Send.
+    act(() =>
+      root?.render(
+        <TeamInboxDialog bridge={host.bridge} board={makeBoard(tasksList, 3, baseMembers)} onClose={() => undefined} />,
+      ),
+    );
+    await settle();
+
+    expect(page.querySelector(".counsel-copy-form")).not.toBeNull();
+    expect(button(form, "Send copy")?.disabled).toBe(true);
+    expect(form.querySelector("[role='alert']")?.textContent).toContain("No eligible Counsel seats remain.");
+
+    // A remaining Counsel appears again — still requires explicit selection before Send re-enables.
+    act(() =>
+      root?.render(
+        <TeamInboxDialog
+          bridge={host.bridge}
+          board={makeBoard(tasksList, 4, [...baseMembers, counsel1])}
+          onClose={() => undefined}
+        />,
+      ),
+    );
+    await settle();
+
+    expect(button(form, "Send copy")?.disabled).toBe(true);
+    const reselect = form.querySelector<HTMLSelectElement>("select[aria-label='Target Counsel']")!;
+    expect(reselect.value).toBe("");
+    choose(reselect, "counsel");
+    expect(form.querySelector("[role='alert']")).toBeNull();
+    expect(button(form, "Send copy")?.disabled).toBe(false);
+
+    await act(async () => button(form, "Send copy")?.click());
+    expect(host.calls.filter((c) => c.call === "counselCopy")).toEqual([
+      {
+        call: "counselCopy",
+        to: "counsel",
+        body: "Build the parser",
+        source: "m-1 (chief -> w1)",
+      },
+    ]);
   });
 });

@@ -1076,11 +1076,7 @@ impl Board {
         limit: Option<u32>,
         find: Option<&str>,
     ) -> Result<(Vec<Message>, bool), BoardError> {
-        let allowed = match caller {
-            Caller::Person => true,
-            Caller::Member(m) => m.role.is_counsel() && m.project_id == project.id,
-        };
-        if !allowed {
+        if !Self::can_read_project_log(caller, project) {
             return Err(BoardError::NotAllowed(
                 "only the user or Counsel may read every message of the project".to_owned(),
             ));
@@ -1131,19 +1127,7 @@ impl Board {
         project_id: i64,
         messages: Vec<Message>,
     ) -> Result<Vec<Message>, BoardError> {
-        let Caller::Member(c) = caller else {
-            return Ok(messages);
-        };
-        if !c.role.is_counsel() {
-            return Ok(messages);
-        }
-        let other_counsels: Vec<i64> = self
-            .ledger
-            .all_members_in_project(project_id)?
-            .into_iter()
-            .filter(|m| m.role.is_counsel() && m.id != c.id)
-            .map(|m| m.id)
-            .collect();
+        let other_counsels = self.sibling_counsel_ids(caller, project_id)?;
         if other_counsels.is_empty() {
             return Ok(messages);
         }

@@ -227,6 +227,7 @@ export function CounselColumn({
                 project={project}
                 paused={paused}
                 member={counsel}
+                counsels={counsels}
                 since={since}
                 hostId={hostId}
                 bootId={bootId}

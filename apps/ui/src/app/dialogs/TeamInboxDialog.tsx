@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { BoardView } from "../../bindings/BoardView";
+import type { MemberView } from "../../bindings/MemberView";
 import type { MessageKind } from "../../bindings/MessageKind";
 import type { MessageView } from "../../bindings/MessageView";
 import type { TaskView } from "../../bindings/TaskView";
@@ -25,6 +26,7 @@ import {
 } from "../boardMessages";
 import { LinkifiedText } from "../markdown";
 import { Dialog } from "../parts";
+import { CopyToCounselDialog } from "./CopyToCounselDialog";
 
 /** What a message's task badge leads to: a task still on the board opens; a gone one is only named. */
 export interface MessageTaskLink {
@@ -54,11 +56,31 @@ export function deliveryStatusTitle(status: DeliveryStatus, read: string | null)
 }
 
 /**
+ * Eligible active Counsel targets for an explicit user-initiated copy of `message`.
+ * Withheld messages (pending/declined/replaced drafts) are never copyable, and any Counsel
+ * already participating as sender or recipient is excluded.
+ */
+function eligibleCounselsForMessage(counsels: readonly MemberView[], message: MessageView): MemberView[] {
+  if (message.withheld !== undefined) {
+    return [];
+  }
+  return counsels.filter((c) => c.name !== message.from && c.name !== message.to);
+}
+
+/**
  * One board message as a dense audit row: its number, kind, who to whom, what it answers, when,
  * and how it stands on its way (`data-delivery`), over its words. The Team inbox's; a task's
  * drawer tells its own thread as a conversation.
  */
-export function BoardMessageEntry({ message, taskLink }: { message: MessageView; taskLink?: MessageTaskLink | undefined }) {
+export function BoardMessageEntry({
+  message,
+  taskLink,
+  onCopyToCounsel,
+}: {
+  message: MessageView;
+  taskLink?: MessageTaskLink | undefined;
+  onCopyToCounsel?: ((message: MessageView) => void) | undefined;
+}) {
   const status = deliveryStatusOf(message);
   const sentDate = new Date(message.createdAtMs);
   const sentIso = Number.isFinite(sentDate.getTime()) ? sentDate.toISOString() : undefined;
@@ -87,6 +109,15 @@ export function BoardMessageEntry({ message, taskLink }: { message: MessageView;
           <span className="board-message-status" data-delivery={status} title={statusTitle}>
             {DELIVERY_LABELS[status]}
           </span>
+          {onCopyToCounsel ? (
+            <button
+              type="button"
+              className="quiet-button board-message-copy"
+              onClick={() => onCopyToCounsel(message)}
+            >
+              Copy to Counsel…
+            </button>
+          ) : null}
         </span>
       </div>
       <div className="board-message-body">
@@ -164,6 +195,16 @@ export function TeamInboxDialog({
   const shown = useMemo(() => filterBoardMessages(all, filters), [all, filters]);
   const summary = useMemo(() => deliverySummary(all), [all]);
   const tasks = useMemo(() => new Map(board.tasks.map((task) => [task.id, task])), [board.tasks]);
+  const counsels = useMemo(
+    () => board.members.filter((member) => member.role === "counsel" && member.backupOf === null),
+    [board.members],
+  );
+  const [copyMessage, setCopyMessage] = useState<MessageView | null>(null);
+  const [copiedNotice, setCopiedNotice] = useState<string | null>(null);
+  const copyTargets = useMemo(
+    () => (copyMessage ? eligibleCounselsForMessage(counsels, copyMessage) : []),
+    [counsels, copyMessage],
+  );
 
   // Each list holds its current pick, so a pick never reads as "All" while it narrows the list.
   const members = useMemo(() => {
@@ -195,8 +236,9 @@ export function TeamInboxDialog({
   ];
 
   return (
-    <Dialog kind="wide" labelledBy="team-inbox-title" onClose={onClose}>
-      <div className="team-inbox">
+    <>
+      <Dialog kind="wide" labelledBy="team-inbox-title" onClose={onClose}>
+        <div className="team-inbox">
         <header className="team-inbox-head">
           <div className="dialog-header">
             <h2 id="team-inbox-title">Team inbox</h2>
@@ -314,38 +356,72 @@ export function TeamInboxDialog({
           ) : null}
         </div>
 
-        <div className="team-inbox-list" role="region" aria-label="Board messages" tabIndex={0}>
-          {log.problem ? (
-            <p className="dialog-refusal" role="alert">
-              {loaded ? `Could not refresh the messages: ${log.problem}` : `Could not read the board's messages: ${log.problem}`}
-            </p>
-          ) : null}
-          {!loaded ? (
-            log.problem ? null : <p className="team-inbox-empty">Reading…</p>
-          ) : all.length === 0 && !log.hasMore ? (
-            <p className="team-inbox-empty">No messages on this board yet.</p>
-          ) : (
-            <>
-              {filters.order === "oldest" ? more : null}
-              {shown.length === 0 ? (
-                <div className="team-inbox-empty">
-                  <p>{log.hasMore ? "No loaded messages match these filters." : "No messages match these filters."}</p>
-                  <button type="button" className="quiet-button" onClick={() => setFilters((was) => ({ ...NO_FILTERS, order: was.order }))}>
-                    Clear filters
-                  </button>
-                </div>
-              ) : (
-                <ol className="board-messages">
-                  {shown.map((message) => (
-                    <BoardMessageEntry key={message.id} message={message} taskLink={{ task: message.taskId ? tasks.get(message.taskId) : undefined, onOpen: onOpenTask }} />
-                  ))}
-                </ol>
-              )}
-              {filters.order === "newest" ? more : null}
-            </>
-          )}
+          <div className="team-inbox-list" role="region" aria-label="Board messages" tabIndex={0}>
+            {copiedNotice ? (
+              <div className="counsel-copy-banner" role="status" aria-live="polite">
+                <span>{copiedNotice}</span>
+                <button
+                  type="button"
+                  className="note-dismiss"
+                  aria-label="Dismiss copy confirmation"
+                  title="Dismiss"
+                  onClick={() => setCopiedNotice(null)}
+                >
+                  ×
+                </button>
+              </div>
+            ) : null}
+            {log.problem ? (
+              <p className="dialog-refusal" role="alert">
+                {loaded ? `Could not refresh the messages: ${log.problem}` : `Could not read the board's messages: ${log.problem}`}
+              </p>
+            ) : null}
+            {!loaded ? (
+              log.problem ? null : <p className="team-inbox-empty">Reading…</p>
+            ) : all.length === 0 && !log.hasMore ? (
+              <p className="team-inbox-empty">No messages on this board yet.</p>
+            ) : (
+              <>
+                {filters.order === "oldest" ? more : null}
+                {shown.length === 0 ? (
+                  <div className="team-inbox-empty">
+                    <p>{log.hasMore ? "No loaded messages match these filters." : "No messages match these filters."}</p>
+                    <button type="button" className="quiet-button" onClick={() => setFilters((was) => ({ ...NO_FILTERS, order: was.order }))}>
+                      Clear filters
+                    </button>
+                  </div>
+                ) : (
+                  <ol className="board-messages">
+                    {shown.map((message) => {
+                      const canCopy = eligibleCounselsForMessage(counsels, message).length > 0;
+                      return (
+                        <BoardMessageEntry
+                          key={message.id}
+                          message={message}
+                          taskLink={{ task: message.taskId ? tasks.get(message.taskId) : undefined, onOpen: onOpenTask }}
+                          onCopyToCounsel={canCopy ? (picked) => setCopyMessage(picked) : undefined}
+                        />
+                      );
+                    })}
+                  </ol>
+                )}
+                {filters.order === "newest" ? more : null}
+              </>
+            )}
+          </div>
         </div>
-      </div>
-    </Dialog>
+      </Dialog>
+      {copyMessage ? (
+        <CopyToCounselDialog
+          bridge={bridge}
+          project={board.project.slug}
+          counsels={copyTargets}
+          initialText={copyMessage.body}
+          sourceLabel={`${copyMessage.id} (${copyMessage.from} -> ${copyMessage.to})`}
+          onSent={(messageId, to) => setCopiedNotice(`Sent copy ${messageId} to @${to}.`)}
+          onClose={() => setCopyMessage(null)}
+        />
+      ) : null}
+    </>
   );
 }

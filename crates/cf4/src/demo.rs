@@ -373,6 +373,7 @@ mod tests {
             read_at_ms: None,
             unreached: false,
             revision: None,
+            truncated: false,
         }
     }
 
@@ -464,6 +465,7 @@ mod tests {
             read_at_ms: None,
             unreached: false,
             revision: None,
+            truncated: false,
         }
     }
 

@@ -88,6 +88,7 @@ let paused = false;
 class FixtureLink implements Link {
   private listeners = new Set<(event: HostEvent) => void>();
   private readonly connected: LinkState = { kind: "connected", hostVersion: "made up", since: 1 };
+  private nextMessageSeq = LOG.length;
   state(): LinkState {
     return this.connected;
   }
@@ -139,6 +140,26 @@ class FixtureLink implements Link {
           // Every message, read or not, a page at a time, for a task's thread or the whole board; marks nothing read.
           case "logPage":
             return { kind: "board", reply: { reply: "logPage", ...fixtureLogPage(request.call) } };
+          case "counselCopy": {
+            const trimmed = request.call.body.trim();
+            if (!trimmed) {
+              return { kind: "error", code: "refused", message: "a copy to Counsel cannot be empty" };
+            }
+            const source = request.call.source?.trim().split(/\s+/).filter(Boolean).join(" ") ?? "";
+            const body = source ? `[Copy shared by the user — ${source}]\n\n${trimmed}` : `[Copy shared by the user]\n\n${trimmed}`;
+            const sent: MessageView = {
+              id: `m-${++this.nextMessageSeq}`,
+              from: "you",
+              fromRole: null,
+              to: request.call.to,
+              taskId: null,
+              kind: "note",
+              body,
+              replyTo: null,
+              createdAtMs: Date.now(),
+            };
+            return { kind: "board", reply: { reply: "message", message: sent } };
+          }
           default:
             return { kind: "error", code: "made-up", message: "this is a preview with made-up data: nothing is changed" };
         }

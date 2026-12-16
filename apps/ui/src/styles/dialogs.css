@@ -1161,6 +1161,92 @@ dialog.dialog-wide:has(> .team-inbox)[open] { display: flex; flex-direction: col
 .team-inbox-list:focus-visible { outline-offset: -2px; }
 .team-inbox-empty { margin: 0; padding: 28px 0; display: grid; justify-items: center; gap: 10px; font-size: 12.5px; color: var(--muted); text-align: center; }
 .team-inbox-empty > p { margin: 0; }
+
+/* Explicit user-initiated copy to Counsel dialog & confirmation banner (`ITCS-03`). */
+.counsel-copy-target-group,
+.counsel-copy-single-target,
+.counsel-copy-preview-group {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.counsel-copy-target-group select[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+.counsel-copy-field-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+.counsel-copy-target-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.counsel-copy-target-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(232, 121, 249, .45);
+  background: rgba(232, 121, 249, .1);
+  color: #e879f9;
+  font: 600 12px/1.5 var(--mono);
+}
+.counsel-copy-target-meta {
+  font: 11.5px var(--mono);
+  color: var(--muted);
+}
+.counsel-copy-preview {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 220px;
+  overflow: auto;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: var(--deep);
+  color: var(--text);
+  font: 12px/1.55 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+.counsel-copy-preview-empty {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px dashed var(--line-soft);
+  border-radius: 8px;
+  background: var(--deep);
+  color: var(--muted);
+  font-size: 12px;
+}
+.counsel-copy-isolation {
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--line-soft);
+  border-left: 2px solid #e879f9;
+  border-radius: 6px;
+  background: rgba(232, 121, 249, .05);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.counsel-copy-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border: 1px solid rgba(110, 231, 183, .35);
+  border-left: 3px solid var(--ok);
+  border-radius: 8px;
+  background: rgba(110, 231, 183, .08);
+  font-size: 12px;
+  color: var(--ok);
+}
+.counsel-copy-banner .note-dismiss { color: var(--ok); }
+.counsel-copy-banner .note-dismiss:hover { color: var(--text); }
 @media (max-width: 760px) {
   .team-inbox-head, .team-inbox-filters, .team-inbox-summary, .team-inbox-list { padding-left: 14px; padding-right: 14px; }
   .team-inbox-head { flex-direction: column; }

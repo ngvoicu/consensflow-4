@@ -14,6 +14,7 @@ export function ChiefColumn({
   project,
   paused = false,
   chief,
+  counsels,
   since,
   hostId,
   bootId,
@@ -32,6 +33,7 @@ export function ChiefColumn({
   project: string;
   paused?: boolean | undefined;
   chief: MemberView | null;
+  counsels?: MemberView[] | undefined;
   since: number;
   hostId?: string | undefined;
   bootId?: string | undefined;
@@ -83,6 +85,7 @@ export function ChiefColumn({
             project={project}
             paused={paused}
             member={chief}
+            counsels={counsels}
             since={since}
             hostId={hostId}
             bootId={bootId}

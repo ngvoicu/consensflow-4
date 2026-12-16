@@ -396,7 +396,10 @@ fn a_note_before_the_answer_leaves_the_worker_waiting_for_its_question() {
     let question = board.ask(&worker, None, "Which greeting?").unwrap();
     let marker = format!("answers {}", message_label(question.id));
     let ask = BoardCall::Ask { question: question.body.clone(), task_id: None };
-    for text in render(ask, BoardReply::Message { message: board.message_view(&question).unwrap() }) {
+    for text in render(
+        ask,
+        BoardReply::Message { message: board.message_view(&question).unwrap(), queued_while_working: false },
+    ) {
         assert!(text.contains(&format!("`{marker}`")), "{text}");
     }
     assert_eq!(state(), (TaskState::Waiting, false));

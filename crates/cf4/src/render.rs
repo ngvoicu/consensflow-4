@@ -9,9 +9,9 @@ use cf_engine::text::{
 };
 use cf_proto::board::{BackupHold, HeldWhy, BOARD, PERSON};
 use cf_proto::{
-    BoardCall, BoardLinkState, BoardLinkView, BoardReply, BoardView, Coverage, GlobalRulesView, LimitKind, LimitView,
-    MemberRole, MemberView, MessageKind, MessageView, MoveOutcome, MoveView, NextTry, Off, OutcomeNeed, ProgramState,
-    RouteView, SwitchStart, TaskOutcome, TaskRefusalView, TaskState, TaskView,
+    BoardCall, BoardLinkState, BoardLinkView, BoardReply, BoardTaskFilter, BoardView, Coverage, GlobalRulesView,
+    LimitKind, LimitView, MemberRole, MemberView, MessageKind, MessageView, MoveOutcome, MoveView, NextTry, Off,
+    OutcomeNeed, ProgramState, RouteView, SwitchStart, TaskOutcome, TaskRefusalView, TaskState, TaskView,
 };
 
 use crate::args::RulesBlock;
@@ -843,6 +843,12 @@ pub fn board_for(view: &BoardView, caller_role: Option<MemberRole>, channel: Cha
 
 /// The board as `reader` reads it at `now_ms`, which says how long each cooldown has left.
 fn board_as(view: &BoardView, reader: Reader, now_ms: u64) -> String {
+    board_filtered(view, reader, now_ms, None)
+}
+
+/// The board as `reader` reads it at `now_ms`, with an optional `task_filter` for explicit
+/// empty-filter messaging (`ITCS-02`).
+fn board_filtered(view: &BoardView, reader: Reader, now_ms: u64, task_filter: Option<BoardTaskFilter>) -> String {
     let mut out = format!("{} ({})\n", view.project.name, view.project.dir);
     if view.project.paused {
         // Said first: nothing below is started by the board until it is resumed.
@@ -1006,7 +1012,12 @@ fn board_as(view: &BoardView, reader: Reader, now_ms: u64) -> String {
     }
     out.push_str("Tasks\n");
     if view.tasks.is_empty() {
-        out.push_str("  none yet\n");
+        let empty = match task_filter {
+            Some(BoardTaskFilter::Active) => "  No active tasks match.\n",
+            Some(BoardTaskFilter::Waiting) => "  No waiting tasks match.\n",
+            None => "  none yet\n",
+        };
+        out.push_str(empty);
     }
     for task in &view.tasks {
         let _ = writeln!(out, "  {}", task_line(task, &view.members, &view.tasks, reader, now_ms));
@@ -1307,8 +1318,17 @@ fn reply_at(
         (BoardCall::Say { .. }, BoardReply::Task { task }) => {
             format!("Added to {}'s brief: its member reads it with the task.\n", task.id)
         }
+        // Filtered board view: explicit empty-filter message when no tasks match (`ITCS-02`).
+        (BoardCall::Show { tasks }, BoardReply::Board { board: view }) => {
+            board_filtered(view, Reader::of(caller_role, channel), now_ms, *tasks)
+        }
+        // Message log page: supports compact single-line previews, read/unread status tags,
+        // and explicit empty-search feedback (`ITCS-02`).
+        (BoardCall::LogPage { task_id, find, compact, .. }, BoardReply::LogPage { messages, has_more }) => {
+            render_log_page(messages, *has_more, task_id.as_deref(), find.as_deref(), *compact)
+        }
         // A Counsel's draft written again: the same one, still waiting (`T-606`).
-        (BoardCall::MessageRevise { .. }, BoardReply::Message { message })
+        (BoardCall::MessageRevise { .. }, BoardReply::Message { message, .. })
             if message.withheld == Some(cf_proto::Withheld::Pending) =>
         {
             format!(
@@ -1321,7 +1341,7 @@ fn reply_at(
         _ => render(channel, Reader::of(caller_role, channel), !changes_a_task(call), reply, now_ms),
     };
     // A Counsel's draft, first written or written again: how it is changed while it waits.
-    if let (Some(role), BoardCall::Say { .. } | BoardCall::MessageRevise { .. }, BoardReply::Message { message }) =
+    if let (Some(role), BoardCall::Say { .. } | BoardCall::MessageRevise { .. }, BoardReply::Message { message, .. }) =
         (caller_role, call, reply)
     {
         if role.is_counsel() && message.withheld == Some(cf_proto::Withheld::Pending) {
@@ -1337,7 +1357,7 @@ fn reply_at(
             };
         }
     }
-    if let (Some(role), BoardCall::Ask { .. }, BoardReply::Message { message }) = (caller_role, call, reply) {
+    if let (Some(role), BoardCall::Ask { .. }, BoardReply::Message { message, .. }) = (caller_role, call, reply) {
         if message.withheld.is_none() {
             if role.takes_tasks() {
                 let _ = writeln!(
@@ -1453,15 +1473,74 @@ fn seat_to_backup(member: &MemberView, reader: Reader) -> String {
     out
 }
 
+fn message_status_word(message: &MessageView) -> &'static str {
+    match message.withheld {
+        Some(cf_proto::Withheld::Pending) => "pending approval",
+        Some(cf_proto::Withheld::Declined) => "declined",
+        Some(cf_proto::Withheld::Replaced) => "replaced",
+        None if message.read_at_ms.is_some() => "read",
+        None if message.unreached => "unread (unreached)",
+        None => "unread",
+    }
+}
+
+fn log_empty_message(task_id: Option<&str>, find: Option<&str>) -> String {
+    let mut filters = Vec::new();
+    if let Some(task) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
+        filters.push(format!("task {task}"));
+    }
+    if let Some(words) = find.map(str::trim).filter(|s| !s.is_empty()) {
+        filters.push(format!("find \"{words}\""));
+    }
+    if filters.is_empty() {
+        "Nothing was written here yet.\n".to_owned()
+    } else {
+        format!("No messages matched {}.\n", filters.join(", "))
+    }
+}
+
 fn log_text(messages: &[MessageView]) -> String {
     messages.iter().fold(String::new(), |mut out, m| {
         let _ = write!(out, "{} · {} from {} to {}", m.id, kind_word(m.kind), m.from, m.to);
         if let Some(task) = &m.task_id {
             let _ = write!(out, " · {task}");
         }
-        let _ = write!(out, "\n{}\n---\n", m.body);
+        let _ = write!(out, " · {}\n{}\n---\n", message_status_word(m), m.body);
         out
     })
+}
+
+fn log_text_compact(messages: &[MessageView]) -> String {
+    messages.iter().fold(String::new(), |mut out, m| {
+        let _ = write!(out, "{} · {} · {} -> {}", m.id, kind_word(m.kind), m.from, m.to);
+        if let Some(task) = &m.task_id {
+            let _ = write!(out, " · {task}");
+        }
+        let _ = writeln!(out, " · {}: {}", message_status_word(m), m.body);
+        out
+    })
+}
+
+fn render_log_page(
+    messages: &[MessageView],
+    has_more: bool,
+    task_id: Option<&str>,
+    find: Option<&str>,
+    compact: bool,
+) -> String {
+    if messages.is_empty() {
+        return log_empty_message(task_id, find);
+    }
+    let mut out = if compact { log_text_compact(messages) } else { log_text(messages) };
+    if has_more {
+        match messages.first() {
+            Some(oldest) => {
+                let _ = writeln!(out, "Older messages remain before {}.", oldest.id);
+            }
+            None => out.push_str("Older messages remain before these.\n"),
+        }
+    }
+    out
 }
 
 fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardReply, now_ms: u64) -> String {
@@ -1472,20 +1551,7 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
         BoardReply::ForYou { messages } => {
             messages.iter().map(|m| message_for(channel, m)).collect::<Vec<_>>().join("\n---\n")
         }
-        BoardReply::LogPage { messages, .. } if messages.is_empty() => "Nothing was written here yet.\n".to_owned(),
-        // Every message, with who it went to: the log is the person's, of everyone's.
-        BoardReply::LogPage { messages, has_more } => {
-            let mut out = log_text(messages);
-            if *has_more {
-                match messages.first() {
-                    Some(oldest) => {
-                        let _ = writeln!(out, "Older messages remain before {}.", oldest.id);
-                    }
-                    None => out.push_str("Older messages remain before these.\n"),
-                }
-            }
-            out
-        }
+        BoardReply::LogPage { messages, has_more } => render_log_page(messages, *has_more, None, None, false),
         BoardReply::Projects { projects } if projects.is_empty() => {
             "No projects yet. Add the folder you are in with: cf4 project add --harness <harness>\n".to_owned()
         }
@@ -1716,13 +1782,17 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             }
             out
         }
-        BoardReply::Message { message } => match message.withheld {
+        BoardReply::Message { message, queued_while_working } => match message.withheld {
             Some(cf_proto::Withheld::Pending) => {
                 format!("{} is queued for the user's approval before delivery to {}.\n", message.id, message.to)
             }
             Some(cf_proto::Withheld::Declined) => {
                 format!("{} to {} is declined (not delivered).\n", message.id, message.to)
             }
+            None if *queued_while_working => format!(
+                "{} is sent to {} (queued while working — delivered when its current turn ends or before finish).\n",
+                message.id, message.to
+            ),
             _ => format!("{} is sent to {}.\n", message.id, message.to),
         },
         BoardReply::Inbox { messages, brief, standing, more, again } => {
@@ -1885,6 +1955,7 @@ mod tests {
             read_at_ms: None,
             unreached: false,
             revision: None,
+            truncated: false,
         }
     }
 
@@ -1936,13 +2007,25 @@ mod tests {
         let say = BoardCall::Say { to: "chief".to_owned(), body: "Check auth.rs first.".to_owned(), task_id: None };
         let revise = BoardCall::MessageRevise { message_id: "m-4".to_owned(), body: "Check auth.rs.".to_owned() };
         let counsel = Some(MemberRole::Counsel);
-        let first = reply_at(Channel::Cli, counsel, &say, &BoardReply::Message { message: draft(0) }, 1);
+        let first = reply_at(
+            Channel::Cli,
+            counsel,
+            &say,
+            &BoardReply::Message { message: draft(0), queued_while_working: false },
+            1,
+        );
         assert_eq!(
             first,
             "m-4 is queued for the user's approval before delivery to chief.\n\
              To change it while it waits: cf4 message revise m-4 \"<text>\"\n"
         );
-        let again = reply_at(Channel::Mcp, counsel, &revise, &BoardReply::Message { message: draft(2) }, 1);
+        let again = reply_at(
+            Channel::Mcp,
+            counsel,
+            &revise,
+            &BoardReply::Message { message: draft(2), queued_while_working: false },
+            1,
+        );
         assert_eq!(
             again,
             "m-4 is revised (revision 2) and still waits for the user's approval before delivery to chief.\n\
@@ -1950,7 +2033,13 @@ mod tests {
         );
         // A note to the person, delivered at once, says nothing of revising.
         let direct = MessageView { to: PERSON.to_owned(), withheld: None, revision: None, ..draft(0) };
-        let said = reply_at(Channel::Cli, counsel, &say, &BoardReply::Message { message: direct }, 1);
+        let said = reply_at(
+            Channel::Cli,
+            counsel,
+            &say,
+            &BoardReply::Message { message: direct, queued_while_working: false },
+            1,
+        );
         assert!(!said.contains("revise"), "{said}");
 
         let view = |pending: Vec<MessageView>| BoardView {
@@ -2118,7 +2207,8 @@ mod tests {
 
     #[test]
     fn an_ask_says_to_end_the_turn_and_wait_by_role_and_a_say_says_no_more() {
-        let sent = BoardReply::Message { message: note(MessageKind::Question, "chief", None) };
+        let sent =
+            BoardReply::Message { message: note(MessageKind::Question, "chief", None), queued_while_working: false };
         let ask = BoardCall::Ask { question: "Which greeting?".to_owned(), task_id: None };
         for channel in [Channel::Cli, Channel::Mcp] {
             for role in MemberRole::TAKING {
@@ -2143,6 +2233,7 @@ mod tests {
                     withheld: Some(cf_proto::Withheld::Pending),
                     ..note(MessageKind::Question, "chief", None)
                 },
+                queued_while_working: false,
             };
             assert_eq!(
                 reply_for_call(channel, Some(MemberRole::Worker), &ask, &held),
@@ -2970,12 +3061,12 @@ mod tests {
                 again: false,
             },
             BoardReply::Inbox { messages: Vec::new(), brief: None, standing: None, more: 0, again: false },
-            BoardReply::Message { message: note(MessageKind::Note, "chief", None) },
+            BoardReply::Message { message: note(MessageKind::Note, "chief", None), queued_while_working: false },
             BoardReply::RoleBrief { brief: "brief".to_owned(), revision: 1 },
         ];
         for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Worker, MemberRole::Counsel] {
             for reply in &replies {
-                let text = reply_for_call(Channel::Mcp, Some(role), &BoardCall::Show, reply);
+                let text = reply_for_call(Channel::Mcp, Some(role), &BoardCall::Show { tasks: None }, reply);
                 assert!(!text.contains("cf4 "), "{role:?} {reply:?}:\n{text}");
             }
         }
@@ -2984,7 +3075,7 @@ mod tests {
         let text = reply_for_call(
             Channel::Mcp,
             Some(MemberRole::Chief),
-            &BoardCall::Show,
+            &BoardCall::Show { tasks: None },
             &BoardReply::MemberSwitched { member: a_member("w1", MemberRole::Worker), moves: Vec::new(), start: None },
         );
         assert_eq!(
@@ -3218,7 +3309,13 @@ mod tests {
         let readers =
             [(Channel::Cli, None), (Channel::Cli, Some(MemberRole::Lead)), (Channel::Mcp, Some(MemberRole::Chief))];
         for (channel, role) in readers {
-            let shown = reply_at(channel, role, &BoardCall::Show, &BoardReply::Board { board: view.clone() }, NOW);
+            let shown = reply_at(
+                channel,
+                role,
+                &BoardCall::Show { tasks: None },
+                &BoardReply::Board { board: view.clone() },
+                NOW,
+            );
             for (name, end) in ends {
                 assert!(line(&shown, name).ends_with(end), "{channel:?} {role:?} {name}: {shown}");
             }
@@ -4905,8 +5002,13 @@ mod tests {
         for (channel, role) in
             [(Channel::Cli, MemberRole::Chief), (Channel::Mcp, MemberRole::Chief), (Channel::Mcp, MemberRole::Lead)]
         {
-            let agent =
-                reply_at(channel, Some(role), &BoardCall::Show, &BoardReply::Board { board: view.clone() }, NOW);
+            let agent = reply_at(
+                channel,
+                Some(role),
+                &BoardCall::Show { tasks: None },
+                &BoardReply::Board { board: view.clone() },
+                NOW,
+            );
             assert!(line(&agent, "  fe2  ").ends_with(fe2_words), "{agent}");
             assert!(
                 line(&agent, "  w3  ").ends_with("New tasks wait until T-9 is reassigned, resumed or cancelled"),
@@ -5059,7 +5161,7 @@ mod tests {
                 reply_at(
                     channel,
                     Some(MemberRole::Chief),
-                    &BoardCall::Show,
+                    &BoardCall::Show { tasks: None },
                     &BoardReply::Board { board: board(is_paused) },
                     NOW,
                 )
@@ -5179,7 +5281,13 @@ mod tests {
         for (channel, role) in readers {
             let text = match role {
                 None => board_as(&view, Reader::PERSON, NOW),
-                Some(_) => reply_at(channel, role, &BoardCall::Show, &BoardReply::Board { board: view.clone() }, NOW),
+                Some(_) => reply_at(
+                    channel,
+                    role,
+                    &BoardCall::Show { tasks: None },
+                    &BoardReply::Board { board: view.clone() },
+                    NOW,
+                ),
             };
             for (name, words, try_again) in &said {
                 let row = rows(&text, name);
@@ -5894,6 +6002,139 @@ mod tests {
         for reply in [&deferred_reply, &queued, &spawned, &not_started, &start_failed] {
             let text = reply_at(Channel::Mcp, Some(MemberRole::Chief), &sw_now, reply, NOW);
             assert!(!text.contains("cf4 "), "{reply:?}: {text}");
+        }
+    }
+
+    /// `ITCS-02`: compact `LogPage`, full `LogPage` read/unread/withheld status tags, explicit
+    /// empty-search `LogPage` messages, `Board` empty active/waiting filter messages, and
+    /// `Message` `queued_while_working` wording across both CLI and MCP.
+    #[test]
+    fn inspection_tools_and_mid_turn_queue_rendering_match_across_cli_and_mcp() {
+        let mut read_msg = note(MessageKind::Note, "w1", Some("T-3"));
+        read_msg.id = "m-10".to_owned();
+        read_msg.read_at_ms = Some(5);
+        read_msg.body = "Read body".to_owned();
+
+        let mut unread_msg = note(MessageKind::Question, "chief", None);
+        unread_msg.id = "m-11".to_owned();
+        unread_msg.body = "Unread body".to_owned();
+
+        let mut unreached_msg = note(MessageKind::Task, "w2", Some("T-4"));
+        unreached_msg.id = "m-12".to_owned();
+        unreached_msg.unreached = true;
+        unreached_msg.body = "Unreached body".to_owned();
+
+        let mut pending_msg = note(MessageKind::Note, "chief", None);
+        pending_msg.id = "m-13".to_owned();
+        pending_msg.from = "counsel".to_owned();
+        pending_msg.withheld = Some(cf_proto::Withheld::Pending);
+        pending_msg.body = "Pending draft".to_owned();
+
+        let mut declined_msg = pending_msg.clone();
+        declined_msg.id = "m-14".to_owned();
+        declined_msg.withheld = Some(cf_proto::Withheld::Declined);
+        declined_msg.body = "Declined draft".to_owned();
+
+        let mut replaced_msg = note(MessageKind::Handover, "lead1", None);
+        replaced_msg.id = "m-15".to_owned();
+        replaced_msg.withheld = Some(cf_proto::Withheld::Replaced);
+        replaced_msg.body = "Old handover".to_owned();
+
+        let messages = vec![read_msg, unread_msg, unreached_msg, pending_msg, declined_msg, replaced_msg];
+        let log_call = |task_id: Option<&str>, find: Option<&str>, compact: bool| BoardCall::LogPage {
+            task_id: task_id.map(str::to_owned),
+            before_id: None,
+            limit: None,
+            find: find.map(str::to_owned),
+            compact,
+            message_id: None,
+        };
+        let full_call = log_call(None, None, false);
+        let compact_call = log_call(None, None, true);
+        let page_reply = BoardReply::LogPage { messages, has_more: true };
+
+        for (channel, role) in [(Channel::Cli, None), (Channel::Mcp, Some(MemberRole::Counsel))] {
+            let full = reply_at(channel, role, &full_call, &page_reply, NOW);
+            for expected in [
+                "m-10 · note from chief to w1 · T-3 · read\nRead body\n---\n",
+                "m-11 · question from chief to chief · unread\nUnread body\n---\n",
+                "m-12 · task from chief to w2 · T-4 · unread (unreached)\nUnreached body\n---\n",
+                "m-13 · note from counsel to chief · pending approval\nPending draft\n---\n",
+                "m-14 · note from counsel to chief · declined\nDeclined draft\n---\n",
+                "m-15 · hand-over from chief to lead1 · replaced\nOld handover\n---\n",
+                "Older messages remain before m-10.\n",
+            ] {
+                assert!(full.contains(expected), "{channel:?} missing {expected:?} in:\n{full}");
+            }
+
+            let compact = reply_at(channel, role, &compact_call, &page_reply, NOW);
+            assert!(!compact.contains("\n---\n"), "compact must not include multi-line separators:\n{compact}");
+            assert_eq!(
+                compact,
+                concat!(
+                    "m-10 · note · chief -> w1 · T-3 · read: Read body\n",
+                    "m-11 · question · chief -> chief · unread: Unread body\n",
+                    "m-12 · task · chief -> w2 · T-4 · unread (unreached): Unreached body\n",
+                    "m-13 · note · counsel -> chief · pending approval: Pending draft\n",
+                    "m-14 · note · counsel -> chief · declined: Declined draft\n",
+                    "m-15 · hand-over · chief -> lead1 · replaced: Old handover\n",
+                    "Older messages remain before m-10.\n",
+                )
+            );
+        }
+
+        // Empty `LogPage`: unfiltered keeps "Nothing was written here yet.", filtered says explicitly what missed.
+        let empty_reply = BoardReply::LogPage { messages: Vec::new(), has_more: false };
+        assert_eq!(reply_at(Channel::Cli, None, &full_call, &empty_reply, NOW), "Nothing was written here yet.\n");
+        for (channel, role) in [(Channel::Cli, None), (Channel::Mcp, Some(MemberRole::Counsel))] {
+            let by_find = reply_at(channel, role, &log_call(None, Some("unicorn"), false), &empty_reply, NOW);
+            assert_eq!(by_find, "No messages matched find \"unicorn\".\n");
+            let by_task = reply_at(channel, role, &log_call(Some("T-99"), None, false), &empty_reply, NOW);
+            assert_eq!(by_task, "No messages matched task T-99.\n");
+            let by_both = reply_at(channel, role, &log_call(Some("T-99"), Some("unicorn"), true), &empty_reply, NOW);
+            assert_eq!(by_both, "No messages matched task T-99, find \"unicorn\".\n");
+        }
+
+        // Empty filtered `Board`: explicit empty-filter lines vs unfiltered "none yet".
+        let empty_board = BoardReply::Board { board: BoardView { tasks: Vec::new(), ..a_board() } };
+        for (channel, role) in [(Channel::Cli, None), (Channel::Mcp, Some(MemberRole::Chief))] {
+            let unfiltered = reply_at(channel, role, &BoardCall::Show { tasks: None }, &empty_board, NOW);
+            assert!(unfiltered.contains("Tasks\n  none yet\n"), "{channel:?}: {unfiltered}");
+
+            let active =
+                reply_at(channel, role, &BoardCall::Show { tasks: Some(BoardTaskFilter::Active) }, &empty_board, NOW);
+            assert!(active.contains("Tasks\n  No active tasks match.\n"), "{channel:?}: {active}");
+            assert!(!active.contains("  none yet\n"), "{channel:?}: {active}");
+
+            let waiting =
+                reply_at(channel, role, &BoardCall::Show { tasks: Some(BoardTaskFilter::Waiting) }, &empty_board, NOW);
+            assert!(waiting.contains("Tasks\n  No waiting tasks match.\n"), "{channel:?}: {waiting}");
+            assert!(!waiting.contains("  none yet\n"), "{channel:?}: {waiting}");
+        }
+
+        // `BoardReply::Message` with `queued_while_working: true` vs `false` (and withheld stays pending).
+        let say_call =
+            BoardCall::Say { to: "w1".to_owned(), body: "Update".to_owned(), task_id: Some("T-1".to_owned()) };
+        let queued =
+            BoardReply::Message { message: note(MessageKind::Note, "w1", Some("T-1")), queued_while_working: true };
+        let idle =
+            BoardReply::Message { message: note(MessageKind::Note, "w1", Some("T-1")), queued_while_working: false };
+        let mut pending = note(MessageKind::Note, "chief", None);
+        pending.withheld = Some(cf_proto::Withheld::Pending);
+        let pending_reply = BoardReply::Message { message: pending, queued_while_working: true };
+
+        for (channel, role) in [(Channel::Cli, Some(MemberRole::Lead)), (Channel::Mcp, Some(MemberRole::Lead))] {
+            assert_eq!(
+                reply_at(channel, role, &say_call, &queued, NOW),
+                "m-4 is sent to w1 (queued while working — delivered when its current turn ends or before finish).\n"
+            );
+            assert_eq!(reply_at(channel, role, &say_call, &idle, NOW), "m-4 is sent to w1.\n");
+            let withheld_text = reply_at(channel, Some(MemberRole::Counsel), &say_call, &pending_reply, NOW);
+            assert!(
+                withheld_text.starts_with("m-4 is queued for the user's approval before delivery to chief.\n")
+                    && !withheld_text.contains("queued while working"),
+                "{channel:?}: {withheld_text}"
+            );
         }
     }
 }

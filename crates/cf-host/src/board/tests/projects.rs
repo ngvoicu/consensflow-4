@@ -551,7 +551,7 @@ async fn dismissing_one_question_refreshes_both_counts_and_replays_after_reopeni
     drop(sql);
 
     let reply = rt.handle(None, project, None, op, dismiss(one.id)).unwrap();
-    let BoardReply::Message { message } = &reply else { panic!("expected the original question") };
+    let BoardReply::Message { message, .. } = &reply else { panic!("expected the original question") };
     assert_eq!(message.id, cf_proto::board::message_label(one.id));
     assert!(message.read_at_ms.is_some());
     assert_eq!(listed_of(&mut rx, "p"), [true]);
@@ -811,6 +811,8 @@ fn history_of(rt: &Arc<BoardRuntime>, project: &str, member: &str) -> String {
         tools: false,
         before: None,
         limit: None,
+        participant: None,
+        dialogue: false,
     };
     match rt.handle(None, Some(project), None, None, call).unwrap() {
         BoardReply::History { text, .. } => text,
@@ -925,7 +927,7 @@ async fn two_boards_in_one_folder_with_the_same_team_names_share_nothing() {
     let asked = |grant: &str, question: &str| {
         let ask = BoardCall::Ask { question: question.into(), task_id: None };
         match call(Some(grant), Some("beta"), ask).unwrap() {
-            BoardReply::Message { message } => number(&message.id),
+            BoardReply::Message { message, .. } => number(&message.id),
             other => panic!("{other:?}"),
         }
     };
@@ -953,7 +955,7 @@ async fn two_boards_in_one_folder_with_the_same_team_names_share_nothing() {
     let draft = |grant: &str, body: &str| {
         let say = BoardCall::Say { to: "chief".into(), body: body.into(), task_id: None };
         match call(Some(grant), Some("beta"), say).unwrap() {
-            BoardReply::Message { message } => {
+            BoardReply::Message { message, .. } => {
                 assert_eq!(message.withheld, Some(Withheld::Pending));
                 number(&message.id)
             }
@@ -1012,7 +1014,7 @@ async fn two_boards_in_one_folder_with_the_same_team_names_share_nothing() {
     assert!(ledger.open_task_of(of(&beta, "w1-backup").id).unwrap().is_none());
 
     // By short name, each board is found; a member's call names any folder and stays its own.
-    let shown = |grant: Option<&str>, named: &str| match call(grant, Some(named), BoardCall::Show) {
+    let shown = |grant: Option<&str>, named: &str| match call(grant, Some(named), BoardCall::Show { tasks: None }) {
         Ok(BoardReply::Board { board }) => Ok(board.project.slug),
         Ok(other) => panic!("{other:?}"),
         Err(err) => Err(err),
