@@ -646,13 +646,22 @@ fn the_global_rules_are_the_persons_alone_and_reach_a_members_role_brief() {
         serde_json::json!({ "role": "worker", "text": "Write tests first." })
     );
     assert_eq!(json["settings"]["blockMaxBytes"], 2500);
-    // Beside them, the board's own built-in prompts, as Settings shows them read-only: nothing
-    // given to all roles in common, and each role's own prompt.
+    // Beside them, the board's own built-in prompts, as Settings shows them read-only: the single
+    // shared rule in `all`, and each role's own prompt without duplicating it.
     let built_in = &json["settings"]["builtIn"];
-    assert_eq!(built_in["all"], "", "{built_in}");
+    let shared_rule = "Distinguish verified facts from assumptions and inferences. Check claims about causes, \
+                       behavior, progress and results against available evidence. State what remains uncertain and \
+                       correct mistakes explicitly.";
+    assert_eq!(built_in["all"].as_str().map(|s| s.matches(shared_rule).count()), Some(1), "{built_in}");
     let roles: Vec<&str> =
         built_in["roles"].as_array().unwrap().iter().map(|rules| rules["role"].as_str().unwrap()).collect();
     assert_eq!(roles, cf_proto::MemberRole::ALL.map(cf_proto::MemberRole::word).to_vec());
+    for entry in built_in["roles"].as_array().unwrap() {
+        assert!(
+            !entry["text"].as_str().unwrap().contains(shared_rule),
+            "per-role Settings preview must not duplicate Built-in Shared: {entry}"
+        );
+    }
     let worker = built_in["roles"].as_array().unwrap().iter().find(|rules| rules["role"] == "worker").unwrap();
     assert!(
         worker["text"]
@@ -661,13 +670,15 @@ fn the_global_rules_are_the_persons_alone_and_reach_a_members_role_brief() {
         "{built_in}"
     );
 
-    // The member's role brief ends with both of its blocks, and no other role's.
+    // The member's role brief includes the shared built-in rule once and ends with both of its
+    // user global rule blocks, and no other role's.
     let role = || {
         let (ok, role, err) = scene.cf4_as_raw("w1", &["role"]);
         assert!(ok, "{err}");
         role
     };
     let brief = role();
+    assert_eq!(brief.matches(shared_rule).count(), 1, "{brief}");
     assert!(brief.contains("## User's global rules"), "{brief}");
     assert!(brief.contains("### For all roles\n<user_rules>\nUse British spelling.\n</user_rules>"), "{brief}");
     assert!(
@@ -683,12 +694,84 @@ fn the_global_rules_are_the_persons_alone_and_reach_a_members_role_brief() {
     scene.cf4(&["rules", "clear", "all"]);
     scene.cf4(&["rules", "clear", "lead"]);
     let brief = role();
+    assert_eq!(brief.matches(shared_rule).count(), 1, "{brief}");
     assert!(!brief.contains("User's global rules") && !brief.contains("<user_rules>"), "{brief}");
     assert!(scene.cf4(&["rules"]).starts_with(none));
     // Past what a block holds: refused, and nothing kept.
     let refused = scene.cf4_fails(&["rules", "set", "all", &"x".repeat(2501)]);
     assert!(refused.contains("at most 2500 bytes"), "{refused}");
     assert!(scene.cf4(&["rules"]).starts_with(none));
+}
+
+#[test]
+fn shared_built_in_rule_reaches_all_ten_roles_via_cli_and_mcp_with_empty_global_rules() {
+    let scene = Scene::new(Door::TypedLine);
+    let shared_rule = "Distinguish verified facts from assumptions and inferences. Check claims about causes, \
+                       behavior, progress and results against available evidence. State what remains uncertain and \
+                       correct mistakes explicitly.";
+    assert!(scene.cf4(&["rules"]).starts_with("No global rules set on this host"));
+
+    // Settings JSON (`cf4 --json rules`): shared rule appears once in `builtIn.all` and in none of the 10 role blocks.
+    let json: serde_json::Value = serde_json::from_str(&scene.cf4(&["--json", "rules"])).unwrap();
+    let built_in = &json["settings"]["builtIn"];
+    assert_eq!(built_in["all"].as_str().map(|s| s.matches(shared_rule).count()), Some(1), "{built_in}");
+    let role_entries = built_in["roles"].as_array().unwrap();
+    assert_eq!(role_entries.len(), cf_proto::MemberRole::ALL.len());
+    for entry in role_entries {
+        assert!(!entry["text"].as_str().unwrap().contains(shared_rule), "{entry}");
+    }
+
+    // Staff all 10 roles (Chief is already hired by `Scene::new`), using `"agy"` for Designer.
+    let mut names = vec![(cf_proto::MemberRole::Chief, "chief".to_owned())];
+    for role in cf_proto::MemberRole::ALL {
+        if role == cf_proto::MemberRole::Chief {
+            continue;
+        }
+        let name = format!("m-{}", role.word());
+        let harness = if role == cf_proto::MemberRole::Designer { "agy" } else { "scripted" };
+        let steps = scene.root.join(format!("{name}.steps"));
+        std::fs::write(&steps, "\n").unwrap();
+        scene.cf4(&["team", "add", &name, "--role", role.word(), "--harness", harness, "--", &steps.to_string_lossy()]);
+        names.push((role, name));
+    }
+
+    let store = store_of(&scene);
+    let project_id = store.projects().unwrap()[0].id;
+    let mcp_req = format!(
+        "{}\n{}\n",
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"role_read","arguments":{}}}),
+    );
+
+    for (role, name) in &names {
+        // CLI (`cf4 role`) with empty Global Rules.
+        let (ok, cli_brief, err) = scene.cf4_as_raw(name, &["role"]);
+        assert!(ok, "{role:?} CLI failed: {err}");
+        assert_eq!(cli_brief.matches(shared_rule).count(), 1, "{role:?} CLI:\n{cli_brief}");
+        assert!(!cli_brief.contains("## User's global rules"), "{role:?} CLI:\n{cli_brief}");
+
+        // MCP (`cf4 mcp` `role_read`) with empty Global Rules.
+        let member = store.member_by_name(project_id, name).unwrap().unwrap();
+        let grant = format!("rg-mcp-{}", role.word());
+        store.run_grant_issue(&grant, member.id, None, 0, 10_000).unwrap();
+        let env = cf_base::env::Env::from_pairs([
+            ("CF4_SOCKET", scene.host.socket.to_string_lossy().into_owned()),
+            ("CF4_MEMBER", grant),
+            ("CF4_ROLE", role.word().to_owned()),
+        ]);
+        let mut input = std::io::Cursor::new(mcp_req.as_bytes());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = cf4::run(&["mcp".to_owned()], &env, &scene.project, &mut input, &mut out, &mut err);
+        assert_eq!(code, 0, "{role:?} MCP failed: {}", String::from_utf8_lossy(&err));
+        let replies: Vec<serde_json::Value> =
+            String::from_utf8_lossy(&out).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(replies.len(), 2, "{role:?} MCP replies: {replies:?}");
+        assert_eq!(replies[1]["result"]["isError"], false, "{role:?}: {}", replies[1]);
+        let mcp_brief = replies[1]["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(mcp_brief.matches(shared_rule).count(), 1, "{role:?} MCP:\n{mcp_brief}");
+        assert!(!mcp_brief.contains("## User's global rules"), "{role:?} MCP:\n{mcp_brief}");
+    }
 }
 
 #[test]

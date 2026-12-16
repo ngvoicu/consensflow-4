@@ -124,11 +124,19 @@ fn matrix_6_harnesses_x_9_roles_x_batch_shim() {
             };
             let brief = cf_engine::text::role_brief(&name, role, &ALL_ROLES, channel);
 
-            // 1. Prompt invariants: exact identity, and no shared-folder or Git rule (built-in
-            //    Shared is empty).
+            // 1. Prompt invariants: exact identity, single shared built-in rule once, and no
+            //    shared-folder or Git rule.
             assert!(
                 brief.starts_with(&format!("You are **@{name}**, ")),
                 "{id}/{role:?}: brief must open with handle @{name}:\n{brief}"
+            );
+            let shared_rule = "Distinguish verified facts from assumptions and inferences. Check claims about causes, \
+                               behavior, progress and results against available evidence. State what remains uncertain \
+                               and correct mistakes explicitly.";
+            assert_eq!(
+                brief.matches(shared_rule).count(),
+                1,
+                "{id}/{role:?}: brief must include the shared built-in rule once:\n{brief}"
             );
             for gone in ["## Shared folder", "worktree", "switch branches", "When committing", "OPERATING RULE"] {
                 assert!(!brief.contains(gone), "{id}/{role:?}: brief holds {gone:?}");
@@ -247,6 +255,20 @@ fn matrix_6_harnesses_x_9_roles_x_batch_shim() {
             }
         }
     }
+    // Counsel also receives the exact shared built-in rule once across all 6 harnesses.
+    let shared_rule = "Distinguish verified facts from assumptions and inferences. Check claims about causes, \
+                       behavior, progress and results against available evidence. State what remains uncertain and \
+                       correct mistakes explicitly.";
+    for harness in &harnesses {
+        let channel = if harness.meta().capabilities.supports_mcp {
+            cf_engine::text::Channel::Mcp
+        } else {
+            cf_engine::text::Channel::Cli
+        };
+        let brief = cf_engine::text::role_brief("counsel", MemberRole::Counsel, &MemberRole::ALL, channel);
+        assert_eq!(brief.matches(shared_rule).count(), 1, "{}/counsel:\n{brief}", harness.id());
+    }
+
     assert_eq!(total_launches, 6 * 9 * 2, "expected 108 matrix cells (6 harnesses × 9 roles × 2 launch modes)");
 }
 

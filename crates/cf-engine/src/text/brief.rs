@@ -10,7 +10,8 @@ use super::{render_commands, Channel};
 /// Each role file opens with its own `You are **@{name}**` line and may hold `{name}`, `{ask}` and
 /// `{commands}`. A coordinator's file is followed by the shared coordination guidance
 /// (`roles/shared-coordination.md`), the staffed roles and its commands; a task-taking role's by the
-/// shared workflow (`roles/shared-taking.md`). Every brief ends with the sub-agent rule.
+/// shared workflow (`roles/shared-taking.md`). Every brief then includes the shared rule common to
+/// all roles (`roles/shared-all.md`) and ends with the sub-agent rule.
 pub fn role_brief(name: &str, role: MemberRole, held: &[MemberRole], channel: Channel) -> String {
     let parts = Parts {
         ask: match channel {
@@ -31,7 +32,7 @@ pub fn role_brief(name: &str, role: MemberRole, held: &[MemberRole], channel: Ch
             }
         },
     };
-    assemble(name, role, &parts)
+    assemble(name, role, &parts, true)
 }
 
 /// What differs per project, member or channel, for a real brief or for Settings.
@@ -42,9 +43,11 @@ struct Parts {
     guard: &'static str,
 }
 
-/// One role's brief: its role file filled in, what its kind of role shares, then the sub-agent
-/// rule under its own heading, after the commands it names.
-fn assemble(name: &str, role: MemberRole, parts: &Parts) -> String {
+/// One role's brief: its role file filled in, what its kind of role shares, optionally the shared
+/// rule given to all roles (`include_shared_all`: true for live briefs, false for Settings per-role
+/// previews where `builtIn.all` already displays it once), then the sub-agent rule under its own
+/// heading, after the commands it names.
+fn assemble(name: &str, role: MemberRole, parts: &Parts, include_shared_all: bool) -> String {
     let mut brief = fill(role_template(role), name, parts).trim_end().to_owned();
     if role.coordinates() {
         push_part(&mut brief, &fill(SHARED_COORDINATION, name, parts));
@@ -53,6 +56,9 @@ fn assemble(name: &str, role: MemberRole, parts: &Parts) -> String {
     }
     if role.takes_tasks() {
         push_part(&mut brief, &fill(SHARED_TAKING, name, parts));
+    }
+    if include_shared_all {
+        push_part(&mut brief, &fill(SHARED_ALL, name, parts));
     }
     push_part(&mut brief, &format!("## Sub-agents\n{}", parts.guard));
     brief.push('\n');
@@ -74,6 +80,9 @@ fn fill(template: &str, name: &str, parts: &Parts) -> String {
         .replace("{ask}", parts.ask)
         .replace("{commands}", &parts.commands)
 }
+
+/// The shared built-in rule given to all 10 roles (shown once under `builtIn.all` in Settings).
+const SHARED_ALL: &str = include_str!("../../roles/shared-all.md");
 
 /// How a Chief and a Lead decide, coordinate and verify, given to both after their own role file.
 const SHARED_COORDINATION: &str = include_str!("../../roles/shared-coordination.md");
@@ -151,16 +160,19 @@ fn role_description(role: MemberRole) -> &'static str {
 /// What stands for the member's handle in [`built_in_role_prompts`].
 pub const BUILT_IN_NAME: &str = "<name>";
 
-/// ConsensFlow's own instructions for each role, for Settings to show read-only beside the user's
-/// global rules. `all` is empty: no role is given built-in instructions in common. `roles` holds
-/// every role in [`MemberRole::ALL`] order, assembled as [`role_brief`] assembles it, with what
-/// differs per project, member or channel said in brackets in its place, so no placeholder is left.
+/// ConsensFlow's own instructions for all roles and for each role, for Settings to show read-only
+/// beside the user's global rules. `all` holds the shared built-in rule (`roles/shared-all.md`)
+/// once so it is not repeated in any role's own preview. `roles` holds every role in
+/// [`MemberRole::ALL`] order, assembled as [`role_brief`] assembles it (without `SHARED_ALL`), with
+/// what differs per project, member or channel said in brackets in its place, so no placeholder is
+/// left.
 pub fn built_in_role_prompts() -> cf_proto::GlobalRules {
+    let all = SHARED_ALL.replace("\r\n", "\n").trim().to_owned();
     let roles = MemberRole::ALL
         .into_iter()
         .map(|role| cf_proto::RoleRules { role, text: built_in_role_prompt(role) })
         .collect();
-    cf_proto::GlobalRules { all: String::new(), roles }
+    cf_proto::GlobalRules { all, roles }
 }
 
 /// One role's brief as [`built_in_role_prompts`] shows it.
@@ -178,7 +190,7 @@ fn built_in_role_prompt(role: MemberRole) -> String {
                 you have no board identity: never run `cf4` commands or call the board's tools; answer your parent \
                 directly.",
     };
-    let brief = assemble(BUILT_IN_NAME, role, &parts);
+    let brief = assemble(BUILT_IN_NAME, role, &parts, false);
     if receives_project_specs(role) {
         format!(
             "{brief}\n[While this project's specs are on (Specmint): a `## Project specifications` section, with the \
@@ -251,7 +263,9 @@ mod tests {
     fn role_files_checked_out_with_crlf_fill_as_they_do_with_lf() {
         let parts =
             Parts { ask: "ask", available_roles: "- Worker".to_owned(), commands: "- `ask`".to_owned(), guard: "" };
-        for template in MemberRole::ALL.into_iter().map(role_template).chain([SHARED_COORDINATION, SHARED_TAKING]) {
+        for template in
+            MemberRole::ALL.into_iter().map(role_template).chain([SHARED_ALL, SHARED_COORDINATION, SHARED_TAKING])
+        {
             let lf = template.replace("\r\n", "\n");
             let crlf = lf.replace('\n', "\r\n");
             assert_ne!(crlf, lf);

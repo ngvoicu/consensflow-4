@@ -877,12 +877,13 @@ mod tests {
         assert!(lines.ends_with("<user_rules>\nOne.\n\n- Two.\n</user_rules>\n"), "{lines}");
     }
 
-    /// The built-in prompts Settings shows: nothing for all roles, then every role once, in
-    /// canonical order, each with text and not one placeholder left unfilled.
+    /// The built-in prompts Settings shows: the single shared rule in `all`, then every role once,
+    /// in canonical order, each with text and not one placeholder left unfilled.
     #[test]
     fn built_in_prompts_cover_every_role_with_no_placeholder_left() {
         let built = built_in_role_prompts();
-        assert!(built.all.is_empty(), "{}", built.all);
+        assert_eq!(built.all, role_file("shared-all").trim_end(), "{}", built.all);
+        assert!(!built.all.contains(['{', '}']), "shared holds a placeholder:\n{}", built.all);
         assert_eq!(built.roles.iter().map(|rules| rules.role).collect::<Vec<_>>(), MemberRole::ALL.to_vec());
         assert_eq!(built.clone().canonical(), built, "already in canonical form");
         for rules in &built.roles {
@@ -1086,28 +1087,77 @@ mod tests {
         brief.lines().filter(|line| line.starts_with("## ")).collect()
     }
 
+    /// The single shared built-in rule given to all 10 roles (from `roles/shared-all.md`).
+    const SHARED_ALL_RULE: &str = "Distinguish verified facts from assumptions and inferences. Check claims about \
+        causes, behavior, progress and results against available evidence. State what remains uncertain and correct \
+        mistakes explicitly.";
+
     #[test]
-    fn approved_built_in_shared_is_empty_and_every_role_has_its_own_preview() {
+    fn approved_built_in_shared_holds_single_rule_and_not_in_role_previews() {
         let built = built_in_role_prompts();
-        assert_eq!(built.all, "", "Shared → All roles has no built-in instructions");
+        let expected_shared = role_file("shared-all").trim_end().to_owned();
+        assert_eq!(built.all, expected_shared, "Shared → All roles holds the single shared built-in rule");
+        assert_eq!(built.all.matches(SHARED_ALL_RULE).count(), 1, "{}", built.all);
         assert_eq!(built.roles.iter().map(|rules| rules.role).collect::<Vec<_>>(), MemberRole::ALL.to_vec());
         for rules in &built.roles {
             let (role, text) = (rules.role, rules.text.as_str());
             assert!(text.starts_with("You are **@<name>**, "), "{role:?}:\n{text}");
             assert!(!text.contains('{') && !text.contains('}'), "{role:?} holds a placeholder:\n{text}");
-            for gone in ["## Shared folder", "User's global rules", "precedence", "OPERATING RULE", "Others work in"] {
+            assert!(
+                !text.contains(SHARED_ALL_RULE) && !text.contains("## Facts & evidence"),
+                "{role:?} Settings preview must not duplicate Built-in Shared:\n{text}"
+            );
+            for gone in [
+                "## Shared folder",
+                "User's global rules",
+                "precedence",
+                "OPERATING RULE",
+                "Others work in",
+                "Verify relevant evidence before drawing conclusions. Clearly distinguish facts, assumptions and opinions.",
+                "Verify information and distinguish facts from assumptions.",
+            ] {
                 assert!(!text.contains(gone), "{role:?} holds {gone:?}:\n{text}");
             }
+        }
+        // Every effective brief across all 10 roles and both channels includes the shared rule
+        // exactly once, including when user Global Rules are empty.
+        for (role, channel, brief) in every_brief() {
+            assert_eq!(
+                brief.matches(SHARED_ALL_RULE).count(),
+                1,
+                "{role:?}/{channel:?} must include shared rule once:\n{brief}"
+            );
+            assert_eq!(
+                brief.matches(&expected_shared).count(),
+                1,
+                "{role:?}/{channel:?} must include shared section once:\n{brief}"
+            );
+            let with_empty_rules = with_global_rules(brief.clone(), role, "", "");
+            assert_eq!(with_empty_rules.matches(SHARED_ALL_RULE).count(), 1, "{role:?}/{channel:?}");
+            let with_user_rules = with_global_rules(brief, role, "User shared.", "User own.");
+            assert_eq!(with_user_rules.matches(SHARED_ALL_RULE).count(), 1, "{role:?}/{channel:?}");
+        }
+        // Advisor keeps its role-specific guidance without the deduplicated line.
+        let advisor = role_brief("ad1", MemberRole::Advisor, &[], Channel::Cli);
+        for kept in [
+            "Investigate the assigned topic independently using relevant code, documentation and external sources.",
+            "Challenge existing assumptions and proposals when warranted.",
+            "Evaluate alternatives, benefits, costs and risks where relevant.",
+            "Report your findings with supporting evidence and provide recommendations when appropriate.",
+            "Do not modify project files.",
+        ] {
+            assert!(advisor.contains(kept), "Advisor lost {kept:?}:\n{advisor}");
         }
     }
 
     /// A Chief's and a Lead's brief, whole: the role's own file, the shared coordination guidance
-    /// once, the staffed roles, its commands, the sub-agent rule, then its project's specs and the
-    /// user's global rules where there are any.
+    /// once, the staffed roles, its commands, the shared all-roles rule, the sub-agent rule, then
+    /// its project's specs and the user's global rules where there are any.
     #[test]
     fn approved_chief_and_lead_are_their_file_then_the_shared_coordination_once() {
         let held = [MemberRole::Chief, MemberRole::Lead, MemberRole::Worker];
         let shared = role_file("shared-coordination");
+        let shared_all = role_file("shared-all");
         for role in [MemberRole::Chief, MemberRole::Lead] {
             for channel in [Channel::Cli, Channel::Mcp] {
                 let brief = role_brief("c1", role, &held, channel);
@@ -1115,7 +1165,7 @@ mod tests {
                 assert_eq!(
                     brief,
                     format!(
-                        "{own}\n{shared}\n{}\n\n## Commands\n{}\n\n## Sub-agents\n{}\n",
+                        "{own}\n{shared}\n{}\n\n## Commands\n{}\n\n{shared_all}\n## Sub-agents\n{}\n",
                         section(&brief, "## Available roles").unwrap(),
                         render_commands(role, channel, true),
                         guard(channel)
@@ -1133,6 +1183,7 @@ mod tests {
                         "## Quality & verification",
                         "## Available roles",
                         "## Commands",
+                        "## Facts & evidence",
                         "## Sub-agents",
                         "## Project specifications",
                         "## User's global rules",
@@ -1424,11 +1475,12 @@ mod tests {
 
     /// Counsel's approved prompt in the Settings preview and in its real brief in either channel: its
     /// opening, its own sources but never the project, the approval bullet last in Communication and
-    /// one sub-agent guard; with nothing built in for all roles.
+    /// one sub-agent guard; with the shared rule in `built.all` (and in live briefs once, not in
+    /// Counsel's Settings preview).
     #[test]
     fn approved_counsel_prompt_ends_communication_with_the_approval_bullet() {
         let built = built_in_role_prompts();
-        assert_eq!(built.all, "", "Shared → All roles has no built-in instructions");
+        assert_eq!(built.all, role_file("shared-all").trim_end(), "Shared → All roles holds the single shared rule");
         let preview = built.roles.iter().find(|rules| rules.role == MemberRole::Counsel).unwrap().text.clone();
         let mut prompts = vec![(BUILT_IN_NAME, None, preview)];
         for channel in [Channel::Cli, Channel::Mcp] {
@@ -1445,11 +1497,17 @@ mod tests {
             );
             assert!(
                 prompt.contains(&format!(
-                    "\n- Be candid, concise and constructive.\n\
+                    "\n- Proactively identify overlooked problems, risks and opportunities for improvement.\n\
+                     - Be candid, concise and constructive.\n\
                      - You may independently maintain and synchronize your knowledge sources, reference repositories \
                      and indexes as needed.{COUNSEL_NEVER_MODIFIES}\n## Communication\n"
                 )),
                 "{prompt}"
+            );
+            assert_eq!(
+                prompt.matches(SHARED_ALL_RULE).count(),
+                usize::from(channel.is_some()),
+                "shared rule only in live Counsel brief, not per-role Settings preview:\n{prompt}"
             );
             for gone in ["read-only advisor", "Remain read-only", "Do not modify project files"] {
                 assert!(!prompt.contains(gone), "{gone:?}:\n{prompt}");
@@ -1530,7 +1588,10 @@ mod tests {
             for channel in [Channel::Cli, Channel::Mcp] {
                 let text = text.replace(NEUTRAL_ASK, expected_ask(channel)).replace(NEUTRAL_GUARD, guard(channel));
                 let brief = role_brief(BUILT_IN_NAME, role, &MemberRole::ALL, channel);
-                assert_eq!(headings(&text), headings(&brief), "{role:?}/{channel:?}");
+                let mut expected_headings = headings(&text);
+                let sub_agents_at = expected_headings.iter().position(|h| *h == "## Sub-agents").unwrap();
+                expected_headings.insert(sub_agents_at, "## Facts & evidence");
+                assert_eq!(headings(&brief), expected_headings, "{role:?}/{channel:?}");
                 let mut lines = brief.lines();
                 for line in text.lines().filter(|line| !line.is_empty() && !line.starts_with('[')) {
                     assert!(

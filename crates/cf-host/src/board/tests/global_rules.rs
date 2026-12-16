@@ -387,9 +387,50 @@ async fn reading_the_global_rules_gives_the_built_in_prompts_for_every_role() {
     assert!(none.rules.is_empty());
     let built_in = none.built_in.expect("the built-in prompts");
     assert_eq!(built_in, text::built_in_role_prompts());
-    assert!(built_in.all.is_empty(), "no built-in instructions are given to all roles");
+    let shared_rule = "Distinguish verified facts from assumptions and inferences. Check claims about causes, \
+                       behavior, progress and results against available evidence. State what remains uncertain and \
+                       correct mistakes explicitly.";
+    assert_eq!(built_in.all.matches(shared_rule).count(), 1, "shared built-in rule must appear once in builtIn.all");
     assert_eq!(built_in.roles.iter().map(|rules| rules.role).collect::<Vec<_>>(), MemberRole::ALL.to_vec());
     assert!(built_in.roles.iter().all(|rules| !rules.text.is_empty() && !rules.text.contains('{')));
+    assert!(
+        built_in.roles.iter().all(|rules| !rules.text.contains(shared_rule)),
+        "shared built-in rule must appear only in builtIn.all, not duplicated in per-role Settings previews"
+    );
+
+    // Every one of the 10 roles receives the shared built-in rule exactly once via `BoardCall::RoleBrief`
+    // on both CLI and MCP channels even when user Global Rules are empty.
+    let p = project_of(&rt, tmp.path(), "p");
+    let mut members = Vec::new();
+    for (idx, role) in MemberRole::ALL.into_iter().enumerate() {
+        let name = if role == MemberRole::Chief { "chief".to_owned() } else { format!("m{idx}") };
+        let harness = if role == MemberRole::Designer { "agy" } else { "mock" };
+        let m = member_on(&rt, &p, &name, role, harness, None, None);
+        members.push(m);
+    }
+    for m in &members {
+        for (channel_name, supports_mcp) in [("cli", false), ("mcp", true)] {
+            let grant = format!("rg-{}-{channel_name}", m.name);
+            let key = PaneKey::own(m.id);
+            rt.board.ledger().run_grant_issue(&grant, m.id, None, 1, 10_000).unwrap();
+            let mut pane = dummy_live_pane(
+                &format!("p-{}-{channel_name}", m.name),
+                &grant,
+                Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0),
+            );
+            pane.supports_mcp = supports_mcp;
+            rt.slots().entry(key).or_default().live = Some(pane);
+            let reply = rt.handle(Some(&grant), None, None, None, BoardCall::RoleBrief).unwrap();
+            let BoardReply::RoleBrief { brief, .. } = reply else { panic!("expected RoleBrief, got {reply:?}") };
+            assert_eq!(
+                brief.matches(shared_rule).count(),
+                1,
+                "{:?}/{channel_name} with empty Global Rules:\n{brief}",
+                m.role
+            );
+            assert!(!brief.contains("## User's global rules"), "{:?}/{channel_name}:\n{brief}", m.role);
+        }
+    }
 
     set_rules(&rt, Some("op-rules"), Some("Answer in English."), &[(MemberRole::Worker, "Run the tests.")]);
     let some = read();
@@ -397,6 +438,7 @@ async fn reading_the_global_rules_gives_the_built_in_prompts_for_every_role() {
     assert_eq!(some.built_in, Some(built_in.clone()));
     // On the wire as the window reads it: `builtIn`, beside the user's own `rules`.
     let wire = serde_json::to_value(&some).unwrap();
+    assert_eq!(wire["builtIn"]["all"].as_str(), Some(built_in.all.as_str()));
     assert_eq!(wire["builtIn"]["roles"].as_array().map(Vec::len), Some(MemberRole::ALL.len()));
     assert_eq!(wire["builtIn"]["roles"][0]["role"], "chief");
     // The save sent again by its `op_id` is answered as it was, built-in prompts and all.
