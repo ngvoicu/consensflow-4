@@ -6,9 +6,8 @@ use super::*;
 fn a_task_for_a_busy_slot_lines_up_in_fifo_order_and_dispatches_on_accept() {
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
     let you = Caller::Person;
-    let project = board.project_add(&you, "/work/line", None).unwrap();
+    let project = started(&board, "/work/line", None, "p-chief");
     for (name, role, tier) in [
-        ("chief", MemberRole::Chief, None),
         ("lead1", MemberRole::Lead, None),
         ("lead2", MemberRole::Lead, None),
         ("w1", MemberRole::Worker, None),
@@ -71,7 +70,6 @@ fn seat_beside(board: &Board, project: &Project, name: &str, role: MemberRole, t
         tier: Some(tier),
         roles: &[],
         backup_of: None,
-        own_hands: false,
     };
     board.ledger().member_add(&new, 2_000).unwrap()
 }
@@ -405,18 +403,7 @@ fn a_role_and_tier_holds_up_to_five_instances_and_a_sixth_is_refused_with_slot_t
 #[test]
 fn a_new_projects_team_allows_up_to_five_in_one_slot_and_refuses_a_sixth_whole() {
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
-    let spec = |name: &str, role: MemberRole, tier: Option<Tier>| MemberSpec {
-        name: name.to_owned(),
-        role,
-        harness: "pi".to_owned(),
-        model: None,
-        effort: None,
-        read: None,
-        args: Vec::new(),
-        own_hands: false,
-        tier,
-        backup_of: None,
-    };
+    let spec = |name: &str, role: MemberRole, tier: Option<Tier>| MemberSpec { tier, ..spec(name, role) };
     let mut team = vec![spec("chief", MemberRole::Chief, None)];
     for n in 1..=6 {
         team.push(spec(&format!("w{n}"), MemberRole::Worker, Some(Tier::Standard)));
@@ -536,7 +523,6 @@ fn a_slot_held_by_two_from_a_store_of_before_gives_its_tasks_to_the_earliest_add
                 tier: Some(Tier::Standard),
                 roles: &[],
                 backup_of: None,
-                own_hands: false,
             },
             2,
         )
@@ -1019,8 +1005,8 @@ fn still_needed_notes(board: &Board, project: &Project) -> Vec<Message> {
 /// another free member does not.
 #[test]
 fn a_cancelled_features_tasks_go_with_it_and_an_unrelated_dependent_is_told_truthfully() {
-    let l = leads(true);
-    let (board, project, chief) = (&l.board, &l.project, l.chief());
+    let l = leads();
+    let (board, project, chief) = (&l.board, &l.project, &l.chief);
     let feature = give_feature(board, chief, project, &l.lead, "Feature", "Build it.");
     let child = board.task_new(&l.lead, project, "Child", "First part.").unwrap();
     let grandchild = board.task_new_with_needs(&l.lead, project, "After child", "", &[child.id], None).unwrap();
@@ -1140,11 +1126,11 @@ fn continuing_a_deleted_task_suggests_starting_fresh() {
 /// Attach the prerequisite after work starts so the dependent can finish despite cancellation.
 fn warn_about_two_dependents(l: &Leads, holder: &str) -> (Task, Task, Message) {
     let board = &l.board;
-    let need = board.task_new(l.giver(), &l.project, "Needed", "").unwrap();
-    let first = board.task_new_given(l.giver(), &l.project, "First", "", holder).unwrap();
-    board.task_add_dependencies(l.giver(), &l.project, first.id, &[need.id]).unwrap();
-    let second = board.task_new_with_needs(l.giver(), &l.project, "Second", "", &[need.id], None).unwrap();
-    board.task_cancel(l.giver(), &l.project, need.id, None).unwrap();
+    let need = board.task_new(&l.chief, &l.project, "Needed", "").unwrap();
+    let first = board.task_new_given(&l.chief, &l.project, "First", "", holder).unwrap();
+    board.task_add_dependencies(&l.chief, &l.project, first.id, &[need.id]).unwrap();
+    let second = board.task_new_with_needs(&l.chief, &l.project, "Second", "", &[need.id], None).unwrap();
+    board.task_cancel(&l.chief, &l.project, need.id, None).unwrap();
     let warning = board.ledger().messages_of(l.project.id).unwrap().into_iter().find(Board::is_cancel_note).unwrap();
     assert!(warning.body.contains(&format!("{} and {}", task_label(first.id), task_label(second.id))));
     (first, second, warning)
@@ -1153,16 +1139,16 @@ fn warn_about_two_dependents(l: &Leads, holder: &str) -> (Task, Task, Message) {
 #[test]
 fn accepting_a_worker_result_updates_only_an_unread_cancel_warning() {
     for read_first in [false, true] {
-        let l = leads(true);
+        let l = leads();
         let (first, second, warning) = warn_about_two_dependents(&l, "w1");
         let stored = || l.board.ledger().message(warning.id).unwrap().unwrap();
         if read_first {
-            assert_eq!(l.board.inbox(l.chief(), &l.project).unwrap()[0].id, warning.id);
+            assert_eq!(l.board.inbox(&l.chief, &l.project).unwrap()[0].id, warning.id);
         }
         let done = l.board.task_finish(&l.w1, Some(first.id), "done").unwrap();
         assert_eq!(done.state, TaskState::Done);
         assert_eq!(stored().body, warning.body);
-        let task = l.board.may_accept(l.chief(), &l.project, first.id).unwrap();
+        let task = l.board.may_accept(&l.chief, &l.project, first.id).unwrap();
         l.board.accepted(task.id).unwrap();
         if read_first {
             assert_eq!(stored().body, warning.body);
@@ -1170,14 +1156,14 @@ fn accepting_a_worker_result_updates_only_an_unread_cancel_warning() {
             assert!(stored().read_at_ms.is_none());
             assert_eq!(stored().body, text::cancelled_still_needed_body("T-1", &[task_label(second.id)]));
         }
-        l.board.task_cancel(l.chief(), &l.project, second.id, None).unwrap();
+        l.board.task_cancel(&l.chief, &l.project, second.id, None).unwrap();
         assert!(stored().read_at_ms.is_some());
     }
 }
 
 #[test]
 fn finishing_and_checking_a_feature_refreshes_an_unread_cancel_warning() {
-    let l = leads(true);
+    let l = leads();
     let (first, second, warning) = warn_about_two_dependents(&l, "lead1");
     let stored = || l.board.ledger().message(warning.id).unwrap().unwrap();
     let corrected = text::cancelled_still_needed_body("T-1", &[task_label(second.id)]);
@@ -1185,24 +1171,22 @@ fn finishing_and_checking_a_feature_refreshes_an_unread_cancel_warning() {
     assert_eq!(stored().body, corrected);
     // A board from before the fix still has both names at check time.
     l.board.ledger().message_set_body(warning.id, &warning.body).unwrap();
-    l.board.task_check(l.chief(), &l.project, first.id, "verified").unwrap();
+    l.board.task_check(&l.chief, &l.project, first.id, "verified").unwrap();
     assert_eq!(stored().body, corrected);
     assert!(stored().read_at_ms.is_none());
 }
 
 #[test]
-fn reading_an_older_cancel_warning_corrects_it_for_the_chief_and_the_person() {
-    for with_chief in [true, false] {
-        let l = leads(with_chief);
-        let (first, second, warning) = warn_about_two_dependents(&l, "w1");
-        l.board.ledger().task_set_state(first.id, TaskState::Finished, 1_000).unwrap();
-        let delivered = l.board.inbox(l.giver(), &l.project).unwrap();
-        assert_eq!(delivered[0].id, warning.id);
-        assert_eq!(delivered[0].body, text::cancelled_still_needed_body("T-1", &[task_label(second.id)]));
-        let stored = l.board.ledger().message(warning.id).unwrap().unwrap();
-        assert_eq!(stored.body, delivered[0].body);
-        assert!(stored.read_at_ms.is_some());
-    }
+fn reading_an_older_cancel_warning_corrects_it() {
+    let l = leads();
+    let (first, second, warning) = warn_about_two_dependents(&l, "w1");
+    l.board.ledger().task_set_state(first.id, TaskState::Finished, 1_000).unwrap();
+    let delivered = l.board.inbox(&l.chief, &l.project).unwrap();
+    assert_eq!(delivered[0].id, warning.id);
+    assert_eq!(delivered[0].body, text::cancelled_still_needed_body("T-1", &[task_label(second.id)]));
+    let stored = l.board.ledger().message(warning.id).unwrap().unwrap();
+    assert_eq!(stored.body, delivered[0].body);
+    assert!(stored.read_at_ms.is_some());
 }
 
 /// QM-A30: the hold a confirmed usage or credit refusal leaves on `task`'s own worker when it

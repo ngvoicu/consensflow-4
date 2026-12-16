@@ -109,7 +109,7 @@ async fn screen_is_person_only_and_reads_ended_panes_unmasked() {
 async fn screen_skips_a_removed_worker_pane_only_when_no_task_is_named() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
     // An upgraded board can still have two open tasks on one worker (A2-01).
     let first = routed_task_on(&rt, &p, &worker);
@@ -205,6 +205,8 @@ async fn counsel_history_of_chief_holds_no_sibling_quote_after_a_chief_switch() 
                 cause: &cf_engine::SwitchCause::Person,
                 exchange_with: None,
                 skip_history: false,
+                active_specs: None,
+                had_outgoing_session: false,
             },
         )
         .unwrap();
@@ -483,6 +485,7 @@ async fn notice_recipient_matrix() {
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let project = project_of(&rt, tmp.path(), "matrix");
     let seat = |name, role| member_on(&rt, &project, name, role, "mock", None, None);
+    let chief = seat("chief", MemberRole::Chief);
     let worker = seat("worker", MemberRole::Worker);
     let ledger = rt.board.ledger();
     let task = routed_task_on(&rt, &project, &worker).task.unwrap();
@@ -529,8 +532,6 @@ async fn notice_recipient_matrix() {
         }
         assert_eq!(inbox().len(), before + 2);
     };
-    check(&worker, Some(task), Party::Person);
-    let chief = seat("chief", MemberRole::Chief);
     check(&worker, Some(task), Party::Member(chief.id));
     let lead = seat("lead", MemberRole::Lead);
     ledger.task_set_given_by(task, Some(lead.id)).unwrap();

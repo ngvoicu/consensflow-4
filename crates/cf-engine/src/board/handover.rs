@@ -1,6 +1,6 @@
 use cf_ledger::{
     BackupHold, EarlierConversation, HandoffOutcome, HeldWhy, Member, Message, NewMessage, Party, Project, Refusal,
-    RefusalCoverage, StopProtection, StopRun, Task,
+    RefusalCoverage, SaidConversation, Sayer, StopProtection, StopRun, Task,
 };
 use cf_proto::board::{message_label, task_label, PERSON};
 use cf_proto::{MemberRole, MessageKind, TaskState};
@@ -8,6 +8,234 @@ use cf_proto::{MemberRole, MessageKind, TaskState};
 use super::{refused, state_word, Attention, Board, BoardError, Caller, SwitchCause, Switching, Trouble};
 use crate::delivery::GaveUp;
 use crate::text;
+
+/// Maximum itemized open board items listed directly in a Switch handover (`SW-03`).
+const OPEN_WORK_MAX: usize = 12;
+/// Maximum characters for a quoted principal message or terminal excerpt in a Switch handover.
+const HANDOVER_EXCERPT_MAX: usize = 300;
+/// Maximum characters for a quoted follow-up acknowledgment.
+const HANDOVER_ACK_MAX: usize = 80;
+
+/// Single-line normalized excerpt bounded to `max_chars` characters.
+fn compact_excerpt(raw: &str, max_chars: usize) -> String {
+    let cleaned = text::said_clean(raw).unwrap_or_default();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let keep = max_chars.saturating_sub(1);
+    let prefix: String = collapsed.chars().take(keep).collect();
+    format!("{}…", prefix.trim_end())
+}
+
+/// Normalizes a phrase for short-acknowledgment detection: trims, collapses whitespace, lowercases,
+/// and strips outer punctuation.
+fn normalize_ack_phrase(raw: &str) -> String {
+    let stripped_edge = |c: char| {
+        c.is_whitespace() || matches!(c, '.' | '!' | '?' | ',' | ';' | ':' | '…' | '"' | '\'' | '(' | ')' | '-')
+    };
+    let trimmed = raw.trim_matches(stripped_edge);
+    trimmed
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_matches(stripped_edge)
+        .to_owned()
+}
+
+fn is_single_ack(phrase: &str) -> bool {
+    matches!(
+        phrase,
+        "" | "ok"
+            | "okay"
+            | "k"
+            | "kk"
+            | "yes"
+            | "yep"
+            | "yeah"
+            | "yup"
+            | "y"
+            | "sure"
+            | "fine"
+            | "alright"
+            | "all right"
+            | "right"
+            | "got it"
+            | "understood"
+            | "noted"
+            | "roger"
+            | "ack"
+            | "acknowledged"
+            | "proceed"
+            | "please proceed"
+            | "continue"
+            | "please continue"
+            | "go"
+            | "go ahead"
+            | "please go ahead"
+            | "go for it"
+            | "carry on"
+            | "keep going"
+            | "move forward"
+            | "let's go"
+            | "lets go"
+            | "do it"
+            | "yes please"
+            | "sounds good"
+            | "looks good"
+            | "lgtm"
+            | "sgtm"
+            | "good"
+            | "great"
+            | "nice"
+            | "perfect"
+            | "awesome"
+            | "cool"
+            | "works for me"
+            | "thanks"
+            | "thank you"
+            | "thx"
+            | "ty"
+            | "appreciate it"
+            | "approved"
+            | "approve"
+            | "agreed"
+            | "agree"
+            | "confirmed"
+            | "confirm"
+            | "ship it"
+            | "done"
+    )
+}
+
+/// Whether `text` is a short acknowledgment (like "OK", "proceed", "Yes, sounds good!") that should
+/// never erase the preceding substantive user/principal request in a handover (`SW-03`).
+pub(crate) fn is_short_ack(raw: &str) -> bool {
+    let norm = normalize_ack_phrase(raw);
+    if is_single_ack(&norm) {
+        return true;
+    }
+    // Two-part acknowledgments such as "ok, proceed", "yes, sounds good", "thanks, go ahead!".
+    let prefixes = [
+        "ok",
+        "okay",
+        "yes",
+        "yep",
+        "yeah",
+        "sure",
+        "alright",
+        "all right",
+        "great",
+        "good",
+        "nice",
+        "perfect",
+        "sounds good",
+        "looks good",
+        "got it",
+        "understood",
+        "thanks",
+        "thank you",
+        "lgtm",
+        "approved",
+        "agreed",
+    ];
+    for prefix in prefixes {
+        if let Some(rest) = norm.strip_prefix(prefix) {
+            if rest.is_empty()
+                || rest.starts_with(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | '!' | ';' | ':' | '-'))
+            {
+                let tail = normalize_ack_phrase(rest);
+                if is_single_ack(&tail) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+struct OwnedBoardWords {
+    request: String,
+    follow_up: Option<String>,
+    answered: bool,
+}
+
+impl OwnedBoardWords {
+    fn as_ref(&self) -> text::BoardWords<'_> {
+        text::BoardWords { request: &self.request, follow_up: self.follow_up.as_deref(), answered: self.answered }
+    }
+}
+
+struct OwnedRecentTerminal {
+    request: Option<String>,
+    follow_up: Option<String>,
+    last_reply: Option<String>,
+    unanswered: bool,
+}
+
+impl OwnedRecentTerminal {
+    fn as_ref(&self) -> text::RecentTerminal<'_> {
+        text::RecentTerminal {
+            request: self.request.as_deref(),
+            follow_up: self.follow_up.as_deref(),
+            last_reply: self.last_reply.as_deref(),
+            unanswered: self.unanswered,
+        }
+    }
+}
+
+/// Extracts a bounded recent-conversation snippet from `said_of` (only `Person` and `Agent` turns,
+/// never raw `Tool` or `Reasoning` dumps, and never letting a short ack hide the prior request).
+fn recent_terminal_from(said: &[SaidConversation]) -> Option<OwnedRecentTerminal> {
+    let mut dialogue: Vec<(Sayer, &str)> = Vec::new();
+    for conv in said {
+        for line in &conv.lines {
+            if !matches!(line.who, Sayer::Person | Sayer::Agent) {
+                continue;
+            }
+            let trimmed = line.text.trim();
+            if trimmed.is_empty() || text::is_pointer(trimmed) {
+                continue;
+            }
+            dialogue.push((line.who, trimmed));
+        }
+    }
+    if dialogue.is_empty() {
+        return None;
+    }
+    let last_person_idx = dialogue.iter().rposition(|(who, _)| *who == Sayer::Person);
+    let last_agent_idx = dialogue.iter().rposition(|(who, _)| *who == Sayer::Agent);
+    let unanswered = last_person_idx.is_some_and(|p| last_agent_idx.is_none_or(|a| p > a));
+    let (request, follow_up) = match last_person_idx {
+        Some(p_idx) => {
+            let latest = dialogue[p_idx].1;
+            if is_short_ack(latest) {
+                let prior = dialogue[..p_idx]
+                    .iter()
+                    .rev()
+                    .find(|(who, text)| *who == Sayer::Person && !is_short_ack(text))
+                    .map(|(_, text)| *text);
+                match prior {
+                    Some(req) => (
+                        Some(compact_excerpt(req, HANDOVER_EXCERPT_MAX)),
+                        Some(compact_excerpt(latest, HANDOVER_ACK_MAX)),
+                    ),
+                    None => (Some(compact_excerpt(latest, HANDOVER_EXCERPT_MAX)), None),
+                }
+            } else {
+                (Some(compact_excerpt(latest, HANDOVER_EXCERPT_MAX)), None)
+            }
+        }
+        None => (None, None),
+    };
+    let last_reply =
+        last_agent_idx.map(|a_idx| compact_excerpt(dialogue[a_idx].1, HANDOVER_EXCERPT_MAX)).filter(|s| !s.is_empty());
+    if request.is_none() && last_reply.is_none() {
+        return None;
+    }
+    Some(OwnedRecentTerminal { request, follow_up, last_reply, unanswered })
+}
 
 enum Transfer {
     Ordinary { manual: bool, skip_notify: Option<Party> },
@@ -97,7 +325,7 @@ impl Board {
                 member.id,
                 &EarlierConversation {
                     harness: kept.as_ref().map_or_else(|| member.harness.clone(), |(harness, _)| harness.clone()),
-                    name: kept.map(|(_, name)| name),
+                    name: kept.as_ref().map(|(_, name)| name.clone()),
                     model: switching.from_model.map(str::to_owned),
                     effort: switching.from_effort.map(str::to_owned),
                     began_at_ms,
@@ -198,7 +426,7 @@ impl Board {
                 self.ledger.mark_unread(read)?;
             }
             if !switching.skip_history {
-                self.send_handover(&member, switching, brought_again, now)?;
+                self.send_handover(&member, switching, kept.as_ref(), brought_again, now)?;
             }
             // What waited in line while it rested goes now, after the hand-over.
             if rests_no_more {
@@ -215,11 +443,13 @@ impl Board {
         &self,
         member: &Member,
         switching: &Switching<'_>,
+        outgoing_conv: Option<&(String, String)>,
         brought_again: Option<i64>,
         now: u64,
     ) -> Result<(), BoardError> {
         let brief = match brought_again {
             Some(read) => match self.ledger.message(read)? {
+                Some(message) if message.withheld.is_some() => None,
                 Some(message) if matches!(message.from, Party::Member(id) if self.ledger.member(id)?.is_some_and(|m| m.role.is_counsel())) => {
                     None
                 }
@@ -255,16 +485,27 @@ impl Board {
             }),
             SwitchCause::Failed { why, .. } => Some(format!("automatically failed over to its backup ({why})")),
         };
-        // Anything earlier on record for it, before this hand-over is sent: a cut turn, a
-        // named or cut earlier conversation (the one just kept among them), a board message
-        // to or from it that was not withheld, or lines copied of what it said.
-        let has_history = switching.cut
-            || self.ledger.earlier_conversations(member.id)?.iter().any(|row| row.name.is_some() || row.cut)
-            || self.ledger.messages_of(member.project_id)?.iter().any(|message| {
+        let messages = self.ledger.messages_of(member.project_id)?;
+        let said_all = self.ledger.said_of(member.id)?;
+        // Base `has_history` strictly on ACTUAL recorded history (copied lines in `said_of` or
+        // non-withheld board messages to/from this seat), never masked by `EarlierConversation`.
+        let has_history = said_all.iter().any(|said| !said.lines.is_empty())
+            || messages.iter().any(|message| {
                 message.withheld.is_none()
                     && (message.from == Party::Member(member.id) || message.to == Party::Member(member.id))
-            })
-            || self.ledger.said_of(member.id)?.iter().any(|said| !said.lines.is_empty());
+            });
+        // Detect when an outgoing session existed (had a named conversation, was live/used, or was
+        // cut) yet zero transcript lines were captured in `said_of` for that outgoing session.
+        let outgoing_has_said = match outgoing_conv {
+            Some((harness, name)) => said_all
+                .iter()
+                .any(|said| said.harness == *harness && said.conversation == *name && !said.lines.is_empty()),
+            None => false,
+        };
+        let outgoing_existed = outgoing_conv.is_some() || switching.had_outgoing_session || switching.cut;
+        let outgoing_transcript_missing = outgoing_existed && !outgoing_has_said;
+        let last_words = self.last_words_to(member, &messages)?;
+        let recent_terminal = recent_terminal_from(&said_all);
         let body = text::handover_body(&text::Handover {
             role: member.role,
             name: &member.name,
@@ -276,9 +517,12 @@ impl Board {
                 by: switching.cut_by,
                 brief: brief.as_ref().map(|(label, from, first)| (label.as_str(), from.as_str(), first.as_str())),
             }),
-            last_words: self.last_words_to(member)?.as_ref().map(|(said, answered)| (said.as_str(), *answered)),
+            last_words: last_words.as_ref().map(OwnedBoardWords::as_ref),
+            recent_terminal: recent_terminal.as_ref().map(OwnedRecentTerminal::as_ref),
+            active_specs: switching.active_specs,
             open: &self.open_work_of(member)?,
             has_history,
+            outgoing_transcript_missing,
         });
         self.send(
             &NewMessage {
@@ -295,84 +539,136 @@ impl Board {
         Ok(())
     }
 
-    /// The last thing a standing member's principal (the Chief for a lead; the person for the
-    /// Chief or Counsel) wrote to it on the board, its first line, and whether it wrote back.
-    fn last_words_to(&self, member: &Member) -> Result<Option<(String, bool)>, BoardError> {
+    /// The last substantive thing a standing member's principal (the Chief for a lead; the user
+    /// for the Chief or Counsel) wrote to it on the board, walking back past short acknowledgments
+    /// ("OK", "proceed", etc.) so they never erase the request before them (`SW-03`).
+    fn last_words_to(&self, member: &Member, messages: &[Message]) -> Result<Option<OwnedBoardWords>, BoardError> {
         let principal = if member.role == MemberRole::Lead {
-            self.ledger.chief(member.project_id)?.map_or(Party::Person, |c| Party::Member(c.id))
+            Party::Member(self.chief_of(member.project_id)?.id)
         } else {
             Party::Person
         };
-        let messages = self.ledger.messages_of(member.project_id)?;
-        let Some(last) =
-            messages.iter().rev().find(|message| message.from == principal && message.to == Party::Member(member.id))
-        else {
+        let from_principal: Vec<&Message> = messages
+            .iter()
+            .filter(|message| {
+                message.withheld.is_none() && message.from == principal && message.to == Party::Member(member.id)
+            })
+            .collect();
+        let Some(&last) = from_principal.last() else {
             return Ok(None);
         };
-        let answered = messages
-            .iter()
-            .any(|message| message.id > last.id && message.from == Party::Member(member.id) && message.to == principal);
-        let first: String = last.body.lines().next().unwrap_or_default().chars().take(300).collect();
-        Ok(Some((first, answered)))
+        let answered = messages.iter().any(|message| {
+            message.withheld.is_none()
+                && message.id > last.id
+                && message.from == Party::Member(member.id)
+                && message.to == principal
+        });
+        if is_short_ack(&last.body) {
+            if let Some(&prior) =
+                from_principal[..from_principal.len() - 1].iter().rev().find(|message| !is_short_ack(&message.body))
+            {
+                return Ok(Some(OwnedBoardWords {
+                    request: compact_excerpt(&prior.body, HANDOVER_EXCERPT_MAX),
+                    follow_up: Some(compact_excerpt(&last.body, HANDOVER_ACK_MAX)),
+                    answered,
+                }));
+            }
+        }
+        Ok(Some(OwnedBoardWords {
+            request: compact_excerpt(&last.body, HANDOVER_EXCERPT_MAX),
+            follow_up: None,
+            answered,
+        }))
     }
 
-    /// What is open on the board for a Chief or a lead, a line each: questions asked of it
-    /// and not answered, results waiting for its decision, the tasks it gave that are not
-    /// done, its own features, and how many messages wait for it.
+    /// What is open on the board for a standing seat, prioritized, deduplicated, and bounded (`SW-03`):
+    /// (1) unanswered questions to `member`,
+    /// (2) `Done` tasks waiting on `member`'s decision,
+    /// (3) open tasks assigned to `member`,
+    /// (4) open tasks delegated by `member` (excluding self-assigned tasks already in #3),
+    /// (5) unread inbox count.
+    ///
+    /// Counsel owns no tasks and never sees Chief/Lead work or sibling Counsels' messages (`BFR-08`).
     fn open_work_of(&self, member: &Member) -> Result<Vec<String>, BoardError> {
-        let mut open = Vec::new();
-        // As a lead's removal hands them over: none about a task finished, checked, cancelled
-        // or deleted (`T-378`).
-        for question in self.ledger.unanswered_questions_to(member.id)? {
-            if !self.question_waits(&question)? {
-                continue;
-            }
-            let on = question.task_id.map(|task| format!(" on {}", task_label(task))).unwrap_or_default();
-            let who = self.party_name(question.from)?;
-            let first: String = question.body.lines().next().unwrap_or_default().chars().take(200).collect();
-            open.push(format!("@{who} asks{on}: \"{first}\" (question {}, to answer)", message_label(question.id)));
-        }
-        let tasks = self.ledger.tasks(member.project_id)?;
-        for task in tasks.iter().filter(|task| task.given_by == Some(member.id)) {
-            let with = match task.assignee {
-                Some(id) => format!("@{}", self.party_name(Party::Member(id))?),
-                None => "nobody yet".to_owned(),
-            };
-            let label = task_label(task.id);
-            match task.state {
-                TaskState::Done => {
-                    open.push(format!("{label} \"{}\": {with}'s result waits for your decision", task.title));
+        let mut items = Vec::new();
+        if !member.role.is_counsel() {
+            // (1) Unanswered questions waiting on `member` (never withheld, never finished/deleted tasks).
+            for question in self.ledger.unanswered_questions_to(member.id)? {
+                if question.withheld.is_some() || !self.question_waits(&question)? {
+                    continue;
                 }
-                TaskState::Queued
-                | TaskState::Working
-                | TaskState::Waiting
-                | TaskState::Lined
-                | TaskState::Backlog
-                | TaskState::Reopened => {
-                    open.push(format!("{label} \"{}\" is with {with}, {}", task.title, state_word(task.state)));
+                if matches!(question.from, Party::Member(id) if self.ledger.member(id)?.is_some_and(|m| m.role.is_counsel()))
+                {
+                    continue;
                 }
-                TaskState::Finished | TaskState::Checked | TaskState::Cancelled => {}
+                let on = question.task_id.map(|task| format!(" on {}", task_label(task))).unwrap_or_default();
+                let who = self.party_name(question.from)?;
+                let first = compact_excerpt(&question.body, 200);
+                items
+                    .push(format!("@{who} asks{on}: \"{first}\" (question {}, to answer)", message_label(question.id)));
+            }
+            let tasks = self.ledger.tasks(member.project_id)?;
+            // (2) `Done` tasks waiting on `member`'s decision.
+            for task in tasks.iter().filter(|task| task.given_by == Some(member.id) && task.state == TaskState::Done) {
+                let label = task_label(task.id);
+                let with = match task.assignee {
+                    Some(id) if id == member.id => "your".to_owned(),
+                    Some(id) => format!("@{}'s", self.party_name(Party::Member(id))?),
+                    None => "nobody yet's".to_owned(),
+                };
+                items.push(format!("{label} \"{}\": {with} result waits for your decision", task.title));
+            }
+            // (3) Open tasks assigned to `member` (including self-assigned tasks, listed once here).
+            for task in tasks.iter().filter(|task| {
+                task.assignee == Some(member.id)
+                    && !matches!(
+                        task.state,
+                        TaskState::Finished | TaskState::Checked | TaskState::Cancelled | TaskState::Done
+                    )
+            }) {
+                let label = task_label(task.id);
+                items.push(format!("{label} \"{}\" is yours, {}", task.title, state_word(task.state)));
+            }
+            // (4) Open tasks delegated by `member` to someone else (deduplicates self-assigned tasks).
+            for task in tasks.iter().filter(|task| {
+                task.given_by == Some(member.id)
+                    && task.assignee != Some(member.id)
+                    && matches!(
+                        task.state,
+                        TaskState::Queued
+                            | TaskState::Working
+                            | TaskState::Waiting
+                            | TaskState::Lined
+                            | TaskState::Backlog
+                            | TaskState::Reopened
+                    )
+            }) {
+                let with = match task.assignee {
+                    Some(id) => format!("@{}", self.party_name(Party::Member(id))?),
+                    None => "nobody yet".to_owned(),
+                };
+                let label = task_label(task.id);
+                items.push(format!("{label} \"{}\" is with {with}, {}", task.title, state_word(task.state)));
             }
         }
-        for task in tasks.iter().filter(|task| {
-            task.assignee == Some(member.id)
-                && !matches!(
-                    task.state,
-                    TaskState::Finished | TaskState::Checked | TaskState::Cancelled | TaskState::Done
-                )
-        }) {
-            let label = task_label(task.id);
-            open.push(format!("{label} \"{}\" is yours, {}", task.title, state_word(task.state)));
+        if items.len() > OPEN_WORK_MAX {
+            let more = items.len() - OPEN_WORK_MAX;
+            items.truncate(OPEN_WORK_MAX);
+            items.push(format!(
+                "... and {more} more open item{} on the board (check the board to see all)",
+                if more == 1 { "" } else { "s" }
+            ));
         }
-        let waiting = self.unread_in(member)?.len();
+        // (5) Unread inbox count (strictly non-withheld messages addressed to `member`).
+        let waiting = self.unread_in(member)?.into_iter().filter(|m| m.withheld.is_none()).count();
         if waiting > 0 {
-            open.push(format!(
+            items.push(format!(
                 "{waiting} message{} wait{} for you in your board inbox, brought one at a time",
                 if waiting == 1 { "" } else { "s" },
                 if waiting == 1 { "s" } else { "" }
             ));
         }
-        Ok(open)
+        Ok(items)
     }
 
     /// What a member's new pane is told of the task the member holds there ([`Board::held_task`]:
@@ -406,9 +702,8 @@ impl Board {
         Ok(Some(text::standing_task(&task_label(task.id), &task.title, &task.brief, &earlier, reported, channel)))
     }
 
-    /// Whoever decides on a worker's task (the Chief; the person where there is none) is
-    /// told that the worker is not getting on with it, once: until the worker reports or
-    /// asks, the task is sent back, or the Chief or the person writes to the worker. Says
+    /// Whoever decides on a worker's task ([`Board::owner_of`]) is told that the worker is
+    /// not getting on with it, once: until the worker reports or asks, the task is sent back, or the Chief or the person writes to the worker. Says
     /// whether anything was written. Nothing is, for a member that holds no work under way.
     /// The task is the one of the terminal that is not getting on: `task`'s (none: the
     /// member's oldest).
@@ -719,23 +1014,11 @@ impl Board {
             let now = self.now();
             let body = make_body(&label, &member.name);
             let owner = self.owner_of(&task)?;
-            self.send(
-                &NewMessage {
-                    project_id: task.project_id,
-                    to: Party::Person,
-                    from: Party::Board,
-                    task_id: Some(task.id),
-                    kind: MessageKind::Note,
-                    body: &body,
-                    reply_to: None,
-                },
-                now,
-            )?;
-            if owner != Party::Person {
+            for to in [Party::Person, owner] {
                 self.send(
                     &NewMessage {
                         project_id: task.project_id,
-                        to: owner,
+                        to,
                         from: Party::Board,
                         task_id: Some(task.id),
                         kind: MessageKind::Note,
@@ -846,7 +1129,7 @@ impl Board {
             let owner = self.owner_of(&task)?;
             let (manual, skip_notify) = match transfer {
                 Transfer::Ordinary { manual, skip_notify } => (manual, skip_notify),
-                Transfer::Refusal => (false, Some(Party::Person)),
+                Transfer::Refusal => (false, None),
             };
             if skip_notify == Some(owner) {
                 return Ok(Some(backup));
@@ -1452,8 +1735,8 @@ impl Board {
 
     /// What was written to a member that holds no work under way (in the terminal of `task`)
     /// did not get to it, and the board has stopped trying: the person is told of the Chief,
-    /// since whatever its workers report waits there; the Chief (the person where there is
-    /// none) of a worker. One note each time it is called: whoever calls keeps it to once for
+    /// since whatever its workers report waits there; the Chief of a
+    /// worker. One note each time it is called: whoever calls keeps it to once for
     /// each message that did not arrive. Nothing for a member with work under way there,
     /// which is told of by its task.
     pub fn tell_of_member(
@@ -1516,7 +1799,7 @@ impl Board {
             Party::Person | Party::Board => None,
         };
         let chief = match role {
-            Some(MemberRole::Lead) => self.ledger.chief(project_id)?.map(|chief| chief.name),
+            Some(MemberRole::Lead) => Some(self.chief_of(project_id)?.name),
             _ => None,
         };
         Ok((role, chief))
@@ -1784,9 +2067,8 @@ impl Board {
     }
 
     /// Sends a durable "coordinator needs attention" note about a standing seat (`ARCH-21`): to
-    /// the Chief for a Lead (falling back to the person only in a legacy Chief-less store), and to
-    /// the person for the Chief or Counsel. The note's id, or none where `member_id` is no
-    /// standing member.
+    /// the Chief for a Lead, and to the person for the Chief or Counsel. The note's id, or none
+    /// where `member_id` is no standing member.
     pub fn alert_coordinator(
         &self,
         member_id: i64,
@@ -1801,7 +2083,7 @@ impl Board {
                 return Ok(None);
             }
             let to = if member.role == MemberRole::Lead {
-                self.ledger.chief(member.project_id)?.map_or(Party::Person, |c| Party::Member(c.id))
+                Party::Member(self.chief_of(member.project_id)?.id)
             } else {
                 Party::Person
             };
@@ -1973,7 +2255,7 @@ impl Board {
 
     /// A lead's turn ended with a feature open and nothing under it: on the first silence it is
     /// nudged once (`finished_yet_body`); if it stays silent again after that nudge, escalates
-    /// once to the Chief or person (`ARCH-21`).
+    /// once to the Chief (`ARCH-21`).
     fn lead_turn_ended(&self, lead: &Member) -> Result<bool, BoardError> {
         let open = self.lead_idle_features(lead)?;
         let not_nudged: Vec<&Task> = open.iter().filter(|t| !t.nudged).collect();
@@ -1981,10 +2263,6 @@ impl Board {
             for task in &not_nudged {
                 self.ledger.task_set_nudged(task.id, true)?;
             }
-            let to = match self.owner_of(first)? {
-                Party::Member(_) => "the Chief",
-                Party::Person | Party::Board => "the user",
-            };
             let names: Vec<String> = not_nudged.iter().map(|task| task_label(task.id)).collect();
             self.send(
                 &NewMessage {
@@ -1993,7 +2271,7 @@ impl Board {
                     from: Party::Board,
                     task_id: Some(first.id),
                     kind: MessageKind::Nudge,
-                    body: &text::finished_yet_body(&names, to),
+                    body: &text::finished_yet_body(&names),
                     reply_to: None,
                 },
                 self.now(),

@@ -90,9 +90,7 @@ impl Board {
             return Ok(Party::Member(member.id));
         }
         if name.eq_ignore_ascii_case("chief") {
-            if let Some(chief) = self.ledger.chief(project.id)? {
-                return Ok(Party::Member(chief.id));
-            }
+            return Ok(Party::Member(self.chief_of(project.id)?.id));
         }
         Err(BoardError::NotFound(format!("no team member is named {name}")))
     }
@@ -282,11 +280,11 @@ impl Board {
         // A Lead writes only to the Chief and to workers holding tasks it gave.
         if let Caller::Member(sender) = caller {
             if sender.role == MemberRole::Lead {
-                let chief_hint = self.ledger.chief(project.id)?.map_or_else(|| "chief".to_owned(), |c| c.name);
+                let chief = self.chief_of(project.id)?.name;
                 match to {
                     Party::Person | Party::Board => {
                         return refused(format!(
-                            "a lead writes to the Chief (@{chief_hint}) or to a worker holding a task it gave"
+                            "a lead writes to the Chief (@{chief}) or to a worker holding a task it gave"
                         ));
                     }
                     Party::Member(id) => {
@@ -296,7 +294,7 @@ impl Board {
                             })?;
                         if reader.role != MemberRole::Chief && !reader.role.takes_tasks() {
                             return refused(format!(
-                                "a lead writes to the Chief (@{chief_hint}) or to a worker holding a task it gave"
+                                "a lead writes to the Chief (@{chief}) or to a worker holding a task it gave"
                             ));
                         }
                     }
@@ -418,11 +416,9 @@ impl Board {
 
     /// Where a note of a member that takes tasks goes, and the task it is about: whoever gave
     /// the task it holds (the person, when the person gave it); the Chief when it holds none,
-    /// or when whoever gave it is no longer on the team; the person with no Chief.
+    /// or when whoever gave it is no longer on the team.
     fn note_goes_to(&self, member: &Member) -> Result<(Party, Option<i64>), BoardError> {
-        let chief = || -> Result<Party, BoardError> {
-            Ok(self.ledger.chief(member.project_id)?.map_or(Party::Person, |chief| Party::Member(chief.id)))
-        };
+        let chief = || self.chief_of(member.project_id).map(|chief| Party::Member(chief.id));
         let Some(task) = self.held_task(member)? else {
             return Ok((chief()?, None));
         };
@@ -578,10 +574,9 @@ impl Board {
 
     /// A question from a member about the work it holds: `task`, named, or with none named
     /// the one it holds. It goes to whoever owns that work: a worker's to the coordinator
-    /// that gave its task, a lead's to the Chief (the person, with no Chief), the Chief's to
-    /// the person. A lead with a feature sent back to it beside the one in its hand names
-    /// which feature it asks about; a question about the one sent back changes nothing of
-    /// the one in its hand.
+    /// that gave its task, a lead's to the Chief, the Chief's to the person. A lead with a feature
+    /// sent back to it beside the one in its hand names which feature it asks about; a question
+    /// about the one sent back changes nothing of the one in its hand.
     pub fn ask(&self, caller: &Caller, task: Option<i64>, question: &str) -> Result<Message, BoardError> {
         // One change: kept whole, or not at all.
         self.ledger.atomic(|| self.ask_as_one(caller, task, question))

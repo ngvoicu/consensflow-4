@@ -111,11 +111,14 @@ You only, from a terminal of your own
   cf4 --version | -V                  this cf4's version, and the running host's when one answers
                                       here at once; never starts a host or reaches a remote machine
   cf4 project add [<folder>] [--name <name>] [--new]
-                                      add the folder (default: the one you are in) as a
-                                      project. Added again without --new, the project
-                                      already there is given back. With --new, another
+                  [--harness <harness>] [--model <model>] [--effort <effort>]
+                  [--chief-name <name>] [-- <chief-args...>]
+                                      look up the project in <folder> (default: the one you
+                                      are in), or create a new project there with its Chief
+                                      (pass --harness; --chief-name defaults to chief) and
+                                      start the Chief's terminal. With --new, create another
                                       project in that same folder: a board and team of its
-                                      own, the folder's files and git shared
+                                      own, the folder's files shared
   cf4 project list                    each project's short name, its name, its folder;
                                       projects that share a folder are told apart by
                                       their short names: --project <short name>
@@ -193,16 +196,14 @@ You only, from a terminal of your own
                                       --tools tells its tool calls too; a member reads its own
                                       (Counsel names any but another Counsel's), you name whose
   cf4 team switch <name> --harness <harness> [--model <model>] [--effort <effort>] [--now] [--fresh]
-                                      the Chief or a lead, to another harness or model, on a new
-                                      conversation handed what is open (cf4 history reads the
-                                      earlier ones): after its turn, or --now, cutting it off.
-                                      On what it runs on now, a new session; --fresh hands it
-                                      nothing: it starts idle, waiting for your message
+  cf4 team switch <name> --now        the Chief, a lead, or Counsel, to another harness or model,
+                                      on a new conversation handed what is open (cf4 history reads
+                                      the earlier ones): after its turn, or --now, cutting it off.
+                                      On what it runs on now, a new session; --fresh starts a new
+                                      session with no handover (earlier history stays in cf4 history).
+                                      With --now alone, executes an already-pending switch immediately
   cf4 team stop <name>                end a team member's terminal; it is not started again by itself
   cf4 team start <name>               let it be started again, and start it now if it has work
-  cf4 team hands <name> on|off        the Chief's \"do with your own hands\" (the Chief alone has
-                                      it): on, it does the work itself; off, it has workers do
-                                      it. It is told
 
 Anywhere
   --project <short name|folder>       which project (default: the folder you are in); a
@@ -268,6 +269,20 @@ pub enum Command {
     },
     /// CLI-only full-log read walking every page back to the start.
     MessagesFull,
+    /// `cf4 project add [dir] [--name <name>] [--new] [--harness <harness>] [--model <model>]
+    /// [--effort <effort>] [--chief-name <name>] [-- <chief-args...>]`: look up the one project
+    /// in `dir` when no `--new` and no Chief creation options are passed, or create a new project
+    /// with its mandatory Chief atomically and start the Chief's terminal.
+    ProjectAdd {
+        dir: String,
+        name: Option<String>,
+        new_project: bool,
+        harness: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+        chief_name: Option<String>,
+        chief_args: Vec<String>,
+    },
     /// `cf4 rules [show [<all|role>]]`: the host's global rules, every block or one.
     RulesShow {
         block: Option<RulesBlock>,
@@ -412,12 +427,14 @@ fn shape_of(verb: &[&str]) -> Shape {
             ..Shape::default()
         },
         ["models", ..] => Shape { switches: &["--refresh"], ..Shape::default() },
-        ["project", "add"] => Shape { values: &["--name"], switches: &["--new"], ..Shape::default() },
-        ["team", "add"] => Shape {
-            values: &["--role", "--tier", "--harness", "--model", "--effort"],
-            switches: &["--own-hands"],
+        ["project", "add"] => Shape {
+            values: &["--name", "--harness", "--model", "--effort", "--chief-name"],
+            switches: &["--new"],
             ..Shape::default()
         },
+        ["team", "add"] => {
+            Shape { values: &["--role", "--tier", "--harness", "--model", "--effort"], ..Shape::default() }
+        }
         ["team", "change"] => Shape { values: &["--harness", "--model", "--effort", "--name"], ..Shape::default() },
         ["team", "backup"] => Shape { values: &["--harness", "--model", "--effort", "--name"], ..Shape::default() },
         ["team", "remove"] => Shape { values: &["--handover"], ..Shape::default() },
@@ -1096,18 +1113,16 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             Command::Call(block.set(String::new()))
         }
         ["project", "add"] => {
-            let name = line.option("--name");
-            let new_project = line.switch("--new");
-            // One folder, before `--` or after it, as a script writes a path that may
-            // begin with a dash.
-            if all.len() > 3 {
+            // One optional folder before `--`; what comes after `--` are the Chief harness's own
+            // arguments (`-- <chief-args...>`).
+            if words.len() > 3 {
                 return Err("project add takes one folder".to_owned());
             }
             // From the person's home it goes as it is written, and the host reads it: a
             // shell leaves `~` as it is inside quotes, and joined to where the person is it
             // named a folder of that spelling there.
             let from_home = |dir: &str| dir == "~" || dir.starts_with("~/") || dir.starts_with("~\\");
-            let dir = match all.get(2) {
+            let dir = match words.get(2) {
                 None if machine.is_some() => {
                     return Err("with --machine, pass the folder path on the remote host explicitly".to_owned());
                 }
@@ -1122,7 +1137,16 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 Some(dir) if machine.is_some() || from_home(dir) => dir.clone(),
                 Some(dir) => cwd.join(dir).to_string_lossy().into_owned(),
             };
-            Command::Call(BoardCall::ProjectAdd { dir, name, new_project })
+            let name = line.option("--name");
+            let new_project = line.switch("--new");
+            let harness = line.option("--harness");
+            let model = line.option("--model");
+            let effort = line.option("--effort");
+            let chief_name = line.option("--chief-name");
+            if new_project && harness.is_none() {
+                return Err("a new project requires a Chief: pass --harness <harness>".to_owned());
+            }
+            Command::ProjectAdd { dir, name, new_project, harness, model, effort, chief_name, chief_args: after }
         }
         ["team", "add"] => {
             let role = role_of(line.option("--role"))?;
@@ -1131,7 +1155,6 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 line.option("--harness").ok_or("say which harness the team member runs: --harness <harness>")?;
             let model = line.option("--model");
             let effort = line.option("--effort");
-            let own_hands = line.switch("--own-hands").then_some(true);
             // What comes after `--` is the harness's own arguments for this member.
             no_more(&words, 3, &written)?;
             Command::Call(BoardCall::MemberAdd {
@@ -1144,7 +1167,6 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 // Checked against a read of the harness's models the host makes for it.
                 read: None,
                 args: after,
-                own_hands,
             })
         }
         ["project", "rename"] => {
@@ -1205,21 +1227,37 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             })
         }
         ["team", "switch"] => {
-            let harness = line.option("--harness").ok_or("say which harness it is switched to: --harness <harness>")?;
+            let harness = line.option("--harness");
             let model = line.option("--model");
             let effort = line.option("--effort");
             let now = line.switch("--now");
             let skip_history = line.switch("--fresh");
             no_more(&all, 3, &written)?;
-            Command::Call(BoardCall::MemberSwitch {
-                name: one(&all, 2, "the Chief's or the lead's name")?.to_owned(),
-                harness,
-                model,
-                effort,
-                read: None,
-                now,
-                skip_history,
-            })
+            let name = one(&all, 2, "the Chief's, lead's, or Counsel's name")?.to_owned();
+            match harness {
+                Some(harness) => Command::Call(BoardCall::MemberSwitch {
+                    name,
+                    harness,
+                    model,
+                    effort,
+                    read: None,
+                    now,
+                    skip_history,
+                }),
+                None if now && model.is_none() && effort.is_none() && !skip_history => {
+                    Command::Call(BoardCall::MemberSwitchNow { name })
+                }
+                None if now => {
+                    return Err("cf4 team switch <name> --now executes a pending switch and cannot be combined with \
+                         --model, --effort, or --fresh without --harness <harness>"
+                        .to_owned());
+                }
+                None => {
+                    return Err("say which harness it is switched to: --harness <harness> (or pass --now alone to \
+                         execute a pending switch)"
+                        .to_owned());
+                }
+            }
         }
         ["team", "use-backup"] => {
             let now = line.switch("--now");
@@ -1260,18 +1298,6 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             Command::Call(BoardCall::MemberRemove {
                 name: one(&all, 2, "the team member's name")?.to_owned(),
                 handover_to: line.option("--handover"),
-            })
-        }
-        ["team", "hands"] => {
-            no_more(&all, 4, &written)?;
-            let own_hands = match one(&all, 3, "on or off")? {
-                "on" => true,
-                "off" => false,
-                other => return Err(format!("own hands is on or off, not {other}")),
-            };
-            Command::Call(BoardCall::MemberHands {
-                name: one(&all, 2, "the Chief's or the lead's name")?.to_owned(),
-                own_hands,
             })
         }
         ["task", "new"] => {
@@ -1426,29 +1452,25 @@ mod tests {
 
     #[test]
     fn what_comes_after_two_dashes_is_read_or_refused_and_never_dropped() {
-        // A folder written after `--`, as a script writes a path, is the folder: left
-        // unread, the folder the person was in was added in its place.
-        let added = |line: &[&str]| match call(line) {
-            BoardCall::ProjectAdd { dir, name, .. } => (dir, name),
+        // `project add`: one optional folder before `--`; what comes after `--` are Chief args.
+        let added = |line: &[&str]| match parsed(line).unwrap().command {
+            Command::ProjectAdd { dir, chief_args, .. } => (dir, chief_args),
             other => panic!("{other:?}"),
         };
-        assert_eq!(added(&["project", "add"]), ("/work/demo".to_owned(), None));
-        assert_eq!(added(&["project", "add", "/src/new"]).0, "/src/new");
+        assert_eq!(added(&["project", "add"]), ("/work/demo".to_owned(), Vec::new()));
+        assert_eq!(added(&["project", "add", "/src/new"]), ("/src/new".to_owned(), Vec::new()));
         assert_eq!(
-            added(&["project", "add", "--name", "New Source", "--", "/src/new"]),
-            ("/src/new".to_owned(), Some("New Source".to_owned()))
+            added(&["project", "add", "-odd"]),
+            (Path::new("/work/demo").join("-odd").to_string_lossy().into_owned(), Vec::new())
         );
-        assert_eq!(added(&["project", "add", "--", "-odd"]).0, Path::new("/work/demo").join("-odd").to_string_lossy());
-        assert_eq!(added(&["project", "add", "--", "~/Fresh Repo"]).0, "~/Fresh Repo");
-        for two in [
-            &["project", "add", "/a", "--", "/b"][..],
-            &["project", "add", "--", "/a", "/b"],
-            &["project", "add", "/a", "/b"],
-        ] {
-            assert_eq!(parsed(two).unwrap_err(), "project add takes one folder", "{two:?}");
-        }
+        assert_eq!(added(&["project", "add", "~/Fresh Repo"]), ("~/Fresh Repo".to_owned(), Vec::new()));
         assert_eq!(
-            parsed(&["project", "add", "--name", "Imported", "--", ""]).unwrap_err().split(';').next().unwrap(),
+            added(&["project", "add", "/src/new", "--harness", "codex", "--", "--sandbox", "workspace-write"]),
+            ("/src/new".to_owned(), vec!["--sandbox".to_owned(), "workspace-write".to_owned()])
+        );
+        assert_eq!(parsed(&["project", "add", "/a", "/b"]).unwrap_err(), "project add takes one folder");
+        assert_eq!(
+            parsed(&["project", "add", ""]).unwrap_err().split(';').next().unwrap(),
             "the folder to add is empty"
         );
         assert!(parsed(&["project", "add", "  "]).is_err());
@@ -1793,24 +1815,71 @@ mod tests {
 
     #[test]
     fn setting_up_reads_folders_roles_and_the_persons_own_arguments() {
-        let add = |dir: &str, name: Option<&str>, new_project| BoardCall::ProjectAdd {
-            dir: dir.to_owned(),
-            name: name.map(str::to_owned),
-            new_project,
-        };
-        assert_eq!(call(&["project", "add"]), add("/work/demo", None, false));
+        let project_add = |line: &[&str]| parsed(line).unwrap().command;
         assert_eq!(
-            call(&["project", "add", "sub", "--name", "Sub Project"]),
-            add(&Path::new("/work/demo").join("sub").to_string_lossy(), Some("Sub Project"), false)
+            project_add(&["project", "add"]),
+            Command::ProjectAdd {
+                dir: "/work/demo".to_owned(),
+                name: None,
+                new_project: false,
+                harness: None,
+                model: None,
+                effort: None,
+                chief_name: None,
+                chief_args: Vec::new(),
+            }
         );
-        // `--new`: another project in the folder, wherever the switch is written.
-        assert_eq!(call(&["project", "add", "--new"]), add("/work/demo", None, true));
         assert_eq!(
-            call(&["project", "add", "/work/demo", "--new", "--name", "Second"]),
-            add("/work/demo", Some("Second"), true)
+            project_add(&["project", "add", "sub"]),
+            Command::ProjectAdd {
+                dir: Path::new("/work/demo").join("sub").to_string_lossy().into_owned(),
+                name: None,
+                new_project: false,
+                harness: None,
+                model: None,
+                effort: None,
+                chief_name: None,
+                chief_args: Vec::new(),
+            }
         );
-        assert_eq!(call(&["project", "add", "--new", "--", "/work/demo"]), add("/work/demo", None, true));
-        assert_eq!(parsed(&["project", "add", "--new", "--new"]).unwrap_err(), "--new is given twice");
+        assert_eq!(
+            project_add(&[
+                "project",
+                "add",
+                "./shared",
+                "--new",
+                "--name",
+                "App 2",
+                "--harness",
+                "agy",
+                "--chief-name",
+                "boss",
+                "--model",
+                "gemini-4-neon-xhigh",
+                "--effort",
+                "high",
+                "--",
+                "--flag",
+                "v",
+            ]),
+            Command::ProjectAdd {
+                dir: Path::new("/work/demo").join("./shared").to_string_lossy().into_owned(),
+                name: Some("App 2".to_owned()),
+                new_project: true,
+                harness: Some("agy".to_owned()),
+                model: Some("gemini-4-neon-xhigh".to_owned()),
+                effort: Some("high".to_owned()),
+                chief_name: Some("boss".to_owned()),
+                chief_args: vec!["--flag".to_owned(), "v".to_owned()],
+            }
+        );
+        assert_eq!(
+            parsed(&["project", "add", "--new"]).unwrap_err(),
+            "a new project requires a Chief: pass --harness <harness>"
+        );
+        assert!(parsed(&["project", "add", "--harness", "pi", "--no-start"]).is_err());
+        assert!(parsed(&["project", "add", "--harness", "pi", "--own-hands"]).is_err());
+        assert!(parsed(&["team", "add", "chief", "--role", "chief", "--harness", "pi", "--own-hands"]).is_err());
         assert_eq!(
             call(&[
                 "team",
@@ -1834,7 +1903,6 @@ mod tests {
                 effort: None,
                 read: None,
                 args: vec!["--no-session".to_owned(), "--thinking".to_owned(), "off".to_owned()],
-                own_hands: None,
             }
         );
         assert!(matches!(
@@ -1941,6 +2009,56 @@ mod tests {
     }
 
     #[test]
+    fn team_switch_now_promotes_pending_switch_and_validates_flags_and_help() {
+        // Promoting an already-pending switch without re-specifying `--harness`.
+        assert_eq!(
+            call(&["team", "switch", "chief", "--now"]),
+            BoardCall::MemberSwitchNow { name: "chief".to_owned() }
+        );
+        assert_eq!(
+            call(&["team", "switch", "--now", "counsel"]),
+            BoardCall::MemberSwitchNow { name: "counsel".to_owned() }
+        );
+        // Missing member name names Chief, lead, and Counsel.
+        for missing in [&["team", "switch", "--now"][..], &["team", "switch", "--harness", "codex"]] {
+            let err = parsed(missing).unwrap_err();
+            assert!(err.contains("Chief") && err.contains("lead") && err.contains("Counsel"), "{missing:?}: {err}");
+        }
+        // Omitting `--harness` without `--now` is refused cleanly.
+        for missing_harness in [
+            &["team", "switch", "chief"][..],
+            &["team", "switch", "chief", "--model", "m-2"],
+            &["team", "switch", "chief", "--effort", "high"],
+            &["team", "switch", "chief", "--fresh"],
+        ] {
+            let err = parsed(missing_harness).unwrap_err();
+            assert!(err.contains("--harness <harness>") && err.contains("--now"), "{missing_harness:?}: {err}");
+        }
+        // Combining `--now` without `--harness` with `--model`/`--effort`/`--fresh` is refused cleanly.
+        for bad_now in [
+            &["team", "switch", "chief", "--now", "--model", "m-2"][..],
+            &["team", "switch", "chief", "--now", "--effort", "high"],
+            &["team", "switch", "chief", "--now", "--fresh"],
+        ] {
+            let err = parsed(bad_now).unwrap_err();
+            assert!(err.contains("--harness <harness>") && err.contains("pending switch"), "{bad_now:?}: {err}");
+        }
+        assert!(parsed(&["team", "switch", "chief", "--now", "extra"]).is_err());
+        // Help text names Chief, lead, and Counsel, documents `--now`, and drops misleading copy.
+        assert!(USAGE.contains("cf4 team switch <name> --now"), "help documents --now promotion");
+        assert!(USAGE.contains("the Chief, a lead, or Counsel"), "help names Counsel");
+        assert!(
+            USAGE.contains("--fresh starts a new")
+                && USAGE.contains("no handover")
+                && USAGE.contains("earlier history stays in cf4 history"),
+            "help has accurate SW-04 --fresh copy"
+        );
+        for banned in ["0 tokens", "waiting for your message", "idle until it is told something"] {
+            assert!(!USAGE.contains(banned), "USAGE must not contain {banned:?}");
+        }
+    }
+
+    #[test]
     fn a_task_is_written_with_its_brief_and_who_it_is_for() {
         assert_eq!(
             call(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]),
@@ -1969,10 +2087,6 @@ mod tests {
             }
         );
         assert!(parsed(&["task", "check", "T-1"]).is_err());
-        assert_eq!(
-            call(&["team", "hands", "lead1", "on"]),
-            BoardCall::MemberHands { name: "lead1".to_owned(), own_hands: true }
-        );
         assert_eq!(
             call(&["team", "tier", "w1", "complex"]),
             BoardCall::MemberTier { name: "w1".to_owned(), tier: Tier::Complex }
@@ -2088,11 +2202,7 @@ mod tests {
         for gone in [&["project", "approvals", "on"][..], &["approvals"], &["approve", "m-3"], &["decline", "m-3"]] {
             assert!(parsed(gone).is_err(), "{gone:?}");
         }
-        assert_eq!(
-            call(&["team", "hands", "lead1", "off"]),
-            BoardCall::MemberHands { name: "lead1".to_owned(), own_hands: false }
-        );
-        assert!(parsed(&["team", "hands", "lead1", "maybe"]).is_err());
+        assert!(parsed(&["team", "hands", "chief", "on"]).is_err(), "own hands is gone");
     }
 
     #[test]

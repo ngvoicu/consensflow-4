@@ -95,11 +95,7 @@ export function BoardPage({ bridge, board, actions }: { bridge: Bridge; board: B
     <>
       {board.project.paused ? <Paused bridge={bridge} board={board} onChanged={actions.onChanged} /> : null}
       <ForYou bridge={bridge} board={board} actions={actions} />
-      {board.members.length === 0 ? (
-        <p className="board-empty">No team yet. Add team members in Project settings.</p>
-      ) : (
-        <Kanban bridge={bridge} board={board} actions={actions} />
-      )}
+      <Kanban bridge={bridge} board={board} actions={actions} />
     </>
   );
 }
@@ -112,7 +108,6 @@ export function BoardPage({ bridge, board, actions }: { bridge: Bridge; board: B
 export function Paused({ bridge, board, onChanged }: { bridge: Bridge; board: BoardView; onChanged: () => void }) {
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
-  const hasChief = board.members.some((m) => m.role === "chief" && m.backupOf === null);
   const hasHold = board.members.some((member) => restartPending(member) || member.boardLinks?.some(heldOnResume));
   const resume = async () => {
     setBusy(true);
@@ -131,17 +126,15 @@ export function Paused({ bridge, board, onChanged }: { bridge: Bridge; board: Bo
       <div className="paused-line">
         <h2 className="paused-name">Paused</h2>
         <span className="paused-words">
-          {!hasChief
-            ? "This project has no Chief yet. Hire a Chief in Project settings before resuming."
-            : hasHold
-              ? "No terminals run while paused. Resume skips stopped members and terminals held for a board link check."
-              : "No terminals run while paused. Resume restarts active seats; stopped members stay stopped."}
+          {hasHold
+            ? "No terminals run while paused. Resume skips stopped members and terminals held for a board link check."
+            : "No terminals run while paused. Resume restarts active seats; stopped members stay stopped."}
         </span>
         <button
           type="button"
           className="primary-button"
-          disabled={busy || !hasChief}
-          title={hasChief ? "Resume this project" : "Hire a Chief in Project settings first"}
+          disabled={busy}
+          title="Resume this project"
           onClick={resume}
         >
           {busy ? "Resuming…" : "Resume"}
@@ -779,24 +772,24 @@ function DeleteFinishedDialog({
   );
 }
 
-/** Permanent top Chief lane when a Chief is staffed (or unassigned/departed tasks when no Chief exists). */
+/** Permanent top Chief lane: the Chief's state, and the tasks that are on no other member's row. */
 function ChiefRow({ lane, cards, actions }: { lane: ChiefLane; cards: CardData; actions: BoardActions }) {
-  const now = lane.member && memberNow(lane.member, cards.nowMs);
-  const limit = lane.member && limitWords(lane.member, cards.nowMs);
+  const now = memberNow(lane.member, cards.nowMs);
+  const limit = limitWords(lane.member, cards.nowMs);
   return (
     <tr className="chief-lane" data-role="chief">
       <th className="row-head" scope="row">
         <div className="row-title">
-          {now ? <Lamp state={now.lamp} /> : null}
-          <span className="row-name">{lane.member ? "Chief of Staff" : "Unassigned"}</span>
+          <Lamp state={now.lamp} />
+          <span className="row-name">Chief of Staff</span>
         </div>
         <span className="row-meta">Unassigned tasks</span>
-        <BoardLinks links={now?.links} />
+        <BoardLinks links={now.links} />
         {limit ? <LimitLines words={limit} className="row-limit" /> : null}
-        {lane.member && now?.links ? <MemberHeld member={lane.member} /> : null}
-        {lane.member ? <MemberNote member={lane.member} /> : null}
+        {now.links ? <MemberHeld member={lane.member} /> : null}
+        <MemberNote member={lane.member} />
       </th>
-      <CellsOf cells={lane.cells} cards={cards} who={lane.member ? "Chief of Staff" : "unassigned"} actions={actions} />
+      <CellsOf cells={lane.cells} cards={cards} who="Chief of Staff" actions={actions} />
     </tr>
   );
 }
@@ -858,7 +851,7 @@ function WorkerRow({
   const isLeadBackup = member.role === "lead" && isBackup;
   const standing = outlivesTasks(member.role) && !isBackup;
   // Both Start and Try again ask the host to start the whole member.
-  const canRequestStart = !board.project.paused && !restartPending(member);
+  const canRequestStart = !board.project.paused && !restartPending(member) && member.off !== "starting";
   const startable =
     canRequestStart &&
     !member.running &&

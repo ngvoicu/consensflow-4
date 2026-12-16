@@ -341,8 +341,8 @@ fn a_worker_said_to_be_unreached_that_reads_late_and_forgets_is_told_of_as_silen
 }
 
 #[test]
-fn a_worker_whose_terminal_ended_is_told_of_and_the_person_is_whoever_decides_without_a_chief() {
-    // With a Chief: it is told, and that a line of its own starts the terminal again.
+fn a_worker_whose_terminal_ended_is_told_of_to_the_chief_once() {
+    // The Chief is told, and that a line of its own starts the terminal again.
     // Not that only the person can: a member with something to read is started.
     let demo = demo();
     given(&demo);
@@ -359,36 +359,6 @@ fn a_worker_whose_terminal_ended_is_told_of_and_the_person_is_whoever_decides_wi
     assert!(!told[0].body.contains("Only the user"), "{}", told[0].body);
     assert!(!told[0].body.contains("cf4 "), "{}", told[0].body);
     assert!(!demo.board.tell_of(worker, None, &Trouble::TerminalEnded).unwrap());
-
-    // With no Chief: the person, with what the person can do.
-    let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
-    let you = Caller::Person;
-    let project = board.project_add(&you, "/work/alone", None).unwrap();
-    board.member_add(&you, &project, "w1", MemberRole::Worker, "pi", None, &[], "pass-w1").unwrap();
-    let w1 = board.caller(Some("pass-w1")).unwrap();
-    let task = board.task_new(&you, &project, "Say hi", "Write hi.").unwrap();
-    let (task, member) = board.may_assign(&you, &project, task.id, "w1").unwrap();
-    let task = board.assigned(&you, &task, &member).unwrap();
-    board.inbox(&w1, &project).unwrap();
-    assert!(board.tell_of(member.id, None, &Trouble::TerminalEnded).unwrap());
-    let told = board.inbox(&you, &project).unwrap();
-    assert_eq!(told.len(), 1);
-    assert_eq!(told[0].task_id, Some(task.id));
-    assert!(told[0].body.contains("cf4 team start w1"), "{}", told[0].body);
-    assert!(told[0].body.contains("Send a message to restart it: cf4 say w1 "), "{}", told[0].body);
-
-    // Silent after its reminder, with no Chief: the person as well.
-    board.turn_ended(member.id, None).unwrap();
-    board.inbox(&w1, &project).unwrap();
-    // Already told of this task: not again until something is written to its worker.
-    assert!(!board.turn_ended(member.id, None).unwrap());
-    board.say(&you, &project, "w1", "Go on.").unwrap();
-    board.inbox(&w1, &project).unwrap();
-    assert!(board.turn_ended(member.id, None).unwrap());
-    board.inbox(&w1, &project).unwrap();
-    assert!(board.turn_ended(member.id, None).unwrap());
-    let told = board.inbox(&you, &project).unwrap();
-    assert!(told[0].body.contains("Worker w1 ended its turn on T-1 without reporting a result"), "{}", told[0].body);
 }
 
 #[test]

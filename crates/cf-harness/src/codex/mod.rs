@@ -392,6 +392,11 @@ impl Harness for Codex {
         true
     }
 
+    /// A Codex thread id is a UUIDv7 whose first 48 bits are the time the thread began.
+    fn session_began_ms(&self, name: &str) -> Option<u64> {
+        crate::record::uuidv7_ms(name)
+    }
+
     /// `-m`/`--model`, and the settings `model` and `model_reasoning_effort` given with
     /// `-c`/`--config` (`codex --help`). A profile's model (`-p`) is not known here.
     fn pick_flags(&self) -> crate::pick::PickFlags {
@@ -1198,6 +1203,19 @@ mod tests {
             Codex.own_settings(&crate::HostEnv::new(Path::new("/home/me"), &lookup), &[]),
             Some(Path::new("/custom/codex/config.toml").to_path_buf())
         );
+    }
+
+    /// A Codex thread id is a UUIDv7, and says when the thread began; the rollout of this one is
+    /// named `rollout-2026-12-13T11-08-26-…` at UTC+2.
+    #[test]
+    fn a_thread_id_says_when_the_thread_began() {
+        assert_eq!(Codex.session_began_ms("01a26ea9-1d93-70a1-a168-ae49cd30043f"), Some(1_797_152_906_643));
+        // Not a UUIDv7: an older Codex's UUIDv4 id, a name of the board's, nothing.
+        for other in ["5973b6c0-94b8-487b-a530-2aeb6098ae0e", "thread-1", ""] {
+            assert_eq!(Codex.session_began_ms(other), None, "{other}");
+        }
+        // Harnesses that do not opt in report no start time by default.
+        assert_eq!(crate::Claude.session_began_ms("01a26ea9-1d93-70a1-a168-ae49cd30043f"), None);
     }
 
     #[test]

@@ -24,12 +24,14 @@ impl Team {
     }
 
     pub(in crate::board) fn with_runtime(tmp: &Path, rt: Arc<BoardRuntime>) -> Self {
-        let project = project_of(&rt, tmp, "fixture");
+        let project = project_with_chief(&rt, tmp, "fixture");
         Self { rt, project }
     }
 
+    /// A terminal of `name`, its project's Chief or a member added to its team.
     pub fn spawn(&self, name: &str, role: MemberRole) -> Pane {
-        let member = member_on(&self.rt, &self.project, name, role, "mock", None, None);
+        let there = self.rt.board.ledger().member_by_name(self.project.id, name).unwrap();
+        let member = there.unwrap_or_else(|| member_on(&self.rt, &self.project, name, role, "mock", None, None));
         let key =
             if member.standing() { PaneKey::own(member.id) } else { routed_task_on(&self.rt, &self.project, &member) };
         self.launch_with_note(key, role)

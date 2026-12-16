@@ -9,12 +9,12 @@
 //! by the same id, and a sibling Counsel's message, stay out of it.
 
 use cf_host::HostClient;
-use cf_proto::{BoardCall, BoardReply, HostResponse, MemberRole, Tier};
+use cf_proto::{BoardCall, MemberRole, Tier};
 use serde_json::{json, Value};
 
 #[path = "common/mini_host.rs"]
 mod mini_host;
-use mini_host::{board_call, MiniHost};
+use mini_host::{board_call, start_project, MiniHost};
 
 const APPROVAL: &str = "Approved. Proceed with the change.";
 
@@ -34,40 +34,16 @@ impl Team {
         let (client, _) = HostClient::connect(&host.socket, "person").await.unwrap();
         let other_dir = host.project_dir.with_file_name("other");
         std::fs::create_dir_all(&other_dir).unwrap();
-        let mut slugs = Vec::new();
-        for (dir, name) in [(host.project_dir.clone(), "History"), (other_dir, "Other")] {
-            let call = BoardCall::ProjectAdd {
-                dir: dir.to_string_lossy().into_owned(),
-                name: Some(name.to_owned()),
-                new_project: false,
-            };
-            let added = board_call(&client, None, None, call).await;
-            let HostResponse::Board { reply } = added else { panic!("{added:?}") };
-            let BoardReply::Project { project } = *reply else { panic!("{reply:?}") };
-            slugs.push(project.slug);
-        }
-        let [slug, other] = <[String; 2]>::try_from(slugs).unwrap();
         let members = [
             ("chief", MemberRole::Chief, None, "mcp-idle"),
             ("w1", MemberRole::Worker, Some(Tier::Standard), "cli-idle"),
             ("c1", MemberRole::Counsel, None, "mcp-idle"),
             ("c2", MemberRole::Counsel, None, "cli-idle"),
         ];
+        let slug = start_project(&client, &host.project_dir, "History", &members).await;
+        let other = start_project(&client, &other_dir, "Other", &members[..1]).await;
         let mut grants = Vec::new();
-        for (name, role, tier, harness) in members {
-            let call = BoardCall::MemberAdd {
-                name: name.to_owned(),
-                role,
-                tier,
-                harness: harness.to_owned(),
-                model: None,
-                effort: None,
-                read: None,
-                args: Vec::new(),
-                own_hands: None,
-            };
-            let added = board_call(&client, None, Some(&slug), call).await;
-            assert!(matches!(added, HostResponse::Board { .. }), "{name}: {added:?}");
+        for (name, role, ..) in members {
             if !role.takes_tasks() {
                 board_call(&client, None, Some(&slug), BoardCall::MemberStart { name: name.to_owned() }).await;
                 grants.push(host.live_grant(&slug, name, None).await);

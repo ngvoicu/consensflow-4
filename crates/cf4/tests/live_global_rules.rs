@@ -19,7 +19,7 @@ fn rule(word: &str) -> String {
 
 fn add_chief(scene: &Scene, harness: &str) {
     // Let each harness use its configured default, with no user preference flags.
-    scene.cf4(&["team", "add", "chief", "--role", "chief", "--harness", harness]);
+    scene.cf4(&["project", "add", "--harness", harness]);
 }
 
 fn messages(scene: &Scene) -> Vec<MessageView> {
@@ -164,7 +164,7 @@ fn live_pi_rules() {
 fn offline_agy_rule_file() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let mut scene = Scene::on(|root| {
+    let mut scene = Scene::make(None, |root| {
         let bin = root.join("bin");
         std::fs::create_dir(&bin).unwrap();
         let agy = bin.join("agy");

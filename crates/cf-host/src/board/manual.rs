@@ -71,8 +71,8 @@ struct Request<'a> {
     to: i64,
     by: Party,
     why: &'a str,
-    /// The task's owner where it is not told of the move: the person, who is never told of a
-    /// success, or the coordinator whose own reply says so: a move made in its call.
+    /// The task's owner where it is not told of the move: the coordinator whose own reply says
+    /// so, a move made in its call. One made after the turn is told on its commit.
     quiet: Option<Party>,
 }
 
@@ -97,7 +97,7 @@ pub(super) struct ManualStop {
 impl ManualStop {
     /// `h`'s stage, stopping on `run`, with no operation of its own to reply to: asked "After
     /// turn", or begun by something else.
-    fn of(h: &PendingHandoff, run: StopRun, quiet: Option<Party>) -> Self {
+    fn of(h: &PendingHandoff, run: StopRun) -> Self {
         ManualStop {
             key: PaneKey { member: h.from_member, task: Some(h.task_id) },
             run,
@@ -105,7 +105,7 @@ impl ManualStop {
             to: h.to_member,
             by: h.asked_by,
             why: h.why.clone(),
-            quiet,
+            quiet: None,
             waited: true,
             owner: None,
         }
@@ -223,8 +223,8 @@ impl BoardRuntime {
                 by,
                 why: &why,
                 // Told of a move made in this call by the coordinator's own reply, whatever it
-                // asked; the person never. One made after the turn is told by its own commit.
-                quiet: (owner == Party::Person || owner == by).then_some(owner),
+                // asked. One made after the turn is told by its own commit.
+                quiet: (owner == by).then_some(owner),
             };
             let step = self.take_worker_move(&request, at_once).unwrap_or_else(|err| {
                 tracing::warn!(member_id = member.id, task_id = task, error = %err, "manual move not taken");
@@ -292,7 +292,11 @@ impl BoardRuntime {
             .ledger()
             .member(member)?
             .ok_or_else(|| BoardError::NotFound(format!("no team member {member}")))?;
-        Ok(BoardReply::MemberSwitched { member: self.member_view(&member, Viewer::of(caller, &member))?, moves })
+        Ok(BoardReply::MemberSwitched {
+            member: self.member_view(&member, Viewer::of(caller, &member))?,
+            moves,
+            start: None,
+        })
     }
 
     /// One task's move, under the turn, as its terminal and its stage are now.
@@ -582,13 +586,6 @@ impl BoardRuntime {
         })
     }
 
-    /// Who is not told of a move made after its turn: the person, never told of a success. A
-    /// coordinator is told once, on the commit: what it was told before was no success.
-    fn quiet_after_turn(&self, task: i64) -> Option<Party> {
-        let task = self.board.ledger().task(task).ok().flatten()?;
-        self.board.owner_of(&task).ok().filter(|owner| *owner == Party::Person)
-    }
-
     /// With the turn held, once the run a manual move took has been waited for: its result is
     /// recorded before its guard is lifted, and then only the stage this request made finishes.
     /// Not confirmed: the stage is frozen and nothing moves. Confirmed: the move commits once,
@@ -755,7 +752,7 @@ impl BoardRuntime {
         }
         tracing::info!(member_id = key.member, task_id = key.task, pane_id, "waiting manual move's run taken");
         self.announce(key.member);
-        Some(ManualStop::of(&h, run, self.quiet_after_turn(h.task_id)))
+        Some(ManualStop::of(&h, run))
     }
 
     /// Under the turn: [`Self::pin_bound_run`] for each running terminal of `member` that a
@@ -790,7 +787,7 @@ impl BoardRuntime {
         let proof = ledger.stop_protection(&run).ok()??;
         let h = ledger.pending_handoff_get(task).ok()??;
         let begun = h.from_member == key.member && h.asked_by != Party::Board && proof.proven_at_ms.is_none();
-        let stop = ManualStop::of(&h, run, None);
+        let stop = ManualStop::of(&h, run);
         (begun && stop.owns(&h, &proof)).then_some(stop)
     }
 
@@ -1011,7 +1008,7 @@ impl BoardRuntime {
             self.withdraw_after_turn(h);
             return;
         }
-        let r = Request { key, to: h.to_member, by: h.asked_by, why: &h.why, quiet: self.quiet_after_turn(h.task_id) };
+        let r = Request { key, to: h.to_member, by: h.asked_by, why: &h.why, quiet: None };
         match self.take_for_move(&r, &pane, Some(Replaces::Waiting(h.stage_id)), true) {
             Ok(Step::Stop(stop)) => {
                 drop(turn);
@@ -1036,7 +1033,7 @@ impl BoardRuntime {
             tracing::warn!(task_id = h.task_id, error = %err, "proven manual move not begun");
             return;
         }
-        let stop = ManualStop::of(h, proof.run, self.quiet_after_turn(h.task_id));
+        let stop = ManualStop::of(h, proof.run);
         if let Err(err) = self.settle_manual_stop(&stop, true) {
             tracing::warn!(task_id = h.task_id, error = %err, "proven manual move not settled");
         }
@@ -1076,7 +1073,7 @@ impl BoardRuntime {
             return;
         };
         let gone = ending.is_none() && proof.proven_at_ms.is_some();
-        let stop = ManualStop::of(h, proof.run, self.quiet_after_turn(h.task_id));
+        let stop = ManualStop::of(h, proof.run);
         if let Err(err) = self.settle_manual_stop(&stop, gone) {
             tracing::warn!(task_id = h.task_id, error = %err, "manual stage not settled");
         }

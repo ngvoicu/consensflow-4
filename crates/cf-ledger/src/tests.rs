@@ -16,7 +16,6 @@ fn member<'a>(project_id: i64, name: &'a str, role: MemberRole, pass: &'a str) -
         tier: None,
         roles: &[],
         backup_of: None,
-        own_hands: false,
     }
 }
 
@@ -290,7 +289,6 @@ fn the_store_itself_takes_a_second_open_task_of_a_worker_beside_the_first() {
                 tier: None,
                 roles: &[],
                 backup_of: None,
-                own_hands: false,
             },
             1,
         )
@@ -354,7 +352,6 @@ fn a_member_that_is_changed_keeps_its_name_its_role_and_its_pass() {
                 tier: None,
                 roles: &[],
                 backup_of: None,
-                own_hands: false,
             },
             1,
         )
@@ -525,8 +522,7 @@ fn quota_holds_legacy_38_and_operative_reads_preserve_all_other_state() {
     let kept: QuotaHolds = history.union(&active).cloned().collect();
     assert_eq!(raw_quota_holds(&conn), kept.union(&manual).cloned().collect());
     conn.execute_batch(
-        "UPDATE members SET own_hands = 1 WHERE id = 1;
-         UPDATE tasks SET lined_seq = 5 - id WHERE state = 'lined';
+        "UPDATE tasks SET lined_seq = 5 - id WHERE state = 'lined';
          INSERT INTO pending_handoffs VALUES (1, 1, 2, 'old stage', 12);
          INSERT INTO operation_receipts VALUES ('scope', 'op', 'digest', 'old reply', 13);",
     )
@@ -549,7 +545,7 @@ fn quota_holds_legacy_38_and_operative_reads_preserve_all_other_state() {
             assert!(store.member_cooldown_raw(*id).unwrap().is_none());
         }
         let worker = store.member_by_pass("p-1").unwrap().unwrap();
-        assert!(worker.stopped && worker.own_hands);
+        assert!(worker.stopped);
         assert_eq!(store.open_task_of(1).unwrap().unwrap().title, "In hand");
         assert_eq!(store.lined_for(1).unwrap().iter().map(|t| t.id).collect::<Vec<_>>(), [3, 2]);
         assert_eq!(store.unread_for_member(1).unwrap()[0].body, "T-1: In hand");
@@ -797,8 +793,25 @@ fn every_kept_layout_brought_up_is_the_layout_a_new_store_has() {
     for version in KEPT_FROM..SCHEMA_VERSION {
         let path = tmp.path().join(format!("board-{version}.sqlite3"));
         a_store_of_layout(&path, version);
+        // Beside w1, whose own hands are off, a Chief whose own hands are on (`SC-01`).
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, own_hands)
+                 VALUES (2, 1, 'chief', 'chief', 'pi', '[]', 'p-2', 2, 1)",
+                [],
+            )
+            .unwrap();
         let store = Ledger::open(&path).unwrap();
         assert_eq!(layout_of(&store.conn()), want, "layout {version} brought up");
+        let team: Vec<_> = store.members(1).unwrap().into_iter().map(|m| (m.name, m.role, m.pass)).collect();
+        let was = |name: &str, role, pass: &str| (name.to_owned(), role, pass.to_owned());
+        assert_eq!(
+            team,
+            [was("w1", MemberRole::Worker, "p-1"), was("chief", MemberRole::Chief, "p-2")],
+            "layout {version} brought up"
+        );
+        assert_eq!(store.tasks(1).unwrap().len(), 3, "layout {version} brought up");
     }
     // Layout 26 as its second build made it.
     let path = tmp.path().join("board-26-e930be0.sqlite3");
@@ -832,6 +845,81 @@ fn rows_of(conn: &Connection) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)>
         .collect()
 }
 
+/// Two boards with a row in every table layout 39 has, as it and the layouts after it take them. A
+/// Chief's own hands are on, and off in the other; both as every layout before 43 kept them.
+/// Written with foreign keys on, so that every row points at one there. What an open of the store
+/// sets right (guarded hand-overs, pending receipts) is left out: it is not the upgrade's.
+const A_ROW_IN_EVERY_TABLE: &str = r#"
+    PRAGMA foreign_keys = ON;
+    BEGIN;
+    INSERT INTO projects (id, slug, name, dir, created_at_ms, description, specs_on, specs_folder, specs_variant) VALUES
+      (1, 'alpha', 'Alpha', '/work/shared', 10, 'The first board', 1, 'design', 'tdd'),
+      (4, 'beta', 'Beta', '/work/beta', 11, NULL, NULL, NULL, NULL);
+    INSERT INTO members (id, project_id, name, role, harness, model, args, pass, created_at_ms, stopped, own_hands,
+                         tier, effort, model_name, roles, backup_of, left_at_ms) VALUES
+      (1, 1, 'chief', 'chief', 'claude', 'opus', '[]', 'p-chief', 20, 0, 1, NULL, 'high', 'Opus', '["chief"]', NULL, NULL),
+      (2, 1, 'w1', 'worker', 'pi', NULL, '["--x"]', 'p-w1', 21, 0, 0, 'standard', NULL, NULL, '["worker"]', NULL, NULL),
+      (3, 1, 'w1-backup', 'worker', 'codex', NULL, '[]', 'p-w1-backup', 22, 0, 0, 'standard', NULL, NULL, '[]', 2, NULL),
+      (4, 1, 'lead1', 'lead', 'pi', NULL, '[]', 'p-lead1', 23, 1, 0, NULL, NULL, NULL, '["lead"]', NULL, 30),
+      (5, 1, 'counsel', 'counsel', 'pi', NULL, '[]', 'p-counsel', 24, 0, 0, NULL, NULL, NULL, '["counsel"]', NULL, NULL),
+      (6, 4, 'chief', 'chief', 'pi', NULL, '[]', 'p-beta-chief', 25, 0, 0, NULL, NULL, NULL, '["chief"]', NULL, NULL);
+    INSERT INTO tasks (id, project_id, title, brief, state, assignee, result, nudged, created_at_ms, updated_at_ms, told,
+                       said, given_by, checked, checked_by, lined_seq, first_given_to, route_role, route_tier,
+                       route_asked, parent_feature_id, continue_from_task_id) VALUES
+      (1, 1, 'Feature', 'Build it', 'working', 4, NULL, 0, 40, 41, 0, NULL, 1, NULL, 0, 0, 4, 'lead', NULL, NULL, NULL, NULL),
+      (2, 1, 'Part one', 'Do one', 'finished', 2, 'done', 1, 42, 43, 1, 'said so', 4, 'verified', 1, 0, 2, 'worker',
+       'standard', 'complex', 1, NULL),
+      (3, 1, 'Part two', 'Do two', 'lined', 2, NULL, 0, 44, 44, 0, NULL, 4, NULL, 0, 7, 2, 'worker', 'standard', NULL, 1, 2),
+      (5, 4, 'Beta task', 'Elsewhere', 'working', 6, NULL, 0, 45, 45, 0, NULL, 0, NULL, 0, 0, 6, NULL, NULL, NULL, NULL, NULL);
+    INSERT INTO task_dependencies (task_id, needs_task_id) VALUES (3, 2);
+    INSERT INTO messages (id, project_id, to_member, from_member, from_board, task_id, kind, body, reply_to, created_at_ms,
+                          read_at_ms, said_unreached, withheld, revision) VALUES
+      (1, 1, 1, NULL, 0, NULL, 'note', 'From the person.', NULL, 50, 51, 0, 0, 0),
+      (2, 1, 2, 4, 0, 2, 'task', 'T-2: Part one', NULL, 52, 53, 0, 0, 0),
+      (3, 1, 4, 2, 0, 2, 'question', 'How?', 2, 54, NULL, 1, 0, 0),
+      (4, 1, 1, 5, 0, NULL, 'note', 'A draft for the Chief.', NULL, 55, NULL, 0, 3, 1),
+      (5, 1, 1, 2, 0, NULL, 'result', 'T-9: Deleted under alpha.30', NULL, 57, 58, 0, 0, 0),
+      (7, 4, 6, NULL, 1, 5, 'task', 'T-5: Beta task', NULL, 56, NULL, 0, 0, 0);
+    INSERT INTO conversations (member_id, task_id, harness, name, began_at_ms, launched_model, launched_effort,
+                               launched_at_ms) VALUES
+      (1, 0, 'claude', 'conv-chief', 60, 'opus', 'high', 61),
+      (2, 2, 'pi', 'conv-w1-t2', 62, NULL, NULL, NULL),
+      (6, 0, 'pi', 'conv-beta-chief', 63, NULL, NULL, NULL);
+    INSERT INTO earlier_conversations (id, member_id, harness, name, model, effort, began_at_ms, ended_at_ms, cut,
+                                       task_id) VALUES
+      (1, 1, 'codex', 'old-chief', 'gpt', 'medium', 10, 59, 1, NULL),
+      (2, 4, 'pi', 'old-lead', NULL, NULL, 11, 58, 0, 1);
+    INSERT INTO turns_under_way (member_id, began_at_ms, read_message, cut_by) VALUES (1, 70, 1, 0);
+    INSERT INTO switches (member_id, harness, model, effort, model_name, asked_at_ms, swap, why, skip_history) VALUES
+      (4, 'claude', 'sonnet', 'low', 'Sonnet', 71, 1, 'quota', 0);
+    INSERT INTO member_processes (member_id, boot, pid, unique_id, version, closed, terminal) VALUES
+      (1, 'boot-1', 4242, 99, 1, 0, 7);
+    INSERT INTO said (id, member_id, harness, conversation, place, who, text, at_ms, copied_at_ms) VALUES
+      (1, 1, 'claude', 'conv-chief', 0, 'person', 'Build it.', 72, 73),
+      (2, 1, 'claude', 'conv-chief', NULL, 'agent', 'On it.', NULL, 74);
+    INSERT INTO said_copies (member_id, harness, conversation, copied_at_ms, missing) VALUES
+      (1, 'claude', 'conv-chief', 74, NULL);
+    INSERT INTO stop_protections (id, member_id, task_id, pane_id, run_gen, host_open, stage_id, proven_at_ms) VALUES
+      (1, 2, 3, 'pane-1', 3, 0, 1, 80);
+    INSERT INTO pending_handoffs (stage_id, task_id, from_member, to_member, why, created_at_ms, after_turn, asked_by,
+                                  protection_id, guarded, blocked) VALUES
+      (1, 3, 2, 3, 'quota', 81, 1, NULL, 1, 0, 0);
+    INSERT INTO operation_receipts (caller_scope, op_id, request_digest, reply_json, interrupted_json, created_at_ms,
+                                    state, stage_id) VALUES
+      ('person', 'op-1', 'digest', '{"ok":true}', NULL, 82, 'final', NULL);
+    INSERT INTO refusals (member_id, task_id, kind, heading, at_ms, provider_reset_ms, coverage, held_why, why_task_id,
+                          to_member_id, moved_by, told, stage_id) VALUES
+      (2, 3, 'usage', 'Limit reached', 83, 90, 'held', 'no_backup', NULL, NULL, NULL, 0, NULL),
+      (2, NULL, 'credit', 'Out of credit', 84, NULL, 'swapped', NULL, NULL, 3, 0, 1, NULL);
+    INSERT INTO member_cooldowns (member_id, until_ms, reason) VALUES (3, 999, 'quota reached: provider');
+    INSERT INTO run_grants (token, member_id, task_id, run_gen, created_at_ms, revoked_at_ms) VALUES
+      ('grant-w1', 2, 2, 3, 85, NULL),
+      ('grant-beta', 6, 5, 1, 86, 87);
+    INSERT INTO app_settings (key, value) VALUES
+      ('specs', '{"on":true,"folder":null,"variant":null}'),
+      ('global_rules', '{"v":1,"all":"Be brief."}');
+    COMMIT;"#;
+
 /// Rows of a store before layout 42, as that layout has them: no task's outcome said, no
 /// process's task known, and none said to be left alone.
 fn as_layout_42(
@@ -849,6 +937,19 @@ fn as_layout_42(
     rows
 }
 
+/// Rows of a store before layout 43, as that layout has them: no `own_hands` of a member.
+fn as_layout_43(
+    mut rows: Vec<(String, Vec<Vec<rusqlite::types::Value>>)>,
+) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
+    // Where `members.own_hands` was among the columns of every layout from 21 to 42.
+    const OWN_HANDS: usize = 10;
+    let (_, members) = rows.iter_mut().find(|(table, _)| table == "members").unwrap();
+    for member in members {
+        member.remove(OWN_HANDS);
+    }
+    rows
+}
+
 /// A store of layout 39 (alpha.30) with rows in every table, brought up: each row is there
 /// as it was, ids, keys and counters with it; every child still points at `projects`; and the
 /// folder of a project may hold another, while a short name stays its project's own (`MPSF-01`).
@@ -858,80 +959,7 @@ fn a_populated_store_of_layout_39_brought_up_keeps_every_row_and_lets_projects_s
     let path = tmp.path().join("board.sqlite3");
     let conn = Connection::open(&path).unwrap();
     conn.execute_batch(concat!(include_str!("../layouts/39.sql"), "PRAGMA user_version = 39;")).unwrap();
-    // Written with foreign keys on, so that every row points at one there. What an open of the
-    // store sets right (guarded hand-overs, pending receipts) is left out: it is not the upgrade's.
-    conn.execute_batch(
-        r#"PRAGMA foreign_keys = ON;
-        BEGIN;
-        INSERT INTO projects (id, slug, name, dir, created_at_ms, description, specs_on, specs_folder, specs_variant) VALUES
-          (1, 'alpha', 'Alpha', '/work/shared', 10, 'The first board', 1, 'design', 'tdd'),
-          (4, 'beta', 'Beta', '/work/beta', 11, NULL, NULL, NULL, NULL);
-        INSERT INTO members (id, project_id, name, role, harness, model, args, pass, created_at_ms, stopped, own_hands,
-                             tier, effort, model_name, roles, backup_of, left_at_ms) VALUES
-          (1, 1, 'chief', 'chief', 'claude', 'opus', '[]', 'p-chief', 20, 0, 1, NULL, 'high', 'Opus', '["chief"]', NULL, NULL),
-          (2, 1, 'w1', 'worker', 'pi', NULL, '["--x"]', 'p-w1', 21, 0, 0, 'standard', NULL, NULL, '["worker"]', NULL, NULL),
-          (3, 1, 'w1-backup', 'worker', 'codex', NULL, '[]', 'p-w1-backup', 22, 0, 0, 'standard', NULL, NULL, '[]', 2, NULL),
-          (4, 1, 'lead1', 'lead', 'pi', NULL, '[]', 'p-lead1', 23, 1, 0, NULL, NULL, NULL, '["lead"]', NULL, 30),
-          (5, 1, 'counsel', 'counsel', 'pi', NULL, '[]', 'p-counsel', 24, 0, 0, NULL, NULL, NULL, '["counsel"]', NULL, NULL),
-          (6, 4, 'chief', 'chief', 'pi', NULL, '[]', 'p-beta-chief', 25, 0, 0, NULL, NULL, NULL, '["chief"]', NULL, NULL);
-        INSERT INTO tasks (id, project_id, title, brief, state, assignee, result, nudged, created_at_ms, updated_at_ms, told,
-                           said, given_by, checked, checked_by, lined_seq, first_given_to, route_role, route_tier,
-                           route_asked, parent_feature_id, continue_from_task_id) VALUES
-          (1, 1, 'Feature', 'Build it', 'working', 4, NULL, 0, 40, 41, 0, NULL, 1, NULL, 0, 0, 4, 'lead', NULL, NULL, NULL, NULL),
-          (2, 1, 'Part one', 'Do one', 'finished', 2, 'done', 1, 42, 43, 1, 'said so', 4, 'verified', 1, 0, 2, 'worker',
-           'standard', 'complex', 1, NULL),
-          (3, 1, 'Part two', 'Do two', 'lined', 2, NULL, 0, 44, 44, 0, NULL, 4, NULL, 0, 7, 2, 'worker', 'standard', NULL, 1, 2),
-          (5, 4, 'Beta task', 'Elsewhere', 'working', 6, NULL, 0, 45, 45, 0, NULL, 0, NULL, 0, 0, 6, NULL, NULL, NULL, NULL, NULL);
-        INSERT INTO task_dependencies (task_id, needs_task_id) VALUES (3, 2);
-        INSERT INTO messages (id, project_id, to_member, from_member, from_board, task_id, kind, body, reply_to, created_at_ms,
-                              read_at_ms, said_unreached, withheld, revision) VALUES
-          (1, 1, 1, NULL, 0, NULL, 'note', 'From the person.', NULL, 50, 51, 0, 0, 0),
-          (2, 1, 2, 4, 0, 2, 'task', 'T-2: Part one', NULL, 52, 53, 0, 0, 0),
-          (3, 1, 4, 2, 0, 2, 'question', 'How?', 2, 54, NULL, 1, 0, 0),
-          (4, 1, 1, 5, 0, NULL, 'note', 'A draft for the Chief.', NULL, 55, NULL, 0, 3, 1),
-          (5, 1, 1, 2, 0, NULL, 'result', 'T-9: Deleted under alpha.30', NULL, 57, 58, 0, 0, 0),
-          (7, 4, 6, NULL, 1, 5, 'task', 'T-5: Beta task', NULL, 56, NULL, 0, 0, 0);
-        INSERT INTO conversations (member_id, task_id, harness, name, began_at_ms, launched_model, launched_effort,
-                                   launched_at_ms) VALUES
-          (1, 0, 'claude', 'conv-chief', 60, 'opus', 'high', 61),
-          (2, 2, 'pi', 'conv-w1-t2', 62, NULL, NULL, NULL),
-          (6, 0, 'pi', 'conv-beta-chief', 63, NULL, NULL, NULL);
-        INSERT INTO earlier_conversations (id, member_id, harness, name, model, effort, began_at_ms, ended_at_ms, cut,
-                                           task_id) VALUES
-          (1, 1, 'codex', 'old-chief', 'gpt', 'medium', 10, 59, 1, NULL),
-          (2, 4, 'pi', 'old-lead', NULL, NULL, 11, 58, 0, 1);
-        INSERT INTO turns_under_way (member_id, began_at_ms, read_message, cut_by) VALUES (1, 70, 1, 0);
-        INSERT INTO switches (member_id, harness, model, effort, model_name, asked_at_ms, swap, why, skip_history) VALUES
-          (4, 'claude', 'sonnet', 'low', 'Sonnet', 71, 1, 'quota', 0);
-        INSERT INTO member_processes (member_id, boot, pid, unique_id, version, closed, terminal) VALUES
-          (1, 'boot-1', 4242, 99, 1, 0, 7);
-        INSERT INTO said (id, member_id, harness, conversation, place, who, text, at_ms, copied_at_ms) VALUES
-          (1, 1, 'claude', 'conv-chief', 0, 'person', 'Build it.', 72, 73),
-          (2, 1, 'claude', 'conv-chief', NULL, 'agent', 'On it.', NULL, 74);
-        INSERT INTO said_copies (member_id, harness, conversation, copied_at_ms, missing) VALUES
-          (1, 'claude', 'conv-chief', 74, NULL);
-        INSERT INTO stop_protections (id, member_id, task_id, pane_id, run_gen, host_open, stage_id, proven_at_ms) VALUES
-          (1, 2, 3, 'pane-1', 3, 0, 1, 80);
-        INSERT INTO pending_handoffs (stage_id, task_id, from_member, to_member, why, created_at_ms, after_turn, asked_by,
-                                      protection_id, guarded, blocked) VALUES
-          (1, 3, 2, 3, 'quota', 81, 1, NULL, 1, 0, 0);
-        INSERT INTO operation_receipts (caller_scope, op_id, request_digest, reply_json, interrupted_json, created_at_ms,
-                                        state, stage_id) VALUES
-          ('person', 'op-1', 'digest', '{"ok":true}', NULL, 82, 'final', NULL);
-        INSERT INTO refusals (member_id, task_id, kind, heading, at_ms, provider_reset_ms, coverage, held_why, why_task_id,
-                              to_member_id, moved_by, told, stage_id) VALUES
-          (2, 3, 'usage', 'Limit reached', 83, 90, 'held', 'no_backup', NULL, NULL, NULL, 0, NULL),
-          (2, NULL, 'credit', 'Out of credit', 84, NULL, 'swapped', NULL, NULL, 3, 0, 1, NULL);
-        INSERT INTO member_cooldowns (member_id, until_ms, reason) VALUES (3, 999, 'quota reached: provider');
-        INSERT INTO run_grants (token, member_id, task_id, run_gen, created_at_ms, revoked_at_ms) VALUES
-          ('grant-w1', 2, 2, 3, 85, NULL),
-          ('grant-beta', 6, 5, 1, 86, 87);
-        INSERT INTO app_settings (key, value) VALUES
-          ('specs', '{"on":true,"folder":null,"variant":null}'),
-          ('global_rules', '{"v":1,"all":"Be brief."}');
-        COMMIT;"#,
-    )
-    .unwrap();
+    conn.execute_batch(A_ROW_IN_EVERY_TABLE).unwrap();
     let before = rows_of(&conn);
     let empty: Vec<&str> = before.iter().filter(|(_, rows)| rows.is_empty()).map(|(table, _)| table.as_str()).collect();
     assert!(empty.is_empty(), "every table holds a row before: {empty:?}");
@@ -942,7 +970,7 @@ fn a_populated_store_of_layout_39_brought_up_keeps_every_row_and_lets_projects_s
         let conn = store.conn();
         let pragma = |name: &str| conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get::<_, i64>(0)).unwrap();
         assert_eq!((pragma("user_version"), pragma("foreign_keys")), (SCHEMA_VERSION, 1));
-        assert_eq!(SCHEMA_VERSION, 42);
+        assert_eq!(SCHEMA_VERSION, 43);
         assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
         let integrity: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0)).unwrap();
         assert_eq!(integrity, "ok");
@@ -955,7 +983,7 @@ fn a_populated_store_of_layout_39_brought_up_keeps_every_row_and_lets_projects_s
                 rows.iter_mut().for_each(|row| row.push(rusqlite::types::Value::Null));
             }
         }
-        kept = as_layout_42(kept);
+        kept = as_layout_43(as_layout_42(kept));
         // `reminders` came with layout 41: no reminder stood before it.
         kept.push(("reminders".to_owned(), Vec::new()));
         kept.sort_by(|(one, _), (other, _)| one.cmp(other));
@@ -1250,10 +1278,10 @@ fn a_store_from_a_newer_consensflow_is_not_opened() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
     drop(Ledger::open(&path).unwrap());
-    for newer in [43, 99] {
+    for newer in [44, 99] {
         Connection::open(&path).unwrap().pragma_update(None, "user_version", newer).unwrap();
         let refused = Ledger::open(&path).err().expect("a store of a newer layout was opened");
-        assert!(matches!(refused, LedgerError::Newer { found, known: 42 } if found == newer));
+        assert!(matches!(refused, LedgerError::Newer { found, known: 43 } if found == newer));
     }
 }
 
@@ -1632,12 +1660,6 @@ fn layout_31_upgrades_to_32_flattening_multi_role_members_and_archiving_task_con
     store.task_set_continue_from(2, Some(1)).unwrap();
     assert_eq!(store.task(2).unwrap().unwrap().continue_from_task_id, Some(1));
     assert_eq!(store.tasks_continuing_from(1, 1).unwrap().iter().map(|t| t.id).collect::<Vec<_>>(), vec![2]);
-
-    // `NewMember.own_hands` writes directly onto the inserted coordinator row.
-    let chief = store
-        .member_add(&NewMember { own_hands: true, ..member(1, "chief", MemberRole::Chief, "p-chief") }, 300)
-        .unwrap();
-    assert!(chief.own_hands);
 }
 
 #[test]
@@ -1677,15 +1699,11 @@ fn a_store_of_layout_33_upgrades_cleanly_to_34() {
         .unwrap();
     }
     let store = Ledger::open(&path).unwrap();
-    // Chief keeps own_hands; leads have own_hands cleared.
     let chief = store.member(2).unwrap().unwrap();
     let lead1 = store.member(3).unwrap().unwrap();
     let lead1_bk = store.member(4).unwrap().unwrap();
-    let lead_solo = store.member(20).unwrap().unwrap();
-    assert!(chief.own_hands && chief.standing());
-    assert!(!lead1.own_hands && lead1.standing());
+    assert!(chief.standing() && lead1.standing());
     assert!(!lead1_bk.standing(), "Lead backup is not a standing seat");
-    assert!(!lead_solo.own_hands);
     // Legacy tier-less route_role (named_role) cleared; tiered route preserved.
     assert_eq!(store.task(1).unwrap().unwrap().route, None);
     assert_eq!(
@@ -2153,11 +2171,12 @@ fn role_rules(role: MemberRole, text: &str) -> cf_proto::RoleRules {
 
 /// Global rules live in the `app_settings` row `'global_rules'`: no migration of their own (they
 /// came at schema 37; 38 adds only `messages.revision`, `T-606`; 40 only lets projects share a
-/// folder, `MPSF-01`; 41 only keeps reminders, `CID-05`), empty until written, kept across the
-/// store being opened again, empty blocks left out of the row, and read back in canonical form.
+/// folder, `MPSF-01`; 41 only keeps reminders, `CID-05`; 43 only drops `members.own_hands`,
+/// `SC-01`), empty until written, kept across the store being opened again, empty blocks left out
+/// of the row, and read back in canonical form.
 #[test]
 fn global_rules_read_empty_until_written_and_back_in_role_order() {
-    assert_eq!(crate::schema::SCHEMA_VERSION, 42);
+    assert_eq!(crate::schema::SCHEMA_VERSION, 43);
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
     {
@@ -3183,8 +3202,8 @@ fn a_populated_store_of_layout_41_brought_up_keeps_every_row_and_reads_finished_
     };
 
     let store = Ledger::open(&path).unwrap();
-    assert_eq!(rows_of(&store.conn()), as_layout_42(before));
-    assert_eq!(store.conn().query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 42);
+    assert_eq!(rows_of(&store.conn()), as_layout_43(as_layout_42(before)));
+    assert_eq!(store.conn().query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
     for (id, satisfies) in [(11, true), (12, true), (13, false), (14, false)] {
         let task = store.task(id).unwrap().unwrap();
         // Never read out of the result's words (T-11's says `BLOCKED`).
@@ -3266,6 +3285,68 @@ fn only_a_finished_success_releases_what_needs_it() {
         unmet.retain(|need| *need != id);
         assert_eq!(store.task_dependencies_unfinished(dependent).unwrap(), unmet);
     }
+}
+
+/// A store of layout 42 (alpha.32) with rows in every table, of members whose own hands were on
+/// and of members whose own hands were off, brought up to 43 (`SC-01`): the setting is gone, and
+/// every other value of every row is as it was. Opened again, nothing more changes.
+#[test]
+fn a_populated_store_of_layout_42_brought_up_loses_own_hands_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    let before = {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(concat!(include_str!("../layouts/42.sql"), "PRAGMA user_version = 42;")).unwrap();
+        conn.execute_batch(A_ROW_IN_EVERY_TABLE).unwrap();
+        // What the layouts since 39 added, filled as well.
+        conn.execute_batch(
+            "UPDATE tasks SET outcome = 'partial' WHERE id = 2;
+             UPDATE messages SET archived_task_id = 9 WHERE id = 5;
+             UPDATE earlier_conversations SET archived_task_id = 9 WHERE id = 1;
+             UPDATE member_processes SET task_id = 2, left_alone_said = 1;
+             INSERT INTO reminders (member_id, task_id, head, run_gen, thread, sent_at_ms) VALUES (2, 3, 2, 3, 'thread', 88);",
+        )
+        .unwrap();
+        let own_hands = |on: i64| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM members WHERE own_hands = ?1", [on], |row| row.get(0)).unwrap()
+        };
+        assert_eq!((own_hands(1), own_hands(0)), (1, 5));
+        rows_of(&conn)
+    };
+    let empty: Vec<&str> = before.iter().filter(|(_, rows)| rows.is_empty()).map(|(table, _)| table.as_str()).collect();
+    assert!(empty.is_empty(), "every table holds a row before: {empty:?}");
+
+    let kept = as_layout_43(before);
+    for _ in 0..2 {
+        let store = Ledger::open(&path).unwrap();
+        let conn = store.conn();
+        assert_eq!(rows_of(&conn), kept, "every row, its id and its every other value kept");
+        assert_eq!(layout_of(&conn), layout_of(&Ledger::in_memory().unwrap().conn()));
+        assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
+        drop(conn);
+        // Who is who, read as this layout reads it: the Chief whose own hands were on and the one
+        // whose were off, the worker and its backup; the lead that left is on neither team.
+        let team = |project: i64| -> Vec<(i64, String, MemberRole, Option<i64>)> {
+            let members = store.members(project).unwrap().into_iter();
+            members.map(|m| (m.id, m.name, m.role, m.backup_of)).collect()
+        };
+        let one = |id, name: &str, role, backup_of| (id, name.to_owned(), role, backup_of);
+        assert_eq!(
+            team(1),
+            [
+                one(1, "chief", MemberRole::Chief, None),
+                one(2, "w1", MemberRole::Worker, None),
+                one(3, "w1-backup", MemberRole::Worker, Some(2)),
+                one(5, "counsel", MemberRole::Counsel, None),
+            ]
+        );
+        assert_eq!(team(4), [one(6, "chief", MemberRole::Chief, None)]);
+        assert_eq!(store.chief(1).unwrap().unwrap().effort.as_deref(), Some("high"));
+        assert_eq!(store.member(2).unwrap().unwrap().tier, Some(Tier::Standard));
+        assert_eq!(store.global_rules().unwrap().all, "Be brief.");
+    }
+    let health = inspect_readonly(&path).unwrap();
+    assert_eq!((health.schema_version, health.integrity_ok, health.projects_count), (SCHEMA_VERSION, true, 2));
 }
 
 /// `PPN-01`: what the member's line said was left alone is kept by its process's identity, over

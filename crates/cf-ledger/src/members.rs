@@ -7,11 +7,6 @@ use crate::schema::{from_ms, list_text, member_row, ms, role_text, roles_text, M
 use crate::{Ledger, LedgerError, Member, MemberCooldown, NewMember, Switch};
 
 impl Ledger {
-    /// Writes down a Chief's or a lead's "do with your own hands".
-    pub fn member_set_own_hands(&self, id: i64, on: bool) -> Result<(), LedgerError> {
-        self.exec("UPDATE members SET own_hands = ?2 WHERE id = ?1", params![id, i64::from(on)])
-    }
-
     /// Writes a member down. One of the same name that the person removed comes back as itself,
     /// on what it is given now: what it did on the board stays its.
     pub fn member_add(&self, member: &NewMember<'_>, now_ms: u64) -> Result<Member, LedgerError> {
@@ -26,7 +21,7 @@ impl Ledger {
             Some(id) => {
                 conn.prepare_cached(
                     "UPDATE members SET role = ?2, harness = ?3, model = ?4, args = ?5, pass = ?6, tier = ?7, effort = ?8,
-                         model_name = ?9, roles = ?10, backup_of = ?11, stopped = 0, own_hands = ?12, left_at_ms = NULL
+                         model_name = ?9, roles = ?10, backup_of = ?11, stopped = 0, left_at_ms = NULL
                      WHERE id = ?1",
                 )?
                 .execute(params![
@@ -40,15 +35,14 @@ impl Ledger {
                     member.effort,
                     member.model_name,
                     roles_text(&roles),
-                    member.backup_of,
-                    i64::from(member.own_hands && role.has_own_hands())
+                    member.backup_of
                 ])?;
                 id
             }
             None => {
                 conn.prepare_cached(
-                    "INSERT INTO members (project_id, name, role, harness, model, args, pass, created_at_ms, own_hands, tier, effort, model_name, roles, backup_of)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    "INSERT INTO members (project_id, name, role, harness, model, args, pass, created_at_ms, tier, effort, model_name, roles, backup_of)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 )?
                 .execute(params![
                     member.project_id,
@@ -59,7 +53,6 @@ impl Ledger {
                     list_text(member.args),
                     member.pass,
                     ms(now_ms),
-                    i64::from(member.own_hands && role.has_own_hands()),
                     member.tier.map(Tier::word),
                     member.effort,
                     member.model_name,

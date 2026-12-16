@@ -7,8 +7,8 @@ import type { MoveView } from "../bindings/MoveView";
 import type { TaskView } from "../bindings/TaskView";
 import {
   acceptedAs, asTerminal, boardLinkWords, clockTime, COLUMNS, coverageWords, heldBesideLink, limitPlain, limitWords, memberLine, memberNow,
-  moveWords, movesWords, movingWords, notRunningWords, pauseEndsMs, plain, restingCardWords, restingSlotWords, runsNow, seatSwitchWords,
-  stateWords, stoppedOrStartedBut, taskAge, taskRefusalWords, triedAgainWords, tryAgainWords, unsaid,
+  moveWords, movesWords, movingWords, notRunningWords, pauseEndsMs, pendingSwitchWords, plain, restingCardWords, restingSlotWords, runsNow, seatSwitchWords,
+  stateWords, stoppedOrStartedBut, switchOutcomeWords, taskAge, taskRefusalWords, triedAgainWords, tryAgainWords, unsaid,
 } from "./words";
 
 const member = (over: Partial<MemberView>): MemberView => ({
@@ -22,7 +22,7 @@ const member = (over: Partial<MemberView>): MemberView => ({
   status: null,
   unread: 0,
   held: null,
-  stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, backupOf: null, terminals: [],
+  stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, backupOf: null, terminals: [],
   tier: "standard",
   ...over,
 });
@@ -260,6 +260,11 @@ describe("the window's words", () => {
     const off = { running: false, paneId: null };
     expect(memberNow(member({ ...off, stopped: true, off: "stopped" }))).toEqual({ text: "Stopped", lamp: "stopped" });
     expect(memberNow(member({ ...off, off: "paused" }))).toEqual({ text: "Paused", lamp: "paused" });
+    expect(memberNow(member({ ...off, off: "starting" }))).toEqual({ text: "Starting…", lamp: "unknown" });
+    expect(notRunningWords(member({ ...off, off: "starting", held: "terminal has not started yet" }))).toEqual([
+      "Starting…",
+      "terminal has not started yet",
+    ]);
     expect(memberNow(member({ ...off, off: "ready" }))).toEqual({ text: "Ready", lamp: "ready" });
     expect(memberNow(member({ ...off, off: "ended" }))).toEqual({ text: "Terminal closed", lamp: "out" });
     expect(memberNow(member({ ...off, role: "lead", off: "ready" }))).toEqual({ text: "Ready", lamp: "ready" });
@@ -868,5 +873,62 @@ describe("how long a task has been in its state", () => {
     for (const state of ["backlog", "lined", "queued", "working", "waiting", "done", "reopened"] as const) {
       expect([state, taskAge(task({ state, changedAtMs: NOW - HOUR }), NOW)?.text]).toEqual([state, "1h"]);
     }
+  });
+});
+
+describe("pending switch and SwitchStart outcome words (SW-02, SW-04)", () => {
+  it("formats pendingSwitchWords with waitingOn and falls back cleanly to switchingTo", () => {
+    expect(pendingSwitchWords({ switchingTo: null })).toBeNull();
+    expect(pendingSwitchWords({ switchingTo: "pi (openai/luna)" })).toBe("Switching to pi (openai/luna) after this turn");
+    expect(
+      pendingSwitchWords({
+        switchingTo: "pi (openai/luna)",
+        pendingSwitch: { to: "pi (openai/luna)", skipHistory: false, swap: false, waitingOn: "working" },
+      }),
+    ).toBe("Switching to pi (openai/luna) after this turn — working");
+    expect(
+      pendingSwitchWords({
+        switchingTo: null,
+        pendingSwitch: { to: "claude (opus)", skipHistory: true, swap: false },
+      }),
+    ).toBe("Switching to claude (opus) after this turn");
+  });
+
+  it("formats every SwitchStart variant honestly with matching tones", () => {
+    const chief = member({ name: "chief", role: "chief", tier: null, harness: "pi", model: "openai/luna", modelName: "openai/luna", effort: "low" });
+    expect(
+      switchOutcomeWords(
+        { ...chief, switchingTo: "pi (openai/luna)", pendingSwitch: { to: "pi (openai/luna)", skipHistory: false, swap: false, waitingOn: "working" } },
+        { kind: "deferred" },
+      ),
+    ).toEqual({
+      tone: "pending",
+      text: "Switching @chief to pi (openai/luna) after the current turn ends — working.",
+    });
+    expect(switchOutcomeWords(chief, { kind: "handoverQueued" })).toEqual({
+      tone: "pending",
+      text: "Switched @chief to Pi · openai/luna · low; handover queued, starting terminal.",
+    });
+    expect(switchOutcomeWords(chief, { kind: "spawned" }, { same: true, skipHistory: true })).toEqual({
+      tone: "ok",
+      text: "Started a new session for @chief on Pi · openai/luna · low, with no handover.",
+    });
+    expect(switchOutcomeWords(chief, { kind: "spawned" })).toEqual({
+      tone: "ok",
+      text: "Switched @chief to Pi · openai/luna · low; new terminal started.",
+    });
+    expect(switchOutcomeWords(chief, { kind: "notStarted", why: "project is paused" })).toEqual({
+      tone: "pending",
+      text: "Switched @chief to Pi · openai/luna · low; terminal not started (project is paused).",
+    });
+    expect(switchOutcomeWords(chief, { kind: "startFailed", why: "pi is not installed" })).toEqual({
+      tone: "bad",
+      text: "Switched @chief to Pi · openai/luna · low, but its terminal failed to start: pi is not installed",
+    });
+    // Legacy host reply without `start`.
+    expect(switchOutcomeWords(chief, undefined)).toEqual({
+      tone: "ok",
+      text: "Switched @chief to Pi · openai/luna · low on a fresh session.",
+    });
   });
 });

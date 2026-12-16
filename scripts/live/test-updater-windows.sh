@@ -1017,13 +1017,14 @@ t0=$(date +%s)
 rps <<'PS' > /dev/null
 Set-Content -LiteralPath (Join-Path $W "project\README.md") -Value "e2e"
 PS
-cf "$HN" project add "$W\\project" --name "Updater e2e" >> "$LOGS/cf4.log" 2>&1 || fail "b: cf4 project add (see $LOGS/cf4.log)"
+HARNESS=$(cf "$HN" harnesses 2>> "$LOGS/cf4.log" | awk '/installed/ && !/not installed/ {print $1; exit}' || true)
+[ -n "$HARNESS" ] || HARNESS=claude
+cf "$HN" project add "$W\\project" --name "Updater e2e" --harness "$HARNESS" >> "$LOGS/cf4.log" 2>&1 || fail "b: cf4 project add (see $LOGS/cf4.log)"
 SLUG=$(printf '%s' "$(projects "$PIPE_N")" | python3 -c 'import json, sys
 s = json.loads(sys.stdin.read()); w = sys.argv[1].lower()
 print([p["slug"] for p in s["reply"]["projects"] if p["dir"].lower().rstrip("\\") == w][0])' "$W\\project" 2>> "$LOGS/cf4.log" || true)
 [ -n "$SLUG" ] || fail "b: the project is not listed"
-HARNESS=$(cf "$HN" harnesses 2>> "$LOGS/cf4.log" | awk '/installed/ && !/not installed/ {print $1; exit}' || true)
-[ -n "$HARNESS" ] || HARNESS=claude
+cf "$HN" --project "$SLUG" team stop chief >> "$LOGS/cf4.log" 2>&1 || true
 cf "$HN" --project "$SLUG" team add w1 --harness "$HARNESS" --role worker >> "$LOGS/cf4.log" 2>&1 || fail "b: cf4 team add (see $LOGS/cf4.log)"
 CONV="e2e-conversation-$(uuidgen | tr 'A-Z' 'a-z')"
 MEMBER_ID=$(board seed "$SLUG" "$CONV" "$HARNESS") || fail "b: could not write the conversation row: $MEMBER_ID"

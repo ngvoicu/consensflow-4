@@ -1,15 +1,14 @@
-//! Tier 1 (`A2-23`): Zero-token, always-on Harness × Role × Own-Hands × Batch-Shim test matrix.
+//! Tier 1 (`A2-23`): Zero-token, always-on Harness × Role × Batch-Shim test matrix.
 //!
-//! 1. Verifies every `(harness, role, own_hands, via_batch_shim)` combination across all 6 built-in
-//!    harnesses and all 9 roles: exact member handle, top-of-prompt `own_hands` rule (zero
-//!    self-contradiction), zero worktree mentions, expected delivery channel (`-c
-//!    developer_instructions`, `--append-system-prompt-file`, rule file, hook, or `briefed: false`),
-//!    the whole Windows command line (program, quoting and all) well under `CreateProcess`'s
-//!    32,767 characters, and role-appropriate MCP tools.
-//! 2. Exercises all 9 roles end-to-end on a live stand-in board (`chief` on/off, `lead` on/off +
-//!    live toggle, `worker`, `frontend`, `architect`, `advisor`, `reviewer`,
-//!    `tester`, `designer`) including 1-session-per-slot FIFO queuing, `--after`,
-//!    `ask`/`answer`, `rework`, `task_finish`, `task_check`, and worker `cf4 history`.
+//! 1. Verifies every `(harness, role, via_batch_shim)` combination across all 6 built-in
+//!    harnesses and all 9 roles: exact member handle, zero worktree mentions, expected delivery
+//!    channel (`-c developer_instructions`, `--append-system-prompt-file`, rule file, hook, or
+//!    `briefed: false`), the whole Windows command line (program, quoting and all) well under
+//!    `CreateProcess`'s 32,767 characters, and role-appropriate MCP tools.
+//! 2. Exercises all 9 roles end-to-end on a live stand-in board (`chief`, `lead`, `worker`,
+//!    `frontend`, `architect`, `advisor`, `reviewer`, `tester`, `designer`) including
+//!    1-session-per-slot FIFO queuing, `--after`, `ask`/`answer`, `rework`, `task_finish`,
+//!    `task_check`, and worker `cf4 history`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -98,7 +97,7 @@ const ALL_ROLES: [MemberRole; 9] = [
 ];
 
 #[test]
-fn matrix_6_harnesses_x_9_roles_x_own_hands_x_batch_shim() {
+fn matrix_6_harnesses_x_9_roles_x_batch_shim() {
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
@@ -117,185 +116,149 @@ fn matrix_6_harnesses_x_9_roles_x_own_hands_x_batch_shim() {
     for harness in &harnesses {
         let id = harness.id();
         for &role in &ALL_ROLES {
-            let hands_modes: &[bool] = if role.has_own_hands() { &[false, true] } else { &[false] };
-            for &own_hands in hands_modes {
-                let name = if role == MemberRole::Chief { "chief".to_owned() } else { format!("{}-m1", role.word()) };
-                let channel = if harness.meta().capabilities.supports_mcp {
-                    cf_engine::text::Channel::Mcp
-                } else {
-                    cf_engine::text::Channel::Cli
-                };
-                let brief = cf_engine::text::role_brief(&name, role, own_hands, &ALL_ROLES, channel);
+            let name = if role == MemberRole::Chief { "chief".to_owned() } else { format!("{}-m1", role.word()) };
+            let channel = if harness.meta().capabilities.supports_mcp {
+                cf_engine::text::Channel::Mcp
+            } else {
+                cf_engine::text::Channel::Cli
+            };
+            let brief = cf_engine::text::role_brief(&name, role, &ALL_ROLES, channel);
 
-                // 1. Prompt invariants: exact identity, no shared-folder or Git rule (built-in Shared
-                //    is empty), and the Chief's own-hands sentence at the top of its prompt.
-                assert!(
-                    brief.starts_with(&format!("You are **@{name}**, ")),
-                    "{id}/{role:?}: brief must open with handle @{name}:\n{brief}"
-                );
-                for gone in ["## Shared folder", "worktree", "switch branches", "When committing", "OPERATING RULE"] {
-                    assert!(!brief.contains(gone), "{id}/{role:?}/own_hands={own_hands}: brief holds {gone:?}");
+            // 1. Prompt invariants: exact identity, and no shared-folder or Git rule (built-in
+            //    Shared is empty).
+            assert!(
+                brief.starts_with(&format!("You are **@{name}**, ")),
+                "{id}/{role:?}: brief must open with handle @{name}:\n{brief}"
+            );
+            for gone in ["## Shared folder", "worktree", "switch branches", "When committing", "OPERATING RULE"] {
+                assert!(!brief.contains(gone), "{id}/{role:?}: brief holds {gone:?}");
+            }
+            assert!(!brief.to_ascii_lowercase().contains("git"), "{id}/{role:?}: brief must give no Git instructions");
+            if role == MemberRole::Chief {
+                assert!(brief.contains("the Chief"), "{id}/chief: brief must name the Chief");
+            }
+
+            // 2. Role-appropriate MCP tool catalog invariants.
+            let tools = cf4::catalog::tool_names_for(role);
+            if role.coordinates() {
+                for required in ["task_new", "task_accept", "task_rework", "task_cancel", "board_show"] {
+                    assert!(tools.contains(&required), "{role:?} missing coordinator tool {required}");
                 }
-                assert!(
-                    !brief.to_ascii_lowercase().contains("git"),
-                    "{id}/{role:?}: brief must give no Git instructions"
-                );
                 if role == MemberRole::Chief {
-                    assert!(brief.contains("the Chief"), "{id}/chief: brief must name the Chief");
-                }
-                let off = "Delegate project implementation, releases and deployments to your team through the \
-                           ConsensFlow board.";
-                let on = "Perform the work yourself. Delegate only when explicitly requested by the user.";
-                if role.has_own_hands() {
-                    let top: String = brief.chars().take(900).collect();
-                    let (said, unsaid) = if own_hands { (on, off) } else { (off, on) };
-                    assert!(
-                        top.contains(said),
-                        "{id}/{role:?}/own_hands={own_hands}: own-hands sentence must be at the top of the prompt:\n{top}"
-                    );
-                    assert!(
-                        !brief.contains(unsaid) && !brief.contains("yourself or with"),
-                        "{id}/{role:?}/own_hands={own_hands}: must never contradict its own-hands sentence"
-                    );
+                    assert!(tools.contains(&"task_check"), "Chief must have task_check");
                 } else {
+                    assert!(!tools.contains(&"feature_open"), "Lead must NOT expose removed feature_open");
+                    assert!(tools.contains(&"task_finish"), "Lead must have task_finish");
+                }
+            } else {
+                for required in ["task_finish", "ask", "say", "task_show"] {
+                    assert!(tools.contains(&required), "{role:?} missing taking tool {required}");
+                }
+                for forbidden in ["task_new", "task_accept", "task_check", "feature_open"] {
+                    assert!(!tools.contains(&forbidden), "{role:?} must NOT expose coordinator tool {forbidden}");
+                }
+            }
+
+            // 3. Launch invariants for native executable vs Windows `.cmd`/`.bat` batch shim.
+            for via_batch_shim in [false, true] {
+                let launch_dir = tmp.path().join(format!("{id}-{}-{via_batch_shim}", role.word()));
+                let agent_env = vec![
+                    ("CF4_MEMBER".to_owned(), format!("pass-{name}")),
+                    ("CF4_ROLE".to_owned(), role.word().to_owned()),
+                    ("CF4_SOCKET".to_owned(), tmp.path().join("host.sock").to_string_lossy().into_owned()),
+                ];
+                let req = MemberLaunch {
+                    model: None,
+                    effort: None,
+                    args: &[],
+                    cwd: &cwd,
+                    launch_dir: &launch_dir,
+                    cf4: &cf4,
+                    agent_env: &agent_env,
+                    mcp: harness.meta().capabilities.supports_mcp.then_some(&mcp),
+                    role_brief: &brief,
+                    board_only_ask: role.asks_on_board_only(),
+                    own_settings: OwnSettings::None,
+                    conversation: Some(Conversation::New { name: "conv-1" }),
+                    via_batch_shim,
+                    specmint: None,
+                    pre_turn: false,
+                };
+                let spec = harness.launch(&req);
+                total_launches += 1;
+
+                // Dead `CF4_BRIEF` must never be emitted anywhere.
+                assert!(
+                    !spec.env.iter().any(|(k, _)| k == "CF4_BRIEF"),
+                    "{id}/{role:?}: dead CF4_BRIEF env var must not be set"
+                );
+
+                // The whole Windows command line, its program and quotes counted, well under
+                // `CreateProcess`'s 32,767; under a batch shim, compact for `cmd.exe` too.
+                let units = windows_command_line_units(&spec.program, &spec.args);
+                assert!(
+                    units < WINDOWS_COMMAND_LINE_MOST,
+                    "{id}/{role:?}: its Windows command line is {units} units, past {WINDOWS_COMMAND_LINE_MOST}"
+                );
+                if via_batch_shim {
+                    let argv_bytes: usize = spec.args.iter().map(String::len).sum();
                     assert!(
-                        !brief.contains(on) && !brief.contains(off),
-                        "{id}/{role:?}: only the Chief is given an own-hands sentence"
+                        argv_bytes < 4_000,
+                        "{id}/{role:?} under Windows batch shim must keep argv compact (<4 KB), got {argv_bytes}"
                     );
-                    if role == MemberRole::Lead {
-                        let top: String = brief.chars().take(1000).collect();
-                        assert!(
-                            top.contains("Delegate implementation, releases and deployments to your team"),
-                            "{id}/Lead: brief must always delegate:\n{top}"
-                        );
-                    }
                 }
 
-                // 2. Role-appropriate MCP tool catalog invariants.
-                let tools = cf4::catalog::tool_names_for(role);
-                if role.coordinates() {
-                    for required in ["task_new", "task_accept", "task_rework", "task_cancel", "board_show"] {
-                        assert!(tools.contains(&required), "{role:?} missing coordinator tool {required}");
-                    }
-                    if role == MemberRole::Chief {
-                        assert!(tools.contains(&"task_check"), "Chief must have task_check");
-                    } else {
-                        assert!(!tools.contains(&"feature_open"), "Lead must NOT expose removed feature_open");
-                        assert!(tools.contains(&"task_finish"), "Lead must have task_finish");
-                    }
-                } else {
-                    for required in ["task_finish", "ask", "say", "task_show"] {
-                        assert!(tools.contains(&required), "{role:?} missing taking tool {required}");
-                    }
-                    for forbidden in ["task_new", "task_accept", "task_check", "feature_open"] {
-                        assert!(!tools.contains(&forbidden), "{role:?} must NOT expose coordinator tool {forbidden}");
-                    }
-                }
-
-                // 3. Launch invariants for native executable vs Windows `.cmd`/`.bat` batch shim.
-                for via_batch_shim in [false, true] {
-                    let launch_dir = tmp.path().join(format!("{id}-{}-{own_hands}-{via_batch_shim}", role.word()));
-                    let agent_env = vec![
-                        ("CF4_MEMBER".to_owned(), format!("pass-{name}")),
-                        ("CF4_ROLE".to_owned(), role.word().to_owned()),
-                        ("CF4_SOCKET".to_owned(), tmp.path().join("host.sock").to_string_lossy().into_owned()),
-                    ];
-                    let req = MemberLaunch {
-                        model: None,
-                        effort: None,
-                        args: &[],
-                        cwd: &cwd,
-                        launch_dir: &launch_dir,
-                        cf4: &cf4,
-                        agent_env: &agent_env,
-                        mcp: harness.meta().capabilities.supports_mcp.then_some(&mcp),
-                        role_brief: &brief,
-                        board_only_ask: role.asks_on_board_only(),
-                        own_settings: OwnSettings::None,
-                        conversation: Some(Conversation::New { name: "conv-1" }),
-                        via_batch_shim,
-                        specmint: None,
-                        pre_turn: false,
-                    };
-                    let spec = harness.launch(&req);
-                    total_launches += 1;
-
-                    // Dead `CF4_BRIEF` must never be emitted anywhere.
-                    assert!(
-                        !spec.env.iter().any(|(k, _)| k == "CF4_BRIEF"),
-                        "{id}/{role:?}: dead CF4_BRIEF env var must not be set"
-                    );
-
-                    // The whole Windows command line, its program and quotes counted, well under
-                    // `CreateProcess`'s 32,767; under a batch shim, compact for `cmd.exe` too.
-                    let units = windows_command_line_units(&spec.program, &spec.args);
-                    assert!(
-                        units < WINDOWS_COMMAND_LINE_MOST,
-                        "{id}/{role:?}: its Windows command line is {units} units, past {WINDOWS_COMMAND_LINE_MOST}"
-                    );
-                    if via_batch_shim {
-                        let argv_bytes: usize = spec.args.iter().map(String::len).sum();
-                        assert!(
-                            argv_bytes < 4_000,
-                            "{id}/{role:?} under Windows batch shim must keep argv compact (<4 KB), got {argv_bytes}"
-                        );
-                    }
-
-                    match id {
-                        "codex" => {
-                            let has_dev_instr = spec.args.iter().any(|a| a.starts_with("developer_instructions="));
-                            if via_batch_shim {
-                                assert!(!spec.briefed, "codex batch shim must fall back to briefed=false");
-                                assert!(!has_dev_instr, "codex batch shim must omit CLI developer_instructions");
-                            } else {
-                                assert!(spec.briefed, "native codex must deliver brief at launch");
-                                assert!(has_dev_instr, "native codex must pass -c developer_instructions=...");
-                                let dev_arg =
-                                    spec.args.iter().find(|a| a.starts_with("developer_instructions=")).unwrap();
-                                assert!(dev_arg.contains(&name) || role == MemberRole::Chief);
-                            }
+                match id {
+                    "codex" => {
+                        let has_dev_instr = spec.args.iter().any(|a| a.starts_with("developer_instructions="));
+                        if via_batch_shim {
+                            assert!(!spec.briefed, "codex batch shim must fall back to briefed=false");
+                            assert!(!has_dev_instr, "codex batch shim must omit CLI developer_instructions");
+                        } else {
+                            assert!(spec.briefed, "native codex must deliver brief at launch");
+                            assert!(has_dev_instr, "native codex must pass -c developer_instructions=...");
+                            let dev_arg = spec.args.iter().find(|a| a.starts_with("developer_instructions=")).unwrap();
+                            assert!(dev_arg.contains(&name) || role == MemberRole::Chief);
                         }
-                        "claude" => {
-                            // In a file of the launch's own, its path alone on the command line:
-                            // a batch shim's `cmd.exe` is handed no long text either.
-                            assert!(spec.briefed, "claude must deliver the brief at launch");
-                            let at = spec.args.iter().position(|a| a == "--append-system-prompt-file").unwrap();
-                            let role_file = launch_dir.join("role.md");
-                            assert_eq!(Path::new(&spec.args[at + 1]), role_file);
-                            assert!(spec.files.iter().any(|f| f.path == role_file && f.contents == brief));
-                            assert!(!spec.args.iter().any(|a| a == "--append-system-prompt" || a.contains(&brief)));
-                        }
-                        "pi" | "devin" | "muse" | "agy" => {
-                            // File/hook/rule based harnesses write the whole brief inside a launch file
-                            // (pi and muse as the file itself, agy after its rule's front matter), or
-                            // fall back cleanly to first-inbox delivery without bloating argv.
-                            if spec.briefed {
-                                assert!(
-                                    spec.files.iter().any(|f| f.contents.contains(&brief)),
-                                    "{id}/{role:?}: briefed=true harness must place its whole brief in a launch file"
-                                );
-                            }
-                        }
-                        other => panic!("unexpected harness id {other}"),
                     }
+                    "claude" => {
+                        // In a file of the launch's own, its path alone on the command line:
+                        // a batch shim's `cmd.exe` is handed no long text either.
+                        assert!(spec.briefed, "claude must deliver the brief at launch");
+                        let at = spec.args.iter().position(|a| a == "--append-system-prompt-file").unwrap();
+                        let role_file = launch_dir.join("role.md");
+                        assert_eq!(Path::new(&spec.args[at + 1]), role_file);
+                        assert!(spec.files.iter().any(|f| f.path == role_file && f.contents == brief));
+                        assert!(!spec.args.iter().any(|a| a == "--append-system-prompt" || a.contains(&brief)));
+                    }
+                    "pi" | "devin" | "muse" | "agy" => {
+                        // File/hook/rule based harnesses write the whole brief inside a launch file
+                        // (pi and muse as the file itself, agy after its rule's front matter), or
+                        // fall back cleanly to first-inbox delivery without bloating argv.
+                        if spec.briefed {
+                            assert!(
+                                spec.files.iter().any(|f| f.contents.contains(&brief)),
+                                "{id}/{role:?}: briefed=true harness must place its whole brief in a launch file"
+                            );
+                        }
+                    }
+                    other => panic!("unexpected harness id {other}"),
                 }
             }
         }
     }
-    assert_eq!(total_launches, 6 * 10 * 2, "expected 120 matrix cells (6 harnesses × 10 role/hands × 2 launch modes)");
+    assert_eq!(total_launches, 6 * 9 * 2, "expected 108 matrix cells (6 harnesses × 9 roles × 2 launch modes)");
 }
 
 #[test]
-fn standin_board_lifecycle_exercises_all_9_roles_own_hands_fifo_after_ask_rework_and_worker_history() {
-    let scene = Scene::new(Door::TypedLine);
-
+fn standin_board_lifecycle_exercises_all_9_roles_fifo_after_ask_rework_and_worker_history() {
     // 1. Chief (checks T-1 when lead finishes), Lead (opens T-1, finishes T-1), and all taking roles.
     // The Chief's turns are taken by its messages in the order they reach it: w1's question may
     // come before lead1's result, as a standing seat's turn end is first looked at for a
     // refusal (`QM-A12`, `QM-A13`). So each turn reads, and checks T-1 on the one bringing it.
     let chief_turn = "cf4 inbox | grep -F 'result from lead1 · T-1' > /dev/null \
                       && cf4 task check T-1 'Verified all role outputs and tests.'";
-    scene.member("chief", "chief", &[chief_turn; 6]);
+    let scene = Scene::new_chief(Door::TypedLine, &[chief_turn; 6]);
     scene.member(
         "lead1",
         "lead",
@@ -408,9 +371,4 @@ fn standin_board_lifecycle_exercises_all_9_roles_own_hands_fifo_after_ask_rework
     // 6. Lead finishes T-1 via PTY, then Chief verifies and checks T-1 via PTY!
     scene.cf4_as_chief(&["say", "lead1", "All tasks done; finish T-1."]);
     scene.wait_task("T-1", TaskState::Checked);
-
-    // 7. Live `own_hands` toggles on Chief only (Lead refused).
-    assert!(scene.cf4(&["team", "hands", "chief", "on"]).contains("own hands"));
-    assert!(scene.cf4(&["team", "hands", "chief", "off"]).contains("own hands"));
-    assert!(scene.cf4_fails(&["team", "hands", "lead1", "on"]).contains("own hands"));
 }

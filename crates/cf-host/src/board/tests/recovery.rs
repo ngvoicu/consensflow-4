@@ -26,7 +26,6 @@ async fn recover_cut_turn_requeues_coordinator_host_cut_message_once() {
                 args: &[],
                 pass: "p-chief",
                 backup_of: None,
-                own_hands: false,
             },
             1,
         )
@@ -46,7 +45,6 @@ async fn recover_cut_turn_requeues_coordinator_host_cut_message_once() {
                 args: &[],
                 pass: "p-w1",
                 backup_of: None,
-                own_hands: false,
             },
             1,
         )
@@ -190,7 +188,6 @@ async fn recover_cut_turn_requeues_worker_message_only_when_task_matches_and_wor
                 args: &[],
                 pass: "p-w1",
                 backup_of: None,
-                own_hands: false,
             },
             1,
         )
@@ -295,10 +292,9 @@ async fn a11_08_a_host_opening_the_store_revokes_every_grant_an_earlier_host_iss
     let path = tmp.path().join("board.sqlite3");
     {
         let board = Board::new(Ledger::open(&path).unwrap(), Arc::new(ManualClock::at(1_000)));
-        let project = board.project_add(&Caller::Person, "/work/old", None).unwrap();
-        let chief =
-            board.member_add(&Caller::Person, &project, "chief", MemberRole::Chief, "mock", None, &[], "p-c").unwrap();
-        board.ledger().run_grant_issue("rg-earlier-host", chief.id, None, 1, 1_000).unwrap();
+        let team = [spec("chief", MemberRole::Chief, "mock")];
+        let (_, members) = board.project_start(&Caller::Person, "/work/old", None, &team, &["p-c".to_owned()]).unwrap();
+        board.ledger().run_grant_issue("rg-earlier-host", members[0].id, None, 1, 1_000).unwrap();
         assert!(matches!(board.caller(Some("rg-earlier-host")), Ok(Caller::Member(_))));
     }
     let cfg = BoardConfig {
@@ -392,8 +388,8 @@ async fn try_again_recovers_a_terminal_in_its_error_once_only_where_work_waits_a
     let tmp = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::at(NOW));
     let rt = make_runtime_with(tmp.path(), Arc::clone(&clock), vec![Arc::new(NamedHarness("shared"))]);
-    let p = project_of(&rt, tmp.path(), "p");
-    let paused = project_of(&rt, tmp.path(), "q");
+    let p = project_with_chief(&rt, tmp.path(), "p");
+    let paused = project_with_chief(&rt, tmp.path(), "q");
     let worker = |project: &cf_ledger::Project, name: &str| {
         let member = member_on(&rt, project, name, MemberRole::Worker, "shared", None, None);
         routed_task_on(&rt, project, &member)
@@ -467,7 +463,7 @@ async fn try_again_recovers_a_terminal_in_its_error_once_only_where_work_waits_a
 async fn a_report_other_than_an_error_forgets_a_try_again_and_try_again_takes_only_its_own_member() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = named_runtime(tmp.path());
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None, None);
     let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "shared", None, None);
     let w3 = member_on(&rt, &p, "w3", MemberRole::Worker, "other", None, None);
@@ -1126,8 +1122,7 @@ mod held_restart {
         for proven in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
             let (rt, _) = file_runtime(tmp.path());
-            let p = project_of(&rt, tmp.path(), "p");
-            member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+            let p = project_with_chief(&rt, tmp.path(), "p");
             let seat = member_on(&rt, &p, "seat", MemberRole::Worker, "mock", None, None);
             let key = routed_task_on(&rt, &p, &seat);
             let task = key.task.unwrap();
@@ -1869,7 +1864,7 @@ async fn a_coordinator_tried_again_with_nothing_to_read_is_recovered_by_the_firs
 async fn a_worker_cut_off_in_its_task_with_nothing_to_read_is_due_for_its_try_again() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), vec![Arc::new(NamedHarness("shared"))]);
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let worker = |name: &str| {
         let member = member_on(&rt, &p, name, MemberRole::Worker, "shared", None, None);
         routed_task_on(&rt, &p, &member)
@@ -1945,7 +1940,6 @@ async fn recover_cut_turn_leaves_a_question_whose_task_is_over_or_deleted() {
                     args: &[],
                     pass: &pass,
                     backup_of: None,
-                    own_hands: false,
                 };
                 ledger.member_add(&new, 1).unwrap()
             };
@@ -2301,7 +2295,7 @@ async fn early_worker_read_is_scoped_and_survives_late_reports_on_shutdown() {
     for (working, more) in [(false, false), (false, true), (true, false), (true, true)] {
         let tmp = tempfile::tempdir().unwrap();
         let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
-        let p = project_of(&rt, tmp.path(), "p");
+        let p = project_with_chief(&rt, tmp.path(), "p");
         let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
         let ledger = rt.board.ledger();
         let key = routed_task_on(&rt, &p, &worker);
@@ -2384,7 +2378,7 @@ async fn a_stale_inbox_run_rolls_back_the_message_task_and_receipt() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
     let rt = disk_runtime(tmp.path());
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
     let key = routed_task_on(&rt, &p, &w);
     let task = key.task.unwrap();
@@ -2701,7 +2695,7 @@ async fn sibling_conflict_rearms_an_attempt_already_in_flight() {
 async fn sibling_delivery(in_flight: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let rt = disk_runtime(tmp.path());
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
     let (a, b) = (routed_task_on(&rt, &p, &w), routed_task_on(&rt, &p, &w));
     for (key, grant) in [(a, "rg-a"), (b, "rg-b")] {
@@ -2821,7 +2815,7 @@ fn worker_read_before_enter(person: bool) {
     use cf_proto::board::message_label;
     let tmp = tempfile::tempdir().unwrap();
     let rt = disk_runtime(tmp.path());
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
     let key = routed_task_on(&rt, &p, &worker);
     rt.board.ledger().run_grant_issue("rg-w", worker.id, key.task, 1, 10_000).unwrap();
@@ -3224,7 +3218,7 @@ async fn delivery_overlap_replay_preserves_file_retry_and_notice() {
 async fn delivery_overlap_sibling_refusal_invalidates_a_pending_command() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
     let (a, b) = (routed_task_on(&rt, &p, &w), routed_task_on(&rt, &p, &w));
     unread_in(&rt, &p, a);
@@ -3976,8 +3970,10 @@ mod lost_link {
         let taken = rt.take_lost_link(key, &pane.id, pane.run_gen, at).unwrap();
         let spent = incident(&e).unwrap();
         assert!(spent.noticed && spent.relaunched);
-        assert!(matches!(e.call(seat_switch("plain", false, fresh)), Ok(BoardReply::MemberSwitched { member, moves })
-            if member.switching_to.is_some() && moves.is_empty()));
+        assert!(
+            matches!(e.call(seat_switch("plain", false, fresh)), Ok(BoardReply::MemberSwitched { member, moves, .. })
+            if member.switching_to.is_some() && moves.is_empty())
+        );
         if close_first {
             // The real stop succeeds. Report its result and the Close sweep as unconfirmed.
             inject_unconfirmed(rt, &pane.id, pane.run_gen);
@@ -5829,16 +5825,14 @@ mod lost_link {
         }
     }
 
-    /// The person reads the worker's task notice or the lead's seat notice on a board
-    /// without a Chief. With a Chief, the same notices go there without person commands.
-    fn stopped_notice(role: MemberRole, person: bool) {
+    /// The Chief reads a worker's task notice and a lead's seat notice, without person commands;
+    /// the person reads a Counsel's, with them.
+    fn stopped_notice(role: MemberRole) {
+        let person = role == MemberRole::Counsel;
         let e = Ends::new(role);
         let (rt, key) = (&e.rt, e.key);
         let ledger = rt.board.ledger();
         let chief = ledger.chief(e.project.id).unwrap().unwrap().id;
-        if person {
-            ledger.member_leave(chief, NOW).unwrap();
-        }
         if let Some(task) = key.task {
             ledger.task_set_given_by(task, None).unwrap();
             ledger.task_set_nudged(task, true).unwrap();
@@ -5881,23 +5875,18 @@ mod lost_link {
     }
 
     #[tokio::test]
-    async fn stopped_task_to_person_injected() {
-        stopped_notice(MemberRole::Worker, true);
-    }
-
-    #[tokio::test]
     async fn stopped_task_to_chief_injected() {
-        stopped_notice(MemberRole::Worker, false);
+        stopped_notice(MemberRole::Worker);
     }
 
     #[tokio::test]
     async fn stopped_seat_to_person_injected() {
-        stopped_notice(MemberRole::Lead, true);
+        stopped_notice(MemberRole::Counsel);
     }
 
     #[tokio::test]
     async fn stopped_seat_to_chief_injected() {
-        stopped_notice(MemberRole::Lead, false);
+        stopped_notice(MemberRole::Lead);
     }
 
     #[tokio::test]
@@ -5907,7 +5896,7 @@ mod lost_link {
         let ledger = rt.board.ledger();
         let sibling = e.task();
         ledger.task_set_given_by(sibling.task.unwrap(), None).unwrap();
-        ledger.member_leave(ledger.chief(e.project.id).unwrap().unwrap().id, NOW).unwrap();
+        let chief = ledger.chief(e.project.id).unwrap().unwrap().id;
         let other = e.pane(sibling);
         let taken = rt.take_lost_link(e.key, &pane.id, pane.run_gen, at).unwrap();
         let before = Snapshot::of(rt, e.key);
@@ -5917,7 +5906,7 @@ mod lost_link {
         rt.pane_ended(sibling, &other.id);
         assert_kept(&before, &Snapshot::of(rt, e.key));
         assert!(matches!(e.start(), Err(BoardError::Refused(_))));
-        let messages = ledger.unread_for_person(e.project.id).unwrap();
+        let messages = ledger.unread_for_member(chief).unwrap();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].task_id, sibling.task);
         let body = &messages[0].body;
@@ -5928,8 +5917,8 @@ mod lost_link {
         assert!(rt.start_blocked(e.key).is_some());
         rt.end_lost_link(&taken);
         pane.assert_ended();
-        assert!(body.contains("still being stopped") && body.contains("wait"), "{body}");
-        assert!(!body.contains("cf4 team") && !body.contains("stop it again"), "{body}");
+        assert!(body.contains("still being stopped") && body.contains("once the board confirms the stop"), "{body}");
+        assert!(!body.contains("cf4 ") && !body.contains("stop it again"), "{body}");
     }
 
     #[tokio::test]
@@ -6683,6 +6672,7 @@ mod cid08_reminder_lifecycle {
         let tmp = tempfile::tempdir().unwrap();
         let rt = disk_runtime(tmp.path());
         let p = project_of(&rt, tmp.path(), "p");
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
         let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
         let ledger = rt.board.ledger();
 
@@ -6723,7 +6713,6 @@ mod cid08_reminder_lifecycle {
                     args: &[],
                     pass: "p-w1-backup",
                     backup_of: Some(w1.id),
-                    own_hands: false,
                 },
                 1,
             )
@@ -6735,7 +6724,6 @@ mod cid08_reminder_lifecycle {
 
         // 5. Explicit MemberStart (via start_by_the_person after guards pass) clears reminder
         //    and updates live.telling.reminder_unresolved(false).
-        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
         let ckey = PaneKey::own(chief.id);
         seed_reminder(ledger, chief.id, None);
         let mut telling = Telling::new(Way::Command { enter_after_ms: 300, taken_within_ms: 30_000 }, 0, 0);
@@ -7062,7 +7050,7 @@ mod cid08_reminder_lifecycle {
     async fn cid08_relaunch_held_clears_reminder_in_end_hold_transaction() {
         let tmp = tempfile::tempdir().unwrap();
         let rt = disk_runtime(tmp.path());
-        let p = project_of(&rt, tmp.path(), "p");
+        let p = project_with_chief(&rt, tmp.path(), "p");
         let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
         let key = routed_task_on(&rt, &p, &w1);
         let task_id = key.task.unwrap();

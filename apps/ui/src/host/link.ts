@@ -65,7 +65,6 @@ const BACKOFF_STEPS_MS = [500, 1000, 2000, 5000, 15_000] as const;
 const MAX_BACKOFF_MS = 15_000;
 
 const DURABLE_BOARD_MUTATIONS = new Set([
-  "projectAdd",
   "projectStart",
   "projectClose",
   "projectResume",
@@ -82,7 +81,6 @@ const DURABLE_BOARD_MUTATIONS = new Set([
   "memberChange",
   "memberTier",
   "memberBackup",
-  "memberHands",
   "taskNew",
   "taskAssign",
   "taskEdit",

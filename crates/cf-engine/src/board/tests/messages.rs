@@ -22,34 +22,28 @@ fn a_question_to_the_person_waits_for_them_until_they_answer_it_read_or_not() {
 }
 
 #[test]
-fn dismissing_a_question_leaves_its_task_waiting_for_a_real_answer() {
-    let Leads { board, project, lead, w1: worker, .. } = leads(false);
+fn a_dismissed_question_leaves_the_inbox_and_can_still_be_answered() {
+    let Demo { board, project, chief, .. } = demo();
     let you = Caller::Person;
-    let task = board.task_new_given(&you, &project, "Greeting", "Write it.", "w1").unwrap();
-    board.inbox(&worker, &project).unwrap();
-    let question = board.ask(&worker, Some(task.id), "Which greeting?").unwrap();
-    let other = board.ask(&lead, None, "Which colour?").unwrap();
+    let question = board.ask(&chief, None, "Which greeting?").unwrap();
+    let other = board.ask(&chief, None, "Which colour?").unwrap();
     for _ in 0..2 {
         assert_eq!(board.inbox(&you, &project).unwrap(), [question.clone(), other.clone()]);
     }
 
-    let waiting = board.reread(task.id).unwrap();
-    assert_eq!(waiting.state, TaskState::Waiting);
     let ledger = board.ledger();
     let mut expected = ledger.messages_of(project.id).unwrap();
     let dismissed = board.question_dismiss(&you, &project, question.id).unwrap();
     expected.iter_mut().find(|m| m.id == question.id).unwrap().read_at_ms = Some(board.now());
     assert_eq!(ledger.messages_of(project.id).unwrap(), expected);
-    assert_eq!(board.reread(task.id).unwrap(), waiting);
-    assert!(board.inbox(&worker, &project).unwrap().is_empty());
+    assert!(board.inbox(&chief, &project).unwrap().is_empty());
     assert!(board.question_waits(&dismissed).unwrap());
     assert_eq!(board.inbox(&you, &project).unwrap(), [other]);
     assert!(matches!(board.question_dismiss(&you, &project, question.id), Err(BoardError::Refused(_))));
 
     let answer = board.answer(&you, &project, question.id, "Hello.").unwrap();
     assert_eq!(answer.reply_to, Some(question.id));
-    assert_eq!(board.inbox(&worker, &project).unwrap(), [answer]);
-    assert_eq!(board.reread(task.id).unwrap().state, TaskState::Working);
+    assert_eq!(board.inbox(&chief, &project).unwrap(), [answer]);
 }
 
 #[test]
@@ -58,7 +52,7 @@ fn only_the_person_can_dismiss_a_question_still_open_in_their_own_inbox() {
     let Demo { board, project, chief, worker } = &demo;
     let you = Caller::Person;
     let ledger = board.ledger();
-    let other = board.project_add(&you, "/work/other", None).unwrap();
+    let other = started(board, "/work/other", None, "p-other-chief");
     let open = board.ask(chief, None, "For you?").unwrap();
     let note = board.say(chief, project, PERSON, "A note.").unwrap();
     let task = given(&demo);
@@ -166,6 +160,8 @@ fn switch_paused_chief(demo: &Demo, to: &str, fresh: bool) {
                 cause: &SwitchCause::Person,
                 exchange_with: None,
                 skip_history: fresh,
+                active_specs: None,
+                had_outgoing_session: false,
             },
         )
         .unwrap();
@@ -911,12 +907,6 @@ fn a_task_records_who_gave_it_and_what_comes_of_it_goes_to_its_owner() {
     demo.board.task_finish(&demo.worker, None, "done").unwrap();
     let told = read(&demo, &demo.chief);
     assert_eq!((told.len(), told[0].kind), (1, MessageKind::Result));
-
-    // With no Chief on the board, the person owns what is given.
-    let alone = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
-    let project = alone.project_add(&Caller::Person, "/work/alone", None).unwrap();
-    let task = alone.task_new(&Caller::Person, &project, "Work", "Do it.").unwrap();
-    assert_eq!(alone.owner_of(&task).unwrap(), Party::Person);
 }
 
 /// A worker's note goes where it belongs ([`Board::note_goes_to`]), never to another
@@ -925,7 +915,7 @@ fn a_task_records_who_gave_it_and_what_comes_of_it_goes_to_its_owner() {
 #[test]
 fn each_taking_role_is_told_its_notes_go_to_whoever_gave_its_task() {
     for role in MemberRole::TAKING {
-        let brief = text::role_brief(role.word(), role, false, &[], text::Channel::Cli);
+        let brief = text::role_brief(role.word(), role, &[], text::Channel::Cli);
         assert!(brief.contains(text::NOTES_GO), "{role:?}: {brief}");
     }
 }
@@ -1206,4 +1196,343 @@ fn a_task_in_line_after_another_is_told_through_whoever_holds_that_one() {
     assert!(told.brief.ends_with("- @lead1 wrote: Start from two."), "{}", told.brief);
     let refused = board.say_or_tell(&lead, &project, "w2", "Review it.", Some(third.id)).unwrap_err().to_string();
     assert!(refused.contains(&format!("{} waits in line for w1, not w2", task_label(third.id))), "{refused}");
+}
+
+// ── SW-03 Context Handover unit tests ──────────────────────────────────────────────────────────
+
+fn switch_with_options(
+    board: &Board,
+    member_id: i64,
+    active_specs: Option<&str>,
+    had_outgoing_session: bool,
+) -> String {
+    board
+        .member_switch(
+            member_id,
+            &Switching {
+                to: Runs { harness: "codex", model: Some("m-2"), effort: None, model_name: None, args: &[] },
+                from_words: "claude",
+                to_words: "codex (m-2)",
+                from_model: None,
+                from_effort: None,
+                cut: false,
+                cut_began_ms: None,
+                read_in_cut_turn: None,
+                cut_by: text::CutBy::Switch,
+                cause: &SwitchCause::Person,
+                exchange_with: None,
+                skip_history: false,
+                active_specs,
+                had_outgoing_session,
+            },
+        )
+        .unwrap();
+    let unread = board.ledger().unread_for_member(member_id).unwrap();
+    unread.into_iter().rev().find(|m| m.kind == MessageKind::Handover).expect("a hand-over").body
+}
+
+#[test]
+fn sw03_short_ack_preserves_prior_substantive_request_in_board_and_said() {
+    use crate::board::handover::is_short_ack;
+    use cf_ledger::{SaidCopy, SaidLine, Sayer};
+
+    for ack in ["OK", "ok.", "Okay!", "proceed", "Proceed.", "yes, sounds good!", "LGTM", "Thanks, go ahead!", "do it"]
+    {
+        assert!(is_short_ack(ack), "expected short ack: {ack:?}");
+    }
+    for substantive in [
+        "Implement OAuth2 PKCE login",
+        "OK, change the timeout to 30 seconds instead",
+        "Proceed with option B and skip Redis",
+    ] {
+        assert!(!is_short_ack(substantive), "must NOT treat substantive request as ack: {substantive:?}");
+    }
+
+    let demo = demo();
+    let you = Caller::Person;
+    let chief_id = member_of(&demo.chief).id;
+    let ledger = demo.board.ledger();
+
+    // Board messages: substantive request followed by "OK" and "proceed!"
+    demo.board.say(&you, &demo.project, "chief", "Migrate session tokens to rotating refresh keys.").unwrap();
+    demo.board.say(&you, &demo.project, "chief", "OK").unwrap();
+    demo.board.say(&you, &demo.project, "chief", "proceed!").unwrap();
+
+    // Terminal dialogue in `said_of`: substantive request + tool dump + reasoning + reply + trailing "OK, go ahead."
+    ledger.conversation_set(chief_id, None, "claude", "sess-1", 1_000).unwrap();
+    let lines = [
+        SaidLine {
+            id: 0,
+            who: Sayer::Person,
+            text: "Design the rate-limiter middleware with token buckets.".into(),
+            at_ms: Some(1_100),
+        },
+        SaidLine { id: 0, who: Sayer::Reasoning, text: "SECRET_REASONING_TRACE".into(), at_ms: Some(1_200) },
+        SaidLine { id: 0, who: Sayer::Tool, text: "RAW_TOOL_DUMP bash rm -rf /tmp/scratch".into(), at_ms: Some(1_300) },
+        SaidLine {
+            id: 0,
+            who: Sayer::Agent,
+            text: "Drafted the token-bucket rate limiter design. Ready to implement?".into(),
+            at_ms: Some(1_400),
+        },
+        SaidLine { id: 0, who: Sayer::Person, text: "OK, go ahead.".into(), at_ms: Some(1_500) },
+    ];
+    ledger
+        .said_copy(
+            &SaidCopy {
+                member_id: chief_id,
+                harness: "claude",
+                conversation: "sess-1",
+                lines: Some(&lines),
+                from_start: true,
+                missing: None,
+            },
+            1_600,
+        )
+        .unwrap();
+
+    let handover = switch_with_options(&demo.board, chief_id, None, true);
+    // Board substantive request preserved alongside ack
+    assert!(handover.contains("Migrate session tokens to rotating refresh keys."), "{handover}");
+    assert!(handover.contains("followed by \"proceed!\""), "{handover}");
+    // Terminal substantive request + ack + last outgoing reply preserved; NO tool/reasoning dumps
+    assert!(handover.contains("Design the rate-limiter middleware with token buckets."), "{handover}");
+    assert!(handover.contains("followed by \"OK, go ahead.\""), "{handover}");
+    assert!(handover.contains("Drafted the token-bucket rate limiter design. Ready to implement?"), "{handover}");
+    assert!(handover.contains("no reply recorded after this"), "{handover}");
+    assert!(!handover.contains("RAW_TOOL_DUMP"), "{handover}");
+    assert!(!handover.contains("SECRET_REASONING_TRACE"), "{handover}");
+    assert!(!handover.contains("did not save a readable transcript"), "{handover}");
+}
+
+#[test]
+fn sw03_missing_transcript_not_masked_by_earlier_conversation() {
+    use cf_ledger::{SaidCopy, SaidLine, Sayer};
+
+    let demo = demo();
+    let chief_id = member_of(&demo.chief).id;
+    let ledger = demo.board.ledger();
+
+    // Case 1: Named active conversation exists, ZERO lines copied in `said_of`, ZERO board messages.
+    // Must NOT be masked by `EarlierConversation` pre-insert!
+    ledger.conversation_set(chief_id, None, "claude", "sess-missing", 1_000).unwrap();
+    let ho_empty = switch_with_options(&demo.board, chief_id, None, true);
+    assert!(ho_empty.contains("outgoing session's harness did not save a readable transcript"), "{ho_empty}");
+    assert!(!ho_empty.contains("Earlier recorded history is available"), "{ho_empty}");
+
+    // Case 2: Earlier session HAS lines in `said_of`, outgoing session has ZERO lines.
+    let old_lines = [SaidLine { id: 0, who: Sayer::Person, text: "Old topic".into(), at_ms: Some(1_000) }];
+    ledger
+        .said_copy(
+            &SaidCopy {
+                member_id: chief_id,
+                harness: "claude",
+                conversation: "sess-missing",
+                lines: Some(&old_lines),
+                from_start: true,
+                missing: None,
+            },
+            2_000,
+        )
+        .unwrap();
+    ledger.conversation_set(chief_id, None, "codex", "sess-second-missing", 3_000).unwrap();
+    let ho_partial = switch_with_options(&demo.board, chief_id, None, true);
+    assert!(ho_partial.contains("outgoing session's harness did not save a readable transcript"), "{ho_partial}");
+    assert!(ho_partial.contains("Earlier recorded history is still available"), "{ho_partial}");
+}
+
+#[test]
+fn sw03_open_work_deduplicates_prioritizes_and_caps() {
+    let demo = demo();
+    let you = Caller::Person;
+    let chief_id = member_of(&demo.chief).id;
+    let ledger = demo.board.ledger();
+
+    // Create a self-assigned task (given_by == chief AND assignee == chief) — must appear ONCE!
+    let self_task = ledger.task_add(demo.project.id, "Self-owned audit", "Audit", 1_000).unwrap();
+    ledger.task_set_given_by(self_task.id, Some(chief_id)).unwrap();
+    ledger.task_set_assignee(self_task.id, Some(chief_id), 1_000).unwrap();
+    ledger.task_set_state(self_task.id, TaskState::Working, 1_000).unwrap();
+
+    // Priority 2: a Done task waiting on Chief's decision
+    let done_task = demo.board.task_new_given(&demo.chief, &demo.project, "Done review", "Check", "w1").unwrap();
+    demo.board.inbox(&demo.worker, &demo.project).unwrap();
+    demo.board.task_finish(&demo.worker, Some(done_task.id), "All checks pass").unwrap();
+
+    // Priority 1: an unanswered question to Chief from w2 on a working task
+    let w2 = demo.board.member_add(&you, &demo.project, "w2", MemberRole::Worker, "pi", None, &[], "p-w2").unwrap();
+    let q_task = demo.board.task_new_given(&demo.chief, &demo.project, "Questioned work", "Do", "w2").unwrap();
+    let w2_q = demo.board.caller(Some(&format!("{}/{}", w2.pass, q_task.id))).unwrap();
+    demo.board.inbox(&w2_q, &demo.project).unwrap();
+    demo.board.ask(&w2_q, Some(q_task.id), "Should we bump the schema?").unwrap();
+
+    // Priority 4: 12 additional delegated tasks -> total work items = 1 question + 1 Done + 1 self + 13 delegated = 16 > 12!
+    for i in 1..=12 {
+        let t = ledger.task_add(demo.project.id, &format!("Delegated #{i}"), "Do", 1_000 + i).unwrap();
+        ledger.task_set_given_by(t.id, Some(chief_id)).unwrap();
+        ledger.task_set_assignee(t.id, Some(member_of(&demo.worker).id), 1_000 + i).unwrap();
+        ledger.task_set_state(t.id, TaskState::Working, 1_000 + i).unwrap();
+    }
+
+    // Priority 5: unread message waiting in Chief's inbox
+    demo.board.say(&you, &demo.project, "chief", "Check the release checklist.").unwrap();
+
+    let handover = switch_with_options(
+        &demo.board,
+        chief_id,
+        Some("Registry: .specs/registry.md\n- sw (active, 1/4): Switch"),
+        false,
+    );
+
+    // Self-assigned task appears ONCE (as "is yours"), NEVER duplicated as "is with @chief"
+    assert_eq!(handover.matches("Self-owned audit").count(), 1, "{handover}");
+    assert!(!handover.contains("is with @chief"), "{handover}");
+
+    // Priority order: (1) question < (2) Done < (3) assigned (self) < (4) delegated < (5) unread count
+    let pos_q = handover.find("Should we bump the schema?").expect("question");
+    let pos_done = handover.find("Done review").expect("done task");
+    let pos_own = handover.find("Self-owned audit").expect("self task");
+    let pos_delegated = handover.find("Questioned work").expect("delegated task");
+    let pos_more =
+        handover.find("... and 4 more open items on the board (check the board to see all)").expect("cap line");
+    let pos_unread = handover
+        .find("wait for you in your board inbox")
+        .or_else(|| handover.find("waits for you in your board inbox"))
+        .expect("unread count");
+    assert!(
+        pos_q < pos_done
+            && pos_done < pos_own
+            && pos_own < pos_delegated
+            && pos_delegated < pos_more
+            && pos_more < pos_unread,
+        "{handover}"
+    );
+
+    // Active specs section + reference-only framing + channel-neutral (no `cf4 ` commands)
+    assert!(
+        handover.contains("Active project specifications (reference):\nRegistry: .specs/registry.md"),
+        "{handover}"
+    );
+    assert!(handover.contains("This handover is reference context only"), "{handover}");
+    assert!(!handover.contains("Then tell "), "{handover}");
+    assert!(!handover.contains("cf4 "), "handover must stay channel-neutral: {handover}");
+}
+
+#[test]
+fn sw03_role_isolation_counsel_lead_chief_and_withheld_exclusion() {
+    use cf_ledger::{SaidCopy, SaidLine, Sayer};
+
+    let demo = demo();
+    let you = Caller::Person;
+    let chief_id = member_of(&demo.chief).id;
+    let ledger = demo.board.ledger();
+
+    let lead1 = demo.board.member_add(&you, &demo.project, "lead1", MemberRole::Lead, "pi", None, &[], "p-l1").unwrap();
+    let _lead2 =
+        demo.board.member_add(&you, &demo.project, "lead2", MemberRole::Lead, "pi", None, &[], "p-l2").unwrap();
+    let c1 =
+        demo.board.member_add(&you, &demo.project, "counsel1", MemberRole::Counsel, "pi", None, &[], "p-c1").unwrap();
+    let c2 =
+        demo.board.member_add(&you, &demo.project, "counsel2", MemberRole::Counsel, "pi", None, &[], "p-c2").unwrap();
+
+    // Private Person -> Chief board message + Chief terminal transcript
+    demo.board.say(&you, &demo.project, "chief", "CHIEF_PRIVATE_BOARD_SECRET").unwrap();
+    ledger
+        .said_copy(
+            &SaidCopy {
+                member_id: chief_id,
+                harness: "pi",
+                conversation: "c-chief",
+                lines: Some(&[SaidLine {
+                    id: 0,
+                    who: Sayer::Person,
+                    text: "CHIEF_PRIVATE_TERMINAL_SECRET".into(),
+                    at_ms: Some(10),
+                }]),
+                from_start: true,
+                missing: None,
+            },
+            10,
+        )
+        .unwrap();
+
+    // Counsel1 pending (withheld) draft to Chief + Person -> Counsel1 + Counsel1 terminal transcript
+    demo.board.say(&Caller::Member(c1.clone()), &demo.project, "chief", "COUNSEL1_WITHHELD_DRAFT").unwrap();
+    demo.board.say(&you, &demo.project, "counsel1", "COUNSEL1_OWN_TOPIC").unwrap();
+    ledger
+        .said_copy(
+            &SaidCopy {
+                member_id: c1.id,
+                harness: "pi",
+                conversation: "c-c1",
+                lines: Some(&[SaidLine {
+                    id: 0,
+                    who: Sayer::Person,
+                    text: "COUNSEL1_TERMINAL_NOTE".into(),
+                    at_ms: Some(10),
+                }]),
+                from_start: true,
+                missing: None,
+            },
+            10,
+        )
+        .unwrap();
+
+    // Counsel2 private message + withheld draft
+    demo.board.say(&you, &demo.project, "counsel2", "COUNSEL2_PRIVATE_TOPIC").unwrap();
+    demo.board.say(&Caller::Member(c2.clone()), &demo.project, "chief", "COUNSEL2_WITHHELD_DRAFT").unwrap();
+
+    // Lead1 vs Lead2 tasks and Chief messages
+    demo.board.task_new_given(&demo.chief, &demo.project, "LEAD1_FEATURE", "Build L1", "lead1").unwrap();
+    demo.board.task_new_given(&demo.chief, &demo.project, "LEAD2_FEATURE", "Build L2", "lead2").unwrap();
+    demo.board.say(&demo.chief, &demo.project, "lead1", "LEAD1_DIRECTIVE").unwrap();
+    demo.board.say(&demo.chief, &demo.project, "lead2", "LEAD2_DIRECTIVE").unwrap();
+
+    // 1. Counsel1 handover: ONLY Counsel1's own context, ZERO tasks/Chief/Lead/Counsel2/withheld leaks.
+    let ho_c1 = switch_with_options(&demo.board, c1.id, None, false);
+    assert!(ho_c1.contains("COUNSEL1_OWN_TOPIC"), "{ho_c1}");
+    assert!(ho_c1.contains("COUNSEL1_TERMINAL_NOTE"), "{ho_c1}");
+    for forbidden in [
+        "CHIEF_PRIVATE_BOARD_SECRET",
+        "CHIEF_PRIVATE_TERMINAL_SECRET",
+        "COUNSEL1_WITHHELD_DRAFT",
+        "COUNSEL2_PRIVATE_TOPIC",
+        "COUNSEL2_WITHHELD_DRAFT",
+        "LEAD1_FEATURE",
+        "LEAD2_FEATURE",
+        "LEAD1_DIRECTIVE",
+        "LEAD2_DIRECTIVE",
+    ] {
+        assert!(!ho_c1.contains(forbidden), "Counsel1 handover leaked {forbidden}: {ho_c1}");
+    }
+
+    // 2. Lead1 handover: ONLY Lead1's own work & Chief -> Lead1 messages, ZERO Chief private / Lead2 / Counsel leaks.
+    let ho_l1 = switch_with_options(&demo.board, lead1.id, None, false);
+    assert!(ho_l1.contains("LEAD1_FEATURE"), "{ho_l1}");
+    assert!(ho_l1.contains("LEAD1_DIRECTIVE"), "{ho_l1}");
+    for forbidden in [
+        "CHIEF_PRIVATE_BOARD_SECRET",
+        "CHIEF_PRIVATE_TERMINAL_SECRET",
+        "COUNSEL1_WITHHELD_DRAFT",
+        "COUNSEL1_OWN_TOPIC",
+        "COUNSEL2_PRIVATE_TOPIC",
+        "LEAD2_FEATURE",
+        "LEAD2_DIRECTIVE",
+    ] {
+        assert!(!ho_l1.contains(forbidden), "Lead1 handover leaked {forbidden}: {ho_l1}");
+    }
+
+    // 3. Chief handover: ZERO withheld Counsel drafts or Counsel private topics/transcripts.
+    let ho_chief = switch_with_options(&demo.board, chief_id, None, false);
+    assert!(ho_chief.contains("CHIEF_PRIVATE_BOARD_SECRET"), "{ho_chief}");
+    assert!(ho_chief.contains("CHIEF_PRIVATE_TERMINAL_SECRET"), "{ho_chief}");
+    for forbidden in [
+        "COUNSEL1_WITHHELD_DRAFT",
+        "COUNSEL2_WITHHELD_DRAFT",
+        "COUNSEL1_OWN_TOPIC",
+        "COUNSEL1_TERMINAL_NOTE",
+        "COUNSEL2_PRIVATE_TOPIC",
+    ] {
+        assert!(!ho_chief.contains(forbidden), "Chief handover leaked {forbidden}: {ho_chief}");
+    }
 }

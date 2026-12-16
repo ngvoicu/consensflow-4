@@ -148,6 +148,8 @@ pub(super) fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> L
         error_seq: 0,
         briefed: true,
         role_in_harness: true,
+        rules_owed: false,
+        began_elsewhere: false,
         brief_revision: 0,
         launch_revision: 0,
         team_told: None,
@@ -231,6 +233,29 @@ pub(super) fn project_of(rt: &BoardRuntime, tmp: &Path, slug: &str) -> cf_ledger
     rt.board.ledger().project_add(slug, slug, &dir.to_string_lossy(), 1).unwrap()
 }
 
+/// As [`project_of`], with the Chief every project has, `chief`, on the mock harness. No
+/// terminal of its runs.
+pub(super) fn project_with_chief(rt: &BoardRuntime, tmp: &Path, slug: &str) -> cf_ledger::Project {
+    let project = project_of(rt, tmp, slug);
+    member_on(rt, &project, "chief", MemberRole::Chief, "mock", None, None);
+    project
+}
+
+/// A member of a new project's team, on `harness`.
+fn spec(name: &str, role: MemberRole, harness: &str) -> cf_proto::board::MemberSpec {
+    cf_proto::board::MemberSpec {
+        name: name.to_owned(),
+        role,
+        harness: harness.to_owned(),
+        model: None,
+        effort: None,
+        read: None,
+        args: Vec::new(),
+        tier: None,
+        backup_of: None,
+    }
+}
+
 pub(super) fn member_on(
     rt: &BoardRuntime,
     project: &cf_ledger::Project,
@@ -257,7 +282,6 @@ pub(super) fn member_on(
                 args: &[],
                 pass: &pass,
                 backup_of,
-                own_hands: false,
             },
             1,
         )

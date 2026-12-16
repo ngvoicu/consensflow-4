@@ -3,8 +3,7 @@
 # step 1, and ended here (the team spec's TEAM-39). A Chief, two leads and two team members on
 # four harnesses, made in New project, build a small Python package of two features from one
 # brief typed to the Chief, as a person would:
-#   W1  the team, each on the model picked from its own harness's list, with no arguments, and
-#       "do with your own hands" off for the Chief and the leads;
+#   W1  the team, each on the model picked from its own harness's list, with no arguments;
 #   W2  the brief typed into the Chief's terminal; the Chief asks you the package's name first,
 #       answered in the inbox;
 #   W3  the Chief gives each lead a feature; each lead gives its tasks out by role and tier;
@@ -22,7 +21,7 @@
 #   SCENARIO=team PROJECT_DIR=~/cf4-claude-check scripts/live/app-run.sh claude
 #
 # SCENARIO=leads (the candidate spec's CAND-19): the same with three leads and a third feature.
-#   - lead3 has "do with its own hands" on, writes its feature itself, and gives out no task;
+#   - lead3 is asked to write its feature directly and give out no task;
 #   - the two team members are shared: lead1's and lead2's work goes to each by role and tier;
 #   - the Chief asks you the package's version, and gives lead3 its feature only once you have
 #     answered. W4 is the restart while that question waits for you: unanswered before, still
@@ -36,14 +35,14 @@ json() { printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.st
 NAME=textkit
 if [ "${SCENARIO:-team}" = leads ]; then
   LEADS="lead1 lead2 lead3"
-  # The lead with its own hands on, which gives out no task, and gets its feature only once you
+  # The lead asked to deliver directly (giving out no task), getting its feature only once you
   # have answered the version: the question held across the restart, known by its words.
-  OWN_HANDS=lead3
+  DIRECT_LEADS=lead3
   HOLD_WORDS=version
   VERSION=4.7.2
 else
   LEADS="lead1 lead2"
-  OWN_HANDS=
+  DIRECT_LEADS=
   HOLD_WORDS=
   VERSION=
 fi
@@ -110,7 +109,7 @@ save_board() {
 }
 # The team and the tasks as the board has them, without what changes by itself (status, panes).
 team_and_tasks() {
-  q "print(json.dumps({'members': [{k: m[k] for k in ('name', 'role', 'tier', 'roles', 'harness', 'model', 'effort', 'args', 'ownHands')} for m in b['members']], 'tasks': [{k: t.get(k) for k in ('id', 'title', 'state', 'assignee', 'result', 'routed', 'checked')} for t in b['tasks']]}, indent=1, sort_keys=True))"
+  q "print(json.dumps({'members': [{k: m[k] for k in ('name', 'role', 'tier', 'roles', 'harness', 'model', 'effort', 'args')} for m in b['members']], 'tasks': [{k: t.get(k) for k in ('id', 'title', 'state', 'assignee', 'result', 'routed', 'checked')} for t in b['tasks']]}, indent=1, sort_keys=True))"
 }
 # Each question waiting for you, answered in the inbox, all at one opening: the one this run
 # expects as the person would; any other "your call", noted. The Chief's question that holds
@@ -240,31 +239,18 @@ PICKED=$(printf '%s\n' "$TEAM" | while IFS='|' read -r who name harness words ef
 done | tr '\n' ';')
 case "$PICKED" in *FAILED*|*Error*) fail "a model could not be picked: $PICKED" ;; esac
 log "picked: $PICKED"
-# Its own hands on for each lead in OWN_HANDS, off for the Chief and every other lead.
-while IFS='|' read -r who name harness words effort slot; do
-  [ -z "$slot" ] || continue
-  case " $OWN_HANDS " in
-    *" $name "*)
-      door "return window.__t.check('input[aria-label=\"Do with its own hands: $who\"]', true)" < /dev/null > /dev/null || fail "do with its own hands could not be turned on for $who"
-      want=true ;;
-    *) want=false ;;
-  esac
-  [ "$(door "return document.querySelector('input[aria-label=\"Do with its own hands: $who\"]').checked" < /dev/null)" = "$want" ] || fail "do with its own hands is not $want for $who"
-done <<EOF
-$TEAM
-EOF
 door "window.__t.btn('Start project', 'dialog'); return 1" > /dev/null || fail "Start project was not pressed"
 wait_for 180 "the Chief and the leads to start" "all(M(n) and M(n)['running'] for n in ['chief'] + $LEADS_PY)"
 holds "sorted((m['name'], m['harness'], m['role'], m['tier']) for m in b['members'])==sorted($TEAM_WANT)" \
   || fail "the team is not as made: $(q "print(sorted((m['name'], m['harness'], m['role'], m['tier']) for m in b['members']))")"
-holds "all(m['args']==[] for m in b['members']) and all(M(n)['ownHands']==(n in '$OWN_HANDS'.split()) for n in ['chief'] + $LEADS_PY)" \
-  || fail "a member was given arguments, or its own hands are not as made ($(q "print({n: M(n)['ownHands'] for n in ['chief'] + $LEADS_PY})"))"
-pass "W1 team from the New project form, each as made (name, harness, role, tier: $TEAM_WANT); models picked from each harness's list ($PICKED); no arguments; own hands ${OWN_HANDS:+on for $OWN_HANDS, }off for the Chief and every other lead"
+holds "all(m['args']==[] for m in b['members'])" \
+  || fail "a member was given arguments: $(q "print({m['name']: m['args'] for m in b['members']})")"
+pass "W1 team from the New project form, each as made (name, harness, role, tier: $TEAM_WANT); models picked from each harness's list ($PICKED); no arguments"
 
 # W2. The brief, typed into the Chief's terminal as a person would; the Chief asks the name first.
 BRIEF="Please have a small Python package built in this folder, with the standard library only. Before anything else, ask me its name with cf4 ask, and wait for my answer. It has two features, one for each lead. Feature 1, for lead1: <name>/slug.py with slugify(text): lowercase it; each run of characters that are not a to z or 0 to 9 becomes one hyphen; no hyphen at either end. Feature 2, for lead2: <name>/roman.py with to_roman(n): the Roman numeral of n for 1 to 3999, raising ValueError for any other number. Each feature has its own unittest tests, in tests/test_slug.py and tests/test_roman.py, that pass with $PY -m unittest discover -s tests -t . run in this folder; <name>/__init__.py may be empty, and only one of the leads writes it. In each lead's brief, ask it to ask you one question about its feature with cf4 ask before it gives out any task, to give the code to a standard worker and the run of its tests to a standard tester, by role and tier, and to tell its worker to ask it one question with cf4 ask before writing. Answer the leads' questions yourself. Use only this folder and the board: no other tool, connector or site. When both features are finished and you have run their tests yourself, tell me so with cf4 say you."
 if [ "${SCENARIO:-team}" = leads ]; then
-  BRIEF="Please have a small Python package built in this folder, with the standard library only. Before anything else, ask me its name with cf4 ask, and wait for my answer. It has three features, one for each lead. Feature 1, for lead1: <name>/slug.py with slugify(text): lowercase it; each run of characters that are not a to z or 0 to 9 becomes one hyphen; no hyphen at either end. Feature 2, for lead2: <name>/roman.py with to_roman(n): the Roman numeral of n for 1 to 3999, raising ValueError for any other number. Feature 3, for lead3: <name>/caesar.py with caesar(text, shift): each letter a to z and A to Z moved shift places along the alphabet, wrapping round and keeping its case, any other character unchanged, shift may be negative or larger than 26; and <name>/__init__.py, which only lead3 writes, holding __version__ set to the version I give you. Give lead1 and lead2 their features first. Then ask me with cf4 ask which version the package is, and give lead3 its feature only once I have answered, with that version in its brief. Each feature has its own unittest tests, in tests/test_slug.py, tests/test_roman.py and tests/test_caesar.py, that pass with $PY -m unittest discover -s tests -t . run in this folder. In lead1's and lead2's briefs, ask each to ask you one question about its feature with cf4 ask before it gives out any task, to give the code to a standard worker and the run of its tests to a standard tester, by role and tier, and to tell its worker to ask it one question with cf4 ask before writing. In lead3's brief, ask it to ask you one question about its feature with cf4 ask, then to write its code and its tests itself, with its own hands, and to give out no task. Answer the leads' questions yourself. Use only this folder and the board: no other tool, connector or site. When all three features are finished and you have run their tests yourself, tell me so with cf4 say you."
+  BRIEF="Please have a small Python package built in this folder, with the standard library only. Before anything else, ask me its name with cf4 ask, and wait for my answer. It has three features, one for each lead. Feature 1, for lead1: <name>/slug.py with slugify(text): lowercase it; each run of characters that are not a to z or 0 to 9 becomes one hyphen; no hyphen at either end. Feature 2, for lead2: <name>/roman.py with to_roman(n): the Roman numeral of n for 1 to 3999, raising ValueError for any other number. Feature 3, for lead3: <name>/caesar.py with caesar(text, shift): each letter a to z and A to Z moved shift places along the alphabet, wrapping round and keeping its case, any other character unchanged, shift may be negative or larger than 26; and <name>/__init__.py, which only lead3 writes, holding __version__ set to the version I give you. Give lead1 and lead2 their features first. Then ask me with cf4 ask which version the package is, and give lead3 its feature only once I have answered, with that version in its brief. Each feature has its own unittest tests, in tests/test_slug.py, tests/test_roman.py and tests/test_caesar.py, that pass with $PY -m unittest discover -s tests -t . run in this folder. In lead1's and lead2's briefs, ask each to ask you one question about its feature with cf4 ask before it gives out any task, to give the code to a standard worker and the run of its tests to a standard tester, by role and tier, and to tell its worker to ask it one question with cf4 ask before writing. In lead3's brief, ask it to ask you one question about its feature with cf4 ask, then to write its code and its tests directly itself and to give out no task. Answer the leads' questions yourself. Use only this folder and the board: no other tool, connector or site. When all three features are finished and you have run their tests yourself, tell me so with cf4 say you."
 fi
 printf '%s\n' "$BRIEF" > "$OUT/brief.txt"
 wait_for 120 "the Chief to be idle before it is typed to" "ready('chief')"
@@ -419,7 +405,7 @@ pass "W6 the package does what was asked, as this run checks it ($NAME.slug.slug
 sleep 10
 save_board "end"
 python3 -I "$ROOT/scripts/live/team-checks.py" "$OUT/messages-end.json" "$OUT/board-end.json" $LEADS \
-  ${OWN_HANDS:+--own-hands $OWN_HANDS} $([ "${SCENARIO:-team}" = leads ] && echo --shared) > "$OUT/team-checks.txt" 2>&1 \
+  ${DIRECT_LEADS:+--direct $DIRECT_LEADS} $([ "${SCENARIO:-team}" = leads ] && echo --shared) > "$OUT/team-checks.txt" 2>&1 \
   || fail "what reached whom: $(grep FAIL "$OUT/team-checks.txt")"
 pass "W7 what reached whom, over $(python3 -c "import json; print(len(json.load(open('$OUT/messages-end.json'))['messages']))") messages: $(sed 's/^PASS  //' "$OUT/team-checks.txt" | tr '\n' ';')"
 

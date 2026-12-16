@@ -29,7 +29,7 @@ import {
 import { InstanceCount, type SlotCard, SlotGrid, type SlotOpenForm, slotWords } from "../SlotGrid";
 import { harnessName } from "../words";
 import { FolderPickerDialog } from "./FolderPickerDialog";
-import { emptyDraft, MemberFields, OwnHands, useHarnesses } from "./MemberFields";
+import { emptyDraft, MemberFields, useHarnesses } from "./MemberFields";
 import { SpecsSection } from "./SpecsSection";
 
 interface KeyedCounsel {
@@ -488,7 +488,6 @@ export function NewProjectDialog({
               </div>
               <div className="leader-fields">
                 <MemberFields draft={chief} harnesses={harnesses} models={models} onChange={setChief} about="the Chief" />
-                <OwnHands draft={chief} onChange={setChief} about="the Chief" />
               </div>
             </div>
             {counsels.map(({ id, draft: counsel }, at) => {

@@ -686,17 +686,62 @@ mod tests {
     // A real host, in this process, on a socket of the test's own
     // -----------------------------------------------------------------------------------------
 
+    fn noop_program() -> String {
+        if cfg!(windows) {
+            Env::from_process().text("COMSPEC").unwrap_or(r"C:\Windows\System32\cmd.exe").to_owned()
+        } else {
+            "/usr/bin/true".to_owned()
+        }
+    }
+
+    fn noop_args() -> Vec<String> {
+        if cfg!(windows) {
+            vec!["/C".to_owned(), "exit".to_owned(), "0".to_owned()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// A harness whose terminal ends as it starts, so offline handoff tests never launch a real CLI.
+    struct NoopHarness;
+
+    impl cf_harness::Harness for NoopHarness {
+        fn id(&self) -> &'static str {
+            "noop"
+        }
+
+        fn flags(&self) -> &'static [cf_harness::Flag] {
+            &[]
+        }
+
+        fn launch(&self, _member: &cf_harness::MemberLaunch<'_>) -> cf_harness::LaunchSpec {
+            cf_harness::LaunchSpec {
+                program: noop_program(),
+                args: noop_args(),
+                env: Vec::new(),
+                files: Vec::new(),
+                door: cf_harness::DeliveryDoor::TypedLine { enter_after_ms: 250 },
+                status: cf_harness::StatusSource { settle_ms: 400, first_turn_within_ms: 0 },
+                briefed: true,
+                conversation: cf_harness::Named::NotKept,
+            }
+        }
+    }
+
     fn board_config(home: &Path) -> BoardConfig {
-        let mut env = Env::from_process();
-        env.set("HOME", home.to_string_lossy().into_owned());
-        env.set("CONSENSFLOW4_HOME", home.to_string_lossy().into_owned());
-        env.set("PATH", "");
+        let home_str = home.to_string_lossy().into_owned();
+        let env = Env::from_pairs([
+            ("HOME", home_str.as_str()),
+            ("USERPROFILE", home_str.as_str()),
+            ("CONSENSFLOW4_HOME", home_str.as_str()),
+            ("PATH", ""),
+        ]);
         BoardConfig {
             ledger_path: home.join("board.sqlite3"),
             launches_root: home.join("launches"),
-            cf4: PathBuf::from("/bin/true"),
+            cf4: PathBuf::from(noop_program()),
             env,
-            harnesses: cf_harness::all(),
+            harnesses: vec![Arc::new(NoopHarness)],
             leftovers: Leftovers::ListOnly,
         }
     }
@@ -707,34 +752,27 @@ mod tests {
         let added = person(
             session,
             None,
-            BoardCall::ProjectAdd {
+            BoardCall::ProjectStart {
                 dir: dir.to_string_lossy().into_owned(),
                 name: Some(name.into()),
-                new_project: false,
+                members: vec![cf_proto::board::MemberSpec {
+                    name: "chief".into(),
+                    role: cf_proto::MemberRole::Chief,
+                    tier: None,
+                    harness: "noop".into(),
+                    model: None,
+                    effort: None,
+                    read: None,
+                    args: Vec::new(),
+                    backup_of: None,
+                }],
+                specs: None,
             },
         )
         .await;
-        let BoardReply::Project { project, .. } = added else {
-            panic!("not added: {added:?}");
+        let BoardReply::ProjectStarted { project, .. } = added else {
+            panic!("not started: {added:?}");
         };
-        // Mandatory Chief (protocol 18): projects without a Chief cannot resume.
-        let chief = person(
-            session,
-            Some(&project.slug),
-            BoardCall::MemberAdd {
-                name: "chief".into(),
-                role: cf_proto::MemberRole::Chief,
-                tier: None,
-                harness: "pi".into(),
-                model: None,
-                effort: None,
-                read: None,
-                args: Vec::new(),
-                own_hands: None,
-            },
-        )
-        .await;
-        assert!(matches!(chief, BoardReply::Member { .. }), "{chief:?}");
         let stopped_chief = person(session, Some(&project.slug), BoardCall::MemberStop { name: "chief".into() }).await;
         assert!(matches!(stopped_chief, BoardReply::MemberStopped { .. }), "{stopped_chief:?}");
         project.slug

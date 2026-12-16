@@ -159,7 +159,7 @@ impl Watched {
     /// As [`Watched::start`], with `before` in its harness's log as its pane starts: not read.
     fn start_with(tmp: &Path, before: &[&str]) -> Self {
         let rt = runtime(tmp);
-        let p = project_of(&rt, tmp, "p");
+        let p = project_with_chief(&rt, tmp, "p");
         let launch_dir = tmp.join("launch-w1");
         std::fs::create_dir_all(&launch_dir).unwrap();
         let harness: Arc<dyn Harness> = Arc::new(MockPromptHarness);
@@ -396,7 +396,7 @@ async fn any_harness_that_waits_on_a_permission_or_a_question_is_told_of_once_wh
     const PAST: Duration = Duration::from_millis(300);
     let tmp = tempfile::tempdir().unwrap();
     let rt = runtime(tmp.path());
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let (pane_id, pane) = quiet_pane(&rt, tmp.path());
     let (key, suppress) = worker_in(&rt, &p, "w1", "mock", &pane_id, tmp.path());
     let waits = |words: &str| notes_saying(&rt, &p, words).len();

@@ -10,12 +10,12 @@ use std::time::Duration;
 
 use cf_host::HostClient;
 use cf_ledger::{Ledger, Party};
-use cf_proto::{BoardCall, BoardReply, HostResponse, MemberRole, MessageKind, TaskState, Tier};
+use cf_proto::{BoardCall, MemberRole, MessageKind, TaskState, Tier};
 use serde_json::{json, Value};
 
 #[path = "common/mini_host.rs"]
 mod mini_host;
-use mini_host::{board_call, MiniHost};
+use mini_host::{board_call, start_project, Hire, MiniHost};
 
 /// A project on its own host with `members` (name, role, tier, harness), each Chief, lead and
 /// Counsel started, and the grant of each: what its terminal's `cf4` and `cf4 mcp` are run with.
@@ -26,44 +26,16 @@ struct Team {
 }
 
 impl Team {
-    async fn new(members: &[(&str, MemberRole, Option<Tier>, &str)]) -> Self {
+    async fn new(members: &[Hire<'_>]) -> Self {
         Self::on(MiniHost::start().await, members).await
     }
 
     /// As [`Self::new`], on `host`.
-    async fn on(host: MiniHost, members: &[(&str, MemberRole, Option<Tier>, &str)]) -> Self {
+    async fn on(host: MiniHost, members: &[Hire<'_>]) -> Self {
         let (client, _) = HostClient::connect(&host.socket, "person").await.unwrap();
-        let dir = host.project_dir.to_string_lossy().into_owned();
-        let added = board_call(
-            &client,
-            None,
-            None,
-            BoardCall::ProjectAdd { dir, name: Some("BCC".to_owned()), new_project: false },
-        )
-        .await;
-        let HostResponse::Board { reply } = added else { panic!("{added:?}") };
-        let BoardReply::Project { project } = *reply else { panic!("{reply:?}") };
-        let slug = project.slug;
+        let slug = start_project(&client, &host.project_dir, "BCC", members).await;
         let mut grants = Vec::new();
-        for &(name, role, tier, harness) in members {
-            let added = board_call(
-                &client,
-                None,
-                Some(&slug),
-                BoardCall::MemberAdd {
-                    name: name.to_owned(),
-                    role,
-                    tier,
-                    harness: harness.to_owned(),
-                    model: None,
-                    effort: None,
-                    read: None,
-                    args: Vec::new(),
-                    own_hands: None,
-                },
-            )
-            .await;
-            assert!(matches!(added, HostResponse::Board { .. }), "{name}: {added:?}");
+        for &(name, role, ..) in members {
             if !role.takes_tasks() {
                 board_call(&client, None, Some(&slug), BoardCall::MemberStart { name: name.to_owned() }).await;
                 grants.push((name.to_owned(), wait_live_grant(&host.home, &slug, name, None).await));
@@ -528,17 +500,6 @@ async fn bcc_cli_and_mcp_reassign_exhausted_unread_queued_task_and_refuse_ordina
     ];
     let host = MiniHost::start_with_lines(tempfile::tempdir().unwrap(), harnesses).await;
     let (client, _) = HostClient::connect(&host.socket, "person").await.unwrap();
-    let dir = host.project_dir.to_string_lossy().into_owned();
-    let added = board_call(
-        &client,
-        None,
-        None,
-        BoardCall::ProjectAdd { dir, name: Some("BCC01".to_owned()), new_project: false },
-    )
-    .await;
-    let HostResponse::Board { reply } = added else { panic!("{added:?}") };
-    let BoardReply::Project { project } = *reply else { panic!("{reply:?}") };
-    let slug = project.slug;
     let members = [
         ("chief", MemberRole::Chief, None, "mcp-idle"),
         ("lead1", MemberRole::Lead, None, "mcp-idle"),
@@ -547,26 +508,9 @@ async fn bcc_cli_and_mcp_reassign_exhausted_unread_queued_task_and_refuse_ordina
         ("w-fail", MemberRole::Worker, Some(Tier::Standard), "fail-start"),
         ("w2", MemberRole::Worker, Some(Tier::Complex), "cli-idle"),
     ];
+    let slug = start_project(&client, &host.project_dir, "BCC01", &members).await;
     let mut grants = Vec::new();
-    for (name, role, tier, harness) in members {
-        let added = board_call(
-            &client,
-            None,
-            Some(&slug),
-            BoardCall::MemberAdd {
-                name: name.to_owned(),
-                role,
-                tier,
-                harness: harness.to_owned(),
-                model: None,
-                effort: None,
-                read: None,
-                args: Vec::new(),
-                own_hands: None,
-            },
-        )
-        .await;
-        assert!(matches!(added, HostResponse::Board { .. }), "{name}: {added:?}");
+    for (name, role, ..) in members {
         if !role.takes_tasks() {
             board_call(&client, None, Some(&slug), BoardCall::MemberStart { name: name.to_owned() }).await;
             grants.push((name.to_owned(), wait_live_grant(&host.home, &slug, name, None).await));
@@ -765,6 +709,8 @@ async fn turn_news(team: &Team, grant: &str, event: &str) -> Option<String> {
 #[cfg(unix)]
 #[tokio::test]
 async fn bcc05_two_lead_direct_input_hook_end_to_end() {
+    use cf_proto::HostResponse;
+
     let claude = r#"{"hook_event_name":"UserPromptSubmit","session_id":"s-1","prompt":"hi"}"#;
     let agy = r#"{"hookEventName":"PreInvocation","conversationId":"s-1","invocationNum":0}"#;
     for event in [claude, agy] {
@@ -822,7 +768,6 @@ async fn bcc05_two_lead_direct_input_hook_end_to_end() {
             effort: None,
             read: None,
             args: Vec::new(),
-            own_hands: None,
         };
         answered(person(hire).await);
         tokio::time::sleep(Duration::from_millis(1_500)).await;

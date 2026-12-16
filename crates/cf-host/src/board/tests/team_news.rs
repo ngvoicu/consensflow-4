@@ -136,7 +136,6 @@ fn add(name: &str, role: MemberRole) -> BoardCall {
         effort: None,
         read: None,
         args: Vec::new(),
-        own_hands: None,
     }
 }
 
@@ -183,6 +182,46 @@ async fn two_leads_hired_on_an_idle_chief_are_its_next_turns_news_and_wake_nothi
     };
     assert_eq!((brief, standing), (None, None));
     assert_eq!(untouched(&rt, key).3, before.3);
+}
+
+/// A project begun with its Chief alone: the Chief, and a Lead hired later, are each told in the
+/// terminals they run in of every change after it, with the roles staffed then: the Lead, the
+/// first worker from none, that worker gone, and the Lead gone.
+#[tokio::test]
+async fn a_chief_alone_and_a_lead_hired_later_are_told_of_every_change_in_the_terminals_they_run_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_with_chief(&rt, tmp.path(), "p");
+    let chief = rt.board.ledger().chief(p.id).unwrap().unwrap();
+    let chief_key = standing_seat(&rt, &p, &chief, "rg-chief", true);
+    let change = |call: BoardCall| rt.handle(None, Some("p"), None, None, call).unwrap();
+    let remove = |name: &str| BoardCall::MemberRemove { name: name.into(), handover_to: None };
+    let news = |line: &str, roles: &str| {
+        Some(format!(
+            "The team changed since you last saw it:\n{line}\n\
+             Staffed roles now: {roles}. Your role brief changed with them: read it again."
+        ))
+    };
+
+    change(add("lead1", MemberRole::Lead));
+    assert_eq!(turn_starts(&rt, "rg-chief"), news("+ @lead1: lead on mock", "chief, lead"));
+    let lead = rt.board.ledger().member_by_name(p.id, "lead1").unwrap().unwrap();
+    let lead_key = standing_seat(&rt, &p, &lead, "rg-lead", true);
+
+    change(add("w1", MemberRole::Worker));
+    for grant in ["rg-chief", "rg-lead"] {
+        assert_eq!(turn_starts(&rt, grant), news("+ @w1: worker (standard) on mock", "chief, lead, worker"), "{grant}");
+    }
+    change(remove("w1"));
+    for grant in ["rg-chief", "rg-lead"] {
+        assert_eq!(turn_starts(&rt, grant), news("- @w1: worker (standard) on mock", "chief, lead"), "{grant}");
+        assert_eq!(asked(&rt, grant), (None, None), "{grant}: told once");
+    }
+    for (key, pane) in [(chief_key, "rg-chief"), (lead_key, "rg-lead")] {
+        assert_eq!(live_of(&rt, key, |live| live.pane_id.clone()), pane, "the terminal it began in");
+    }
+    change(remove("lead1"));
+    assert_eq!(turn_starts(&rt, "rg-chief"), news("- @lead1: lead on mock", "chief"));
 }
 
 /// Asking and handing on the team news leaves what waits for the seat as it was: its unread

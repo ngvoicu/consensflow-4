@@ -284,6 +284,14 @@ struct LivePane {
     /// its role (`role_in_harness`) brings into each session it begins here, current only while
     /// it is `brief_revision` still ([`BoardRuntime::on_session_switched`]).
     launch_revision: u64,
+    /// Its brief was built while the person's global rules could not be read, and so without
+    /// them: looked at again with each read until they can be, and given anew then where they
+    /// change it.
+    rules_owed: bool,
+    /// The session it is in was begun before this terminal was: taken up as it started, or by a
+    /// command of its harness's own in it (Codex's `/resume`). It may hold a role brief from
+    /// before, until it is given this one.
+    began_elsewhere: bool,
     /// The team as the conversation this pane is in was last told it, by name: what each member
     /// is, compactly ([`BoardRuntime::roster_of`]). None where it has not been told it yet: a
     /// launch on a new conversation, a host started anew, a session begun anew in it. What it was
@@ -418,7 +426,7 @@ impl LivePane {
     /// and not given the brief since, one from before this launch.
     fn may_hold_an_older_brief(&self, revision: u64) -> bool {
         let from_launch = self.role_in_harness && self.launch_revision != revision;
-        let from_before = self.took_up.is_some() && !self.briefed;
+        let from_before = self.began_elsewhere && (!self.briefed || self.rules_owed);
         from_launch || from_before
     }
 
@@ -447,13 +455,28 @@ impl LivePane {
         }
     }
 
+    /// Why this live pane is not yet at rest, or `None` when [`Self::is_at_rest`] is `true`.
+    pub(super) fn rest_blocker(&self, uptime: UptimeMs, for_the_person: bool) -> Option<&'static str> {
+        if self.command_running() {
+            return Some("a harness delivery command is running");
+        }
+        if self.early_read.is_some_and(|early| uptime < early.deliver_at) {
+            return Some("waiting for a read message's turn to start");
+        }
+        self.telling.rest_blocker(uptime.as_u64()).map(|blocker| {
+            if for_the_person {
+                blocker.reason()
+            } else {
+                blocker.reason_for_a_member()
+            }
+        })
+    }
+
     /// At rest, as a change that waits for rest takes it: no command of its harness's running,
-    /// and its telling at rest ([`Telling::at_rest`]): between turns, nothing being told to it,
-    /// the person away from it.
+    /// no early read waiting to deliver, and its telling at rest ([`Telling::at_rest`]): between
+    /// turns, nothing being told to it, the person away from it.
     pub(super) fn is_at_rest(&self, uptime: UptimeMs) -> bool {
-        self.early_read.is_none_or(|early| uptime >= early.deliver_at)
-            && !self.command_running()
-            && self.telling.at_rest(uptime.as_u64())
+        self.rest_blocker(uptime, true).is_none()
     }
 
     /// Records a root conversation proven by this run itself (`CID-06`): updates `proof_conn`
@@ -769,6 +792,35 @@ struct Refused {
 }
 
 impl BoardRuntime {
+    /// Why `key`'s terminal is not at rest right now, or `None` when it is at rest (including
+    /// when no terminal is running and no stop guard or exchange holds it). Single source of
+    /// truth shared by `MemberView.at_rest`, `PendingSwitchView.waiting_on`, `MemberSwitch`,
+    /// and `switch_when_at_rest`. Never holds `self.slots()` across a ledger read.
+    fn slot_rest_blocker_for(&self, key: PaneKey, uptime: UptimeMs, for_the_person: bool) -> Option<String> {
+        if let Some(why) = self.start_blocked(key) {
+            return Some(why.to_owned());
+        }
+        let slots = self.slots();
+        let slot = slots.get(&key)?;
+        if let Some(why) = slot.start_blocked() {
+            return Some(why.to_owned());
+        }
+        if slot.ends_unconfirmed {
+            return Some(lifecycle::STOP_NOT_CONFIRMED.to_owned());
+        }
+        if slot.exchange.as_ref().is_some_and(|x| x.waiting) {
+            return Some("waiting for backup exchange to finish stopping".to_owned());
+        }
+        if slot.person_switch.as_ref().is_some_and(|ps| ps.waiting) {
+            return Some("waiting for previous terminal to finish stopping".to_owned());
+        }
+        slot.live.as_ref().and_then(|live| live.rest_blocker(uptime, for_the_person)).map(str::to_owned)
+    }
+
+    fn slot_rest_blocker(&self, key: PaneKey, uptime: UptimeMs) -> Option<String> {
+        self.slot_rest_blocker_for(key, uptime, true)
+    }
+
     fn refused(&self, id: i64, refusal: &cf_harness::record::Refusal, now: EpochMs) -> Refused {
         let member = self.board.ledger().member(id).ok().flatten();
         let scope = member
@@ -1062,6 +1114,8 @@ struct TerminalSlot {
     swap_by: Option<Party>,
     /// Original request, runs and tree while a Lead exchange waits for proof.
     exchange: Option<exchange::Exchange>,
+    /// In-flight or unconfirmed `!swap` person Switch stop metadata (`SW-01`).
+    person_switch: Option<lifecycle::PersonSwitch>,
     /// Highest unread ID at refusal (or reopen). Only a newer arrival
     /// retries this seat. The durable fact outlives that retry.
     refused_through: Option<i64>,
@@ -1370,9 +1424,26 @@ impl BoardRuntime {
         };
         let runtime = Arc::new(runtime);
         // A Switch that waited for a turn to end, kept across the host that ended: no terminal
-        // runs now, so it is done before anything else.
-        for (member_id, _) in runtime.board.ledger().switches()? {
-            if let Err(why) = runtime.switch_member(member_id, &lifecycle::ConvCheck::Unchecked) {
+        // runs now, so it is done before anything else (with synchronous off-turn transcript copy
+        // and active specs lookup so handovers carry the freshest saved context).
+        for (member_id, request) in runtime.board.ledger().switches()? {
+            let mut synced_copy = false;
+            let mut active_specs = None;
+            if !request.skip_history {
+                if let Some(copy) = runtime.active_copy(PaneKey::own(member_id)) {
+                    runtime.copy_said(&[copy]);
+                    synced_copy = true;
+                }
+                if let Ok(Some(member)) = runtime.board.ledger().member(member_id) {
+                    active_specs = runtime.active_specs_for_handover(member.project_id);
+                }
+            }
+            if let Err(why) = runtime.switch_member_prepared(
+                member_id,
+                None,
+                &lifecycle::ConvCheck::Unchecked,
+                lifecycle::SwitchPrep { already_ended: true, synced_copy, active_specs: active_specs.as_deref() },
+            ) {
                 // Said on the member's line; the host opens whatever comes of one switch.
                 let mut slots = runtime.slots();
                 let slot = slots.entry(PaneKey::own(member_id)).or_default();
@@ -1826,6 +1897,16 @@ impl BoardRuntime {
         cf_proto::SpecsSettingsView { app, applied, specmint: cf_harness::specmint::bundled_specmint() }
     }
 
+    /// Resolves a compact active-specs pointer/summary from `<specs-folder>/registry.md` off-turn
+    /// for inclusion in a Switch handover (`SW-03`). Never touches the filesystem under `self.turn`.
+    pub(super) fn active_specs_for_handover(&self, project_id: i64) -> Option<String> {
+        let ledger = self.board.ledger();
+        let project = ledger.project(project_id).ok().flatten()?;
+        let app = ledger.app_specs().ok()?;
+        let effective = project.effective_specs(&app);
+        crate::specs::read_active_specs_summary(Path::new(&project.dir), &effective)
+    }
+
     /// Resolves (and when `place` is true, atomically materializes) the Specmint skill for one
     /// member if the project has specs enabled and `role` is a coordinator receiving specs.
     pub(super) fn resolve_member_specs(
@@ -1908,12 +1989,12 @@ impl BoardRuntime {
         channel: text::Channel,
         place: bool,
     ) -> (String, Option<cf_harness::specmint::PlacedSpecmint>, bool) {
-        let base = text::role_brief(&member.name, role, member.own_hands, held, channel);
+        let base = text::role_brief(&member.name, role, held, channel);
         let placed = self.resolve_member_specs(project, member, role, place);
         let brief = match &placed {
             Some(specs) => {
                 let skill_path = specs.skill_file.to_string_lossy();
-                text::with_project_specs(base, specs.variant, &specs.folder, &skill_path)
+                text::with_project_specs(base, role, specs.variant, &specs.folder, &skill_path)
             }
             None => base,
         };
@@ -1933,8 +2014,8 @@ impl BoardRuntime {
     /// terminal's channel (one not up reads as its harness would), and the brief's revision. Where
     /// its session may hold an older one, the brief is said first to replace it, which the revision
     /// leaves out; never where the global rules could not be read, or rules that still stand would
-    /// be taken for removed. Never with `slots()` held.
-    fn brief_given(&self, project: &Project, member: &Member, key: PaneKey) -> (String, u64) {
+    /// be taken for removed. Last, whether the rules could be read. Never with `slots()` held.
+    fn brief_given(&self, project: &Project, member: &Member, key: PaneKey) -> (String, u64, bool) {
         let supports_mcp = self
             .slots()
             .get(&key)
@@ -1952,7 +2033,7 @@ impl BoardRuntime {
                 .and_then(|slot| slot.live.as_ref())
                 .is_some_and(|live| live.may_hold_an_older_brief(revision));
         let given = if replaces { format!("{}\n\n{brief}", text::BRIEF_REPLACES_EARLIER) } else { brief };
-        (given, revision)
+        (given, revision, rules_read)
     }
 
     /// Materializes any newly enabled Specmint skill files and tells running coordinators whose
@@ -2557,7 +2638,14 @@ impl BoardRuntime {
         // The role its harness brings into the new session is the one it was launched with:
         // where that is not the brief as it is now (the global rules, the specs or the team
         // changed since), the new session is given the brief with its first read.
-        if !live.role_in_harness || live.launch_revision != live.brief_revision {
+        // One that began before this terminal did was not begun in it (Codex's `/resume`): where
+        // its harness sends a conversation the role text it began with, it is taken up as one a
+        // launch takes up is, and given the brief with its first read.
+        live.began_elsewhere = self.harnesses.get(live.started_on.0.as_str()).is_some_and(|harness| {
+            harness.keeps_first_role_when_taken_up()
+                && harness.session_began_ms(session).is_some_and(|began| began < live.launched_at_ms.as_u64())
+        });
+        if live.began_elsewhere || !live.role_in_harness || live.launch_revision != live.brief_revision {
             live.briefed = false;
         }
         live.last_seen_reply = None;

@@ -155,8 +155,6 @@ pub struct Member {
     pub pass: String,
     /// The person stopped it: its terminal is not started until they start it again.
     pub stopped: bool,
-    /// A Chief's or a lead's "do with your own hands".
-    pub own_hands: bool,
     /// The work tier of a member that takes tasks; none for a Chief or a lead.
     pub tier: Option<Tier>,
     /// The effort it runs at, picked from its model's list; the harness's own when none.
@@ -220,8 +218,6 @@ pub struct NewMember<'a> {
     pub roles: &'a [MemberRole],
     /// The member it is the backup of.
     pub backup_of: Option<i64>,
-    /// For a Chief or a lead: whether it starts with "do with your own hands" enabled (`A2-03`).
-    pub own_hands: bool,
 }
 
 impl NewMember<'_> {

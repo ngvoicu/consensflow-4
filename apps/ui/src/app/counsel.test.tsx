@@ -27,7 +27,6 @@ HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) {
 const makeMember = (name: string, role: MemberRole, extra: Partial<MemberView> = {}): MemberView => ({
   name,
   role,
-  ownHands: false,
   tier: role === "chief" || role === "lead" || role === "counsel" ? null : "standard",
   backupOf: null,
   harness: "claude",
@@ -44,6 +43,7 @@ const makeMember = (name: string, role: MemberRole, extra: Partial<MemberView> =
   startedOn: null,
   restartsAtRest: false,
   switchingTo: null,
+  atRest: false,
   note: null,
   terminals: [],
   ...extra,
@@ -133,7 +133,7 @@ async function mount(element: React.ReactElement): Promise<HTMLElement> {
 }
 
 describe("Counsel in CounselColumn", () => {
-  it("stacks up to 2 Counsels independently, omits Own hands, and collapses individual panes cleanly", async () => {
+  it("stacks up to 2 Counsels independently, and collapses individual panes cleanly", async () => {
     const { bridge } = makeHost();
     const page = await mount(
       <CounselColumn
@@ -161,8 +161,6 @@ describe("Counsel in CounselColumn", () => {
     expect(counsel1Card?.querySelector('.terminal-chip[data-tone="counsel"]')?.getAttribute("title")).toBe(
       "Private advisor; project stays read-only. Drafts to Chief wait for your approval.",
     );
-    expect(counsel1Card?.querySelector(".hands-switch")).toBeNull();
-    expect(counsel2Card?.querySelector(".hands-switch")).toBeNull();
     expect([...(counsel1Card?.querySelectorAll("button") ?? [])].map((b) => b.textContent)).toContain("Switch");
     // A new session is started from Switch, not from a button of its own.
     expect([...(counsel1Card?.querySelectorAll("button") ?? [])].map((b) => b.textContent)).not.toContain("New session");

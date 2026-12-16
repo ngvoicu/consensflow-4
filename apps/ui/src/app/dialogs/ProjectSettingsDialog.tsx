@@ -16,7 +16,6 @@ import {
   designerHarness,
   draftOf,
   expandInstanceNames,
-  hasOwnHands,
   hasTier,
   hireCountFor,
   looksModelDerivedName,
@@ -39,19 +38,21 @@ import {
 } from "../projectForms";
 import { InstanceCount, type SlotCard, SlotGrid, slotWords } from "../SlotGrid";
 import { harnessName, limitWords, type MoveWords, movesWords, restartPending, seatSwitchWords, stoppedOrStartedBut, triedAgainWords } from "../words";
-import { emptyDraft, MemberFields, OwnHands, RoleAndTier, useHarnesses } from "./MemberFields";
+import { emptyDraft, MemberFields, RoleAndTier, useHarnesses } from "./MemberFields";
 import { SpecsSection } from "./SpecsSection";
 import { SwitchDialog } from "./SwitchDialog";
 
 
 const runsOnLine = (member: MemberView) => {
   const model = member.modelName ?? member.model;
+  const pendingTo = member.pendingSwitch?.to || member.switchingTo;
+  const waitingOn = member.pendingSwitch?.waitingOn;
   return [
     harnessName(member.harness),
     model ? ` · ${model}` : " · default model",
     member.effort ? ` · ${member.effort}` : "",
     member.args.length > 0 ? ` · args: ${member.args.join(" ")}` : "",
-    member.switchingTo ? ` · switching to ${member.switchingTo} after turn` : "",
+    pendingTo ? ` · switching to ${pendingTo} after turn${waitingOn ? ` (${waitingOn})` : ""}` : "",
   ].join("");
 };
 
@@ -132,7 +133,7 @@ export function ProjectSettingsDialog({
   // Try again from the host's facts, while the member can be started at all: not in a paused
   // project, not after the person's Stop, and not while a stop of its terminal is unconfirmed.
   const retryOf = (who: MemberView | null) =>
-    who && !project.paused && !who.stopped && !restartPending(who) ? (limitWords(who, nowMs)?.retry ?? null) : null;
+    who && !project.paused && !who.stopped && who.off !== "starting" && !restartPending(who) ? (limitWords(who, nowMs)?.retry ?? null) : null;
   const order = (member: MemberView) =>
     member.role === "chief"
       ? 0
@@ -174,11 +175,13 @@ export function ProjectSettingsDialog({
           ? "stopped"
           : member.running
             ? "running"
-            : limit
-              ? "" // Its limit's own lines say what it is and what its slot does next.
-              : role === "lead"
-                ? "ready on demand"
-                : "ready";
+            : member.off === "starting"
+              ? "starting"
+              : limit
+                ? "" // Its limit's own lines say what it is and what its slot does next.
+                : role === "lead"
+                  ? "ready on demand"
+                  : "ready";
       // What a move to its backup would take: its tasks under way, as the board lists them.
       const moves = board.tasks
         .filter((t) => t.assignee === member.name && (t.state === "queued" || t.state === "working" || t.state === "waiting"))
@@ -394,7 +397,6 @@ export function ProjectSettingsDialog({
               effort: spec.effort,
               read: spec.read,
               args: spec.args,
-              ...(hasOwnHands(open.role) ? { own_hands: spec.ownHands } : {}),
             })
           : await ask(bridge, project.slug, {
               call: "memberChange",
@@ -439,15 +441,6 @@ export function ProjectSettingsDialog({
         return;
       }
       teamMutated.current = true;
-    }
-    if (effectiveName !== null && hasOwnHands(open.role) && spec.ownHands !== (was?.ownHands ?? false)) {
-      const hands = await ask(bridge, project.slug, { call: "memberHands", name: effectiveName, own_hands: spec.ownHands });
-      if (!hands.ok) {
-        setBusy(false);
-        setRefusal(hands.why);
-        onChanged();
-        return;
-      }
     }
     setBusy(false);
     if (answer.reply.reply === "memberChanged") {
@@ -598,11 +591,9 @@ export function ProjectSettingsDialog({
           {open.backupOf !== undefined
             ? `Backup for @${open.backupOf}`
             : open.member === null
-              ? open.role === "chief"
-                ? "Hire Chief"
-                : open.role === "counsel"
-                  ? "Hire Counsel"
-                  : `Hire ${openSlotLabel ?? roleName(open.draft.role)}`
+              ? open.role === "counsel"
+                ? "Hire Counsel"
+                : `Hire ${openSlotLabel ?? roleName(open.draft.role)}`
               : `Edit @${open.member}`}
         </span>
         {open.member === null && openSlotLabel ? <span className="slot-badge">Slot: {openSlotLabel}</span> : null}
@@ -711,7 +702,6 @@ export function ProjectSettingsDialog({
           </button>
         </p>
       ) : null}
-      {hasOwnHands(open.role) && !isBackup ? <OwnHands draft={open.draft} onChange={setDraft} about={about} /> : null}
       {open.role === "counsel" ? (
         <p className="dialog-help">Private advisor: inspects board, history, and live terminals; project stays read-only. Drafts to Chief wait for your approval.</p>
       ) : null}
@@ -748,7 +738,9 @@ export function ProjectSettingsDialog({
     const limit = limitWords(member, nowMs);
     return (
       <>
-        <span className="member-meta">{member.running ? "running" : member.stopped ? "stopped" : "not started"}</span>
+        <span className="member-meta">
+          {member.running ? "running" : member.stopped ? "stopped" : member.off === "starting" ? "starting" : "not started"}
+        </span>
         {limit ? <LimitLines words={limit} className="member-cooldown" /> : null}
       </>
     );
@@ -804,11 +796,6 @@ export function ProjectSettingsDialog({
           <p className="dialog-help">
             One mandatory Chief of Staff and up to {COUNSEL_CAP} optional Counsels (private advisors; project stays read-only; drafts to Chief wait for your approval).
           </p>
-          {!chief ? (
-            <p className="dialog-refusal" role="alert">
-              This project has no Chief yet. Hire a Chief before resuming it.
-            </p>
-          ) : null}
           <div className="leadership-grid">
             {chief ? (
               <div className="leader-card" data-role="chief" data-member={chief.name}>
@@ -818,10 +805,7 @@ export function ProjectSettingsDialog({
                     <span className="leader-badge">required</span>
                   </div>
                 </div>
-                <span className="member-meta">
-                  @{chief.name}
-                  {chief.ownHands ? " · own hands" : ""}
-                </span>
+                <span className="member-meta">@{chief.name}</span>
                 <span className="member-meta">{runsOnLine(chief)}</span>
                 {coordStatus(chief)}
                 <span className="slot-tools">
@@ -839,18 +823,7 @@ export function ProjectSettingsDialog({
                   </button>
                 </span>
               </div>
-            ) : (
-              <div className="leader-empty" data-role="chief">
-                <span className="leader-empty-label">Chief of Staff (required)</span>
-                <button
-                  type="button"
-                  className="primary-button"
-                  onClick={() => openForm({ member: null, draft: emptyDraft("chief"), role: "chief" })}
-                >
-                  Hire Chief
-                </button>
-              </div>
-            )}
+            ) : null}
             {counsels.map((counsel) => {
               const confirmingThis = confirmFireCounsel === counsel.name;
               return (
@@ -1011,8 +984,12 @@ export function ProjectSettingsDialog({
           bridge={bridge}
           project={project.slug}
           member={switchingMember}
-          onSaid={(words) => {
-            setSaid({ where: switchingMember.role === "lead" ? "slots" : "leadership", text: words });
+          onSaid={(words, tone) => {
+            setSaid({
+              where: switchingMember.role === "lead" ? "slots" : "leadership",
+              text: "",
+              lines: [{ tone: tone ?? "ok", text: words }],
+            });
             setOpen(null);
             onChanged();
           }}

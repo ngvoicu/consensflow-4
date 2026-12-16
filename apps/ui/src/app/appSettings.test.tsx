@@ -1614,7 +1614,7 @@ const zeewin2: MachineProfile = {
 
 /** The two calls of the machines registry the window makes here. */
 function machinesAt(start: Pick<MachinesState, "activeMachineId" | "connectionGen">, onSelect?: (machineId: string) => void): MachinesApi {
-  let state: MachinesState = { ...start, appVersion: "4.0.0-alpha.27", minProtocol: 21, maxProtocol: 21, machines: [zeewin2] };
+  let state: MachinesState = { ...start, appVersion: "4.0.0-alpha.27", minProtocol: 22, maxProtocol: 22, machines: [zeewin2] };
   const api: Pick<MachinesApi, "list" | "select"> = {
     list: async () => state,
     select: async (machineId) => {

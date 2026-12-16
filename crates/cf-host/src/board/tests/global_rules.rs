@@ -101,12 +101,12 @@ async fn with_no_global_rules_every_brief_is_byte_for_byte_as_before() {
             for channel in [text::Channel::Cli, text::Channel::Mcp] {
                 let member = if role.outlives_tasks() { &chief } else { &w1 };
                 let (brief, placed) = rt.role_brief_for(&p, member, role, &held, channel, false);
-                let base = text::role_brief(&member.name, role, member.own_hands, &held, channel);
+                let base = text::role_brief(&member.name, role, &held, channel);
                 let before = match &placed {
                     Some(specs) => {
                         with_specs += 1;
                         let skill_path = specs.skill_file.to_string_lossy();
-                        text::with_project_specs(base, specs.variant, &specs.folder, &skill_path)
+                        text::with_project_specs(base, role, specs.variant, &specs.folder, &skill_path)
                     }
                     None => base,
                 };
@@ -235,7 +235,6 @@ async fn a_save_tells_only_the_seats_whose_roles_rules_changed() {
         effort: None,
         read: None,
         args: Vec::new(),
-        own_hands: None,
     };
     rt.handle(None, Some("p"), None, None, hire).unwrap();
     let revision = |member: &cf_ledger::Member| live(&rt, PaneKey::own(member.id), |pane| pane.brief_revision);
@@ -293,7 +292,7 @@ async fn a_task_terminal_started_after_a_save_is_launched_with_the_rules() {
         Arc::new(ManualClock::at(10_000)),
         vec![Arc::new(BriefSeen(Arc::clone(&seen))), Arc::new(MockHarness("mock"))],
     );
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "rec", None, None);
     set_rules(&rt, None, Some("Answer in English."), &[(MemberRole::Worker, "Run the tests.")]);
     let key = routed_task_on(&rt, &p, &w1);
@@ -323,7 +322,7 @@ async fn launches_require_board_questions_for_leads_and_task_takers_only() {
         rt.start_pane(&member, key);
         let (brief, board_only_ask) = seen.lock().unwrap().pop().expect("harness launch");
         assert_eq!(board_only_ask, role == MemberRole::Lead || role.takes_tasks(), "{role:?}");
-        assert_eq!(brief.contains("When blocked or in need of a decision"), board_only_ask, "{role:?}");
+        assert_eq!(brief.contains("When blocked or "), board_only_ask, "{role:?}");
         assert!(!brief.contains("nobody answers in this terminal"), "{role:?}: no blanket ban on native questions");
     }
 }
@@ -681,6 +680,9 @@ impl Harness for TakesUp {
     fn keeps_first_role_when_taken_up(&self) -> bool {
         self.keeps_first_role
     }
+    fn session_began_ms(&self, name: &str) -> Option<u64> {
+        name.strip_prefix("began-")?.parse().ok()
+    }
 }
 
 /// A Codex thread taken up keeps the role text it began with, whatever the launch carries: its
@@ -727,4 +729,133 @@ async fn a_conversation_taken_up_without_the_launchs_brief_is_given_it_with_its_
         let given = if carries_role { replacing(&now) } else { now };
         assert_eq!(brief_with_read(&rt, &chief, &grant), Some(given), "{like}");
     }
+}
+
+/// A thread taken up inside a running terminal (Codex's `/resume`) began before that terminal did,
+/// and is sent the role text it began with: its first read brings the brief as it is now, said to
+/// replace that one, once. One begun in the terminal (`/new`) has the launch's and is given none.
+/// A harness that sends every session the launch's is given none either way.
+#[tokio::test]
+async fn a_thread_taken_up_inside_a_terminal_is_given_the_brief_with_its_first_read() {
+    let codex_keeps = cf_harness::Codex.keeps_first_role_when_taken_up();
+    for (like, keeps_first_role) in [("Claude Code", false), ("Codex", codex_keeps)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let harness = TakesUp { kept: KeptHarness(Arc::default()), carries_role: true, keeps_first_role };
+        let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(10_000)), vec![Arc::new(harness)]);
+        let p = project_of(&rt, tmp.path(), "p");
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "kept", None, None);
+        let key = PaneKey::own(chief.id);
+        set_rules(&rt, None, Some("BLUE"), &[]);
+        seat(&rt, &p, &chief, "rg-chief", true);
+        live(&rt, key, |pane| {
+            pane.started_on.0 = "kept".to_owned();
+            pane.launched_at_ms = EpochMs::from_raw(10_000);
+        });
+        let now = brief_now(&rt, &p, &chief);
+
+        // `/new`: begun in this terminal, with the launch's role text.
+        rt.on_session_switched(key, "began-20000");
+        assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), None, "{like}: begun in it");
+        // `/resume` onto a thread from before this terminal.
+        rt.on_session_switched(key, "began-5000");
+        let given = keeps_first_role.then(|| replacing(&now));
+        assert_eq!(brief_asked(&rt, "rg-chief", None).0, given.clone().unwrap_or_else(|| now.clone()), "{like}: asked");
+        live(&rt, key, |pane| pane.briefed = !keeps_first_role);
+        assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), given, "{like}: taken up in it");
+        assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), None, "{like}: once");
+        // And a thread begun in it after that.
+        rt.on_session_switched(key, "began-30000");
+        assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), None, "{like}: begun in it again");
+        // A name that says nothing of when it began is taken for one begun in it, as before.
+        rt.on_session_switched(key, "thread-9");
+        assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), None, "{like}: unknown");
+    }
+}
+
+/// A brief built while the global rules could not be read is without them. The session is not
+/// given it over and over while that lasts, and is given the brief with the rules by the first
+/// read that finds them, once — whether the error struck on inbox read, `role_read`, or launch.
+/// One that has a brief already is given none built without the rules.
+#[tokio::test]
+async fn a_brief_built_without_rules_that_could_not_be_read_is_given_anew_once_they_can() {
+    for by_inbox in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rt, db) = file_runtime(tmp.path());
+        let p = project_of(&rt, tmp.path(), "p");
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+        let key = PaneKey::own(chief.id);
+        set_rules(&rt, None, Some("BLUE"), &[]);
+        seat(&rt, &p, &chief, "rg-chief", true);
+        let with_rules = brief_now(&rt, &p, &chief);
+        let sql = rusqlite::Connection::open(&db).unwrap();
+        let good: String =
+            sql.query_row("SELECT value FROM app_settings WHERE key = 'global_rules'", [], |row| row.get(0)).unwrap();
+        let keep = |row: &str| {
+            assert_eq!(sql.execute("UPDATE app_settings SET value = ?1 WHERE key = 'global_rules'", [row]).unwrap(), 1);
+        };
+        let read = || {
+            if by_inbox {
+                brief_with_read(&rt, &chief, "rg-chief")
+            } else {
+                Some(brief_asked(&rt, "rg-chief", None).0)
+            }
+        };
+
+        // A session that has its brief: its read brings none built without the rules.
+        keep("{not json");
+        let without_rules = brief_now(&rt, &p, &chief);
+        assert!(!without_rules.contains("user_rules"));
+        assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), None, "it has one with the rules");
+        keep(&good);
+        assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), None, "nothing changed");
+        assert!(!live(&rt, key, |pane| pane.rules_owed));
+        // Nor does its first read, which looks at the brief again.
+        live(&rt, key, |pane| pane.has_read = false);
+        keep("{not json");
+        assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), None, "its first read, the rules unread");
+        assert!(live(&rt, key, |pane| pane.rules_owed));
+        keep(&good);
+        assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), None, "the brief it was launched with");
+        assert!(!live(&rt, key, |pane| pane.rules_owed));
+
+        // A session not given it yet: it is given the brief there is, once.
+        live(&rt, key, |pane| pane.briefed = false);
+        keep("{not json");
+        assert_eq!(read(), Some(without_rules.clone()));
+        assert!(live(&rt, key, |pane| pane.briefed && pane.rules_owed));
+        assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), None, "not again while they cannot be read");
+        // The rules read again: its next read brings the brief with them, once.
+        keep(&good);
+        assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), Some(with_rules.clone()));
+        assert!(!live(&rt, key, |pane| pane.rules_owed));
+        assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), None);
+    }
+
+    // Launch path: a terminal started while the rules cannot be read records `rules_owed`,
+    // does not resend a rules-less brief while the error lasts, and delivers the brief with
+    // rules (replacing the launch's) on the first read once readable.
+    let tmp = tempfile::tempdir().unwrap();
+    let (rt, db) = file_runtime(tmp.path());
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let key = PaneKey::own(chief.id);
+    set_rules(&rt, None, Some("BLUE"), &[]);
+    let with_rules = brief_now(&rt, &p, &chief);
+    let sql = rusqlite::Connection::open(&db).unwrap();
+    let good: String =
+        sql.query_row("SELECT value FROM app_settings WHERE key = 'global_rules'", [], |row| row.get(0)).unwrap();
+    assert_eq!(sql.execute("UPDATE app_settings SET value = '{not json' WHERE key = 'global_rules'", []).unwrap(), 1);
+    rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: "chief".into() }).unwrap();
+    let grant = live(&rt, key, |pane| {
+        assert!(pane.briefed && pane.rules_owed, "launched without rules");
+        pane.pane_id = "p-launched".to_owned();
+        pane.grant.clone()
+    });
+    assert_eq!(brief_with_read(&rt, &chief, &grant), None, "first read while still damaged");
+    assert!(live(&rt, key, |pane| pane.rules_owed));
+    assert_eq!(brief_with_read(&rt, &chief, &grant), None, "second read while still damaged");
+    assert_eq!(sql.execute("UPDATE app_settings SET value = ?1 WHERE key = 'global_rules'", [&good]).unwrap(), 1);
+    assert_eq!(brief_with_read(&rt, &chief, &grant), Some(replacing(&with_rules)));
+    assert!(!live(&rt, key, |pane| pane.rules_owed));
+    assert_eq!(brief_with_read(&rt, &chief, &grant), None);
 }

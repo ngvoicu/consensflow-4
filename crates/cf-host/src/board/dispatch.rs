@@ -13,8 +13,7 @@ fn only_looks(call: &BoardCall) -> bool {
 fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
     matches!(
         call,
-        BoardCall::ProjectAdd { .. }
-            | BoardCall::ProjectRename { .. }
+        BoardCall::ProjectRename { .. }
             | BoardCall::ProjectDescribe { .. }
             | BoardCall::SpecsSet { .. }
             | BoardCall::ProjectSpecsSet { .. }
@@ -23,7 +22,6 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
             | BoardCall::MemberTier { .. }
             | BoardCall::MemberBackup { .. }
             | BoardCall::MemberAdd { .. }
-            | BoardCall::MemberHands { .. }
             | BoardCall::Say { .. }
             | BoardCall::TaskNew { .. }
             | BoardCall::TaskAssign { .. }
@@ -112,6 +110,12 @@ fn used_for_another(op_id: &str) -> BoardError {
 #[derive(Default)]
 struct Changes {
     exchange: Option<cf_ledger::StopRun>,
+    /// An immediate `!swap` person Switch (`MemberSwitch` / `MemberSwitchNow`) detached under the
+    /// turn whose outgoing terminal is stopped and synced off-turn before committing (`SW-01`).
+    person_switch: Option<Box<lifecycle::TakenPersonSwitch>>,
+    /// A pending `!swap` person Switch committed by `MemberStart` when `slot.live.is_none()`,
+    /// with its `refused_seat` flag (`BLKR-2`).
+    start_person_switch: Option<(Box<lifecycle::TakenPersonSwitch>, bool)>,
     /// A worker's `use-backup` whose terminals it took are ended off the turn (`QM-05`).
     manual: Option<super::manual::ManualMoves>,
     /// Runs that waiting manual moves are bound to, which a Stop, a removal or a Close took
@@ -124,9 +128,9 @@ struct Changes {
     /// A `task assign` of a proven-exhausted, unread `Queued` task (`BCC-01`): a live terminal
     /// detached behind `StopGuard` is awaited off the turn and finished with the turn again.
     exhausted: Option<super::exhausted_assignment::ExhaustedAsk>,
-    /// `EndUnconfirmed` protected task runs of a blocked `BCC-01` stage collected by `MemberStop`
-    /// to be rechecked off-turn so confirming the stop proves the `StopRun` for retry (`BCC-01`).
-    exhausted_recheck: Option<(i64, Vec<(PaneKey, cf_ledger::StopRun)>)>,
+    /// `EndUnconfirmed` protected runs (standing seats and blocked `BCC-01` stages) collected by
+    /// `MemberStop` or `ProjectClose` to be re-probed off-turn (`BLKR-1`, `BCC-01`).
+    unconfirmed_recheck: Option<lifecycle::UnconfirmedRecheck>,
     /// A task held for a usage or credit limit that a fresh message, read with its hold in the
     /// message's own transaction, starts again once that transaction is committed (`QM-06`).
     held_wake: Option<super::held_recovery::HeldWake>,
@@ -134,6 +138,9 @@ struct Changes {
     /// alone, and settled with the turn again (`QM-06`).
     held_taken: Vec<super::held_recovery::HeldTaken>,
     briefs: BriefChanges,
+    /// The role brief this call answers was built without the global rules, which could not be
+    /// read ([`LivePane::rules_owed`]).
+    rules_owed: bool,
     inbox: Option<InboxRead>,
     /// A project whose change is announced only once it is committed with its receipt: a
     /// question dismissed, a Counsel's draft revised.
@@ -144,6 +151,8 @@ pub(super) struct InboxRead {
     pub(super) key: PaneKey,
     pane_id: String,
     pub(super) brief_revision: u64,
+    /// [`LivePane::rules_owed`], as this read leaves it.
+    rules_owed: bool,
     pub(super) roster: Option<BTreeMap<String, String>>,
     brought: Option<Brought>,
     early_read: Option<EarlyRead>,
@@ -215,6 +224,7 @@ impl InboxRead {
         live.has_read = true;
         live.briefed = true;
         live.brief_revision = self.brief_revision;
+        live.rules_owed = self.rules_owed;
         if self.brought.as_ref().and_then(Brought::kept).is_some() {
             live.submitted_after = None;
         }
@@ -592,6 +602,9 @@ impl BoardRuntime {
         if let Some(err) = refused_before_turn {
             return Err(err);
         }
+        if !looks {
+            self.reprobe_unconfirmed_before_call(&mut _turn, &caller, project, &call);
+        }
         let mut changes = Changes::default();
         if let (Caller::Member(member), false) = (&caller, looks) {
             // A member's call that changes something comes from that member's terminal (for a
@@ -612,6 +625,7 @@ impl BoardRuntime {
                     key,
                     pane_id: live.pane_id.clone(),
                     brief_revision: live.brief_revision,
+                    rules_owed: live.rules_owed,
                     roster: None,
                     brought: live.read_this_turn.clone(),
                     early_read: live.early_read,
@@ -698,10 +712,8 @@ impl BoardRuntime {
                 self.check_member_line(scope, pass).map_err(route)?;
             }
             match call {
-                BoardCall::ProjectAdd { dir, name, new_project } => {
-                    let dir = self.project_folder(&dir)?;
-                    let project = self.board.project_add_with(&caller, &dir, name.as_deref(), new_project)?;
-                    self.touched_in_the_list(&project);
+                BoardCall::ProjectLookup { dir } => {
+                    let project = self.board.project_lookup(&caller, &self.project_folder(&dir)?)?;
                     Ok(BoardReply::Project { project: self.project_shown(&project, &caller) })
                 }
                 BoardCall::ProjectStart { dir, name, members, specs } => {
@@ -874,9 +886,11 @@ impl BoardRuntime {
                         other,
                         BoardCall::MemberStart { .. }
                             | BoardCall::MemberSwitch { .. }
+                            | BoardCall::MemberSwitchNow { .. }
                             | BoardCall::MemberToBackup { .. }
                     );
-                    if caller == Caller::Person && !looks && !dismissing && !starting {
+                    // Reading what waits for the person is no act on the team either.
+                    if caller == Caller::Person && !looks && !dismissing && !starting && !inbox {
                         // Reset failed_starts ONLY for this project's members (`ARCH-09`).
                         let member_ids: HashSet<i64> =
                             self.board.ledger().members(project.id)?.into_iter().map(|member| member.id).collect();
@@ -982,15 +996,72 @@ impl BoardRuntime {
             }
             if let Some(run) = changes.exchange.take() {
                 // Now: publish the request and revoke under the turn, then
-                // await just the detached tree before issuing any receipt.
-                let gone = self.off_turn(&mut _turn, || self.end_protected_run(&run));
-                self.finish_exchange(&run, gone)?;
+                // await just the detached tree (+ sync copy & specs) before issuing any receipt.
+                let (gone, synced_copy, active_specs) = self.off_turn(&mut _turn, || self.end_exchange_off_turn(&run));
+                let start = self.finish_exchange(&run, gone, synced_copy, active_specs.as_deref())?;
                 let member = self.board.ledger().member(run.member_id)?.ok_or_else(|| refused("Lead removed"))?;
                 // A Lead's swap moves no task (`QM-07`).
                 result = Ok(BoardReply::MemberSwitched {
                     member: self.member_view(&member, Viewer::of(&caller, &member))?,
                     moves: Vec::new(),
+                    start,
                 });
+            }
+            if let Some(taken) = changes.person_switch.take() {
+                // Retire-before-replace off the turn (`SW-01`): stop outgoing terminal/leftovers,
+                // sync outgoing transcript & resolve specs off-turn, then commit only on proven stop.
+                let member_id = taken.member_id;
+                let outcome = self.off_turn(&mut _turn, || self.end_person_switch(&taken));
+                let start = self.finish_person_switch(*taken, outcome)?;
+                let member = self
+                    .board
+                    .ledger()
+                    .member(member_id)?
+                    .ok_or_else(|| BoardError::NotFound(format!("no team member {member_id}")))?;
+                result = Ok(BoardReply::MemberSwitched {
+                    member: self.member_view(&member, Viewer::Person)?,
+                    moves: Vec::new(),
+                    start,
+                });
+            }
+            if let Some((taken, refused_seat)) = changes.start_person_switch.take() {
+                // `MemberStart` with a pending `!swap` Switch and `slot.live.is_none()` (`BLKR-2`):
+                // reap leftovers, sync transcript and specs off-turn, commit to the new harness,
+                // and start the new harness directly — never launching the old outgoing harness.
+                let member_id = taken.member_id;
+                let key = taken.key;
+                let outcome = self.off_turn(&mut _turn, || self.end_person_switch(&taken));
+                let failed = match self.finish_person_switch(*taken, outcome) {
+                    Err(why) => Some(why.to_string()),
+                    Ok(Some(cf_proto::SwitchStart::Spawned)) => None,
+                    Ok(Some(cf_proto::SwitchStart::StartFailed { why })) => Some(why),
+                    Ok(_) => {
+                        let current = self
+                            .board
+                            .ledger()
+                            .member(member_id)?
+                            .ok_or_else(|| BoardError::NotFound(format!("no team member {member_id}")))?;
+                        if !current.stopped && !self.is_paused(current.project_id) && self.has_place_for(&current, key)
+                        {
+                            self.board.started_again(current.id, None)?;
+                            self.start_pane_with(&current, key, None, lifecycle::ConvCheck::ForceNew);
+                            self.slots().get(&key).filter(|slot| slot.live.is_none()).map(|slot| {
+                                slot.start_error.clone().unwrap_or_else(|| "terminal failed to start".to_owned())
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if failed.is_none() && refused_seat && self.slots().get(&key).is_some_and(|slot| slot.live.is_some()) {
+                    self.seat_started_by_person(member_id)?;
+                }
+                let current = self
+                    .board
+                    .ledger()
+                    .member(member_id)?
+                    .ok_or_else(|| BoardError::NotFound(format!("no team member {member_id}")))?;
+                result = Ok(BoardReply::MemberStarted { member: self.member_view(&current, Viewer::Person)?, failed });
             }
             if let Some(manual) = changes.manual.take() {
                 // Each run taken under the turn is ended off it, that run alone; the moves are
@@ -1003,10 +1074,10 @@ impl BoardRuntime {
                 let gone = self.off_turn(&mut _turn, || self.end_bound_runs(&taken));
                 self.finish_bound_ends(taken, &gone, result.as_mut().ok());
             }
-            if let Some((member_id, runs)) = changes.exhausted_recheck.take() {
-                let gone: Vec<bool> =
-                    self.off_turn(&mut _turn, || runs.iter().map(|(_, run)| self.end_protected_run(run)).collect());
-                self.finish_unconfirmed_exhausted_rechecks(member_id, &runs, &gone, result.as_mut().ok());
+            if let Some(recheck) = changes.unconfirmed_recheck.take() {
+                let gone: Vec<bool> = self
+                    .off_turn(&mut _turn, || recheck.runs.iter().map(|(_, run)| self.end_protected_run(run)).collect());
+                self.finish_unconfirmed_protected_rechecks(&recheck, &gone, result.as_mut().ok());
             }
             if let Some((member, run)) = changes.seat_retry.take() {
                 // Its outcome is the reply: a failed or unconfirmed stop starts nothing.
@@ -1057,6 +1128,7 @@ impl BoardRuntime {
                 if let Some(live) = live.filter(|live| Some(live.grant.as_str()) == pass) {
                     live.brief_revision = *revision;
                     live.briefed = true;
+                    live.rules_owed = changes.rules_owed;
                 }
             }
             if let Some((scope, id, digest)) = &receipt_key {
@@ -1117,6 +1189,113 @@ impl BoardRuntime {
             self.wake.notify_one();
         }
         Ok(reply)
+    }
+
+    /// Before `execute` checks `start_blocked` / `ends_unconfirmed` on explicit person recovery
+    /// calls (`MemberSwitch { now: true }`, `MemberSwitchNow`, `MemberStart`): re-probes eligible
+    /// `EndUnconfirmed` protected runs (`BLKR-1`) or unconfirmed leftovers (`BLKR-2`) completely
+    /// off-turn, never holding `self.turn` during OS process teardown and never calling
+    /// `detach_pane(key, None)` (preserving `turns_under_way`).
+    fn reprobe_unconfirmed_before_call<'a>(
+        &'a self,
+        turn: &mut Option<std::sync::MutexGuard<'a, ()>>,
+        caller: &Caller,
+        project: Option<&str>,
+        call: &BoardCall,
+    ) {
+        if *caller != Caller::Person {
+            return;
+        }
+        let clear_confirmed_slot = |key: PaneKey| {
+            if let Some(slot) = self.slots().get_mut(&key) {
+                if slot.live.is_none() && slot.stop_guard.is_none() {
+                    slot.ends_unconfirmed = false;
+                    if slot.start_error.as_deref() == Some(lifecycle::STOP_NOT_CONFIRMED) {
+                        slot.start_error = None;
+                    }
+                }
+            }
+        };
+        let reprobe_protected =
+            |turn: &mut Option<std::sync::MutexGuard<'a, ()>>, key: PaneKey, run: cf_ledger::StopRun| {
+                let gone = self.off_turn(turn, || self.end_protected_run(&run));
+                self.stop_guard_end(key, &run.pane_id, run.run_gen, gone);
+                if gone {
+                    clear_confirmed_slot(key);
+                }
+            };
+        let reprobe_leftovers = |turn: &mut Option<std::sync::MutexGuard<'a, ()>>, key: PaneKey| {
+            warn_err(
+                "revoke_slot_grants_reprobe",
+                self.board.ledger().run_grant_revoke_for(key.member, key.task, self.board.now()),
+            );
+            let gone = self.off_turn(turn, || self.end_taken_pane(key, None) && self.start_blocked(key).is_none());
+            if gone {
+                clear_confirmed_slot(key);
+            }
+        };
+        let has_unconfirmed_leftovers = |key: PaneKey| {
+            self.slots().get(&key).is_some_and(|slot| {
+                slot.ends_unconfirmed
+                    && slot.live.is_none()
+                    && slot.stop_guard.is_none()
+                    && slot.person_switch.as_ref().is_none_or(|ps| !ps.waiting)
+                    && slot.exchange.as_ref().is_none_or(|x| !x.waiting)
+            })
+        };
+        match call {
+            BoardCall::MemberSwitch { name, harness, now: true, .. } => {
+                if self.known_harness(harness).is_err() {
+                    return;
+                }
+                let Ok(in_project) = self.project_for(caller, project) else { return };
+                let Ok(member) = self.board.member_to_switch(caller, &in_project, name) else { return };
+                let key = PaneKey::own(member.id);
+                if let Some(run) = self.standing_unconfirmed_protected_run(key, false) {
+                    reprobe_protected(turn, key, run);
+                    return;
+                }
+                if has_unconfirmed_leftovers(key) && self.start_blocked(key).is_none() {
+                    reprobe_leftovers(turn, key);
+                }
+            }
+            BoardCall::MemberSwitchNow { name } => {
+                let Ok(in_project) = self.project_for(caller, project) else { return };
+                let Ok(member) = self.board.member_to_switch(caller, &in_project, name) else { return };
+                if self.board.ledger().switch_of(member.id).ok().flatten().is_none_or(|s| s.swap) {
+                    return;
+                }
+                let key = PaneKey::own(member.id);
+                if let Some(run) = self.standing_unconfirmed_protected_run(key, false) {
+                    reprobe_protected(turn, key, run);
+                }
+            }
+            BoardCall::MemberStart { name } => {
+                let Ok(in_project) = self.project_for(caller, project) else { return };
+                let Ok(member) = self.board.member_to_stop_or_start(caller, &in_project, name, "start a team member")
+                else {
+                    return;
+                };
+                if self.is_paused(in_project.id) && member.standing() {
+                    return;
+                }
+                if member.standing() {
+                    let key = PaneKey::own(member.id);
+                    if let Some(run) = self.standing_unconfirmed_protected_run(key, true) {
+                        reprobe_protected(turn, key, run);
+                    }
+                }
+                if self.member_start_blocked(&member).is_some() {
+                    return;
+                }
+                let leftover_keys: Vec<PaneKey> =
+                    self.keys_of(&member).into_iter().filter(|key| has_unconfirmed_leftovers(*key)).collect();
+                for key in leftover_keys {
+                    reprobe_leftovers(turn, key);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The person's act lets these members' terminals that failed to start be tried again
@@ -1241,7 +1420,7 @@ impl BoardRuntime {
             Ok(BoardReply::Task { task: view })
         };
         match call {
-            BoardCall::ProjectAdd { .. }
+            BoardCall::ProjectLookup { .. }
             | BoardCall::ProjectStart { .. }
             | BoardCall::ProjectList
             | BoardCall::Harnesses
@@ -1298,8 +1477,19 @@ impl BoardRuntime {
                 if let Some(was) = &was {
                     let seat = was.backup_of.unwrap_or(was.id);
                     if was.role.outlives_tasks() {
-                        if let Some(why) = self.start_blocked(PaneKey::own(seat)) {
+                        let key = PaneKey::own(seat);
+                        if let Some(why) = self.start_blocked(key) {
                             return Err(refused(format!("{}: {why}", was.name)));
+                        }
+                        let (unconfirmed_leftovers, switch_stopping) =
+                            self.slots().get(&key).map_or((false, false), |s| {
+                                (s.ends_unconfirmed, s.person_switch.as_ref().is_some_and(|ps| ps.waiting))
+                            });
+                        if unconfirmed_leftovers {
+                            return Err(refused(format!("{}: {}", was.name, lifecycle::STOP_NOT_CONFIRMED)));
+                        }
+                        if switch_stopping {
+                            return Err(refused(format!("{}: {}", was.name, lifecycle::STILL_ENDING)));
                         }
                     }
                     Self::validate_member_runs(was.role, &harness, model.as_deref(), effort.as_deref())?;
@@ -1331,8 +1521,8 @@ impl BoardRuntime {
                 let before = was.as_ref().map(|was| (was.harness.clone(), self.runs_on(was)));
                 let member = board.member_change_runs_named(caller, project, &name, new_name.as_deref(), &runs)?;
                 // The later of the two acts stands: a Switch that waited is not done, where
-                // what the member runs on was changed (a Save of its own hands alone is no
-                // such change). Changing harness/model/effort also clears any active cooldown
+                // what the member runs on was changed (a Save of its name alone is no such
+                // change). Changing harness/model/effort also clears any active cooldown
                 // (`TEAM-34`).
                 let runs_changed = before != Some((member.harness.clone(), self.runs_on(&member)));
                 if runs_changed {
@@ -1350,6 +1540,11 @@ impl BoardRuntime {
                         }
                     }
                     board.ledger().switch_clear(member.id)?;
+                    if let Some(slot) = self.slots().get_mut(&PaneKey::own(member.id)) {
+                        if slot.person_switch.as_ref().is_some_and(|ps| !ps.waiting) {
+                            slot.person_switch = None;
+                        }
+                    }
                     let pending = self.slots().get(&PaneKey::own(member.id)).and_then(|s| s.exchange.clone());
                     if let Some(x) = pending {
                         self.cancel_proven_exchange(&x)?;
@@ -1552,11 +1747,24 @@ impl BoardRuntime {
                 self.check_latest_in_shared_folder(&project.dir, Some(project.id), &harness, &kept)
                     .map_err(|why| refused(format!("{name}: {why}")))?;
                 let key = PaneKey::own(member.id);
+                let (unconfirmed_leftovers, switch_stopping) = self.slots().get(&key).map_or((false, false), |s| {
+                    (s.ends_unconfirmed, s.person_switch.as_ref().is_some_and(|ps| ps.waiting))
+                });
                 // An immediate request cannot replace a queued Switch while
                 // the earlier terminal's end is still outstanding.
-                if now || board.ledger().stop_unproven(key.member, key.task)? {
+                if now
+                    || board.ledger().stop_unproven(key.member, key.task)?
+                    || unconfirmed_leftovers
+                    || switch_stopping
+                {
                     if let Some(why) = self.start_blocked(key) {
                         return Err(refused(format!("{}: {why}", member.name)));
+                    }
+                    if unconfirmed_leftovers {
+                        return Err(refused(format!("{}: {}", member.name, lifecycle::STOP_NOT_CONFIRMED)));
+                    }
+                    if switch_stopping {
+                        return Err(refused(format!("{}: {}", member.name, lifecycle::STILL_ENDING)));
                     }
                 }
                 // Onto what it runs on now, kept as it is: its list is not read again.
@@ -1568,46 +1776,99 @@ impl BoardRuntime {
                     Some(&member),
                     prefetched.get(&harness),
                 )?;
-                let members = board.ledger().members(project.id)?.iter().map(|one| one.id).collect();
-                self.rearm_failed_starts(&members);
-                // Onto what it runs on now, it is a new session on the same runs (`A2-04`): no
-                // refusal, and turn-end waiting, History archiving and `copy_said_soon` stay one.
-                board.ledger().switch_set(
-                    member.id,
-                    &cf_ledger::Switch {
-                        harness,
-                        model,
-                        effort,
-                        model_name,
-                        asked_at_ms: self.board.now(),
-                        swap: false,
-                        why: None,
-                        skip_history,
-                    },
-                )?;
-                warn_err("clear_cooldown_switch", board.clear_cooldown(member.id));
-                self.error_streaks.clear(member.id);
-                // The later of the two acts stands: a change that waited for rest is not made.
-                // At rest as `switch_when_at_rest` sees it, which does the Switch otherwise: no
-                // command of its harness's running, between turns, nothing being told to it.
-                let uptime = self.uptime_ms();
-                let waits = {
-                    let mut slots = self.slots();
-                    let slot = slots.entry(key).or_default();
-                    slot.change_at_rest = false;
-                    slot.start_blocked().is_some() || slot.live.as_ref().is_some_and(|live| !live.is_at_rest(uptime))
+                let request = cf_ledger::Switch {
+                    harness,
+                    model,
+                    effort,
+                    model_name,
+                    asked_at_ms: self.board.now(),
+                    swap: false,
+                    why: None,
+                    skip_history,
                 };
-                if now || !waits {
-                    self.switch_member(member.id, &lifecycle::ConvCheck::from(pre_convs.get(&key).cloned()))?;
+                // At rest as `switch_when_at_rest` sees it, which does the Switch otherwise:
+                // shared `slot_rest_blocker` checks stop guard, exchange, early read, command, and telling.
+                let waits = self.slot_rest_blocker(key, self.uptime_ms()).is_some();
+                let start = if now || !waits {
+                    let pre_conv = lifecycle::ConvCheck::from(pre_convs.get(&key).cloned());
+                    let taken = match self.take_person_switch(&member, request, true, pre_conv, false)? {
+                        lifecycle::TakePersonSwitch::Taken(taken) => taken,
+                        lifecycle::TakePersonSwitch::Contended => {
+                            return Err(refused("the terminal is receiving input"));
+                        }
+                    };
+                    let members = board.ledger().members(project.id)?.iter().map(|one| one.id).collect();
+                    self.rearm_failed_starts(&members);
+                    warn_err("clear_cooldown_switch", board.clear_cooldown(member.id));
+                    self.error_streaks.clear(member.id);
+                    changes.person_switch = Some(taken);
+                    None
                 } else {
+                    let members = board.ledger().members(project.id)?.iter().map(|one| one.id).collect();
+                    self.rearm_failed_starts(&members);
+                    // Onto what it runs on now, it is a new session on the same runs (`A2-04`): no
+                    // refusal, and turn-end waiting, History archiving and `copy_said_soon` stay one.
+                    board.ledger().switch_set(member.id, &request)?;
+                    warn_err("clear_cooldown_switch", board.clear_cooldown(member.id));
+                    self.error_streaks.clear(member.id);
+                    // The later of the two acts stands: a change that waited for rest is not made.
+                    {
+                        let mut slots = self.slots();
+                        let slot = slots.entry(key).or_default();
+                        slot.change_at_rest = false;
+                        if slot.person_switch.as_ref().is_some_and(|ps| !ps.waiting) {
+                            slot.person_switch = None;
+                        }
+                    }
                     self.wake.notify_one();
-                }
+                    Some(cf_proto::SwitchStart::Deferred)
+                };
                 let member = board
                     .ledger()
                     .member(member.id)?
                     .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
                 // What it runs on changes; no task moves (`QM-07`).
-                Ok(BoardReply::MemberSwitched { member: self.member_view(&member, Viewer::Person)?, moves: Vec::new() })
+                Ok(BoardReply::MemberSwitched {
+                    member: self.member_view(&member, Viewer::Person)?,
+                    moves: Vec::new(),
+                    start,
+                })
+            }
+            BoardCall::MemberSwitchNow { name } => {
+                let member = board.member_to_switch(caller, project, &name)?;
+                let saved = board
+                    .ledger()
+                    .switch_of(member.id)?
+                    .ok_or_else(|| refused(format!("{} has no pending switch", member.name)))?;
+                if saved.swap {
+                    return Err(refused(format!(
+                        "{}'s pending switch is a backup exchange; use team use-backup --now",
+                        member.name
+                    )));
+                }
+                self.known_harness(&saved.harness)?;
+                let key = PaneKey::own(member.id);
+                if let Some(why) = self.start_blocked(key) {
+                    return Err(refused(format!("{}: {why}", member.name)));
+                }
+                if self.slots().get(&key).is_some_and(|s| s.person_switch.as_ref().is_some_and(|ps| ps.waiting)) {
+                    return Err(refused(format!("{}: {}", member.name, lifecycle::STILL_ENDING)));
+                }
+                let pre_conv = lifecycle::ConvCheck::from(pre_convs.get(&key).cloned());
+                let taken = match self.take_person_switch(&member, saved, false, pre_conv, false)? {
+                    lifecycle::TakePersonSwitch::Taken(taken) => taken,
+                    lifecycle::TakePersonSwitch::Contended => {
+                        return Err(refused("the terminal is receiving input"));
+                    }
+                };
+                let members = board.ledger().members(project.id)?.iter().map(|one| one.id).collect();
+                self.rearm_failed_starts(&members);
+                changes.person_switch = Some(taken);
+                Ok(BoardReply::MemberSwitched {
+                    member: self.member_view(&member, Viewer::Person)?,
+                    moves: Vec::new(),
+                    start: None,
+                })
             }
             BoardCall::MemberToBackup { name, now } => {
                 self.member_to_backup_call(caller, project, &name, now, &mut changes.exchange, &mut changes.manual)
@@ -1666,7 +1927,7 @@ impl BoardRuntime {
                     handed_over_messages: 0,
                 })
             }
-            BoardCall::MemberAdd { name, role, tier, harness, model, effort, read, args, own_hands } => {
+            BoardCall::MemberAdd { name, role, tier, harness, model, effort, read, args } => {
                 self.known_harness(&harness)?;
                 self.check_latest_in_shared_folder(&project.dir, Some(project.id), &harness, &args)
                     .map_err(|why| refused(format!("{name}: {why}")))?;
@@ -1687,16 +1948,7 @@ impl BoardRuntime {
                     model_name: model_name.as_deref(),
                     args: &args,
                 };
-                let member = board.member_add_runs_with_hands(
-                    caller,
-                    project,
-                    &name,
-                    role,
-                    tier,
-                    &runs,
-                    &pass,
-                    own_hands.unwrap_or(false),
-                )?;
+                let member = board.member_add_runs(caller, project, &name, role, tier, &runs, &pass)?;
                 Ok(BoardReply::Member { member: self.member_view(&member, Viewer::Person)? })
             }
             BoardCall::MemberStop { name } => {
@@ -1715,15 +1967,19 @@ impl BoardRuntime {
                 // harness that ended by itself. Whether all of it is seen to be gone is part of
                 // the answer.
                 let (_, all_ended) = self.end_panes_of(member.id);
-                changes.exhausted_recheck = self.unconfirmed_exhausted_runs(member.id);
+                let recheck_runs = self.unconfirmed_protected_runs_of(member.id);
+                if !recheck_runs.is_empty() {
+                    changes.unconfirmed_recheck = Some(lifecycle::UnconfirmedRecheck {
+                        project_id: project.id,
+                        member_id: Some(member.id),
+                        runs: recheck_runs,
+                    });
+                }
                 let member = board.member_to_stop_or_start(caller, project, &name, "stop a team member")?;
                 Ok(BoardReply::MemberStopped { member: self.member_view(&member, Viewer::Person)?, all_ended })
             }
             BoardCall::ProjectResume => {
                 Board::may_resume_or_close(caller, "resume a project")?;
-                if board.ledger().chief(project.id)?.is_none() {
-                    return Err(refused("Add a Chief in Project settings before resuming."));
-                }
                 self.set_paused(project.id, false);
                 let mut members = board.ledger().members(project.id)?;
                 members.sort_by_key(|member| member.role != MemberRole::Chief);
@@ -1769,6 +2025,7 @@ impl BoardRuntime {
                 self.set_paused(project.id, true);
                 let now = self.board.now();
                 let (mut ended, mut all_ended) = (Vec::new(), true);
+                let mut recheck_runs = Vec::new();
                 for member in board.ledger().members(project.id)? {
                     self.pin_bound_ends(&mut changes.bound, member.id);
                     warn_err(
@@ -1779,10 +2036,18 @@ impl BoardRuntime {
                     // not marked as stopped, and comes back with the project. Named once,
                     // however many terminals it had.
                     let (had_pane, gone) = self.close_panes_of(member.id);
+                    recheck_runs.extend(self.unconfirmed_protected_runs_of(member.id));
                     all_ended &= gone;
                     if had_pane {
                         ended.push(member.name);
                     }
+                }
+                if !recheck_runs.is_empty() {
+                    changes.unconfirmed_recheck = Some(lifecycle::UnconfirmedRecheck {
+                        project_id: project.id,
+                        member_id: None,
+                        runs: recheck_runs,
+                    });
                 }
                 Ok(BoardReply::ProjectClosed { project: self.project_shown(project, caller), ended, all_ended })
             }
@@ -1798,6 +2063,14 @@ impl BoardRuntime {
                 // this or for what is above, changes nothing: what follows is its first effect.
                 if let Some(why) = self.member_start_blocked(&member) {
                     return Err(refused(why));
+                }
+                if member.standing()
+                    && self
+                        .slots()
+                        .get(&PaneKey::own(member.id))
+                        .is_some_and(|s| s.person_switch.as_ref().is_some_and(|ps| ps.waiting))
+                {
+                    return Err(refused(format!("{}: {}", member.name, lifecycle::STILL_ENDING)));
                 }
                 // As for any other call of the person's: of this project's members alone.
                 let members: HashSet<i64> = board.ledger().members(project.id)?.iter().map(|one| one.id).collect();
@@ -1822,20 +2095,49 @@ impl BoardRuntime {
                 board.member_started(member.id)?;
                 let member = board.member_to_stop_or_start(caller, project, &name, "start a team member")?;
                 let mut failures = Vec::new();
-                // A refused seat, or a worker's task in its live rate error: its run taken for one
-                // protected retry, ended and started again after this call commits (`QM-06`).
-                changes.seat_retry = self.take_seat_retry(&member, None)?.map(|run| (member.clone(), run));
-                if changes.seat_retry.is_none() && self.has_place(&member) {
-                    for key in self.keys_of(&member) {
-                        if let Some(why) = self.start_by_the_person(
-                            &member,
-                            key,
-                            lifecycle::ConvCheck::from(pre_convs.get(&key).cloned()),
-                            lifecycle::StartRequest::MemberStart,
-                        )? {
-                            failures.push(why);
-                            // A held task's run that started, its hold not ended: ended off the turn.
-                            changes.held_taken.extend(self.held_taken_back(key));
+                // Standing seat with a pending `!swap` Switch and no live terminal (`BLKR-2`):
+                // commit the Switch to the new harness off-turn — never launch the old harness.
+                let pending_switch = if member.standing()
+                    && self.slots().get(&PaneKey::own(member.id)).is_none_or(|s| s.live.is_none())
+                {
+                    board.ledger().switch_of(member.id)?.filter(|s| !s.swap)
+                } else {
+                    None
+                };
+                if let Some(saved) = pending_switch {
+                    let key = PaneKey::own(member.id);
+                    if self.slots().get(&key).is_some_and(|s| s.ends_unconfirmed) {
+                        failures.push(lifecycle::STOP_NOT_CONFIRMED.to_owned());
+                    } else if let Err(why) = self.known_harness(&saved.harness) {
+                        failures.push(why.to_string());
+                    } else {
+                        let pre_conv = lifecycle::ConvCheck::from(pre_convs.get(&key).cloned());
+                        match self.take_person_switch(&member, saved, false, pre_conv, false) {
+                            Ok(lifecycle::TakePersonSwitch::Taken(taken)) => {
+                                changes.start_person_switch = Some((taken, refused_seat));
+                            }
+                            Ok(lifecycle::TakePersonSwitch::Contended) => {
+                                failures.push("the terminal is receiving input".to_owned());
+                            }
+                            Err(why) => failures.push(why.to_string()),
+                        }
+                    }
+                } else {
+                    // A refused seat, or a worker's task in its live rate error: its run taken for one
+                    // protected retry, ended and started again after this call commits (`QM-06`).
+                    changes.seat_retry = self.take_seat_retry(&member, None)?.map(|run| (member.clone(), run));
+                    if changes.seat_retry.is_none() && self.has_place(&member) {
+                        for key in self.keys_of(&member) {
+                            if let Some(why) = self.start_by_the_person(
+                                &member,
+                                key,
+                                lifecycle::ConvCheck::from(pre_convs.get(&key).cloned()),
+                                lifecycle::StartRequest::MemberStart,
+                            )? {
+                                failures.push(why);
+                                // A held task's run that started, its hold not ended: ended off the turn.
+                                changes.held_taken.extend(self.held_taken_back(key));
+                            }
                         }
                     }
                 }
@@ -1843,17 +2145,13 @@ impl BoardRuntime {
                 if failed.is_none()
                     && refused_seat
                     && changes.seat_retry.is_none()
+                    && changes.start_person_switch.is_none()
                     && self.slots().get(&PaneKey::own(member.id)).is_some_and(|s| s.live.is_some())
                 {
                     self.seat_started_by_person(member.id)?;
                 }
                 self.wake.notify_one();
                 Ok(BoardReply::MemberStarted { member: self.member_view(&member, Viewer::Person)?, failed })
-            }
-            BoardCall::MemberHands { name, own_hands } => {
-                let member = board.member_hands(caller, project, &name, own_hands)?;
-                self.wake.notify_one();
-                Ok(BoardReply::MemberHands { member: self.member_view(&member, Viewer::Person)? })
             }
             // What changed of the team is told with a coordinator's next read alone (`BFR-08`):
             // looking at the board takes nothing of it.
@@ -2205,12 +2503,15 @@ impl BoardRuntime {
                             live.telling.in_turn().then(|| live.turn_began_ms.unwrap_or_else(|| self.wall_now()));
                         (live.supports_mcp, live.briefed, first, began, live.telling.turn_start_grace_ms())
                     };
-                    if !briefed || first.is_some() {
-                        let (body, revision) = self.brief_given(project, member, key);
-                        if !briefed || receipt.brief_revision != revision {
+                    if !briefed || receipt.rules_owed || first.is_some() {
+                        let (body, revision, rules_read) = self.brief_given(project, member, key);
+                        // One that has a brief is given none built without the rules: it is
+                        // looked at again with its next read.
+                        if !briefed || (rules_read && receipt.brief_revision != revision) {
                             receipt.brief_revision = revision;
                             brief = Some(body);
                         }
+                        receipt.rules_owed = !rules_read;
                     }
                     // What a Chief, a lead or a Counsel has not been told of its team in the
                     // conversation it is in, told beside what it reads; once read, it has seen
@@ -2317,7 +2618,8 @@ impl BoardRuntime {
             }
             BoardCall::RoleBrief => match caller {
                 Caller::Member(member) => {
-                    let (brief, revision) = self.brief_given(project, member, self.key_of_caller(member));
+                    let (brief, revision, rules_read) = self.brief_given(project, member, self.key_of_caller(member));
+                    changes.rules_owed = !rules_read;
                     Ok(BoardReply::RoleBrief { brief, revision })
                 }
                 Caller::Person => Err(refused("role brief is for a team member")),

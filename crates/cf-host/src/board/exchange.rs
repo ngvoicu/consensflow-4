@@ -10,6 +10,8 @@ pub(super) struct Exchange {
     request: Switch,
     run: StopRun,
     conversation: Option<(String, String)>,
+    /// Outgoing conversation registered before detach for synchronous off-turn `copy_said`.
+    sync_copy: Option<Arc<said::Pending>>,
     fact: Option<Refusal>,
     /// The original waiter has first claim on the result, even if a
     /// simultaneous positive observation releases the guard first.
@@ -106,6 +108,18 @@ impl BoardRuntime {
         let key = PaneKey::own(member.id);
         let ledger = self.board.ledger();
         let conversation = ledger.conversation_of(member.id, None)?;
+        let began = ledger.conversation_began(member.id, None)?;
+        let sync_copy = (!request.skip_history)
+            .then(|| {
+                conversation.as_ref().map(|(harness, name)| {
+                    self.pending_copies.register(
+                        said::Conversation::new(member, harness.clone(), name.clone(), None),
+                        began,
+                        true,
+                    )
+                })
+            })
+            .flatten();
         // Tasks and their unread notices belong to the seat. A new assignment
         // changes neither the outgoing execution nor the requested backup.
         let cut = self.slots().get(&key).and_then(|s| s.live.as_ref()).and_then(|l| {
@@ -133,6 +147,7 @@ impl BoardRuntime {
             request,
             run: run.clone(),
             conversation,
+            sync_copy,
             fact,
             waiting: true,
             cooldown,
@@ -142,9 +157,40 @@ impl BoardRuntime {
         Ok(run)
     }
 
-    /// With the turn back after [`Self::end_protected_run`]. A proof delivered late
+    /// Off-turn teardown + fresh transcript copy + specs lookup for a detached Lead backup
+    /// exchange (`SW-01`/`SW-03`).
+    pub(super) fn end_exchange_off_turn(&self, run: &StopRun) -> (bool, bool, Option<String>) {
+        let gone = self.end_protected_run(run);
+        if !gone {
+            return (false, false, None);
+        }
+        let key = PaneKey::own(run.member_id);
+        let (sync_copy, project_id) = {
+            let slots = self.slots();
+            slots
+                .get(&key)
+                .and_then(|s| s.exchange.as_ref())
+                .filter(|x| x.run == *run)
+                .map_or((None, None), |x| (x.sync_copy.clone(), Some(x.member.project_id)))
+        };
+        let mut synced = false;
+        if let Some(copy) = sync_copy {
+            self.copy_said(&[copy]);
+            synced = true;
+        }
+        let active_specs = project_id.and_then(|pid| self.active_specs_for_handover(pid));
+        (true, synced, active_specs)
+    }
+
+    /// With the turn back after [`Self::end_exchange_off_turn`]. A proof delivered late
     /// may release the guard, never commit somebody else's request.
-    pub(super) fn finish_exchange(self: &Arc<Self>, run: &StopRun, gone: bool) -> Result<(), BoardError> {
+    pub(super) fn finish_exchange(
+        self: &Arc<Self>,
+        run: &StopRun,
+        gone: bool,
+        synced_copy: bool,
+        active_specs: Option<&str>,
+    ) -> Result<Option<cf_proto::SwitchStart>, BoardError> {
         let key = PaneKey::own(run.member_id);
         self.stop_guard_end(key, &run.pane_id, run.run_gen, gone);
         let current = {
@@ -158,7 +204,7 @@ impl BoardRuntime {
             x.clone()
         };
         if !gone || self.start_blocked(key).is_some() {
-            let why = "its terminal did not confirm its stop";
+            let why = lifecycle::STOP_NOT_CONFIRMED;
             self.slots().entry(key).or_default().start_error = Some(why.into());
             if current.fact.is_some()
                 && !self.op_spent(key)
@@ -174,14 +220,19 @@ impl BoardRuntime {
             self.cancel_proven_exchange(&current)?;
             return Err(refused("the Lead exchange was superseded"));
         }
-        self.switch_member(key.member, &lifecycle::ConvCheck::Unchecked)
+        self.switch_member_prepared(
+            key.member,
+            None,
+            &lifecycle::ConvCheck::Unchecked,
+            lifecycle::SwitchPrep { already_ended: true, synced_copy, active_specs },
+        )
     }
 
     pub(super) fn wait_exchange(self: &Arc<Self>, run: &StopRun) -> FailoverOutcome {
-        let gone = self.end_protected_run(run);
+        let (gone, synced_copy, active_specs) = self.end_exchange_off_turn(run);
         let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match self.finish_exchange(run, gone) {
-            Ok(()) => FailoverOutcome::Moved,
+        match self.finish_exchange(run, gone, synced_copy, active_specs.as_deref()) {
+            Ok(_) => FailoverOutcome::Moved,
             Err(why) => {
                 tracing::warn!(error = %why, "Lead exchange not committed");
                 FailoverOutcome::Blocked
@@ -247,7 +298,7 @@ impl BoardRuntime {
             f.coverage = Coverage::Held(why);
             // The blocked-stop notice was for the person. The transition to
             // an unusable backup owes the Chief a separate, single notice.
-            let tell = lost.is_some() && (!f.told || ledger.chief(x.member.project_id)?.is_some());
+            let tell = lost.is_some();
             f.told |= tell;
             ledger.refusal_end(id, None)?;
             ledger.refusal_record(&f)?;

@@ -883,7 +883,7 @@ async fn reopened_hold_blocks_without_proof_and_commits_once_with_it_seeded() {
     for proven in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
         let (rt, _) = file_runtime(tmp.path());
-        let p = project_of(&rt, tmp.path(), "p");
+        let p = project_with_chief(&rt, tmp.path(), "p");
         let seat = member_on(&rt, &p, "seat", MemberRole::Worker, "mock", None, None);
         let w4 = member_on(&rt, &p, "w4", MemberRole::Worker, "mock", None, None);
         let key = routed_task_on(&rt, &p, &seat);

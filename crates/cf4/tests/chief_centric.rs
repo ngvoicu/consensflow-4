@@ -26,8 +26,7 @@ fn the_host_as_a_process_of_its_own() {
 /// Specmint files placed for it.
 #[test]
 fn lead_backup_is_completely_isolated_across_lifecycle() {
-    let mut scene = Scene::apart();
-    scene.member("chief", "chief", &["cf4 inbox > /dev/null"]);
+    let mut scene = Scene::apart_chief(&["cf4 inbox > /dev/null"]);
     scene.member("lead1", "lead", &["cf4 inbox > /dev/null"]);
     let backup_steps = scene.root.join("lead1-backup.steps");
     std::fs::write(&backup_steps, "cf4 inbox > /dev/null\n").unwrap();
@@ -91,8 +90,7 @@ fn lead_backup_is_completely_isolated_across_lifecycle() {
     assert!(store.tasks(pid).unwrap().iter().all(|t| t.assignee != Some(b.id)));
     assert!(!scene.root.join("launches/demo/lead1-backup").exists());
     // Changing a Lead backup's harness is a plain change (NOT refused as Switch!).
-    let other_scene = Scene::new(Door::TypedLine);
-    other_scene.member("chief", "chief", &[]);
+    let other_scene = Scene::new_chief(Door::TypedLine, &[]);
     other_scene.member("lead1", "lead", &[]);
     other_scene.cf4(&["team", "backup", "lead1", "--harness", "scripted"]);
     other_scene.cf4(&["team", "change", "lead1-backup", "--harness", "other"]);
@@ -103,8 +101,7 @@ fn lead_backup_is_completely_isolated_across_lifecycle() {
 /// and restarts unasked after a host restart once it has a saved conversation.
 #[test]
 fn lead_starts_on_demand_stays_open_across_finish_and_restarts_unasked() {
-    let mut scene = Scene::apart();
-    scene.member("chief", "chief", &["cf4 inbox > /dev/null"]);
+    let mut scene = Scene::apart_chief(&["cf4 inbox > /dev/null"]);
     scene.member(
         "lead1",
         "lead",
@@ -154,11 +151,11 @@ fn lead_starts_on_demand_stays_open_across_finish_and_restarts_unasked() {
 /// `cf4 team use-backup` works on Leads and on named (`--to`) worker tasks.
 #[test]
 fn lead_auto_failover_no_ping_pong_and_manual_use_backup_for_lead_and_named_worker() {
-    let scene = Scene::new(Door::TypedLine);
+    let scene = Scene::bare_new(Door::TypedLine);
     let handover_auto = scene.o("lead-handover-auto.txt");
     let handover_manual = scene.o("lead-handover-manual.txt");
     let chief_alert = scene.o("chief-alert.txt");
-    scene.member("chief", "chief", &[&format!("cf4 inbox > {chief_alert}")]);
+    scene.start_chief(&[&format!("cf4 inbox > {chief_alert}")]);
     let lead_steps_a = scene.root.join("lead1-a.steps");
     std::fs::write(
         &lead_steps_a,
@@ -248,8 +245,7 @@ fn lead_auto_failover_no_ping_pong_and_manual_use_backup_for_lead_and_named_work
 /// (d) 5 Leads + 7 features including 2 `--needs` features all dispatch and finish cleanly.
 #[test]
 fn five_leads_and_seven_features_with_needs_all_finish() {
-    let scene = Scene::new(Door::TypedLine);
-    scene.member("chief", "chief", &["cf4 inbox > /dev/null"]);
+    let scene = Scene::new_chief(Door::TypedLine, &["cf4 inbox > /dev/null"]);
     for n in 1..=5 {
         scene.member(
             &format!("lead{n}"),
@@ -281,9 +277,9 @@ fn five_leads_and_seven_features_with_needs_all_finish() {
 /// that fails resume sets the plain-English note.
 #[test]
 fn missing_record_resets_silently_without_note_for_standing_seat_and_after() {
-    let mut scene = Scene::apart();
+    let mut scene = Scene::bare_apart();
     let read = scene.o("chief-read.txt");
-    scene.member("chief", "chief", &[&format!("cf4 inbox > {read}")]);
+    scene.start_chief(&[&format!("cf4 inbox > {read}")]);
     // Wait for first idle so the initial conversation UUID is persisted in SQLite with NO turn
     // (therefore NO on-disk record file written by the stand-in harness!).
     wait(10, "chief initial conversation persisted", || store_of(&scene).conversation_of(1, None).unwrap().is_some());
@@ -348,7 +344,7 @@ fn missing_record_resets_silently_without_note_for_standing_seat_and_after() {
 /// Counsels, `say` allowed only to `person` (ungated) or `chief` (gated).
 #[test]
 fn two_counsels_are_isolated_and_draft_only_to_chief() {
-    let scene = Scene::new(Door::TypedLine);
+    let scene = Scene::bare_new(Door::TypedLine);
     // The Chief's first turn waits at this pipe, and reads its inbox once the test has written to
     // it. The test holds both ends: neither side waits for the other to open it, and a test that
     // fails first leaves no step to read.
@@ -356,7 +352,7 @@ fn two_counsels_are_isolated_and_draft_only_to_chief() {
     assert!(Program::new("mkfifo").arg(&pipe).output().unwrap().success());
     let mut chief_may_read = std::fs::OpenOptions::new().read(true).write(true).open(&pipe).unwrap();
     let reads_when_let = format!("read -r go < '{}' && cf4 --json inbox > '{}'", pipe.display(), scene.o("chief-read"));
-    scene.member("chief", "chief", &[&reads_when_let]);
+    scene.start_chief(&[&reads_when_let]);
     scene.member("lead1", "lead", &["cf4 inbox > /dev/null"]);
     scene.member("counsel1", "counsel", &["cf4 inbox > /dev/null"]);
     scene.member("counsel2", "counsel", &["cf4 inbox > /dev/null"]);
@@ -526,8 +522,7 @@ fn log_ids(text: &str) -> Vec<String> {
 /// person reads a screen as JSON.
 #[test]
 fn counsel_messages_paging_filtering_and_person_screen_json() {
-    let scene = Scene::new(Door::TypedLine);
-    scene.member("chief", "chief", &["cf4 inbox > /dev/null"]);
+    let scene = Scene::new_chief(Door::TypedLine, &["cf4 inbox > /dev/null"]);
     scene.member("counsel1", "counsel", &["cf4 inbox > /dev/null"]);
     scene.member("counsel2", "counsel", &["cf4 inbox > /dev/null"]);
     scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);

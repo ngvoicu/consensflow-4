@@ -380,8 +380,7 @@ async fn a_pending_reservation_in_the_ledger_is_in_progress_until_its_owner_fini
     use cf_ledger::{HandoffOutcome, HandoffRequest, HandoffRun, Reservation, StopRun};
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
-    let p = project_of(&rt, tmp.path(), "p");
-    member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let seat = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
     let target = member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None, None);
     let task = routed_task_on(&rt, &p, &seat).task.unwrap();

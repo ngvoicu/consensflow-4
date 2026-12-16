@@ -14,6 +14,7 @@ use std::time::Duration;
 use cf_base::env::Env;
 use cf_host::{BoardConfig, HostClient, HostServer, Leftovers};
 use cf_ledger::Ledger;
+use cf_proto::board::MemberSpec;
 use cf_proto::{BoardCall, BoardReply, HostRequest, HostResponse, MemberRole, Tier};
 use tokio::sync::watch;
 
@@ -72,6 +73,26 @@ impl MiniHost {
     }
 }
 
+/// Starts a project in `dir` with its Chief alone, whose harness is not installed here.
+fn start(dir: String, name: &str) -> BoardCall {
+    BoardCall::ProjectStart {
+        dir,
+        name: Some(name.to_owned()),
+        members: vec![MemberSpec {
+            name: "chief".to_owned(),
+            role: MemberRole::Chief,
+            tier: None,
+            harness: "pi".to_owned(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+            backup_of: None,
+        }],
+        specs: None,
+    }
+}
+
 async fn board_call(
     client: &HostClient,
     member: Option<&str>,
@@ -100,17 +121,10 @@ async fn op_id_replays_after_reconnect_and_refuses_digest_mismatch() {
     let dir = host.project_dir.to_string_lossy().into_owned();
 
     let (client1, _) = HostClient::connect(&host.socket, "c1").await.unwrap();
-    let added = board_call(
-        &client1,
-        None,
-        None,
-        Some("op-proj-1"),
-        BoardCall::ProjectAdd { dir: dir.clone(), name: Some("Demo".to_owned()), new_project: false },
-    )
-    .await;
+    let added = board_call(&client1, None, None, Some("op-proj-1"), start(dir.clone(), "Demo")).await;
     let slug = match added {
         HostResponse::Board { reply } => match *reply {
-            BoardReply::Project { project } => project.slug,
+            BoardReply::ProjectStarted { project, .. } => project.slug,
             other => panic!("unexpected reply: {other:?}"),
         },
         other => panic!("unexpected response: {other:?}"),
@@ -217,17 +231,9 @@ async fn task_scoped_grant_blocks_sibling_mutation_and_rejects_after_revocation(
     let dir = host.project_dir.to_string_lossy().into_owned();
     let (client, _) = HostClient::connect(&host.socket, "person").await.unwrap();
 
-    let slug = match board_call(
-        &client,
-        None,
-        None,
-        None,
-        BoardCall::ProjectAdd { dir, name: Some("Grants".to_owned()), new_project: false },
-    )
-    .await
-    {
+    let slug = match board_call(&client, None, None, None, start(dir, "Grants")).await {
         HostResponse::Board { reply } => match *reply {
-            BoardReply::Project { project } => project.slug,
+            BoardReply::ProjectStarted { project, .. } => project.slug,
             other => panic!("unexpected reply: {other:?}"),
         },
         other => panic!("unexpected response: {other:?}"),
@@ -248,7 +254,6 @@ async fn task_scoped_grant_blocks_sibling_mutation_and_rejects_after_revocation(
             effort: None,
             read: None,
             args: Vec::new(),
-            own_hands: None,
         },
     )
     .await;
@@ -333,17 +338,9 @@ async fn cf4_doctor_is_content_free_and_works_with_host_up_or_down() {
     let (client, _) = HostClient::connect(&host.socket, "person").await.unwrap();
     let secret_title = "TOP_SECRET_PROJECT_ALPHA_TITLE_999";
     let secret_brief = "SUPER_SECRET_BRIEF_TOKEN_XYZ123";
-    let slug = match board_call(
-        &client,
-        None,
-        None,
-        None,
-        BoardCall::ProjectAdd { dir, name: Some("DoctorDemo".to_owned()), new_project: false },
-    )
-    .await
-    {
+    let slug = match board_call(&client, None, None, None, start(dir, "DoctorDemo")).await {
         HostResponse::Board { reply } => match *reply {
-            BoardReply::Project { project } => project.slug,
+            BoardReply::ProjectStarted { project, .. } => project.slug,
             other => panic!("unexpected: {other:?}"),
         },
         other => panic!("unexpected: {other:?}"),

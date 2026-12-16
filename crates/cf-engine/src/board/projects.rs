@@ -73,56 +73,44 @@ impl Board {
 
     // Setting a project up
 
-    /// Adds a project, or gives back the one already in its folder: [`Board::project_add_with`]
-    /// without `new_project`.
-    pub fn project_add(&self, caller: &Caller, dir: &str, name: Option<&str>) -> Result<Project, BoardError> {
-        self.project_add_with(caller, dir, name, false)
+    /// The one project in the folder `dir`, as the host resolved it. Only looks: not found where
+    /// the folder holds none, and refused, naming each, where several share it. The person's alone.
+    pub fn project_lookup(&self, caller: &Caller, dir: &str) -> Result<Project, BoardError> {
+        Self::person_only(caller, "look up a project")?;
+        let mut there: Vec<Project> =
+            self.ledger.projects()?.into_iter().filter(|project| project.dir == dir).collect();
+        match there.len() {
+            0 => Err(BoardError::NotFound(format!(
+                "no project is in {dir}; a new project requires a Chief: pass --harness <harness>"
+            ))),
+            1 => Ok(there.remove(0)),
+            _ => refused(format!(
+                "multiple projects already share {dir}: {} — pass --new --harness <harness> to create another \
+                 project here, or use --project <slug>",
+                slugs_of(&there)
+            )),
+        }
     }
 
-    /// Adds a project. `dir` is the project's folder as the host resolved it. Without
-    /// `new_project`, a folder that is one project's already gives that project back, and one
-    /// that several share is refused: which is meant is not said. With it, another project is
-    /// added in the folder whatever is there: a board of its own, under a short name of its own.
-    pub fn project_add_with(
-        &self,
-        caller: &Caller,
-        dir: &str,
-        name: Option<&str>,
-        new_project: bool,
-    ) -> Result<Project, BoardError> {
-        Self::person_only(caller, "add a project")?;
+    /// Writes a project down in `dir`, whatever is there already: a board of its own, under a
+    /// short name of its own, made from `name` (the folder's, when none is given).
+    fn project_added(&self, dir: &str, name: Option<&str>) -> Result<Project, BoardError> {
         let folder = Path::new(dir).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let name = name.map_or(folder, str::to_owned);
         let base = slug_of(&name);
-        self.ledger.atomic(|| {
-            if !new_project {
-                let mut there: Vec<Project> =
-                    self.ledger.projects()?.into_iter().filter(|project| project.dir == dir).collect();
-                match there.len() {
-                    0 => {}
-                    1 => return Ok(there.remove(0)),
-                    _ => {
-                        return refused(format!(
-                            "multiple projects already share {dir}: {} — pass --new to create another project \
-                             here, or use --project <slug>",
-                            slugs_of(&there)
-                        ))
-                    }
-                }
-            }
-            let mut slug = base.clone();
-            let mut n = 2;
-            while self.ledger.project_by_slug(&slug)?.is_some() {
-                slug = format!("{base}-{n}");
-                n += 1;
-            }
-            Ok(self.ledger.project_add(&slug, &name, dir, self.now())?)
-        })
+        let mut slug = base.clone();
+        let mut n = 2;
+        while self.ledger.project_by_slug(&slug)?.is_some() {
+            slug = format!("{base}-{n}");
+            n += 1;
+        }
+        Ok(self.ledger.project_add(&slug, &name, dir, self.now())?)
     }
 
-    /// Adds a project with its staff, all of it or nothing. `dir` is the project's folder as
-    /// the host resolved it; `passes` are the fresh passes the host made, one for each member.
-    /// A folder that holds a project already gets another beside it, never more staff for it.
+    /// Adds a project with its staff, one Chief among them, all of it or nothing: the one way a
+    /// project is made. `dir` is the project's folder as the host resolved it; `passes` are the
+    /// fresh passes the host made, one for each member. A folder that holds a project already gets
+    /// another beside it, never more staff for it.
     pub fn project_start(
         &self,
         caller: &Caller,
@@ -157,7 +145,7 @@ impl Board {
             return refused("a project has one Chief");
         }
         self.ledger.atomic(|| {
-            let project = self.project_add_with(caller, dir, name, true)?;
+            let project = self.project_added(dir, name)?;
             let mut added = Vec::with_capacity(members.len());
             for ((member, pass), model_name) in members.iter().zip(passes).zip(model_names) {
                 let runs = Runs {
@@ -190,16 +178,8 @@ impl Board {
                 }
                 // Each slot is checked against those added before it: a team that names one
                 // slot twice is refused whole.
-                let new = self.member_add_runs_with_hands(
-                    caller,
-                    &project,
-                    &member.name,
-                    member.role,
-                    member.tier,
-                    &runs,
-                    pass,
-                    member.own_hands,
-                )?;
+                let new =
+                    self.member_add_runs(caller, &project, &member.name, member.role, member.tier, &runs, pass)?;
                 added.push(new);
             }
             Ok((project, added))

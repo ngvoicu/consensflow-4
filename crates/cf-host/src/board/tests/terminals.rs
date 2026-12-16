@@ -57,39 +57,8 @@ async fn claude_folder_trust_osc_notifies_person_once_without_screen_scraping() 
     let clock = Arc::new(ManualClock::at(10_000));
     let rt = make_runtime(tmp.path(), Arc::clone(&clock));
 
-    let project_dir = tmp.path().join("claude-proj");
-    std::fs::create_dir_all(&project_dir).unwrap();
-    rt.handle(
-        None,
-        None,
-        None,
-        None,
-        BoardCall::ProjectAdd {
-            dir: project_dir.to_string_lossy().into_owned(),
-            name: Some("cp".to_owned()),
-            new_project: false,
-        },
-    )
-    .unwrap();
-    rt.handle(
-        None,
-        Some("cp"),
-        None,
-        None,
-        BoardCall::MemberAdd {
-            name: "chief".to_owned(),
-            role: MemberRole::Chief,
-            tier: None,
-            harness: "mock".to_owned(),
-            model: None,
-            effort: None,
-            read: None,
-            args: Vec::new(),
-            own_hands: None,
-        },
-    )
-    .unwrap();
-    let chief = rt.board.ledger().member_by_name(1, "chief").unwrap().unwrap();
+    let p = project_of(&rt, tmp.path(), "claude-proj");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
     let key = PaneKey::own(chief.id);
     let mut live = dummy_live_pane("p-claude", "rg-claude", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     live.started_on.0 = "claude".to_owned();
@@ -126,61 +95,22 @@ async fn claude_folder_trust_osc_notifies_person_once_without_screen_scraping() 
     assert!(for_you[0].body.contains("cf4 screen chief"), "{}", for_you[0].body);
 }
 
+/// Hired once its project began, a Counsel's terminal is started after its row is committed, never
+/// inside the transaction; a lead's waits for its first feature. Nothing is written to either.
 #[tokio::test]
-async fn a2_03_post_creation_coordinator_own_hands_auto_start() {
+async fn a_counsel_hired_on_a_running_project_is_started_once_committed_and_a_lead_waits() {
     let tmp = tempfile::tempdir().unwrap();
-    let clock = Arc::new(ManualClock::at(10_000));
-    let rt = make_runtime(tmp.path(), Arc::clone(&clock));
-
-    let project_dir = tmp.path().join("a203-proj");
-    std::fs::create_dir_all(&project_dir).unwrap();
-    rt.handle(
-        None,
-        None,
-        None,
-        None,
-        BoardCall::ProjectAdd {
-            dir: project_dir.to_string_lossy().into_owned(),
-            name: Some("p".into()),
-            new_project: false,
-        },
-    )
-    .unwrap();
-
-    // Hiring a Chief with `own_hands: Some(true)` and an `op_id` commits `own_hands = true` with
-    // zero extra notes, and attempts post-commit auto-start outside `ledger.atomic` (mock fails
-    // with start_error, proving `start_pane` ran after commit).
-    let reply = rt
-        .handle(
-            None,
-            Some("p"),
-            None,
-            Some("op-hire-chief"),
-            BoardCall::MemberAdd {
-                name: "chief".into(),
-                role: MemberRole::Chief,
-                tier: None,
-                harness: "mock".into(),
-                model: None,
-                effort: None,
-                read: None,
-                args: Vec::new(),
-                own_hands: Some(true),
-            },
-        )
-        .unwrap();
-    let BoardReply::Member { member: chief_view } = reply else {
-        panic!("expected Member");
-    };
-    assert!(chief_view.own_hands);
-    let chief = rt.board.ledger().member_by_name(1, "chief").unwrap().unwrap();
-    assert!(chief.own_hands);
-    assert!(rt.board.ledger().unread_for_member(chief.id).unwrap().is_empty());
-    // Post-commit `start_pane` automatically launched the hired coordinator's pane!
-    assert!(
-        rt.slots().get(&PaneKey::own(chief.id)).is_some_and(|s| s.live.is_some() || s.ended_pane.is_some()),
-        "hired Chief terminal should auto-start after SQLite commit"
-    );
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_with_chief(&rt, tmp.path(), "p");
+    for (name, role, started) in [("counsel", MemberRole::Counsel, true), ("lead1", MemberRole::Lead, false)] {
+        rt.handle(None, Some("p"), None, Some(&format!("op-{name}")), hire(name, role)).unwrap();
+        let member = rt.board.ledger().member_by_name(p.id, name).unwrap().unwrap();
+        assert!(rt.board.ledger().unread_for_member(member.id).unwrap().is_empty());
+        let slots = rt.slots();
+        let ran =
+            slots.get(&PaneKey::own(member.id)).is_some_and(|slot| slot.live.is_some() || slot.ended_pane.is_some());
+        assert_eq!(ran, started, "{name}");
+    }
 }
 
 /// A team change writes no message and wakes nobody (`BFR-08`): a coordinator that has read is
@@ -222,7 +152,6 @@ async fn a_team_change_is_told_with_a_coordinators_next_read_and_writes_no_messa
         effort: None,
         read: None,
         args: Vec::new(),
-        own_hands: None,
     };
     rt.handle(None, Some("p"), None, None, hire).unwrap();
     rt.handle(None, Some("p"), None, None, BoardCall::MemberTier { name: "w1".into(), tier: Tier::Complex }).unwrap();
@@ -307,7 +236,6 @@ fn hire(name: &str, role: MemberRole) -> BoardCall {
         effort: None,
         read: None,
         args: Vec::new(),
-        own_hands: None,
     }
 }
 
@@ -428,17 +356,12 @@ async fn designer_validation_precedes_model_validation() {
     .unwrap();
     let project_dir = tmp.path().join("proj");
     std::fs::create_dir_all(&project_dir).unwrap();
-    let designer = |name: &str, harness: &str, model: Option<&str>| cf_proto::board::MemberSpec {
-        name: name.into(),
-        role: MemberRole::Designer,
-        harness: harness.into(),
-        model: model.map(str::to_owned),
-        effort: None,
-        read: None,
-        args: Vec::new(),
-        own_hands: false,
-        tier: None,
-        backup_of: None,
+    let team = |harness: &str, model: Option<&str>| {
+        let designer = cf_proto::board::MemberSpec {
+            model: model.map(str::to_owned),
+            ..spec("des1", MemberRole::Designer, harness)
+        };
+        vec![spec("chief", MemberRole::Chief, "mock"), designer]
     };
     // An explicit model is refused with the Designer invariant, before any model-list check.
     let err = rt
@@ -450,7 +373,7 @@ async fn designer_validation_precedes_model_validation() {
             BoardCall::ProjectStart {
                 dir: project_dir.to_string_lossy().into_owned(),
                 name: None,
-                members: vec![designer("des1", "codex", Some("no-such-model"))],
+                members: team("codex", Some("no-such-model")),
                 specs: None,
             },
         )
@@ -466,30 +389,14 @@ async fn designer_validation_precedes_model_validation() {
             BoardCall::ProjectStart {
                 dir: project_dir.to_string_lossy().into_owned(),
                 name: None,
-                members: vec![designer("des1", "mock", None)],
+                members: team("mock", None),
                 specs: None,
             },
         )
         .unwrap_err();
     assert!(format!("{err}").contains("runs on Codex or Antigravity"), "{err}");
 
-    let project = match rt
-        .handle(
-            None,
-            None,
-            None,
-            None,
-            BoardCall::ProjectAdd {
-                dir: project_dir.to_string_lossy().into_owned(),
-                name: Some("Demo".into()),
-                new_project: false,
-            },
-        )
-        .unwrap()
-    {
-        BoardReply::Project { project } => project,
-        other => panic!("unexpected reply: {other:?}"),
-    };
+    let project = project_with_chief(&rt, tmp.path(), "demo");
     let add = |harness: &str, model: Option<&str>| {
         rt.handle(
             None,
@@ -505,7 +412,6 @@ async fn designer_validation_precedes_model_validation() {
                 effort: None,
                 read: None,
                 args: Vec::new(),
-                own_hands: None,
             },
         )
         .unwrap_err()
@@ -876,7 +782,7 @@ async fn not_opted_in_launch_is_unchanged() {
     }
     let ids: Vec<&'static str> = harnesses.iter().map(|harness| harness.id()).collect();
     let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), harnesses);
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
 
     for id in ids {
         let worker = member_on(&rt, &p, &format!("w-{id}"), MemberRole::Worker, id, None, None);
@@ -983,7 +889,7 @@ async fn board_links_say_each_link_and_first_attempt() {
     use member_link::{LinkLoss, LinkState};
     let tmp = project_scratch();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
     let key = routed_task_on(&rt, &p, &w1);
     let task = cf_proto::board::task_label(key.task.unwrap());
@@ -1088,7 +994,7 @@ async fn a_given_up_first_line_stays_held_until_the_person_clears_it() {
     use member_link::{LinkLoss, LinkState};
     let tmp = project_scratch();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
     // Beside it, and before it, a terminal of the same member that is well.
     let sibling = routed_task_on(&rt, &p, &w1);
@@ -1264,7 +1170,7 @@ async fn a_running_terminal_with_nothing_unread_says_its_board_link() {
     use member_link::{LinkLoss, LinkState};
     let tmp = project_scratch();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
     let key = routed_task_on(&rt, &p, &w1);
     // Runs until it is killed: it waits for a line nobody types.
@@ -1315,7 +1221,7 @@ async fn board_links_cover_every_key() {
     use member_link::{LinkLoss, LinkState};
     let tmp = project_scratch();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
     let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None, None);
     let retired = routed_task_on(&rt, &p, &w1);
@@ -1515,22 +1421,28 @@ async fn a_terminal_awaiting_its_end_says_so_in_held() {
     let (links, held) = said(&w1, Viewer::Person);
     assert_eq!((links, held.as_deref()), (vec![], Some("stopped by you; start again with: cf4 team start w1")));
 
-    // The same wait of a terminal stopped for anything else is not its link's: nothing at all of
-    // its member's view is changed, its own reason least of all.
+    // The same wait of a terminal stopped for anything else is not its link's: nothing of its
+    // member's view changes except `atRest` (which reflects `start_blocked`), its own `held`
+    // reason least of all.
     let shown = || {
         let view = rt.member_view(&plain, Viewer::Person).unwrap();
         assert!(view.held.is_some() && view.board_links.is_none(), "{view:?}");
-        serde_json::to_value(view).unwrap()
+        let mut json = serde_json::to_value(&view).unwrap();
+        json.as_object_mut().unwrap().remove("atRest");
+        (view.at_rest, json)
     };
     for unread in [false, true] {
         if unread {
             rt.board.say(&Caller::Person, &p, "w2", "Read me.").unwrap();
         }
         put(other, None, None);
-        let before = shown();
+        let (rest_before, before) = shown();
+        assert!(rest_before, "unread: {unread}");
         for state in [StopState::Ending, StopState::EndUnconfirmed] {
             put(other, None, Some(state));
-            assert_eq!(shown(), before, "unread: {unread}");
+            let (rest_after, after) = shown();
+            assert!(!rest_after, "stop guard blocks rest (unread: {unread})");
+            assert_eq!(after, before, "unread: {unread}");
         }
     }
 }
@@ -1545,7 +1457,7 @@ async fn no_bare_start_is_advised_while_an_end_is_awaited() {
     let tmp = project_scratch();
     let linked = McpKept { id: "linked", opts_in: true, supports_mcp: true, seen: Arc::default() };
     let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), vec![Arc::new(linked)]);
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "linked", None, None);
     let keys = [routed_task_on(&rt, &p, &w1), routed_task_on(&rt, &p, &w1), routed_task_on(&rt, &p, &w1)];
     let [retired, first, second] = keys;
@@ -1676,9 +1588,10 @@ async fn public_switch_waits_for_confirmed_end() {
                 pane.assert_ended();
             }
             let before = Snapshot::of(rt, key);
-            let BoardReply::MemberSwitched { member, moves } = e.call(switch_seat(false, fresh)).unwrap() else {
+            let BoardReply::MemberSwitched { member, moves, start } = e.call(switch_seat(false, fresh)).unwrap() else {
                 panic!("expected Switch");
             };
+            assert_eq!(start, Some(cf_proto::SwitchStart::Deferred));
             assert!(member.switching_to.is_some());
             // A switch of what it runs on moves no task (`QM-07`).
             assert!(moves.is_empty());
@@ -1744,7 +1657,7 @@ async fn public_switch_now_refused_before_any_change() {
         assert_eq!(e.launches(), [teardown::Launched { task: None, takes_up: Some(e.conversation(key)) }]);
         let again = e.started(key);
         assert!(
-            matches!(e.call(switch_seat(true, true)), Ok(BoardReply::MemberSwitched { member, moves }) if member.switching_to.is_none() && moves.is_empty())
+            matches!(e.call(switch_seat(true, true)), Ok(BoardReply::MemberSwitched { member, moves, .. }) if member.switching_to.is_none() && moves.is_empty())
         );
         again.assert_ended();
         e.passes();
@@ -2693,7 +2606,7 @@ fn qm12_no_refusal(task: &serde_json::Value, case: &str) {
 /// backup `<name>-b`, by the person.
 fn qm12_project(tmp: &Path, members: &[(&str, bool)]) -> (Arc<BoardRuntime>, cf_ledger::Project) {
     let rt = make_runtime(tmp, Arc::new(ManualClock::at(QM12_AT)));
-    let p = project_of(&rt, tmp, "qm12");
+    let p = project_with_chief(&rt, tmp, "qm12");
     for &(name, backed) in members {
         let (role, tier) = if name.starts_with("lead") {
             (MemberRole::Lead, None)
@@ -3053,7 +2966,7 @@ fn qm07_move(
 /// The moves of a `use-backup` reply, and whom the reply is of.
 fn qm07_moves(reply: BoardReply, name: &str) -> Vec<cf_proto::MoveView> {
     match reply {
-        BoardReply::MemberSwitched { member, moves } => {
+        BoardReply::MemberSwitched { member, moves, .. } => {
             assert_eq!(member.name, name);
             moves
         }
@@ -3070,8 +2983,7 @@ async fn a_use_backup_reply_keeps_each_target_apart_from_the_assignee_read_back(
     use cf_proto::MoveOutcome::{AfterTurn, Moved, NotEligible};
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
-    let p = project_of(&rt, tmp.path(), "p");
-    member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let pair = |name: &str| {
         let worker = member_on(&rt, &p, name, MemberRole::Worker, "mock", None, None);
         let backup = member_on(&rt, &p, &format!("{name}-b"), MemberRole::Worker, "mock", None, Some(worker.id));
@@ -3124,7 +3036,7 @@ async fn each_moves_reply_reads_its_assignee_back_whatever_its_outcome() {
     use cf_proto::MoveOutcome::{Blocked, Moved, NotEligible};
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
     let backup = member_on(&rt, &p, "w1-b", MemberRole::Worker, "mock", None, Some(worker.id));
     let task = routed_task_on(&rt, &p, &worker).task.unwrap();
@@ -3401,4 +3313,44 @@ async fn only_the_person_fires_over_the_host_and_a_handover_is_refused_alike_for
             assert_eq!(why, NO_HANDOVER, "{name} → {heir}");
         }
     }
+}
+
+/// The person's Start that finds a terminal up with nothing read in it yet finds a start still
+/// under way, one the board made by itself: it is the person's from then, a new round for its
+/// task, so that what comes of it is said. A terminal that has read, or one with nothing to
+/// read, is left as it runs.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_start_that_finds_a_start_under_way_begins_a_new_round() {
+    let e = teardown::Ends::new(MemberRole::Worker);
+    let (rt, key) = (&e.rt, e.key);
+    let task = key.task.unwrap();
+    let ledger = rt.board.ledger();
+    e.queue(key, "Do it.");
+    let told = || ledger.task(task).unwrap().unwrap().told;
+    // Told of once already, in the round before; and tried again by the board since.
+    ledger.task_set_told(task, true).unwrap();
+    let pane = e.pane(key);
+    assert!(!e.live(key, |live| live.has_read));
+    assert_eq!(e.start().unwrap(), None);
+    assert!(!told(), "the start under way is the person's: a new round");
+    pane.assert_runs();
+
+    ledger.task_set_told(task, true).unwrap();
+    e.live(key, |live| live.has_read = true);
+    assert_eq!(e.start().unwrap(), None);
+    assert!(told(), "a terminal that has read is left as it runs");
+    pane.assert_runs();
+
+    // One with nothing to read is no start under way either, and is written nothing.
+    let e = teardown::Ends::new(MemberRole::Worker);
+    let (key, ledger) = (e.key, e.rt.board.ledger());
+    let task = key.task.unwrap();
+    ledger.task_set_told(task, true).unwrap();
+    let pane = e.pane(key);
+    let waiting = e.rt.board.waiting_for(e.seat, key.task).unwrap();
+    assert_eq!(e.start().unwrap(), None);
+    assert!(ledger.task(task).unwrap().unwrap().told);
+    assert_eq!(e.rt.board.waiting_for(e.seat, key.task).unwrap(), waiting);
+    pane.assert_runs();
 }

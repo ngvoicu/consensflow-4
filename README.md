@@ -21,9 +21,9 @@ From left to right, the resizable, collapsible workspace contains:
 
 | Role | Count | Tiered | Backup | Notes |
 |---|---|---|---|---|
-| **Chief** | `1` (required) | No | No | Standing main coordinator. Sole role with the *"Do with your own hands"* toggle (`own_hands`). |
+| **Chief** | `1` (required) | No | No | Standing main coordinator. Owns delivery end to end; works directly, delegates, or combines both as appropriate. |
 | **Counsel** | `0–2` (optional) | No | No | Isolated, standing, read-only private advisor on the left. Cannot message another Counsel or a Lead; draft `say` messages go strictly to the Chief and wait for your approval. |
-| **Lead** | `0–5` (optional) | No | Yes | Long-lived, on-demand feature coordinator fed from a shared FIFO `--role lead` queue. Spawns lazily and stays open; delegates tasks to taking roles; backup swaps in place. |
+| **Lead** | `0–5` (optional) | No | Yes | Long-lived, on-demand feature coordinator fed from a shared FIFO `--role lead` queue. Spawns lazily and stays open; delivers assigned features directly or delegates tasks to taking roles; backup swaps in place. |
 | **Taking roles (6)** — `worker`, `frontend` designer, `architect`, `advisor`, `reviewer`, `tester` | `1×–5×` per `(role, tier)` | Yes (`critical`, `complex`, `standard`, `light`) | Yes | Task-scoped concurrent terminals across any supported harness/model. Missing tiers fall back via nearest non-`critical` tier first (`critical` only as a last resort). |
 | **Image designer (`designer`)** | `0–1` | No | No | Codex or Antigravity image generation role (no tier, model, or effort picker). |
 

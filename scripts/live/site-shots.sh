@@ -112,7 +112,7 @@ rev1|codex|reviewer|standard|gpt-6.1-terra|low
 qa1|claude|tester|standard|claude-haiku-5-5|low"
 if [ -n "${PANORAMA:-}" ]; then TEAM=${TEAM:-$TEAM_PANORAMA}; else TEAM=${TEAM:-$TEAM_DEFAULT}; fi
 # Fictional projects beside pantry in the panorama's Projects list (name|description): folders
-# under $DEMO with a README, added with no team (no harness starts for them).
+# under $DEMO with a README, added paused beside pantry.
 DEMO_PROJECTS=${DEMO_PROJECTS:-"ledger-cli|Plain-text budgets and monthly reports
 trail-map|Offline trail maps from GPX tracks
 notes-sync|Markdown notes in sync across devices"}
@@ -1177,7 +1177,19 @@ TITLE=$(( $(window_info | cut -d' ' -f5) - $(door "return window.innerHeight") )
 master_size
 log "title bar $TITLE points; the window $CONTENT_W x $((MASTER_H + TITLE))"
 
-cf project add "$PROJECT" --name pantry > "$OUT/project.txt" 2>&1 || fail "the project could not be added: $(cat "$OUT/project.txt")"
+CHIEF_ROW=$(printf '%s\n' "$TEAM" | awk -F'|' '$3 == "chief" {print; exit}')
+[ -n "$CHIEF_ROW" ] || fail "TEAM has no chief row"
+IFS='|' read -r CHIEF_NAME CHIEF_HARNESS _ _ CHIEF_MODEL CHIEF_EFFORT _ <<EOF
+$CHIEF_ROW
+EOF
+add_project_with_chief() {
+  dir=$1; pname=$2
+  set -- project add "$dir" --name "$pname" --harness "$CHIEF_HARNESS" --chief-name "$CHIEF_NAME"
+  [ -z "$CHIEF_MODEL" ] || set -- "$@" --model "$CHIEF_MODEL"
+  [ -z "$CHIEF_EFFORT" ] || set -- "$@" --effort "$CHIEF_EFFORT"
+  cf "$@"
+}
+add_project_with_chief "$PROJECT" pantry > "$OUT/project.txt" 2>&1 || fail "the project could not be added: $(cat "$OUT/project.txt")"
 cf project specs --on --folder .specs --variant core >> "$OUT/project.txt" 2>&1 || fail "Specmint could not be turned on: $(tail -2 "$OUT/project.txt")"
 if [ -n "${PANORAMA:-}" ]; then
   cf project describe "A small CLI for a home pantry: stock, use-by dates" >> "$OUT/project.txt" 2>&1 || fail "pantry could not be described"
@@ -1186,13 +1198,16 @@ if [ -n "${PANORAMA:-}" ]; then
     rm -rf "${DEMO:?}/$name"
     mkdir -p "$DEMO/$name"
     printf '# %s\n\n%s.\n' "$name" "$about" > "$DEMO/$name/README.md"
-    { cf project add "$DEMO/$name" --name "$name" && clean CF4_SOCKET="$DEMO_HOME/host.sock" "$CF4" --project "$DEMO/$name" project describe "$about"; } >> "$OUT/project.txt" 2>&1 \
+    { add_project_with_chief "$DEMO/$name" "$name" \
+      && clean CF4_SOCKET="$DEMO_HOME/host.sock" "$CF4" --project "$DEMO/$name" project close \
+      && clean CF4_SOCKET="$DEMO_HOME/host.sock" "$CF4" --project "$DEMO/$name" project describe "$about"; } >> "$OUT/project.txt" 2>&1 \
       || echo "FAIL project $name" >> "$OUT/project.txt"
   done
   ! grep -q '^FAIL project' "$OUT/project.txt" || fail "a demo project could not be added: $(grep '^FAIL project' "$OUT/project.txt" | tr '\n' ' ')"
 fi
 # shellcheck disable=SC2034 # the backup's fields are read by add_backups
 printf '%s\n' "$TEAM" | while IFS='|' read -r name harness role tier model effort bh bm be; do
+  [ "$role" = chief ] && continue
   set -- team add "$name" --harness "$harness" --role "$role"
   [ -z "$tier" ] || set -- "$@" --tier "$tier"
   [ -z "$model" ] || set -- "$@" --model "$model"

@@ -131,11 +131,17 @@ OLD_BUILD="build $(defaults read "$APP/Contents/Info.plist" CFBundleVersion), $(
 
 # U1. The old Candidate: a project, a Chief and lead1, each told a word.
 host_up old
-cf project add "$PROJECT" --name "Upgrade check" > "$OUT/before/project-add.txt" 2>&1 || fail "project add: $(head -2 "$OUT/before/project-add.txt")"
-cf project close > /dev/null 2>&1 || fail "the project could not be closed before its team was added"
-cf team add chief --role chief --harness codex --model gpt-6.2-sol --effort low > "$OUT/before/team-add.txt" 2>&1 \
-  && cf team add lead1 --role lead --harness pi --model openai/gpt-5.6-luna >> "$OUT/before/team-add.txt" 2>&1 \
-  || fail "team add: $(head -3 "$OUT/before/team-add.txt")"
+if cf project add "$PROJECT" --name "Upgrade check" --harness codex --model gpt-6.2-sol --effort low > "$OUT/before/project-add.txt" 2>&1; then
+  cf project close > /dev/null 2>&1 || fail "the project could not be closed before its team was added"
+  cf team add lead1 --role lead --harness pi --model openai/gpt-5.6-luna > "$OUT/before/team-add.txt" 2>&1 \
+    || fail "team add: $(head -3 "$OUT/before/team-add.txt")"
+else
+  cf project add "$PROJECT" --name "Upgrade check" > "$OUT/before/project-add.txt" 2>&1 || fail "project add: $(head -2 "$OUT/before/project-add.txt")"
+  cf project close > /dev/null 2>&1 || fail "the project could not be closed before its team was added"
+  cf team add chief --role chief --harness codex --model gpt-6.2-sol --effort low > "$OUT/before/team-add.txt" 2>&1 \
+    && cf team add lead1 --role lead --harness pi --model openai/gpt-5.6-luna >> "$OUT/before/team-add.txt" 2>&1 \
+    || fail "team add: $(head -3 "$OUT/before/team-add.txt")"
+fi
 cf project resume > /dev/null 2>&1 || fail "the project could not be resumed"
 at_rest chief lead1
 cf say chief "Keep this word for later: amber. Start no task and write to no one. Reply with exactly one line: KEPT." > /dev/null 2>&1 || fail "say to chief"

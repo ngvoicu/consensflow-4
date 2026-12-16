@@ -25,7 +25,6 @@ HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) {
 const worker = (): MemberView => ({
   name: "w1",
   role: "worker",
-  ownHands: false,
   tier: "standard",
   backupOf: null,
   harness: "codex",
@@ -42,6 +41,7 @@ const worker = (): MemberView => ({
   startedOn: null,
   restartsAtRest: false,
   switchingTo: null,
+  atRest: false,
   note: null,
   terminals: [],
 });

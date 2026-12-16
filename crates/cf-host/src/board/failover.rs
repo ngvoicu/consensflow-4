@@ -222,7 +222,7 @@ impl BoardRuntime {
             return FailoverOutcome::NotEligible;
         }
         match self.switch_member_with(member.id, until, &lifecycle::ConvCheck::Unchecked) {
-            Ok(()) => FailoverOutcome::Moved,
+            Ok(_) => FailoverOutcome::Moved,
             Err(_) => FailoverOutcome::Blocked,
         }
     }
@@ -458,6 +458,7 @@ impl BoardRuntime {
             return Ok(BoardReply::MemberSwitched {
                 member: self.member_view(&member, Viewer::of(caller, &member))?,
                 moves: Vec::new(),
+                start: None,
             });
         }
         let key = PaneKey::own(member.id);
@@ -487,11 +488,14 @@ impl BoardRuntime {
             slot.change_at_rest = false;
             slot.swap_by = Some(by);
         }
-        if immediate && exchange.is_none() {
-            self.switch_member(member.id, &lifecycle::ConvCheck::Unchecked)?;
+        let start = if immediate && exchange.is_none() {
+            self.switch_member(member.id, &lifecycle::ConvCheck::Unchecked)?
         } else if !immediate {
             self.wake.notify_one();
-        }
+            Some(cf_proto::SwitchStart::Deferred)
+        } else {
+            None
+        };
         let refreshed = board
             .ledger()
             .member(member.id)?
@@ -500,6 +504,7 @@ impl BoardRuntime {
         Ok(BoardReply::MemberSwitched {
             member: self.member_view(&refreshed, Viewer::of(caller, &refreshed))?,
             moves: Vec::new(),
+            start,
         })
     }
 }

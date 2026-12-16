@@ -287,7 +287,7 @@ describe("a new member waits for a usable list of its harness's models", () => {
 
   it("is not added in Project settings while its list is read, and a member's own model is saved meanwhile", async () => {
     const board = (members: MemberView[]): BoardView => ({ project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members, tasks: [], unreadForYou: 0, change: 0 });
-    const w1: MemberView = { name: "w1", role: "worker", harness: "pi", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, backupOf: null, terminals: [], tier: "standard" };
+    const w1: MemberView = { name: "w1", role: "worker", harness: "pi", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, backupOf: null, terminals: [], tier: "standard" };
     const pi = host([[luna]], { held: true });
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([w1])} onChanged={() => undefined} onClose={() => undefined} />);
     await act(async () => button(at, "Hire light worker").click());
@@ -324,8 +324,8 @@ describe("a new member waits for a usable list of its harness's models", () => {
           startedOn: null,
           restartsAtRest: false,
           switchingTo: null,
+          atRest: false,
           note: null,
-          ownHands: false,
           backupOf: null,
           terminals: [],
           tier: "complex",
@@ -406,7 +406,7 @@ describe("a Refresh checks every pick on that harness against the new list", () 
 });
 
 describe("Switch: the Chief or a lead, to another harness or model", () => {
-  const lead: MemberView = { name: "lead1", role: "lead", harness: "pi", model: "openai/gpt-5.6-luna", effort: "low", modelName: "openai/gpt-5.6-luna", args: [], paneId: null, running: true, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, backupOf: null, terminals: [], tier: null };
+  const lead: MemberView = { name: "lead1", role: "lead", harness: "pi", model: "openai/gpt-5.6-luna", effort: "low", modelName: "openai/gpt-5.6-luna", args: [], paneId: null, running: true, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, backupOf: null, terminals: [], tier: null };
 
   const submit = (at: HTMLElement) => at.querySelector<HTMLButtonElement>("button[type=submit]");
   const switches = (calls: BoardCall[]) => sent(calls, "memberSwitch");
@@ -505,42 +505,209 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
     expect((switches(pi.calls)[0] as { read: string | null }).read).not.toBeNull();
   });
 
-  it("hands the earlier history over unless that is unticked, for a new session and for a switch", async () => {
+  it("defaults to Continue with context, switches to Start fresh, and drops misleading promises (SW-04)", async () => {
     const pi = host([[luna, fable]]);
     const at = await page(() => <SwitchDialog bridge={pi.bridge} project="p" member={lead} onSaid={() => undefined} onClose={() => undefined} />);
-    const history = field(at, "Read earlier history: the switch of lead1") as HTMLInputElement;
-    expect(history.checked).toBe(true);
-    act(() => history.click());
-    expect(history.checked).toBe(false);
-    // A new session on what it runs now, starting empty.
+    const withContext = field(at, "Continue with context") as HTMLInputElement;
+    const startFresh = field(at, "Start fresh") as HTMLInputElement;
+    expect(withContext.checked).toBe(true);
+    expect(startFresh.checked).toBe(false);
+    expect(at.textContent).not.toMatch(/Read earlier history|0 tokens|waits for your message/i);
+
+    act(() => startFresh.click());
+    expect(withContext.checked).toBe(false);
+    expect(startFresh.checked).toBe(true);
+    // A new session on what it runs now, starting fresh.
     expect(submit(at)?.textContent).toBe("New session");
     await send(at);
     expect(switches(pi.calls).at(-1)).toMatchObject({ model: "openai/gpt-5.6-luna", effort: "low", now: false, skip_history: true });
-    // A switch to another model, starting empty.
+    // A switch to another model, starting fresh.
     set(field(at, "Model for the switch of lead1"), "anthropic/fable");
     await send(at);
     expect(switches(pi.calls).at(-1)).toMatchObject({ model: "anthropic/fable", skip_history: true });
-    act(() => history.click());
+    act(() => withContext.click());
     await send(at);
     expect(switches(pi.calls).at(-1)).toMatchObject({ model: "anthropic/fable", skip_history: false });
     expect(switches(pi.calls)).toHaveLength(3);
   });
 
-  it("asks what to do mid-turn only of one that is running", async () => {
-    const pi = host([[luna, fable]]);
-    const running = await page(() => <SwitchDialog bridge={pi.bridge} project="p" member={lead} onSaid={() => undefined} onClose={() => undefined} />);
-    expect(running.querySelector("fieldset.switch-when")).not.toBeNull();
-    expect(running.querySelectorAll("input[name=switch-when]")).toHaveLength(2);
+  it("gates mid-turn timing controls on !member.atRest rather than member.running (SW-02)", async () => {
+    // Running and busy (`atRest: false`): shows timing choices and consequence copy.
+    const busy = host([[luna, fable]]);
+    const atBusy = await page(() => <SwitchDialog bridge={busy.bridge} project="p" member={{ ...lead, running: true, atRest: false }} onSaid={() => undefined} onClose={() => undefined} />);
+    expect(atBusy.querySelector("fieldset.switch-when")).not.toBeNull();
+    expect(atBusy.querySelectorAll("input[name=switch-when]")).toHaveLength(2);
+    expect(atBusy.querySelector("fieldset.switch-when")?.textContent).toMatch(/mid-turn.*comes back.*half-done work/i);
     act(() => root?.unmount());
     root = null;
-    // Not running: no turn to wait for or cut off, and it is done at once by the host.
+
+    // Running and idle (`atRest: true`): hides mid-turn timing controls and sends `now: false`.
+    const idle = host([[luna, fable]]);
+    const atIdle = await page(() => <SwitchDialog bridge={idle.bridge} project="p" member={{ ...lead, running: true, atRest: true }} onSaid={() => undefined} onClose={() => undefined} />);
+    expect(atIdle.querySelector("fieldset.switch-when")).toBeNull();
+    expect(atIdle.querySelectorAll("input[name=switch-when]")).toHaveLength(0);
+    await send(atIdle);
+    expect(switches(idle.calls)).toMatchObject([{ name: "lead1", now: false, skip_history: false }]);
+    act(() => root?.unmount());
+    root = null;
+
+    // Not running and at rest (`atRest: true`): hides timing controls too.
     const off = host([[luna, fable]]);
-    const at = await page(() => <SwitchDialog bridge={off.bridge} project="p" member={{ ...lead, running: false }} onSaid={() => undefined} onClose={() => undefined} />);
-    expect(at.querySelector("fieldset.switch-when")).toBeNull();
-    expect(at.querySelectorAll("input[name=switch-when]")).toHaveLength(0);
-    expect(submit(at)?.textContent).toBe("New session");
-    await send(at);
+    const atOff = await page(() => <SwitchDialog bridge={off.bridge} project="p" member={{ ...lead, running: false, atRest: true }} onSaid={() => undefined} onClose={() => undefined} />);
+    expect(atOff.querySelector("fieldset.switch-when")).toBeNull();
+    expect(atOff.querySelectorAll("input[name=switch-when]")).toHaveLength(0);
+    expect(submit(atOff)?.textContent).toBe("New session");
+    await send(atOff);
     expect(switches(off.calls)).toMatchObject([{ name: "lead1", now: false, skip_history: false }]);
+  });
+
+  it("offers immediate Switch now for a pending non-swap switch, keeps dialog open on refusal, and hides it for swap (SW-02)", async () => {
+    const calls: BoardCall[] = [];
+    let refuse: string | null = "lead1: its terminal did not confirm its stop";
+    const replies: Array<{ words: string; tone?: string }> = [];
+    let closed = 0;
+    const bridge: Bridge = {
+      onEvent: () => () => undefined,
+      request: async (req): Promise<HostResponse> => {
+        if (req.op !== "board") return { kind: "ok" };
+        calls.push(req.call);
+        if (req.call.call === "harnesses") return { kind: "board", reply: { reply: "harnesses", harnesses: [PI] } };
+        if (req.call.call === "models") {
+          // Keep models probe unresolved to prove Switch now does not wait on model reads.
+          return new Promise(() => undefined);
+        }
+        if (req.call.call === "memberSwitchNow") {
+          if (refuse) return { kind: "error", code: "refused", message: refuse };
+          return {
+            kind: "board",
+            reply: {
+              reply: "memberSwitched",
+              member: { ...lead, harness: "pi", model: "anthropic/fable", modelName: "anthropic/fable", effort: null, switchingTo: null },
+              start: { kind: "handoverQueued" },
+            },
+          };
+        }
+        return { kind: "ok" };
+      },
+    };
+    const waitingLead: MemberView = {
+      ...lead,
+      switchingTo: "pi (anthropic/fable)",
+      pendingSwitch: { to: "pi (anthropic/fable)", skipHistory: false, swap: false, waitingOn: "working" },
+    };
+    const at = await page(() => (
+      <SwitchDialog
+        bridge={bridge}
+        project="p"
+        member={waitingLead}
+        onSaid={(words, tone) => replies.push({ words, ...(tone ? { tone } : {}) })}
+        onClose={() => (closed += 1)}
+      />
+    ));
+    const panel = at.querySelector(".switch-pending");
+    expect(panel?.textContent).toContain("pi (anthropic/fable)");
+    expect(panel?.textContent).toContain("Waiting on: working.");
+    expect(panel?.textContent).toMatch(/mid-turn.*comes back.*half-done work/i);
+
+    // Refusal keeps the dialog open with a visible alert.
+    await act(async () => button(at, "Switch now").click());
+    expect(sent(calls, "memberSwitchNow")).toEqual([{ call: "memberSwitchNow", name: "lead1" }]);
+    expect(at.querySelector("[role=alert]")?.textContent).toBe("lead1: its terminal did not confirm its stop");
+    expect(closed).toBe(0);
+    expect(replies).toEqual([]);
+
+    // Next attempt succeeds with honest handoverQueued outcome.
+    refuse = null;
+    await act(async () => button(at, "Switch now").click());
+    expect(closed).toBe(1);
+    expect(replies).toEqual([{ tone: "pending", words: "Switched @lead1 to Pi · anthropic/fable; handover queued, starting terminal." }]);
+    act(() => root?.unmount());
+    root = null;
+
+    // A pending Lead backup swap does NOT show the person's Switch now box.
+    const swapLead: MemberView = {
+      ...lead,
+      switchingTo: "codex (gpt-5.6)",
+      pendingSwitch: { to: "codex (gpt-5.6)", skipHistory: false, swap: true, waitingOn: "working" },
+    };
+    const atSwap = await page(() => <SwitchDialog bridge={bridge} project="p" member={swapLead} onSaid={() => undefined} onClose={() => undefined} />);
+    expect(atSwap.querySelector(".switch-pending")).toBeNull();
+  });
+
+  it("reports every SwitchStart outcome honestly from SwitchDialog (SW-04)", async () => {
+    const cases = [
+      {
+        start: { kind: "deferred" as const },
+        memberOver: { switchingTo: "pi (anthropic/fable)", pendingSwitch: { to: "pi (anthropic/fable)", skipHistory: false, swap: false, waitingOn: "you are typing in the terminal" } },
+        tone: "pending",
+        match: /after the current turn ends — you are typing in the terminal\./,
+      },
+      {
+        start: { kind: "handoverQueued" as const },
+        memberOver: {},
+        tone: "pending",
+        match: /handover queued, starting terminal\./,
+      },
+      {
+        start: { kind: "spawned" as const },
+        memberOver: {},
+        tone: "ok",
+        match: /Started a new session for @lead1 on Pi · openai\/gpt-5\.6-luna · low\./,
+      },
+      {
+        start: { kind: "notStarted" as const, why: "project is paused" },
+        memberOver: {},
+        tone: "pending",
+        match: /terminal not started \(project is paused\)\./,
+      },
+      {
+        start: { kind: "startFailed" as const, why: "pi is not installed" },
+        memberOver: {},
+        tone: "bad",
+        match: /failed to start: pi is not installed/,
+      },
+    ];
+    for (const one of cases) {
+      const replies: Array<{ words: string; tone?: string }> = [];
+      const bridge: Bridge = {
+        onEvent: () => () => undefined,
+        request: async (req): Promise<HostResponse> => {
+          if (req.op !== "board") return { kind: "ok" };
+          if (req.call.call === "harnesses") return { kind: "board", reply: { reply: "harnesses", harnesses: [PI] } };
+          if (req.call.call === "models") return { kind: "board", reply: { reply: "models", harness: "pi", listing: { models: [luna, fable], readAt: 1, freshness: { state: "fresh" }, how: "" }, read: "r.1" } };
+          if (req.call.call === "memberSwitch") {
+            return { kind: "board", reply: { reply: "memberSwitched", member: { ...lead, ...one.memberOver }, start: one.start } };
+          }
+          return { kind: "ok" };
+        },
+      };
+      const at = await page(() => (
+        <SwitchDialog bridge={bridge} project="p" member={{ ...lead, atRest: true }} onSaid={(words, tone) => replies.push({ words, ...(tone ? { tone } : {}) })} onClose={() => undefined} />
+      ));
+      await send(at);
+      expect(replies, one.start.kind).toHaveLength(1);
+      expect(replies[0]?.tone, one.start.kind).toBe(one.tone);
+      expect(replies[0]?.words, one.start.kind).toMatch(one.match);
+      act(() => root?.unmount());
+      root = null;
+    }
+  });
+
+  it("shows waitingOn and starting state in Project settings without false ready text", async () => {
+    const pi = host([[luna, fable]]);
+    const waiting: MemberView = {
+      ...lead,
+      running: false,
+      off: "starting",
+      switchingTo: "pi (anthropic/fable)",
+      pendingSwitch: { to: "pi (anthropic/fable)", skipHistory: false, swap: false, waitingOn: "working" },
+    };
+    const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members: [waiting], tasks: [], unreadForYou: 0, change: 0 };
+    const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board} onChanged={() => undefined} onClose={() => undefined} />);
+    const cardText = at.querySelector(".slot-card[data-member='lead1']")?.textContent ?? "";
+    expect(cardText).toContain("switching to pi (anthropic/fable) after turn (working)");
+    expect(cardText).toContain("starting");
+    expect(cardText).not.toContain("ready on demand");
   });
 
   it("is where a lead's harness would be changed in Project settings, which keeps its harness", async () => {
@@ -647,7 +814,7 @@ describe("the image designer's harness", () => {
   });
 
   const board = (members: MemberView[]): BoardView => ({ project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members, tasks: [], unreadForYou: 0, change: 0 });
-  const d1: MemberView = { name: "d1", role: "designer", harness: "codex", model: null, effort: null, modelName: null, args: ["--image-size", "1024"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, backupOf: null, terminals: [], tier: null };
+  const d1: MemberView = { name: "d1", role: "designer", harness: "codex", model: null, effort: null, modelName: null, args: ["--image-size", "1024"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, backupOf: null, terminals: [], tier: null };
 
   it("is hired in Project settings on the harness picked", async () => {
     const pi = host([[luna]], { harnesses: both });

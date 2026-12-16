@@ -556,6 +556,11 @@ pub trait Harness: Send + Sync {
     fn keeps_first_role_when_taken_up(&self) -> bool {
         false
     }
+    /// When the session `name` began, in epoch milliseconds, where its name alone says so. A
+    /// session that began before its terminal did was taken up in it, not begun in it.
+    fn session_began_ms(&self, _name: &str) -> Option<u64> {
+        None
+    }
     /// Whether the line its status gives while it works (OSC 7501 `msg`) is the conversation's
     /// title, and not what it is doing: the board then shows none.
     fn working_line_is_title(&self) -> bool {

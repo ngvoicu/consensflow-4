@@ -668,7 +668,6 @@ mod tests {
                 tier: role.has_tier().then_some(Tier::Standard),
                 roles: &[],
                 backup_of: backup_of.map(|of| of.id),
-                own_hands: false,
             };
             self.ledger().member_add(&new, 1).unwrap()
         }

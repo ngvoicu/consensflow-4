@@ -14,6 +14,7 @@ import type { ProjectView } from "./ProjectView";
 import type { SpecsFileView } from "./SpecsFileView";
 import type { SpecsSettingsView } from "./SpecsSettingsView";
 import type { SpecsTreeView } from "./SpecsTreeView";
+import type { SwitchStart } from "./SwitchStart";
 import type { TaskView } from "./TaskView";
 
 export type BoardReply = { "reply": "projects", projects: Array<ProjectView>, } | { "reply": "project", project: ProjectView, } | { "reply": "projectRenamed", project: ProjectView, was: string, } | { "reply": "projectDescribed", project: ProjectView, } | { "reply": "projectRemoved", project: ProjectView, 
@@ -38,11 +39,16 @@ earlier?: string, } | { "reply": "memberSwitched", member: MemberView,
  * host did it. Empty, and left off the wire, for a Lead's swap and for a switch of what
  * a member runs on; an older host never sends it.
  */
-moves?: Array<MoveView>, } | { "reply": "memberChanged", member: MemberView, } | { "reply": "projectStarted", project: ProjectView, chief_failed: string | null, 
+moves?: Array<MoveView>, 
+/**
+ * What became of starting the member's new terminal after a standing seat's Switch
+ * (`SW-04`). Left off the wire for worker backup moves and older hosts.
+ */
+start?: SwitchStart, } | { "reply": "memberChanged", member: MemberView, } | { "reply": "projectStarted", project: ProjectView, chief_failed: string | null, 
 /**
  * Each lead whose terminal could not be started with the project, and why.
  */
-not_started: Array<NotStarted>, } | { "reply": "memberHands", member: MemberView, } | { "reply": "projectResumed", project: ProjectView, started: Array<string>, not_started: Array<NotStarted>, } | { "reply": "projectClosed", project: ProjectView, ended: Array<string>, all_ended: boolean, } | { "reply": "harnesses", harnesses: Array<HarnessView>, } | { "reply": "models", harness: string, listing: ModelListing, read: string | null, } | { "reply": "member", member: MemberView, } | { "reply": "memberStopped", member: MemberView, 
+not_started: Array<NotStarted>, } | { "reply": "projectResumed", project: ProjectView, started: Array<string>, not_started: Array<NotStarted>, } | { "reply": "projectClosed", project: ProjectView, ended: Array<string>, all_ended: boolean, } | { "reply": "harnesses", harnesses: Array<HarnessView>, } | { "reply": "models", harness: string, listing: ModelListing, read: string | null, } | { "reply": "member", member: MemberView, } | { "reply": "memberStopped", member: MemberView, 
 /**
  * Whether everything its terminal started is seen to be gone. When not, something
  * could not be ended, or the board could not tell.

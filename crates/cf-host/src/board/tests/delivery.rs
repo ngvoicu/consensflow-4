@@ -41,6 +41,226 @@ async fn notify_driven_delivery_sleeps_indefinitely_when_idle_and_computes_exact
     assert_eq!(rt.next_delivery_deadline(UptimeMs::from_raw(950), base), Some(base + Duration::from_millis(9_750)));
 }
 
+/// `SW-02` Gap 5: a live pane whose board link holds ordinary delivery (`MayStep::Hold`) still
+/// needs its rest-transition deadlines (`settle_ms`, `PERSON_QUIET_MS`, `early_read.deliver_at`)
+/// whenever a pending `switches` row, `slot.change_at_rest`, or `after_turn` worker backup move
+/// waits for the terminal to come to rest. File-door polling stays gated behind `!held`, and a
+/// genuinely idle or non-waiting held pane returns `None`.
+#[tokio::test]
+async fn sw02_held_pane_keeps_rest_deadlines_for_switch_change_and_after_turn_move() {
+    use crate::board::member_link::LinkState;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::at(10_000));
+    let mut rt = make_runtime(tmp.path(), Arc::clone(&clock));
+    Arc::get_mut(&mut rt).unwrap().began = Instant::now() - Duration::from_secs(60);
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let w1_b = member_on(&rt, &p, "w1-b", MemberRole::Worker, "mock", None, Some(w1.id));
+    let w1_key = routed_task_on(&rt, &p, &w1);
+    let chief_key = PaneKey::own(chief.id);
+    let ledger = rt.board.ledger();
+    let base = Instant::now();
+
+    let held_pane = |pane_id: &str, role: MemberRole, state: LinkState, first: FirstAttempt, telling: Telling| {
+        let mut live = dummy_live_pane(pane_id, "rg-held", telling);
+        let mut link = MemberLink::pending(1, role, EpochMs::from_raw(10_000));
+        link.state = state;
+        live.link = Some(link);
+        live.first = first;
+        live
+    };
+
+    // 1. Pending `switches` row on a held (`LinkState::Unverified`) pane.
+    let mut telling = Telling::new(Way::Typed { enter_after_ms: 300 }, 500, 0);
+    telling.status(100, Some(ProgramState::Idle));
+    rt.slots().insert(
+        chief_key,
+        TerminalSlot {
+            live: Some(held_pane("p-chief", MemberRole::Chief, LinkState::Unverified, FirstAttempt::Done, telling)),
+            ..Default::default()
+        },
+    );
+    // Without any rest-gated work, a held pane sleeps indefinitely (no spurious wakeups).
+    assert_eq!(rt.next_delivery_deadline(UptimeMs::from_raw(200), base), None);
+
+    ledger
+        .switch_set(
+            chief.id,
+            &cf_ledger::Switch {
+                harness: "mock".to_owned(),
+                model: Some("next".to_owned()),
+                effort: None,
+                model_name: None,
+                asked_at_ms: 10_000,
+                swap: false,
+                why: None,
+                skip_history: false,
+            },
+        )
+        .unwrap();
+
+    // 1a. `settle_ms` (100 + 500 = 600 -> +400ms from 200ms).
+    assert_eq!(
+        rt.next_delivery_deadline(UptimeMs::from_raw(200), base),
+        Some(base + Duration::from_millis(400)),
+        "pending switch on held pane must keep settle_ms deadline"
+    );
+    assert_eq!(rt.next_delivery_deadline(UptimeMs::from_raw(700), base), None, "settled held pane sleeps");
+
+    // 1b. `PERSON_QUIET_MS` (keys at 700, cleared with Esc -> 700 + 10_000 = 10_700).
+    {
+        let mut slots = rt.slots();
+        let live = slots.get_mut(&chief_key).unwrap().live.as_mut().unwrap();
+        live.telling.keys(700, b"\x1b");
+    }
+    assert_eq!(
+        rt.next_delivery_deadline(UptimeMs::from_raw(1_000), base),
+        Some(base + Duration::from_millis(700 + cf_engine::telling::PERSON_QUIET_MS - 1_000)),
+        "pending switch on held pane must keep PERSON_QUIET_MS deadline"
+    );
+    assert_eq!(rt.next_delivery_deadline(UptimeMs::from_raw(700 + cf_engine::telling::PERSON_QUIET_MS), base), None);
+
+    // 1c. `early_read.deliver_at` on a held pane with a pending switch.
+    {
+        let mut slots = rt.slots();
+        let live = slots.get_mut(&chief_key).unwrap().live.as_mut().unwrap();
+        live.early_read = Some(EarlyRead {
+            message_id: 1,
+            began: EpochMs::from_raw(10_000),
+            deliver_at: UptimeMs::from_raw(12_500),
+            next_line: false,
+        });
+    }
+    assert_eq!(
+        rt.next_delivery_deadline(UptimeMs::from_raw(11_000), base),
+        Some(base + Duration::from_millis(1_500)),
+        "pending switch on held pane must keep early_read.deliver_at deadline"
+    );
+    assert_eq!(rt.next_delivery_deadline(UptimeMs::from_raw(12_500), base), None);
+
+    // 1d. `LinkState::Pending` + `FirstAttempt::Submitted`: settle_ms must beat the 180s link deadline.
+    {
+        let mut slots = rt.slots();
+        let mut telling = Telling::new(Way::Typed { enter_after_ms: 300 }, 500, 0);
+        telling.status(1_000, Some(ProgramState::Idle));
+        slots.insert(
+            chief_key,
+            TerminalSlot {
+                live: Some(held_pane(
+                    "p-chief",
+                    MemberRole::Chief,
+                    LinkState::Pending,
+                    FirstAttempt::Submitted { at: UptimeMs::from_raw(0) },
+                    telling,
+                )),
+                ..Default::default()
+            },
+        );
+    }
+    assert_eq!(
+        rt.next_delivery_deadline(UptimeMs::from_raw(1_100), base),
+        Some(base + Duration::from_millis(400)),
+        "pending switch on Pending+Submitted pane must wake at settle_ms rather than 180s link deadline"
+    );
+
+    // Clearing the switch returns an Unverified held pane to sleeping indefinitely.
+    ledger.switch_clear(chief.id).unwrap();
+    {
+        let mut slots = rt.slots();
+        let live = slots.get_mut(&chief_key).unwrap().live.as_mut().unwrap();
+        live.link.as_mut().unwrap().state = LinkState::Unverified;
+    }
+    assert_eq!(rt.next_delivery_deadline(UptimeMs::from_raw(1_100), base), None);
+
+    // 2. `slot.change_at_rest` on a held pane keeps `early_read` and `settle_ms`, but never polls `file_doors`.
+    let door_file = tmp.path().join("pending.door");
+    std::fs::write(&door_file, "read inbox").unwrap();
+    {
+        let mut slots = rt.slots();
+        let mut telling = Telling::new(Way::File, 500, 0);
+        telling.status(20_000, Some(ProgramState::Idle));
+        let mut live = held_pane("p-chief", MemberRole::Chief, LinkState::Unverified, FirstAttempt::Done, telling);
+        live.door = DeliveryDoor::File { path: door_file };
+        live.early_read = Some(EarlyRead {
+            message_id: 2,
+            began: EpochMs::from_raw(10_000),
+            deliver_at: UptimeMs::from_raw(20_300),
+            next_line: false,
+        });
+        slots.insert(chief_key, TerminalSlot { live: Some(live), change_at_rest: true, ..Default::default() });
+    }
+    assert_eq!(
+        rt.next_delivery_deadline(UptimeMs::from_raw(20_100), base),
+        Some(base + Duration::from_millis(200)),
+        "change_at_rest on held pane keeps early_read deadline"
+    );
+    assert_eq!(
+        rt.next_delivery_deadline(UptimeMs::from_raw(20_300), base),
+        Some(base + Duration::from_millis(200)),
+        "change_at_rest on held pane keeps settle_ms deadline"
+    );
+    assert_eq!(
+        rt.next_delivery_deadline(UptimeMs::from_raw(20_500), base),
+        None,
+        "held pane with file door must stay gated behind !held and sleep once settled"
+    );
+    rt.slots().remove(&chief_key);
+
+    // 3. Worker `pending_handoff` (`after_turn && !blocked`) on a held pane keeps rest deadlines.
+    let run = cf_ledger::StopRun {
+        member_id: w1.id,
+        task_id: w1_key.task,
+        pane_id: "p-w1".to_owned(),
+        run_gen: 1,
+        host_open: ledger.host_open(),
+    };
+    let stage = ledger
+        .pending_handoff_stage(
+            cf_ledger::HandoffRequest {
+                task_id: w1_key.task.unwrap(),
+                from_member: w1.id,
+                to_member: w1_b.id,
+                why: "switched to backup by the user",
+                asked_by: Party::Person,
+                run: cf_ledger::HandoffRun::AwaitTurn(&run),
+                reservation: None,
+            },
+            None,
+            None,
+            10_000,
+        )
+        .unwrap();
+    {
+        let mut telling = Telling::new(Way::Typed { enter_after_ms: 300 }, 500, 0);
+        telling.status(30_000, Some(ProgramState::Idle));
+        telling.keys(30_100, b"\x1b");
+        rt.slots().insert(
+            w1_key,
+            TerminalSlot {
+                live: Some(held_pane("p-w1", MemberRole::Worker, LinkState::Unverified, FirstAttempt::Done, telling)),
+                ..Default::default()
+            },
+        );
+    }
+    assert_eq!(
+        rt.next_delivery_deadline(UptimeMs::from_raw(30_200), base),
+        Some(base + Duration::from_millis(300)),
+        "after_turn worker backup move on held pane must keep settle_ms deadline"
+    );
+    assert_eq!(
+        rt.next_delivery_deadline(UptimeMs::from_raw(30_500), base),
+        Some(base + Duration::from_millis(30_100 + cf_engine::telling::PERSON_QUIET_MS - 30_500)),
+        "after_turn worker backup move on held pane must keep PERSON_QUIET_MS deadline"
+    );
+    assert_eq!(rt.next_delivery_deadline(UptimeMs::from_raw(30_100 + cf_engine::telling::PERSON_QUIET_MS), base), None);
+
+    // Once blocked, the handoff is no longer rest-gated and the held pane sleeps indefinitely.
+    ledger.pending_after_turn_block(w1_key.task.unwrap(), stage).unwrap();
+    assert_eq!(rt.next_delivery_deadline(UptimeMs::from_raw(30_200), base), None);
+}
+
 /// Regression test for the worker queue AB-BA freeze:
 /// `BoardCall::TaskNew` (with `op_id`) holds SQLite's `ledger.atomic()` lock and touches
 /// `self.slots()`, while terminal OSC 7501 status reports (`reported()`) used to hold
@@ -50,56 +270,9 @@ async fn notify_driven_delivery_sleeps_indefinitely_when_idle_and_computes_exact
 async fn a2_no_abba_deadlock_between_task_new_and_pane_status_reports() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
-    let project_dir = tmp.path().join("abba-proj");
-    std::fs::create_dir_all(&project_dir).unwrap();
-    rt.handle(
-        None,
-        None,
-        None,
-        None,
-        BoardCall::ProjectAdd {
-            dir: project_dir.to_string_lossy().into_owned(),
-            name: Some("p".into()),
-            new_project: false,
-        },
-    )
-    .unwrap();
-    rt.handle(
-        None,
-        Some("p"),
-        None,
-        None,
-        BoardCall::MemberAdd {
-            name: "chief".into(),
-            role: MemberRole::Chief,
-            tier: None,
-            harness: "mock".into(),
-            model: None,
-            effort: None,
-            read: None,
-            args: Vec::new(),
-            own_hands: None,
-        },
-    )
-    .unwrap();
-    rt.handle(
-        None,
-        Some("p"),
-        None,
-        None,
-        BoardCall::MemberAdd {
-            name: "w1".into(),
-            role: MemberRole::Worker,
-            tier: Some(Tier::Standard),
-            harness: "mock".into(),
-            model: None,
-            effort: None,
-            read: None,
-            args: Vec::new(),
-            own_hands: None,
-        },
-    )
-    .unwrap();
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
     rt.handle(
         None,
         Some("p"),
@@ -118,8 +291,6 @@ async fn a2_no_abba_deadlock_between_task_new_and_pane_status_reports() {
     )
     .unwrap();
 
-    let chief = rt.board.ledger().member_by_name(1, "chief").unwrap().unwrap();
-    let w1 = rt.board.ledger().member_by_name(1, "w1").unwrap().unwrap();
     let worker_key = PaneKey { member: w1.id, task: Some(1) };
     let chief_key = PaneKey::own(chief.id);
 
@@ -293,10 +464,9 @@ async fn a11_06_a_rest_holding_work_back_wakes_delivery_when_it_ends_and_the_wor
     rt.give_after_rest();
     assert_eq!(rt.next_delivery_deadline(rt.uptime_ms(), Instant::now()), None);
 
-    let you = Caller::Person;
-    let project = rt.board.project_add(&you, "/work/rest", None).unwrap();
-    let chief = rt.board.member_add(&you, &project, "chief", MemberRole::Chief, "mock", None, &[], "p-chief").unwrap();
-    let lead = rt.board.member_add(&you, &project, "lead1", MemberRole::Lead, "mock", None, &[], "p-lead1").unwrap();
+    let project = project_of(&rt, tmp.path(), "rest");
+    let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "mock", None, None);
+    let lead = member_on(&rt, &project, "lead1", MemberRole::Lead, "mock", None, None);
     rt.board.record_cooldown(lead.id, 70_000, "quota").unwrap();
     let feature = rt
         .board
@@ -425,7 +595,7 @@ async fn an_early_read_does_not_cancel_an_owed_enter() {
 async fn sibling_conflict_leaves_an_enter_owed_before_the_hold() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
     let (a, b) = (routed_task_on(&rt, &p, &worker), routed_task_on(&rt, &p, &worker));
     let ledger = rt.board.ledger();
@@ -837,7 +1007,10 @@ mod links {
             let team = fixture::Team::with_runtime(tmp.path(), rt.clone());
             let project = rt.board.ledger().project(1).unwrap().unwrap();
             let owner = member_on(&rt, &project, "owner", MemberRole::Lead, "mock", None, None).id;
-            let member = member_on(&rt, &project, "seat", role, "mock", None, None);
+            let member = match role {
+                MemberRole::Chief => rt.board.ledger().chief(project.id).unwrap().unwrap(),
+                _ => member_on(&rt, &project, "seat", role, "mock", None, None),
+            };
             let key = if member.standing() {
                 PaneKey::own(member.id)
             } else {
@@ -1556,26 +1729,19 @@ mod links {
         assert_eq!(r.owner_inbox().len(), 1);
     }
 
-    /// On a board without a Chief a worker's task with no giving coordinator
-    /// reports to the person. A legacy sibling may still be stopping.
+    /// A worker's lost or unproven link is told to the lead that gave its task, once, whatever
+    /// holds its start back. A legacy sibling may still be stopping.
     #[tokio::test]
     async fn member_guard_priority_on_unverified_notice() {
         use text::StartHold::{EndUnconfirmed, Ending};
-        for (person, hold, lost) in [
-            (true, Some(EndUnconfirmed), false),
-            (true, Some(Ending), false),
-            (true, None, false),
-            (false, Some(EndUnconfirmed), false),
-            (true, Some(EndUnconfirmed), true),
-        ] {
+        for (hold, lost) in
+            [(Some(EndUnconfirmed), false), (Some(Ending), false), (None, false), (Some(EndUnconfirmed), true)]
+        {
             let r = Run::new(MemberRole::Worker);
             let rt = &r.rt;
             let ledger = rt.board.ledger();
             let seat = ledger.member(r.key.member).unwrap().unwrap();
-            if person {
-                ledger.task_set_given_by(r.key.task.unwrap(), None).unwrap();
-            }
-            r.note(r.key, if person { Party::Person } else { Party::Member(r.owner) }, "Read me.");
+            r.note(r.key, Party::Member(r.owner), "Read me.");
             r.submitted();
             let due = if lost { r.close(&r.ready()).saturating_add_ms(2_000) } else { UptimeMs(181_300) };
             let mut guards = Vec::new();
@@ -1595,8 +1761,7 @@ mod links {
             let tasks = ledger.tasks(r.project.id).unwrap();
             let unread = r.unread();
             let grant = ledger.run_grant_lookup(r.grant).unwrap().unwrap();
-            let inbox = || ledger.unread_for_person(r.project.id).unwrap();
-            assert!(inbox().is_empty() && r.owner_inbox().is_empty());
+            assert!(r.owner_inbox().is_empty());
             rt.links_due(due);
             let incident = r.incident().unwrap();
             assert!(incident.noticed && !incident.relaunched);
@@ -1609,19 +1774,11 @@ mod links {
             assert_eq!(ledger.tasks(r.project.id).unwrap(), tasks);
             assert_eq!(r.unread(), unread);
             assert!(ledger.run_grant_lookup(r.grant).unwrap() == Some(grant));
-            let (notes, to) = if person {
-                assert!(r.owner_inbox().is_empty());
-                (inbox(), Party::Person)
-            } else {
-                assert!(inbox().is_empty());
-                (r.owner_inbox(), Party::Member(r.owner))
-            };
+            assert!(ledger.unread_for_person(r.project.id).unwrap().is_empty());
+            let notes = r.owner_inbox();
             assert_eq!(notes.len(), 1);
             let note = &notes[0];
-            assert_eq!(
-                (note.from, note.to, note.task_id, note.kind),
-                (Party::Board, to, r.key.task, MessageKind::Note)
-            );
+            assert_eq!((note.from, note.task_id, note.kind), (Party::Board, r.key.task, MessageKind::Note));
             let label = cf_proto::board::task_label(r.key.task.unwrap());
             let body = &note.body;
             if lost {
@@ -1633,28 +1790,8 @@ mod links {
                      The Board shows when the user is needed."
                     )
                 );
-            } else if !person {
-                assert!(body.ends_with("Only the user can inspect it.") && !body.contains("cf4 "), "{body}");
             } else {
-                assert!(body.contains(&format!("See `cf4 screen seat {label}`")), "{body}");
-                assert_eq!(body.contains("or stop it and start it"), hold.is_none(), "{body}");
-                match hold {
-                    Some(EndUnconfirmed) => {
-                        assert!(body.contains("Stop affects all of seat's terminals."), "{body}");
-                        assert!(
-                            body.ends_with(
-                                "Stop seat again with cf4 team stop seat. Only after the board has confirmed \
-                                 that all its terminals have stopped, run cf4 team start seat."
-                            ),
-                            "{body}"
-                        );
-                    }
-                    Some(Ending) => {
-                        assert!(body.ends_with("Please wait for confirmation before starting seat."), "{body}");
-                        assert!(!body.contains("cf4 team"), "{body}");
-                    }
-                    None => assert!(body.ends_with(", or stop it and start it."), "{body}"),
-                }
+                assert!(body.ends_with("Only the user can inspect it.") && !body.contains("cf4 "), "{body}");
             }
         }
     }
@@ -2356,11 +2493,8 @@ mod links {
                     let seq = r.live(|live| live.error_seq);
                     r.rt.error_stood(r.key, &r.pane, seq, Some("independent".into()), (None, None));
                     assert!(!r.live(|live| live.error_check || live.telling.in_turn()));
-                    assert!(ledger
-                        .unread_for_person(r.project.id)
-                        .unwrap()
-                        .iter()
-                        .any(|m| m.body.contains("independent")));
+                    let chief = ledger.chief(r.project.id).unwrap().unwrap().id;
+                    assert!(ledger.unread_for_member(chief).unwrap().iter().any(|m| m.body.contains("independent")));
                 } else {
                     // A standing seat checks for a refusal at each turn's end
                     // too; the record reader's callback ends that check.

@@ -41,10 +41,34 @@ fn trusted_for(id: &str, project: &Path) -> Vec<String> {
     }
 }
 
+fn add_live_project_with_chief(scene: &Scene, id: &str, model: Option<&str>, own: &[&str], trusted: &[String]) {
+    let mut add = vec!["project", "add", "--harness", id];
+    if let Some(model) = model {
+        add.extend(["--model", model]);
+    }
+    if !own.is_empty() || !trusted.is_empty() {
+        add.push("--");
+        add.extend(own);
+        add.extend(trusted.iter().map(String::as_str));
+    }
+    scene.cf4(&add);
+}
+
+fn add_standin_chief_stopped(scene: &Scene) {
+    let gate = scene.root.join("chief-gate.steps");
+    std::fs::write(&gate, "cf4 inbox > /dev/null\n").unwrap();
+    let gate = gate.to_string_lossy().into_owned();
+    scene.cf4(&["project", "add", "--harness", "scripted", "--", &gate]);
+    scene.cf4(&["team", "stop", "chief"]);
+}
+
 /// As [`live_worker`], in a project that is a worktree of the repository at `repo`.
 fn live_worker_in(repo: Option<&Path>, harness: Arc<dyn Harness>, model: Option<&str>, own: &[&str]) -> Scene {
     let id = harness.id();
-    let scene = Scene::make(repo, |root| Host::start_with(root, harness, Env::from_process()));
+    let stand_in: Arc<dyn Harness> =
+        Arc::new(Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
+    let scene = Scene::make(repo, |root| Host::start_all(root, vec![harness, stand_in], Env::from_process()));
+    add_standin_chief_stopped(&scene);
     let trusted = trusted_for(id, &scene.project);
     let mut add = vec!["team", "add", "w1", "--harness", id];
     if let Some(model) = model {
@@ -69,7 +93,7 @@ fn live_worker_in(repo: Option<&Path>, harness: Arc<dyn Harness>, model: Option<
     let turn_over = |scene: &Scene| {
         // Its turn ends a moment after it reports.
         wait(90, "the worker's turn to end", || {
-            scene.board().members[0]
+            member_shown(scene, "w1")
                 .status
                 .as_ref()
                 .is_some_and(|status| status.state != cf_proto::ProgramState::Working)
@@ -95,23 +119,23 @@ fn live_worker_in(repo: Option<&Path>, harness: Arc<dyn Harness>, model: Option<
 
     record_pane(&scene, id);
     assert!(scene.project.join("hello.txt").exists());
-    // What the person was written through all of it: the two results, and no note of the
+    // What the Chief was written through all of it: the two results, and no note of the
     // board's own. A worker that reports is told of to nobody.
-    let written = scene.cf4(&["inbox"]);
+    let to_chief = messages_to_chief(&scene);
+    let results = to_chief.iter().filter(|m| m.kind == cf_proto::MessageKind::Result).count();
+    let board_notes = to_chief.iter().filter(|m| m.from == cf_ledger::Party::Board).count();
     let _ = writeln!(
         std::io::stdout(),
-        "{id}: the person was written {} results and {} notes from the board",
-        written.matches("result from w1").count(),
-        written.matches("from board").count()
+        "{id}: the Chief was written {results} results and {board_notes} notes from the board"
     );
-    assert_eq!(written.matches("from board").count(), 0, "{id}: {written}");
-    assert_eq!(written.matches("result from w1").count(), 2, "{id}: {written}");
+    assert_eq!(board_notes, 0, "{id}: {to_chief:?}");
+    assert_eq!(results, 2, "{id}: {to_chief:?}");
     let accepted = scene.accept("T-1");
     let _ = writeln!(std::io::stdout(), "{id}: {accepted}");
     assert!(accepted.contains("T-1 is accepted"), "{accepted}");
     let written = std::fs::read_to_string(scene.project.join("hello.txt")).unwrap();
     assert_eq!(written.split_whitespace().collect::<Vec<_>>(), ["hi", "bye"], "{written:?}");
-    assert!(!scene.board().members[0].running);
+    assert!(!member_shown(&scene, "w1").running);
     scene
 }
 
@@ -123,7 +147,13 @@ fn record_pane(scene: &Scene, harness: &str) {
     let Some(dir) = Env::from_process().path("CF4_RECORD_DIR") else {
         return;
     };
-    let Some(pane_id) = scene.board().members.into_iter().find_map(|member| member.pane_id) else {
+    let Some(pane_id) = scene
+        .board()
+        .members
+        .into_iter()
+        .filter(|member| member.harness != "scripted")
+        .find_map(|member| member.pane_id)
+    else {
         return;
     };
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -195,20 +225,26 @@ fn live_silent_worker_with(
     after: &dyn Fn(&Scene),
 ) {
     let id = harness.id();
-    let scene = Scene::make(repo, |root| Host::start_with(root, harness, Env::from_process()));
+    let scene = if with_chief {
+        Scene::make(repo, |root| Host::start_with(root, harness, Env::from_process()))
+    } else {
+        let stand_in: Arc<dyn Harness> =
+            Arc::new(Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
+        Scene::make(repo, |root| Host::start_all(root, vec![harness, stand_in], Env::from_process()))
+    };
     before(&scene);
-    for (name, role) in [("w1", "worker"), ("chief", "chief")] {
-        if role == "chief" && !with_chief {
-            continue;
-        }
-        let mut add = vec!["team", "add", name, "--role", role, "--harness", id];
-        if let Some(model) = model {
-            add.extend(["--model", model]);
-        }
-        add.push("--");
-        add.extend(own);
-        scene.cf4(&add);
+    if with_chief {
+        add_live_project_with_chief(&scene, id, model, own, &[]);
+    } else {
+        add_standin_chief_stopped(&scene);
     }
+    let mut add = vec!["team", "add", "w1", "--role", "worker", "--harness", id];
+    if let Some(model) = model {
+        add.extend(["--model", model]);
+    }
+    add.push("--");
+    add.extend(own);
+    scene.cf4(&add);
     scene.cf4(&[
         "task",
         "new",
@@ -228,12 +264,8 @@ fn live_silent_worker_with(
     let member =
         |scene: &Scene, name: &str| scene.board().members.into_iter().find(|member| member.name == name).unwrap();
     let told_of = |scene: &Scene| {
-        if with_chief {
-            // What is written to the Chief is the Chief's to read: it is seen unread first.
-            member(scene, "chief").unread >= 1
-        } else {
-            scene.board().unread_for_you >= 1
-        }
+        // What is written to the Chief is the Chief's to read: it is seen unread first.
+        member(scene, "chief").unread >= 1
     };
     // When each turn of the worker's was seen to have ended, by the time of day.
     let started = Instant::now();
@@ -271,8 +303,8 @@ fn live_silent_worker_with(
         let _ = writeln!(std::io::stdout(), "{id}: the board then:\n{}", scene.cf4(&["board"]));
         shown
     } else {
-        let told = scene.cf4(&["inbox"]);
-        let _ = writeln!(std::io::stdout(), "{id}: after {took} s the person was told:\n{told}");
+        let told = scene.cf4_as_chief(&["inbox"]);
+        let _ = writeln!(std::io::stdout(), "{id}: after {took} s the Chief was told:\n{told}");
         assert!(told.contains("Worker w1 ended its turn on T-1 without reporting a result"), "{id}: {told}");
         assert_eq!(told.matches("note from board").count(), 1, "{id}: {told}");
         told
@@ -323,9 +355,8 @@ fn live_silent_worker_with(
     if !with_chief {
         // And nothing more is written to anyone while it stays silent.
         std::thread::sleep(Duration::from_secs(20));
-        let after = scene.board();
-        assert_eq!(after.unread_for_you, 0, "{id}: {after:?}");
-        assert_eq!(after.members[0].unread, 0, "{id}: {after:?}");
+        assert_eq!(member(&scene, "chief").unread, 0, "{id}: chief unread");
+        assert_eq!(member(&scene, "w1").unread, 0, "{id}: w1 unread");
     }
     after(&scene);
     record_pane(&scene, &format!("{id}-silent"));
@@ -425,14 +456,7 @@ fn live_chief_brought_one_at_a_time_in(
     let id = harness.id();
     let scene = Scene::make(repo, |root| Host::start_with(root, harness, Env::from_process()));
     let trusted = trust(&scene.project);
-    let mut add = vec!["team", "add", "chief", "--role", "chief", "--harness", id];
-    if let Some(model) = model {
-        add.extend(["--model", model]);
-    }
-    add.push("--");
-    add.extend(own);
-    add.extend(trusted.iter().map(String::as_str));
-    scene.cf4(&add);
+    add_live_project_with_chief(&scene, id, model, own, &trusted);
     let words = ["alpha", "beta", "gamma"];
     for word in words {
         scene.cf4(&[
@@ -598,14 +622,7 @@ fn live_chief_judges_in(
         Arc::new(Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
     let scene = Scene::make(repo, |root| Host::start_all(root, vec![harness, stand_in], Env::from_process()));
     let trusted = trust(&scene.project);
-    let mut add = vec!["team", "add", "chief", "--role", "chief", "--harness", id];
-    if let Some(model) = model {
-        add.extend(["--model", model]);
-    }
-    add.push("--");
-    add.extend(own);
-    add.extend(trusted.iter().map(String::as_str));
-    scene.cf4(&add);
+    add_live_project_with_chief(&scene, id, model, own, &trusted);
     // What a person would write, and no more: nothing here says how to accept or to send
     // back.
     let asked = if wrong_first {
@@ -855,13 +872,7 @@ fn live_same_message_across_a_prompt(
     let id = harness.id();
     let scene = Scene::make(None, |root| Host::start_with(root, harness, Env::from_process()));
     let trusted = trust(&scene.project);
-    let mut add = vec!["team", "add", "chief", "--role", "chief", "--harness", id];
-    if let Some(model) = model {
-        add.extend(["--model", model]);
-    }
-    add.push("--");
-    add.extend(trusted.iter().map(String::as_str));
-    scene.cf4(&add);
+    add_live_project_with_chief(&scene, id, model, &[], &trusted);
     scene.cf4(&[
         "say",
         "chief",
@@ -1089,14 +1100,13 @@ fn live_a_worker_comes_back(repo: Option<&Path>, id: &str, model: Option<&str>, 
         add.extend(trusted.iter().map(String::as_str));
         scene.cf4(&add);
     };
-    member("w1", "worker");
     // With `CF4_LIVE_WITH_CHIEF=1` a real Chief of the same harness works in the same
     // folder, as every member does. It has had a turn when the host is killed, so whatever
     // its harness keeps running is there; what the rule names for it is printed, and its
     // line after the Resume.
     let with_chief = Env::from_process().text("CF4_LIVE_WITH_CHIEF") == Some("1");
     if with_chief {
-        member("chief", "chief");
+        add_live_project_with_chief(&scene, id, model, own, &trusted);
         scene.cf4(&[
             "say",
             "chief",
@@ -1114,8 +1124,14 @@ fn live_a_worker_comes_back(repo: Option<&Path>, id: &str, model: Option<&str>, 
             );
             std::thread::sleep(Duration::from_millis(200));
         }
+    } else {
+        add_standin_chief_stopped(&scene);
     }
-    let said_so_far = scene.board().unread_for_you;
+    member("w1", "worker");
+    let w1_id = store_of(&scene).member_by_name(1, "w1").unwrap().unwrap().id;
+    let w1_notes =
+        || messages_to_chief(&scene).into_iter().filter(|m| m.from == cf_ledger::Party::Member(w1_id)).count();
+    let said_so_far = w1_notes();
     // A command of the worker's own that this test knows again by its length.
     let long = format!("sleep 300.{}", 7000 + std::process::id() % 1000);
     let running = || {
@@ -1140,7 +1156,7 @@ fn live_a_worker_comes_back(repo: Option<&Path>, id: &str, model: Option<&str>, 
         "w1",
     ]);
     let ready = Instant::now() + Duration::from_secs(240);
-    while scene.board().unread_for_you <= said_so_far {
+    while w1_notes() <= said_so_far {
         assert!(
             Instant::now() < ready,
             "{id}: the worker never said it was ready\n{}\n{:?}",
@@ -1155,19 +1171,19 @@ fn live_a_worker_comes_back(repo: Option<&Path>, id: &str, model: Option<&str>, 
     // terminal's command is started by a process written down for the one before, which
     // the host itself ended.)
     if Env::from_process().text("CF4_LIVE_STOP_FIRST") == Some("1") {
-        let said_before = scene.board().unread_for_you;
+        let said_before = w1_notes();
         scene.cf4(&["team", "stop", "w1"]);
         scene.cf4(&["team", "start", "w1"]);
         // It is told its task again and says it is ready again, where its conversation is
         // not kept; where it is, nothing more may come. Either way it is waited for.
         let again = Instant::now() + Duration::from_secs(150);
-        while scene.board().unread_for_you <= said_before && Instant::now() < again {
+        while w1_notes() <= said_before && Instant::now() < again {
             std::thread::sleep(Duration::from_millis(300));
         }
         let _ = writeln!(
             std::io::stdout(),
             "{id}: stopped and started again before its command; it said ready again: {}",
-            scene.board().unread_for_you > said_before
+            w1_notes() > said_before
         );
     }
     scene.cf4(&[
@@ -1195,7 +1211,7 @@ fn live_a_worker_comes_back(repo: Option<&Path>, id: &str, model: Option<&str>, 
     scene.kill_host();
     std::thread::sleep(Duration::from_secs(5));
     let left = running();
-    let named_before = store_of(&scene).conversation_of(1, Some(1)).unwrap();
+    let named_before = store_of(&scene).conversation_of(1, Some(w1_id)).unwrap();
     // What the killed host's terminal left, as the host that comes next will find it:
     // printed whole, so that it is seen what the rule names with this harness before
     // anything real is ended on it.
@@ -1261,7 +1277,7 @@ fn live_a_worker_comes_back(repo: Option<&Path>, id: &str, model: Option<&str>, 
     assert!(word.to_lowercase().contains("mango"), "{id}: {word:?}");
     assert!(named_before.is_some() == keeps, "{id}: a conversation kept: {named_before:?}");
     scene.host.stop();
-    assert_eq!(store_of(&scene).conversation_of(1, Some(1)).unwrap(), named_before, "{id}");
+    assert_eq!(store_of(&scene).conversation_of(1, Some(w1_id)).unwrap(), named_before, "{id}");
     // Its line says nothing of a new conversation; what it says of what was left running
     // is printed above.
     let said = w1.note.clone().unwrap_or_default();
@@ -1510,8 +1526,12 @@ fn live_timing_claude_a_question_is_no_longer_reported_once_it_is_answered() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let repo = std::fs::canonicalize(repo).unwrap();
     let model = live_model("CF4_LIVE_CLAUDE_MODEL", "haiku");
-    let scene =
-        Scene::make(Some(&repo), |root| Host::start_with(root, Arc::new(cf_harness::Claude), Env::from_process()));
+    let stand_in: Arc<dyn Harness> =
+        Arc::new(Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
+    let scene = Scene::make(Some(&repo), |root| {
+        Host::start_all(root, vec![Arc::new(cf_harness::Claude), stand_in], Env::from_process())
+    });
+    add_standin_chief_stopped(&scene);
     scene.cf4(&[
         "team",
         "add",
@@ -1543,7 +1563,10 @@ fn live_timing_claude_a_question_is_no_longer_reported_once_it_is_answered() {
 fn time_a_question_on(harness: Arc<dyn Harness>, model: Option<String>) {
     let env = Env::from_process();
     let id = harness.id();
-    let scene = Scene::make(None, |root| Host::start_with(root, harness, Env::from_process()));
+    let stand_in: Arc<dyn Harness> =
+        Arc::new(Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
+    let scene = Scene::make(None, |root| Host::start_all(root, vec![harness, stand_in], Env::from_process()));
+    add_standin_chief_stopped(&scene);
     let copy = scene.project.clone();
     let own: Vec<String> = env
         .text("CF4_TIMING_ARGS")
@@ -1626,7 +1649,12 @@ fn file_named_under(dir: &Path, name: &str) -> Option<PathBuf> {
 #[ignore = "real Devin turns on the owner's login; run by name after Devin CLI updates"]
 fn devin_add_workspace_dir_auto_answer() {
     let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low");
-    let scene = Scene::make(None, |root| Host::start_with(root, Arc::new(cf_harness::Devin), Env::from_process()));
+    let stand_in: Arc<dyn Harness> =
+        Arc::new(Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
+    let scene = Scene::make(None, |root| {
+        Host::start_all(root, vec![Arc::new(cf_harness::Devin), stand_in], Env::from_process())
+    });
+    add_standin_chief_stopped(&scene);
     // Beside the project, outside it.
     let outside = scene.root.join("outside-folder");
     std::fs::create_dir_all(&outside).unwrap();
@@ -1655,7 +1683,7 @@ fn devin_add_workspace_dir_auto_answer() {
     let wire = file_named_under(&scene.root, "devin-wire.jsonl");
     let log = wire.as_deref().and_then(|wire| std::fs::read_to_string(wire).ok()).unwrap_or_default();
     let open = cf_harness::Devin.pending_auto_answer(&log);
-    let written = scene.cf4(&["inbox"]);
+    let written = format!("{}\n{}", scene.cf4(&["inbox"]), scene.cf4_as_chief(&["inbox"]));
     assert!(
         !written.contains("still waiting on a prompt the board answered"),
         "the answer did not clear Devin's question (drift):\n{written}"
@@ -1734,15 +1762,7 @@ fn a_new_line_in_the_prompt(
     let id = harness.id();
     let scene = Scene::make(repo, |root| Host::start_with(root, harness, Env::from_process()));
     let trusted = trust(&scene.project);
-    let mut add = vec!["team", "add", "chief", "--role", "chief", "--harness", id];
-    if let Some(model) = model {
-        add.extend(["--model", model]);
-    }
-    add.push("--");
-    add.extend(own);
-    add.extend(trusted.iter().map(String::as_str));
-    scene.cf4(&add);
-    scene.cf4(&["team", "start", "chief"]);
+    add_live_project_with_chief(&scene, id, model, own, &trusted);
     let state = |scene: &Scene| member_shown(scene, "chief").status.map(|status| status.state);
     wait(120, "the harness to say that it is idle", || {
         matches!(state(&scene), Some(cf_proto::ProgramState::Idle | cf_proto::ProgramState::Done))

@@ -30,39 +30,8 @@ async fn unavailable_model_refusal_records_cooldown_shown_in_member_view_and_cle
     let clock = Arc::new(ManualClock::at(10_000));
     let rt = make_runtime(tmp.path(), Arc::clone(&clock));
 
-    let project_dir = tmp.path().join("proj");
-    std::fs::create_dir_all(&project_dir).unwrap();
-    rt.handle(
-        None,
-        None,
-        None,
-        None,
-        BoardCall::ProjectAdd {
-            dir: project_dir.to_string_lossy().into_owned(),
-            name: Some("p".to_owned()),
-            new_project: false,
-        },
-    )
-    .unwrap();
-    rt.handle(
-        None,
-        Some("p"),
-        None,
-        None,
-        BoardCall::MemberAdd {
-            name: "w1".to_owned(),
-            role: MemberRole::Worker,
-            tier: Some(Tier::Standard),
-            harness: "mock".to_owned(),
-            model: None,
-            effort: None,
-            read: None,
-            args: Vec::new(),
-            own_hands: None,
-        },
-    )
-    .unwrap();
-    let w1 = rt.board.ledger().member_by_name(1, "w1").unwrap().unwrap();
+    let p = project_with_chief(&rt, tmp.path(), "p");
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
     let refusal = cf_harness::record::Refusal {
         refused: cf_harness::record::Refused::ModelUnavailable,
         said: "404 model_not_found: gpt-retired".to_owned(),
@@ -109,7 +78,7 @@ fn quota_at(now: u64, resets_at_ms: Option<u64>) -> cf_harness::record::Refusal 
 async fn an_unavailable_model_rests_its_member_alone_and_the_persons_use_backup_rests_no_one() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = named_runtime(tmp.path());
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let source = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None, None);
     let backup = member_on(&rt, &p, "w1-b", MemberRole::Worker, "shared", None, Some(source.id));
     let sibling = member_on(&rt, &p, "w2", MemberRole::Worker, "shared", None, None);
@@ -139,7 +108,7 @@ async fn a_lead_exchanged_onto_its_backup_passes_on_a_longer_operative_hold_and_
     for (existing, carried) in [("weekly limit", true), ("quota reached", false)] {
         let tmp = tempfile::tempdir().unwrap();
         let rt = named_runtime(tmp.path());
-        let p = project_of(&rt, tmp.path(), "p");
+        let p = project_with_chief(&rt, tmp.path(), "p");
         let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "shared", None, None);
         let backup = member_on(&rt, &p, "lead1-b", MemberRole::Lead, "other", None, Some(lead.id));
         let long = NOW + 7 * MODEL_UNAVAILABLE_HOLD_MS;
@@ -1509,12 +1478,10 @@ mod qm04 {
     }
 
     #[tokio::test]
-    async fn person_owned_named_move_has_history_and_no_person_notice_observed() {
+    async fn a_named_move_of_a_task_the_person_gave_has_history_and_no_person_notice_observed() {
         let e = Ends::new(MemberRole::Worker);
         let b = backup(&e);
         let ledger = e.rt.board.ledger();
-        let chief = ledger.chief(e.project.id).unwrap().unwrap();
-        ledger.member_leave(chief.id, NOW).unwrap();
         let task = e.key.task.unwrap();
         ledger.task_set_given_by(task, None).unwrap();
         ledger.task_set_route(task, None).unwrap();
@@ -1525,6 +1492,11 @@ mod qm04 {
         pane.assert_ended();
         assert!(ledger.messages_for_person(e.project.id).unwrap().is_empty());
         assert!(ledger.unread_for_member(e.owner).unwrap().is_empty());
+        let chief = ledger.chief(e.project.id).unwrap().unwrap();
+        let told = ledger.unread_for_member(chief.id).unwrap();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!((told[0].from, told[0].task_id), (Party::Board, Some(task)));
+        assert!(told[0].body.contains(&format!("is moved to @{}", b.name)), "{}", told[0].body);
         let record = ledger.task(task).unwrap().unwrap();
         assert_eq!((record.first_given_to, record.assignee, record.given_by), (Some(e.seat), Some(b.id), None));
         assert_eq!(record.result.as_deref(), Some("prior progress"));
@@ -1579,7 +1551,7 @@ mod qm04 {
     async fn reopened_unproven_key_blocks_even_when_retired_but_not_a_fresh_key() {
         let tmp = tempfile::tempdir().unwrap();
         let (rt, _) = file_runtime(tmp.path());
-        let p = project_of(&rt, tmp.path(), "p");
+        let p = project_with_chief(&rt, tmp.path(), "p");
         let member = member_on(&rt, &p, "seat", MemberRole::Worker, "mock", None, None);
         let key = routed_task_on(&rt, &p, &member);
         let ledger = rt.board.ledger();
@@ -2396,8 +2368,7 @@ mod qm05 {
     async fn a_lead_moves_only_its_own_tasks_and_others_are_refused_observed() {
         let tmp = tempfile::tempdir().unwrap();
         let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
-        let p = project_of(&rt, tmp.path(), "p");
-        member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+        let p = project_with_chief(&rt, tmp.path(), "p");
         let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
         let other = member_on(&rt, &p, "lead2", MemberRole::Lead, "mock", None, None);
         let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
@@ -3828,7 +3799,7 @@ mod qm05 {
     async fn a_blocked_manual_move_starts_nothing_after_a_reopen_seeded() {
         let tmp = tempfile::tempdir().unwrap();
         let (rt, _) = file_runtime(tmp.path());
-        let p = project_of(&rt, tmp.path(), "p");
+        let p = project_with_chief(&rt, tmp.path(), "p");
         let member = member_on(&rt, &p, "seat", MemberRole::Worker, "mock", None, None);
         let b = member_on(&rt, &p, "reserve", MemberRole::Worker, "mock", None, Some(member.id));
         let key = routed_task_on(&rt, &p, &member);

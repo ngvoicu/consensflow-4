@@ -123,6 +123,21 @@ impl BoardRuntime {
         conversations: Vec<Arc<said::Pending>>,
         cleanup_dir: Option<PathBuf>,
     ) {
+        self.copy_scheduled_waits(conversations, cleanup_dir, &[Duration::ZERO, SAID_COPY_AGAIN]);
+    }
+
+    /// Schedule only the delayed [`SAID_COPY_AGAIN`] follow-up flush after a synchronous
+    /// off-turn [`Self::copy_said`] pass already ran before a Switch commit (`SW-01`/`SW-03`).
+    pub(super) fn copy_again_later(self: &Arc<Self>, conversations: Vec<Arc<said::Pending>>) {
+        self.copy_scheduled_waits(conversations, None, &[SAID_COPY_AGAIN]);
+    }
+
+    fn copy_scheduled_waits(
+        self: &Arc<Self>,
+        conversations: Vec<Arc<said::Pending>>,
+        cleanup_dir: Option<PathBuf>,
+        waits: &'static [Duration],
+    ) {
         if conversations.is_empty() {
             // Called with the board's turn held (a task accepted or cancelled): no start meanwhile.
             if let Some(dir) = cleanup_dir {
@@ -132,7 +147,7 @@ impl BoardRuntime {
         }
         let runtime = Arc::clone(self);
         self.rt.spawn(async move {
-            for wait in [Duration::ZERO, SAID_COPY_AGAIN] {
+            for &wait in waits {
                 if !wait.is_zero() {
                     tokio::time::sleep(wait).await;
                 }

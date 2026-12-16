@@ -10,8 +10,8 @@ use cf_engine::text::{
 use cf_proto::board::{BackupHold, HeldWhy, BOARD, PERSON};
 use cf_proto::{
     BoardCall, BoardLinkState, BoardLinkView, BoardReply, BoardView, Coverage, GlobalRulesView, LimitKind, LimitView,
-    MemberRole, MemberView, MessageKind, MessageView, MoveOutcome, MoveView, NextTry, OutcomeNeed, ProgramState,
-    RouteView, TaskOutcome, TaskRefusalView, TaskState, TaskView,
+    MemberRole, MemberView, MessageKind, MessageView, MoveOutcome, MoveView, NextTry, Off, OutcomeNeed, ProgramState,
+    RouteView, SwitchStart, TaskOutcome, TaskRefusalView, TaskState, TaskView,
 };
 
 use crate::args::RulesBlock;
@@ -89,7 +89,9 @@ fn member_status(member: &MemberView, held_tasks: &[&TaskView], reader: Reader, 
             let tasks = task_ids(held_tasks);
             // A board link still connecting, or waiting for its first read, holds nothing back.
             let (own, link) = first_held(member, held_tasks, reader);
-            let is_held = own.is_some() || link.is_some_and(board_link_is_why_held);
+            let starting =
+                !member.stopped && !member.running && member.status.is_none() && member.off == Some(Off::Starting);
+            let is_held = !starting && (own.is_some() || link.is_some_and(board_link_is_why_held));
             let detail = if member.stopped {
                 "paused by person".to_owned()
             } else if let Some(status) = member.status.as_ref() {
@@ -118,13 +120,16 @@ fn member_status(member: &MemberView, held_tasks: &[&TaskView], reader: Reader, 
                     format!("held on {tasks} ({detail})")
                 };
             }
-            if !is_held && held_tasks.iter().all(|task| task.state == TaskState::Done) {
+            if !is_held && !starting && held_tasks.iter().all(|task| task.state == TaskState::Done) {
                 return format!("holding {tasks} (awaiting accept)");
             }
             return format!("busy on {tasks} ({detail})");
         }
         if member.stopped {
             return "paused by person".to_owned();
+        }
+        if !member.running && member.off == Some(Off::Starting) {
+            return "starting".to_owned();
         }
         if let Some(words) = member_limit_words(member, reader, now_ms) {
             return words;
@@ -427,6 +432,9 @@ fn terminal_status(
     task: Option<&str>,
     reader: Reader,
 ) -> String {
+    if !running && !member.stopped && task.is_none() && member.off == Some(Off::Starting) {
+        return "starting".to_owned();
+    }
     let Some(status) = status else {
         return if running {
             reports_nothing(reader.screen_of(&member.name, task))
@@ -899,23 +907,22 @@ fn board_as(view: &BoardView, reader: Reader, now_ms: u64) -> String {
                 format!("{next}, {when}; its terminal runs {started_on}")
             }
         };
-        // Pending, whatever asked for it: only the change and its target.
-        let runs_on = match &member.switching_to {
-            Some(to) => format!("{runs_on}; changes to {to} after this turn"),
-            None => runs_on,
-        };
-        let hands = if member.role.has_own_hands() {
-            if member.own_hands {
-                " (own hands: on)"
-            } else {
-                " (own hands: off)"
-            }
-        } else {
-            ""
+        // Pending, whatever asked for it: the change and its target, plus why it waits when known (`SW-02`).
+        let pending_to = member.pending_switch.as_ref().map(|p| p.to.as_str()).or(member.switching_to.as_deref());
+        let pending_why = member
+            .pending_switch
+            .as_ref()
+            .and_then(|p| p.waiting_on.as_deref())
+            .map(str::trim)
+            .filter(|why| !why.is_empty());
+        let runs_on = match (pending_to, pending_why) {
+            (Some(to), Some(why)) => format!("{runs_on}; changes to {to} after this turn ({why})"),
+            (Some(to), None) => format!("{runs_on}; changes to {to} after this turn"),
+            (None, _) => runs_on,
         };
         let _ = write!(
             out,
-            "  {}  {}{hands}  {}  {}{}",
+            "  {}  {}  {}  {}{}",
             member.name,
             role,
             runs_on,
@@ -1276,10 +1283,15 @@ fn reply_at(
     now_ms: u64,
 ) -> String {
     let mut out = match (call, reply) {
-        (BoardCall::MemberSwitch { skip_history: true, .. }, BoardReply::MemberSwitched { member, .. })
+        (BoardCall::MemberSwitch { skip_history, .. }, BoardReply::MemberSwitched { member, start, .. })
             if !member.role.takes_tasks() =>
         {
-            fresh_switched(member)
+            switch_reply(member, start.as_ref(), Some(*skip_history), Reader::of(caller_role, channel))
+        }
+        (BoardCall::MemberSwitchNow { .. }, BoardReply::MemberSwitched { member, start, .. })
+            if !member.role.takes_tasks() =>
+        {
+            switch_reply(member, start.as_ref(), None, Reader::of(caller_role, channel))
         }
         // A seat's `use-backup` (`QM-10`): its seat as the reply shows it, never a task moved.
         (BoardCall::MemberToBackup { .. }, BoardReply::MemberSwitched { member, .. }) if !member.role.takes_tasks() => {
@@ -1342,20 +1354,77 @@ fn reply_at(
     out
 }
 
-/// A Switch asked `--fresh` (the person's alone): its new conversation is handed nothing.
-fn fresh_switched(member: &MemberView) -> String {
-    match &member.switching_to {
-        Some(to) => format!(
-            "{} is switched to {to} once its turn ends: its terminal is then closed, and a new \
-             conversation is started there with no hand-over, idle until it is told something.\n",
-            member.name
-        ),
-        None => format!(
-            "{} is switched to {}: a new conversation with no hand-over, idle until it is told something; \
-             cf4 history reads the earlier ones.\n",
-            member.name,
-            runs_on(member)
-        ),
+/// Standing-seat Switch reply (`SW-02` / `SW-04`): reports what actually happened from the host's
+/// `SwitchStart` and `PendingSwitchView`, without false readiness or "idle/waiting" promises.
+fn switch_reply(
+    member: &MemberView,
+    start: Option<&SwitchStart>,
+    fresh_override: Option<bool>,
+    reader: Reader,
+) -> String {
+    let name = &member.name;
+    let on = runs_on(member);
+    let pending = member.pending_switch.as_ref();
+    let is_fresh = fresh_override.or_else(|| pending.map(|p| p.skip_history));
+    let history = if reader.person { "; cf4 history reads the earlier ones" } else { "" };
+
+    let deferred = matches!(start, Some(SwitchStart::Deferred)) || member.switching_to.is_some() || pending.is_some();
+    if deferred {
+        let to = pending.map(|p| p.to.as_str()).or(member.switching_to.as_deref()).unwrap_or(on.as_str());
+        let waiting_on = pending.and_then(|p| p.waiting_on.as_deref()).map(str::trim).filter(|why| !why.is_empty());
+        let is_swap = pending.is_some_and(|p| p.swap);
+        let mut out = if is_fresh == Some(true) {
+            format!(
+                "{name} is switched to {to} once its turn ends: its terminal is then closed, and a new \
+                 session starts there with no hand-over."
+            )
+        } else {
+            format!(
+                "{name} is switched to {to} once its turn ends: its terminal is then closed, and a new \
+                 conversation is started there and handed what is open."
+            )
+        };
+        if let Some(why) = waiting_on {
+            let _ = write!(out, " Waiting on: {why}.");
+        }
+        if reader.person && !is_swap {
+            let _ = write!(out, " To switch now, cutting the turn off: cf4 team switch {name} --now.");
+        }
+        out.push('\n');
+        return out;
+    }
+
+    match start {
+        Some(SwitchStart::HandoverQueued) => {
+            format!("{name} is switched to {on}: hand-over queued, new terminal starting{history}.\n")
+        }
+        Some(SwitchStart::Spawned) => match is_fresh {
+            Some(true) => format!("{name} is switched to {on}: new terminal started with no hand-over{history}.\n"),
+            Some(false) => {
+                format!("{name} is switched to {on}: new terminal started, handed what is open{history}.\n")
+            }
+            None => format!("{name} is switched to {on}: new terminal started{history}.\n"),
+        },
+        Some(SwitchStart::NotStarted { why }) => {
+            let mode = if is_fresh == Some(true) { " (no hand-over)" } else { "" };
+            let why = why.trim().trim_end_matches('.');
+            format!("{name} is switched to {on}{mode}, but the new terminal was not started ({why}){history}.\n")
+        }
+        Some(SwitchStart::StartFailed { why }) => {
+            let mode = if is_fresh == Some(true) { " (no hand-over)" } else { "" };
+            let why = why.trim().trim_end_matches('.');
+            let recover =
+                if reader.person { format!(" Start it again with: cf4 team start {name}.") } else { String::new() };
+            format!("{name} is switched to {on}{mode}, but starting the new terminal failed: {why}.{recover}\n")
+        }
+        Some(SwitchStart::Deferred) => unreachable!("handled above"),
+        None => {
+            if is_fresh == Some(true) {
+                format!("{name} is switched to {on}: a new session with no hand-over{history}.\n")
+            } else {
+                format!("{name} is switched to {on}: a new conversation, handed what is open{history}.\n")
+            }
+        }
     }
 }
 
@@ -1418,7 +1487,7 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             out
         }
         BoardReply::Projects { projects } if projects.is_empty() => {
-            "No projects yet. Add the folder you are in with: cf4 project add\n".to_owned()
+            "No projects yet. Add the folder you are in with: cf4 project add --harness <harness>\n".to_owned()
         }
         // The short name first: it is what `--project` takes. Where projects share a folder, the
         // folder names none of them, and the list says so once.
@@ -1476,12 +1545,6 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             }
             out
         }
-        BoardReply::MemberHands { member } => format!(
-            "{}'s own hands is {}: {}. It is told so when it changes.\n",
-            member.name,
-            if member.own_hands { "on" } else { "off" },
-            if member.own_hands { "it does the work itself" } else { "it has workers do the work" }
-        ),
         BoardReply::ProjectResumed { project, started, not_started } => {
             let mut out = match started.as_slice() {
                 [] => format!("{} is resumed. No team member had anything to be started for.\n", project.name),
@@ -1528,27 +1591,14 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             }
         }
         BoardReply::History { text, .. } => text.clone(),
-        BoardReply::MemberSwitched { member, moves } => match &member.switching_to {
-            // A worker's tasks its backup was asked to take: each as the host did it (`QM-10`).
-            _ if member.role.takes_tasks() => moves_words(member, moves),
-            Some(to) => format!(
-                "{} is switched to {to} once its turn ends: its terminal is then closed, and a new \
-                 conversation is started there and handed what is open.\n",
-                member.name
-            ),
-            // Only the person reads another member's earlier conversations.
-            None if reader.person => format!(
-                "{} is switched to {}: a new conversation, handed what is open; cf4 history reads the \
-                 earlier ones.\n",
-                member.name,
-                runs_on(member)
-            ),
-            None => format!(
-                "{} is switched to {}: a new conversation, handed what is open.\n",
-                member.name,
-                runs_on(member)
-            ),
-        },
+        BoardReply::MemberSwitched { member, moves, start } => {
+            if member.role.takes_tasks() {
+                // A worker's tasks its backup was asked to take: each as the host did it (`QM-10`).
+                moves_words(member, moves)
+            } else {
+                switch_reply(member, start.as_ref(), None, reader)
+            }
+        }
         BoardReply::MemberChanged { member } => {
             let on = runs_on(member);
             if member.restarts_at_rest {
@@ -2142,7 +2192,6 @@ mod tests {
     #[test]
     fn what_became_of_a_stop_a_start_and_a_copy_is_said_as_it_was() {
         let member = |running: bool| MemberView {
-            own_hands: false,
             tier: None,
             backup_of: None,
             stopped: false,
@@ -2151,6 +2200,8 @@ mod tests {
             started_on: None,
             restarts_at_rest: false,
             switching_to: None,
+            at_rest: false,
+            pending_switch: None,
             name: "w1".to_owned(),
             role: MemberRole::Worker,
             harness: "pi".to_owned(),
@@ -2187,7 +2238,6 @@ mod tests {
     #[test]
     fn the_board_shows_each_members_status_what_it_holds_and_why_it_is_held() {
         let member = |name: &str, role: MemberRole, held: Option<&str>| MemberView {
-            own_hands: false,
             tier: role.takes_tasks().then_some(cf_proto::Tier::Standard),
             backup_of: None,
             stopped: false,
@@ -2196,6 +2246,8 @@ mod tests {
             started_on: None,
             restarts_at_rest: false,
             switching_to: None,
+            at_rest: false,
+            pending_switch: None,
             name: name.to_owned(),
             role,
             harness: "pi".to_owned(),
@@ -2255,7 +2307,7 @@ mod tests {
             change: 0,
             pending_approvals: None,
         });
-        assert!(text.contains("  chief  chief (own hands: off)  pi  not started\n"), "{text}");
+        assert!(text.contains("  chief  chief  pi  not started\n"), "{text}");
         assert!(
             text.contains(
                 "  w1  standard worker  pi  held on T-1  1 unread  held: you have unsent text in its terminal\n"
@@ -2545,7 +2597,6 @@ mod tests {
 
     fn a_member(name: &str, role: MemberRole) -> MemberView {
         MemberView {
-            own_hands: false,
             tier: role.takes_tasks().then_some(cf_proto::Tier::Standard),
             backup_of: None,
             stopped: false,
@@ -2554,6 +2605,8 @@ mod tests {
             started_on: None,
             restarts_at_rest: false,
             switching_to: None,
+            at_rest: false,
+            pending_switch: None,
             name: name.to_owned(),
             role,
             harness: "pi".to_owned(),
@@ -2896,11 +2949,12 @@ mod tests {
             BoardReply::TaskCancelled { task: a_task(), cascaded: vec!["T-2".to_owned()], already_cancelled: false },
             BoardReply::TaskCancelled { task: a_task(), cascaded: vec!["T-2".to_owned()], already_cancelled: true },
             BoardReply::Accept { task: a_task() },
-            BoardReply::MemberSwitched { member: switched.clone(), moves: Vec::new() },
-            BoardReply::MemberSwitched { member: worker_switched, moves: Vec::new() },
+            BoardReply::MemberSwitched { member: switched.clone(), moves: Vec::new(), start: None },
+            BoardReply::MemberSwitched { member: worker_switched, moves: Vec::new(), start: None },
             BoardReply::MemberSwitched {
                 member: MemberView { switching_to: Some("codex".to_owned()), ..switched },
                 moves: Vec::new(),
+                start: None,
             },
             BoardReply::Inbox {
                 messages: vec![
@@ -2931,7 +2985,7 @@ mod tests {
             Channel::Mcp,
             Some(MemberRole::Chief),
             &BoardCall::Show,
-            &BoardReply::MemberSwitched { member: a_member("w1", MemberRole::Worker), moves: Vec::new() },
+            &BoardReply::MemberSwitched { member: a_member("w1", MemberRole::Worker), moves: Vec::new(), start: None },
         );
         assert_eq!(
             text,
@@ -2954,9 +3008,12 @@ mod tests {
         let done = a_member("lead1", MemberRole::Lead);
         let waits = MemberView { switching_to: Some("claude".to_owned()), ..done.clone() };
         for member in [done, waits] {
-            let reply = BoardReply::MemberSwitched { member, moves: Vec::new() };
+            let reply = BoardReply::MemberSwitched { member, moves: Vec::new(), start: None };
             let fresh = reply_for_call(Channel::Cli, None, &call(true), &reply);
             assert!(fresh.contains("no hand-over") && !fresh.contains("handed what is open"), "{fresh}");
+            for banned in ["idle until it is told something", "waiting for your message", "0 tokens"] {
+                assert!(!fresh.contains(banned), "fresh reply must not contain {banned:?}: {fresh}");
+            }
             let handed = reply_for_call(Channel::Cli, None, &call(false), &reply);
             assert!(handed.contains("handed what is open") && !handed.contains("no hand-over"), "{handed}");
         }
@@ -2965,7 +3022,6 @@ mod tests {
     #[test]
     fn a_member_is_shown_on_its_model_as_its_list_names_it_and_its_effort() {
         let member = |model: Option<&str>, model_name: Option<&str>, effort: Option<&str>| MemberView {
-            own_hands: false,
             tier: None,
             backup_of: None,
             stopped: false,
@@ -2974,6 +3030,8 @@ mod tests {
             started_on: None,
             restarts_at_rest: false,
             switching_to: None,
+            at_rest: false,
+            pending_switch: None,
             name: "lead1".to_owned(),
             role: MemberRole::Lead,
             harness: "devin".to_owned(),
@@ -3082,42 +3140,6 @@ mod tests {
         assert_eq!(member_status(&held, &[&t1], Reader::PERSON, 0), "held on T-1");
         held.status = Some(osc(ProgramState::Working, None));
         assert_eq!(member_status(&held, &[&t1], Reader::PERSON, 0), "busy on T-1 (working)");
-    }
-
-    #[test]
-    fn the_board_shows_a_chiefs_own_hands_setting_and_no_one_elses() {
-        let board_with = |chief_hands: bool| {
-            let mut chief = a_member("chief", MemberRole::Chief);
-            chief.cooldown_reason = None;
-            chief.own_hands = chief_hands;
-            let mut worker = a_member("w1", MemberRole::Worker);
-            worker.cooldown_reason = None;
-            worker.own_hands = true;
-            board(&BoardView {
-                project: ProjectView {
-                    slug: "demo".to_owned(),
-                    name: "Demo".to_owned(),
-                    dir: "/work/demo".to_owned(),
-                    description: None,
-                    paused: false,
-                    specs: None,
-                    inbox_for_you: None,
-                },
-                members: vec![chief, worker],
-                tasks: Vec::new(),
-                unread_for_you: 0,
-                change: 0,
-                pending_approvals: None,
-            })
-        };
-        let on = board_with(true);
-        assert!(on.contains("  chief  chief (own hands: on)  pi"), "{on}");
-        let off = board_with(false);
-        assert!(off.contains("  chief  chief (own hands: off)  pi"), "{off}");
-        for text in [&on, &off] {
-            let worker_line = text.lines().find(|line| line.contains("w1")).expect("worker line");
-            assert!(!worker_line.contains("own hands"), "{worker_line}");
-        }
     }
 
     #[test]
@@ -4467,7 +4489,7 @@ mod tests {
         assert_eq!(
             person,
             [
-                "  chief  chief (own hands: off)  pi  reports nothing; see: cf4 screen chief  board link lost · see: \
+                "  chief  chief  pi  reports nothing; see: cf4 screen chief  board link lost · see: \
                  cf4 screen chief",
                 "  w1  standard worker  pi  busy on T-1, T-2 (reports nothing; see: cf4 screen w1)  board link connected \
                  on T-1: its first message is not read yet  board link restart held on T-2: its previous terminal could \
@@ -4490,7 +4512,7 @@ mod tests {
         assert_eq!(
             agent,
             [
-                "  chief  chief (own hands: off)  pi  reports nothing  board link lost · only the user can inspect the \
+                "  chief  chief  pi  reports nothing  board link lost · only the user can inspect the \
                  terminal",
                 "  w1  standard worker  pi  busy on T-1, T-2 (reports nothing)  board link connected on T-1: its first \
                  message is not read yet  board link restart held on T-2: its previous terminal could not be confirmed \
@@ -5309,7 +5331,7 @@ mod tests {
             moved("T-10", "w2", MoveOutcome::NotEligible, Some("its backup is busy")),
             moved("T-11", "", MoveOutcome::Blocked, None),
         ];
-        let reply = BoardReply::MemberSwitched { member: w1.clone(), moves };
+        let reply = BoardReply::MemberSwitched { member: w1.clone(), moves, start: None };
         let expected = "Moved T-5 to @w1-b.\n\
                         T-6 moves to @w1-b after this turn; it is with @w1 until then.\n\
                         T-7 was not moved to @w1-b (blocked) and is with @w1: its terminal could not be confirmed stopped.\n\
@@ -5336,7 +5358,7 @@ mod tests {
                 Channel::Mcp,
                 Some(MemberRole::Chief),
                 &call,
-                &BoardReply::MemberSwitched { member, moves: Vec::new() },
+                &BoardReply::MemberSwitched { member, moves: Vec::new(), start: None },
                 NOW,
             )
         };
@@ -5371,7 +5393,7 @@ mod tests {
                 channel,
                 role,
                 call,
-                &BoardReply::MemberSwitched { member: member.clone(), moves: Vec::new() },
+                &BoardReply::MemberSwitched { member: member.clone(), moves: Vec::new(), start: None },
                 NOW,
             )
         };
@@ -5459,7 +5481,8 @@ mod tests {
             outcome: MoveOutcome::Moved,
             why: None,
         };
-        let worker = BoardReply::MemberSwitched { member: plain("w1", MemberRole::Worker), moves: vec![moved] };
+        let worker =
+            BoardReply::MemberSwitched { member: plain("w1", MemberRole::Worker), moves: vec![moved], start: None };
         for (channel, role) in [(Channel::Cli, None), (Channel::Mcp, Some(MemberRole::Chief))] {
             assert_eq!(reply_at(channel, role, &w1, &worker, NOW), "Moved T-5 to @w1-b.\n");
         }
@@ -5660,5 +5683,217 @@ mod tests {
             ),
             "{shown_combined}"
         );
+    }
+
+    /// `SW-02` / `SW-04`: `Off::Starting` renders as `"starting"` (never `"ready"` or `"ended"`),
+    /// `pending_switch.waiting_on` appears concisely on the board row, and every `SwitchStart`
+    /// variant plus `MemberSwitchNow` renders honestly without banned promises or agent CLI leaks.
+    #[test]
+    fn switch_start_variants_member_switch_now_off_starting_and_pending_waiting_reason() {
+        // 1. `Off::Starting` renders `"starting"` on standing seats and workers alike (never `"ready"` or `"ended"`).
+        let chief_starting = MemberView {
+            running: false,
+            status: None,
+            off: Some(Off::Starting),
+            held: Some("terminal has not started yet".to_owned()),
+            unread: 1,
+            ..plain("chief", MemberRole::Chief)
+        };
+        assert_eq!(member_status(&chief_starting, &[], Reader::PERSON, NOW), "starting");
+        let counsel_starting = MemberView {
+            running: false,
+            status: None,
+            off: Some(Off::Starting),
+            ..plain("counsel", MemberRole::Counsel)
+        };
+        assert_eq!(member_status(&counsel_starting, &[], Reader::PERSON, NOW), "starting");
+        let worker_starting = MemberView {
+            running: false,
+            status: None,
+            off: Some(Off::Starting),
+            held: Some("terminal has not started yet".to_owned()),
+            ..plain("w1", MemberRole::Worker)
+        };
+        let t1 = TaskView { state: TaskState::Queued, ..a_task() };
+        assert_eq!(member_status(&worker_starting, &[&t1], Reader::PERSON, NOW), "busy on T-1 (starting)");
+        assert_eq!(member_status(&worker_starting, &[], Reader::PERSON, NOW), "starting");
+
+        let board_starting =
+            BoardView { members: vec![chief_starting.clone(), counsel_starting], tasks: Vec::new(), ..a_board() };
+        let rendered_starting = board_as(&board_starting, Reader::PERSON, NOW);
+        assert!(rendered_starting.contains("  chief  chief  pi  starting  1 unread"), "{rendered_starting}");
+        assert!(rendered_starting.contains("  counsel  counsel  pi  starting\n"), "{rendered_starting}");
+        assert!(
+            !rendered_starting.to_ascii_lowercase().contains("ready")
+                && !rendered_starting.to_ascii_lowercase().contains("ended"),
+            "{rendered_starting}"
+        );
+
+        // 2. `cf4 board` includes `pending_switch.waiting_on` concisely when present, and preserves
+        // exact format when `pending_switch` is `None`.
+        let lead_waiting = MemberView {
+            switching_to: Some("codex (gpt-6)".to_owned()),
+            pending_switch: Some(cf_proto::PendingSwitchView {
+                to: "codex (gpt-6)".to_owned(),
+                skip_history: false,
+                swap: false,
+                waiting_on: Some("it is working on a turn".to_owned()),
+            }),
+            ..plain("lead1", MemberRole::Lead)
+        };
+        let lead_no_reason = MemberView {
+            switching_to: Some("claude".to_owned()),
+            pending_switch: None,
+            ..plain("lead2", MemberRole::Lead)
+        };
+        let board_pending =
+            BoardView { members: vec![lead_waiting.clone(), lead_no_reason], tasks: Vec::new(), ..a_board() };
+        let rendered_pending = board_as(&board_pending, Reader::PERSON, NOW);
+        assert!(
+            rendered_pending
+                .contains("  lead1  lead  pi; changes to codex (gpt-6) after this turn (it is working on a turn)  "),
+            "{rendered_pending}"
+        );
+        assert!(
+            rendered_pending.contains("  lead2  lead  pi; changes to claude after this turn  "),
+            "{rendered_pending}"
+        );
+
+        // 3. Every `SwitchStart` variant rendered via `MemberSwitch` and `MemberSwitchNow`.
+        let sw_call = |skip_history| BoardCall::MemberSwitch {
+            name: "chief".to_owned(),
+            harness: "codex".to_owned(),
+            model: Some("gpt-6".to_owned()),
+            effort: None,
+            read: None,
+            now: false,
+            skip_history,
+        };
+        let sw_now = BoardCall::MemberSwitchNow { name: "chief".to_owned() };
+        let switched_chief = MemberView {
+            harness: "codex".to_owned(),
+            model: Some("gpt-6".to_owned()),
+            ..plain("chief", MemberRole::Chief)
+        };
+
+        // 3a. Deferred (person non-swap): target, waiting reason, and immediate cut hint.
+        let deferred_reply = BoardReply::MemberSwitched {
+            member: MemberView { name: "chief".to_owned(), role: MemberRole::Chief, ..lead_waiting.clone() },
+            moves: Vec::new(),
+            start: Some(SwitchStart::Deferred),
+        };
+        let deferred_text = reply_at(Channel::Cli, None, &sw_call(false), &deferred_reply, NOW);
+        assert!(
+            deferred_text.contains("chief is switched to codex (gpt-6) once its turn ends")
+                && deferred_text.contains("Waiting on: it is working on a turn.")
+                && deferred_text.contains("cf4 team switch chief --now"),
+            "{deferred_text}"
+        );
+        // Deferred swap does NOT suggest `cf4 team switch <name> --now`.
+        let deferred_swap = BoardReply::MemberSwitched {
+            member: MemberView {
+                pending_switch: Some(cf_proto::PendingSwitchView {
+                    to: "codex (gpt-6)".to_owned(),
+                    skip_history: false,
+                    swap: true,
+                    waiting_on: Some("it is working on a turn".to_owned()),
+                }),
+                ..lead_waiting
+            },
+            moves: Vec::new(),
+            start: Some(SwitchStart::Deferred),
+        };
+        let swap_text = reply_at(Channel::Cli, None, &sw_call(false), &deferred_swap, NOW);
+        assert!(
+            swap_text.contains("Waiting on: it is working on a turn.") && !swap_text.contains("--now"),
+            "{swap_text}"
+        );
+
+        // 3b. HandoverQueued (both `MemberSwitch` and `MemberSwitchNow`): honest progress, not running/ready.
+        let queued = BoardReply::MemberSwitched {
+            member: MemberView { off: Some(Off::Starting), running: false, ..switched_chief.clone() },
+            moves: Vec::new(),
+            start: Some(SwitchStart::HandoverQueued),
+        };
+        for call in [&sw_call(false), &sw_now] {
+            let text = reply_at(Channel::Cli, None, call, &queued, NOW);
+            assert!(
+                text.contains("chief is switched to codex (gpt-6)")
+                    && text.contains("hand-over queued")
+                    && text.contains("new terminal starting")
+                    && text.contains("cf4 history"),
+                "{call:?}: {text}"
+            );
+            for false_claim in ["ready", "running", "idle until it is told something", "waiting for your message"] {
+                assert!(!text.to_ascii_lowercase().contains(false_claim), "{call:?}: {text}");
+            }
+        }
+
+        // 3c. Spawned (`--fresh` and `MemberSwitchNow`): no banned copy, mentions `cf4 history`.
+        let spawned = BoardReply::MemberSwitched {
+            member: MemberView { running: true, ..switched_chief.clone() },
+            moves: Vec::new(),
+            start: Some(SwitchStart::Spawned),
+        };
+        let spawned_fresh = reply_at(Channel::Cli, None, &sw_call(true), &spawned, NOW);
+        assert!(
+            spawned_fresh.contains("chief is switched to codex (gpt-6)")
+                && spawned_fresh.contains("new terminal started")
+                && spawned_fresh.contains("no hand-over")
+                && spawned_fresh.contains("cf4 history"),
+            "{spawned_fresh}"
+        );
+        for banned in ["0 tokens", "waiting for your message", "idle until it is told something"] {
+            assert!(!spawned_fresh.contains(banned), "{spawned_fresh}");
+        }
+        let spawned_now = reply_at(Channel::Cli, None, &sw_now, &spawned, NOW);
+        assert!(
+            spawned_now.contains("chief is switched to codex (gpt-6)")
+                && spawned_now.contains("new terminal started")
+                && spawned_now.contains("cf4 history"),
+            "{spawned_now}"
+        );
+
+        // 3d. NotStarted: switch applied, terminal not started with reason.
+        let not_started = BoardReply::MemberSwitched {
+            member: switched_chief.clone(),
+            moves: Vec::new(),
+            start: Some(SwitchStart::NotStarted { why: "project is paused".to_owned() }),
+        };
+        for call in [&sw_call(true), &sw_now] {
+            let text = reply_at(Channel::Cli, None, call, &not_started, NOW);
+            assert!(
+                text.contains("chief is switched to codex (gpt-6)")
+                    && text.contains("new terminal was not started (project is paused)"),
+                "{call:?}: {text}"
+            );
+        }
+
+        // 3e. StartFailed: switch applied, start failed with reason and actionable recovery (`cf4 team start`).
+        let start_failed = BoardReply::MemberSwitched {
+            member: MemberView {
+                running: false,
+                off: Some(Off::Ended),
+                held: Some("codex could not be launched: No such file".to_owned()),
+                ..switched_chief
+            },
+            moves: Vec::new(),
+            start: Some(SwitchStart::StartFailed { why: "codex could not be launched: No such file".to_owned() }),
+        };
+        for call in [&sw_call(true), &sw_now] {
+            let text = reply_at(Channel::Cli, None, call, &start_failed, NOW);
+            assert!(
+                text.contains("chief is switched to codex (gpt-6)")
+                    && text.contains("starting the new terminal failed: codex could not be launched: No such file")
+                    && text.contains("cf4 team start chief"),
+                "{call:?}: {text}"
+            );
+        }
+
+        // 4. Agent readers over MCP never see `cf4 ` hints for any `SwitchStart` variant.
+        for reply in [&deferred_reply, &queued, &spawned, &not_started, &start_failed] {
+            let text = reply_at(Channel::Mcp, Some(MemberRole::Chief), &sw_now, reply, NOW);
+            assert!(!text.contains("cf4 "), "{reply:?}: {text}");
+        }
     }
 }

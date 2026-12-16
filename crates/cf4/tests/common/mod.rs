@@ -102,6 +102,7 @@ fi
 if [ -n "$STANDIN_DIES" ] || [ "$(sed -n 1p "$steps")" = '#dies' ]; then
   # A harness that ends as soon as it starts: not installed properly, or not signed in.
   # (One member's alone, where its steps begin so.)
+  while [ -f "$steps.hold-die" ]; do sleep 0.05; done
   echo 'standin: cannot start'
   exit 1
 fi
@@ -665,7 +666,10 @@ pub fn run_host_as_a_process_of_its_own() {
     };
     // The stand-in comes with its second, another harness to switch a Chief or a lead to.
     let harnesses: Vec<Arc<dyn Harness>> = match words.strip_prefix("real ") {
-        Some(_) => vec![harness],
+        Some(_) => vec![
+            harness,
+            Arc::new(Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing }),
+        ],
         None => vec![
             harness,
             Arc::new(Other("other", Scripted::from_words(&words))),
@@ -883,6 +887,42 @@ impl Scene {
         Self::with(Scripted { door, start: Start::Normal, briefed: true, says: Says::Nothing })
     }
 
+    /// A scene whose project is created atomically with a live Chief running `steps`.
+    pub fn new_chief(door: Door, steps: &[&str]) -> Self {
+        Self::with_chief(Scripted { door, start: Start::Normal, briefed: true, says: Says::Nothing }, steps)
+    }
+
+    /// A bare scene (host running, project folder ready, no project added yet) on `door`.
+    pub fn bare_new(door: Door) -> Self {
+        Self::bare_with(Scripted { door, start: Start::Normal, briefed: true, says: Says::Nothing })
+    }
+
+    /// A bare scene (host running, project folder ready, no project added yet) on `harness`.
+    pub fn bare_with(harness: Scripted) -> Self {
+        Self::make(None, |root| Host::start(root, harness))
+    }
+
+    /// A bare scene whose host is a separate process (no project added yet).
+    pub fn bare_apart() -> Self {
+        let harness = Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing };
+        Self::make(None, |root| Host::apart(root, &harness))
+    }
+
+    /// A bare scene whose stand-in records what the agent said in its conversation transcript.
+    pub fn bare_saying() -> Self {
+        Self::bare_with(Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::FromRecord })
+    }
+
+    /// A bare scene whose stand-in sends what the agent said with its report of the turn's end.
+    pub fn bare_saying_with_its_report() -> Self {
+        Self::bare_with(Scripted {
+            door: Door::TypedLine,
+            start: Start::Normal,
+            briefed: true,
+            says: Says::WithItsReport,
+        })
+    }
+
     /// A scene whose stand-in records what the agent said in its conversation transcript (`ARCH-14`).
     pub fn saying() -> Self {
         Self::with(Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::FromRecord })
@@ -897,11 +937,22 @@ impl Scene {
         Self::on(|root| Host::start(root, harness))
     }
 
+    /// As [`Self::with`], creating the project atomically with a live Chief running `steps`.
+    pub fn with_chief(harness: Scripted, steps: &[&str]) -> Self {
+        Self::on_chief(|root| Host::start(root, harness), steps)
+    }
+
     /// A scene whose host is a process of its own: it can be killed outright and opened
     /// again on the same store.
     pub fn apart() -> Self {
         let harness = Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing };
         Self::on(|root| Host::apart(root, &harness))
+    }
+
+    /// As [`Self::apart`], creating the project atomically with a live Chief running `steps`.
+    pub fn apart_chief(steps: &[&str]) -> Self {
+        let harness = Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing };
+        Self::on_chief(|root| Host::apart(root, &harness), steps)
     }
 
     /// A scene whose host is a process of its own that ends at once, as a crash does, when a
@@ -934,14 +985,33 @@ impl Scene {
     }
 
     pub fn on(host: impl FnOnce(&Path) -> Host) -> Self {
-        Self::make(None, host)
+        let scene = Self::make(None, host);
+        let init = scene.root.join("chief-gate.steps");
+        std::fs::write(&init, "\n").unwrap();
+        scene.cf4(&["project", "add", "--harness", "scripted", "--", &init.to_string_lossy()]);
+        scene.cf4(&["team", "stop", "chief"]);
+        scene
+    }
+
+    /// As [`Self::on`], creating the project atomically with a live Chief running `steps`.
+    pub fn on_chief(host: impl FnOnce(&Path) -> Host, steps: &[&str]) -> Self {
+        let scene = Self::make(None, host);
+        scene.start_chief(steps);
+        scene
+    }
+
+    /// Creates the scene's project atomically with a live scripted Chief running `steps`.
+    pub fn start_chief(&self, steps: &[&str]) {
+        let file = self.root.join("chief.steps");
+        std::fs::write(&file, steps.join("\n") + "\n").unwrap();
+        self.cf4(&["project", "add", "--harness", "scripted", "--", &file.to_string_lossy()]);
     }
 
     /// A scene whose project is a plain folder, with no git in it, and whose host finds a
     /// `git` that writes down every call made of it and fails. The calls are in
     /// `<root>/git-was-called`.
     #[cfg(unix)]
-    pub fn with_no_git() -> Self {
+    pub fn with_no_git(chief_steps: &[&str]) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
@@ -960,13 +1030,14 @@ impl Scene {
         let harness = Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing };
         let host = Host::apart_finding_first(&root, &harness.words(), false, Some(&first));
         let scene = Self { _tmp: tmp, root, project, out, host, borrowed: None };
-        scene.cf4(&["project", "add"]);
+        scene.start_chief(chief_steps);
         scene
     }
 
     /// With `worktree_of`, the project is a worktree of that repository, on a branch of its
     /// own, in the scene's temporary folder. Claude Code has no flag that trusts a folder for
     /// one launch; it trusts a worktree of a project its owner has trusted.
+    /// Does not register a project on the board yet; callers run `cf4 project add --harness ...`.
     pub fn make(worktree_of: Option<&Path>, host: impl FnOnce(&Path) -> Host) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
@@ -997,9 +1068,7 @@ impl Scene {
             }
         }
         let host = host(&root);
-        let scene = Self { _tmp: tmp, root, project, out, host, borrowed };
-        scene.cf4(&["project", "add"]);
-        scene
+        Self { _tmp: tmp, root, project, out, host, borrowed }
     }
 
     /// Runs the real `cf4` as the person, in the project's folder.
@@ -1287,6 +1356,14 @@ pub fn a_lead_with_steps(scene: &Scene, steps: &[&str]) -> String {
 pub fn a_folder(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join("README.md"), "start\n").unwrap();
+}
+
+/// Messages written to the project's Chief, in chronological order.
+pub fn messages_to_chief(scene: &Scene) -> Vec<cf_ledger::Message> {
+    let store = store_of(scene);
+    let project = store.projects().unwrap()[0].id;
+    let chief = store.chief(project).unwrap().expect("project has Chief");
+    store.messages_of(project).unwrap().into_iter().filter(|m| m.to == cf_ledger::Party::Member(chief.id)).collect()
 }
 
 /// What waits unread for a team member, by kind and task, as the store has it.

@@ -10,12 +10,7 @@ import type { Tier } from "./Tier";
 /**
  * One call on the board. Who may make it is the board's rule, not the caller's claim.
  */
-export type BoardCall = { "call": "projectAdd", dir: string, name: string | null, 
-/**
- * When true (`cf4 project add --new`), always create a new independent project in `dir`
- * even if one or more projects already live there.
- */
-new_project?: boolean, } | { "call": "projectList" } | { "call": "projectResume" } | { "call": "projectClose" } | { "call": "projectStart", dir: string, name: string | null, members: Array<MemberSpec>, specs?: SpecsOverride, } | { "call": "projectRename", name: string, } | { "call": "projectDescribe", description: string, } | { "call": "projectRemove" } | { "call": "harnesses" } | { "call": "models", harness: string, refresh: boolean, } | { "call": "memberAdd", name: string, role: MemberRole, 
+export type BoardCall = { "call": "projectLookup", dir: string, } | { "call": "projectList" } | { "call": "projectResume" } | { "call": "projectClose" } | { "call": "projectStart", dir: string, name: string | null, members: Array<MemberSpec>, specs?: SpecsOverride, } | { "call": "projectRename", name: string, } | { "call": "projectDescribe", description: string, } | { "call": "projectRemove" } | { "call": "harnesses" } | { "call": "models", harness: string, refresh: boolean, } | { "call": "memberAdd", name: string, role: MemberRole, 
 /**
  * For a member that takes tasks: its work tier; standard when none is named.
  */
@@ -27,11 +22,7 @@ effort: string | null,
 /**
  * The read of the harness's models the model was picked from.
  */
-read: string | null, args: Array<string>, 
-/**
- * For a Chief or a lead hired post-creation: whether it does work with its own hands (`A2-03`).
- */
-own_hands?: boolean, } | { "call": "memberChange", name: string, 
+read: string | null, args: Array<string>, } | { "call": "memberChange", name: string, 
 /**
  * Optional replacement handle when renaming a team member alongside (or without) a
  * harness/model change. Omitted / `None` leaves `name` unchanged.
@@ -57,7 +48,7 @@ now: boolean,
  * No hand-over is written: the earlier conversation is still kept for its history, and
  * the new one starts idle, waiting for the person's message (or one already waiting).
  */
-skip_history?: boolean, } | { "call": "memberToBackup", name: string, 
+skip_history?: boolean, } | { "call": "memberSwitchNow", name: string, } | { "call": "memberToBackup", name: string, 
 /**
  * At once, cutting off a turn under way; else after its turn.
  */
@@ -90,7 +81,7 @@ read: string | null, args: Array<string>, } | { "call": "memberRemove", name: st
  * Active coordinator that inherits open features, owned tasks, and pending messages
  * when removing a Chief or a lead (`LEAD-15`).
  */
-handover_to?: string, } | { "call": "memberStop", name: string, } | { "call": "memberStart", name: string, } | { "call": "memberHands", name: string, own_hands: boolean, } | { "call": "show" } | { "call": "say", to: string, body: string, 
+handover_to?: string, } | { "call": "memberStop", name: string, } | { "call": "memberStart", name: string, } | { "call": "show" } | { "call": "say", to: string, body: string, 
 /**
  * For a taking member holding multiple concurrent tasks, routes the note to that task's
  * terminal (`ARCH-19`).

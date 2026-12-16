@@ -37,7 +37,7 @@ const FLAGS: &[Flag] = &[
     },
     Flag {
         flag: "--system-prompt-snapshot off",
-        why: "ensures an updated role file takes effect on --resume after team or own-hands edits \
+        why: "ensures an updated role file takes effect on --resume after team edits \
               instead of replaying a snapshotted prompt from turn 1",
     },
     Flag {
@@ -454,7 +454,7 @@ impl Harness for Claude {
             args.push("--append-system-prompt-file".to_owned());
             args.push(role.to_string_lossy().into_owned());
             files.push(LaunchFile { path: role, contents: member.role_brief.to_owned() });
-            // Disable system prompt snapshotting so an updated role file (own_hands/team changes)
+            // Disable system prompt snapshotting so an updated role file (team changes)
             // takes effect on --resume (`ARCH-15`); proven live on a fresh start, `-p --resume`
             // and an interactive `--resume` (`T-125`).
             args.extend(["--system-prompt-snapshot".to_owned(), "off".to_owned()]);

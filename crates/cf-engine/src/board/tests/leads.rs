@@ -6,9 +6,8 @@ use super::*;
 fn three_leads_share_two_workers_and_each_hears_only_of_the_work_it_gave() {
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
     let you = Caller::Person;
-    let project = board.project_add(&you, "/work/three", None).unwrap();
+    let project = started(&board, "/work/three", None, "p-chief");
     for (name, role, tier) in [
-        ("chief", MemberRole::Chief, None),
         ("lead1", MemberRole::Lead, None),
         ("lead2", MemberRole::Lead, None),
         ("lead3", MemberRole::Lead, None),
@@ -78,26 +77,26 @@ fn three_leads_share_two_workers_and_each_hears_only_of_the_work_it_gave() {
 
 #[test]
 fn a_leads_explicit_finish_frees_it_and_brings_the_chief_one_result_and_nothing_else() {
-    let l = leads(true);
+    let l = leads();
     let a = l.feature_built_by("A", &l.w1);
     // Nothing of the worker's reached the Chief: routine work stays with the lead.
-    assert!(l.unread_for(l.chief()).is_empty());
+    assert!(l.unread_for(&l.chief).is_empty());
 
     let finished = l.board.task_finish(&l.lead, None, "hello.txt holds hi; I read it").unwrap();
     assert_eq!(finished.state, TaskState::Finished);
-    let waiting = l.unread_for(l.chief());
+    let waiting = l.unread_for(&l.chief);
     assert_eq!(waiting.len(), 1);
     assert_eq!((waiting[0].kind, waiting[0].task_id), (MessageKind::Result, Some(a.id)));
     assert_eq!(waiting[0].from, Party::Member(member_of(&l.lead).id));
 
     // The lead is free at once: it holds nothing, and opens its next feature.
     assert!(l.board.ledger().open_task_of(member_of(&l.lead).id).unwrap().is_none());
-    let b = give_feature(&l.board, l.chief(), &l.project, &l.lead, "B", "Next.");
+    let b = give_feature(&l.board, &l.chief, &l.project, &l.lead, "B", "Next.");
     assert_eq!(b.state, TaskState::Working);
 
     // Finished once: a second finish is refused and queues nothing.
     assert!(matches!(l.board.task_finish(&l.lead, Some(a.id), "again"), Err(BoardError::Refused(_))));
-    assert_eq!(l.results_about(l.chief(), &a), 1);
+    assert_eq!(l.results_about(&l.chief, &a), 1);
     // And the lead decides nothing of its own feature.
     assert!(l.board.may_accept(&l.lead, &l.project, a.id).is_err());
     assert!(l.board.task_check(&l.lead, &l.project, a.id, "I checked it").is_err());
@@ -105,18 +104,18 @@ fn a_leads_explicit_finish_frees_it_and_brings_the_chief_one_result_and_nothing_
 
 #[test]
 fn a_feature_is_checked_only_by_its_owners_record_of_what_it_verified() {
-    let l = leads(true);
+    let l = leads();
     let a = l.feature_built_by("A", &l.w1);
     // Not finished yet: nothing to check.
-    assert!(matches!(l.board.task_check(l.chief(), &l.project, a.id, "looked"), Err(BoardError::Refused(_))));
+    assert!(matches!(l.board.task_check(&l.chief, &l.project, a.id, "looked"), Err(BoardError::Refused(_))));
     l.board.task_finish(&l.lead, None, "hello.txt holds hi").unwrap();
 
     // An accept is not a check: the Chief is told how to record one.
-    let Err(BoardError::Refused(why)) = l.board.may_accept(l.chief(), &l.project, a.id) else {
+    let Err(BoardError::Refused(why)) = l.board.may_accept(&l.chief, &l.project, a.id) else {
         panic!("a lead's finished feature is checked, not accepted")
     };
     assert!(why.contains("a feature is checked, not accepted") && !why.contains("cf4 "), "{why}");
-    assert!(matches!(l.board.task_check(l.chief(), &l.project, a.id, "  "), Err(BoardError::Refused(_))));
+    assert!(matches!(l.board.task_check(&l.chief, &l.project, a.id, "  "), Err(BoardError::Refused(_))));
     assert!(matches!(l.board.task_check(&l.w1, &l.project, a.id, "fine"), Err(BoardError::NotAllowed(_))));
     // A worker's task is accepted, not checked.
     let Err(BoardError::Refused(why)) = l.board.task_check(&l.lead, &l.project, 2, "fine") else {
@@ -124,11 +123,11 @@ fn a_feature_is_checked_only_by_its_owners_record_of_what_it_verified() {
     };
     assert!(why.contains("accept"), "{why}");
 
-    let checked = l.board.task_check(l.chief(), &l.project, a.id, " read hello.txt: 2 bytes, 68 69 ").unwrap();
+    let checked = l.board.task_check(&l.chief, &l.project, a.id, " read hello.txt: 2 bytes, 68 69 ").unwrap();
     assert_eq!(checked.state, TaskState::Checked);
     assert_eq!(
         checked.check,
-        Some(Check { what: "read hello.txt: 2 bytes, 68 69".to_owned(), by: Party::Member(member_of(l.chief()).id) })
+        Some(Check { what: "read hello.txt: 2 bytes, 68 69".to_owned(), by: Party::Member(member_of(&l.chief).id) })
     );
     // Nothing is written to the person: the Chief tells the user itself, in its own terminal.
     assert!(l.board.ledger().unread_for_person(l.project.id).unwrap().is_empty());
@@ -136,16 +135,16 @@ fn a_feature_is_checked_only_by_its_owners_record_of_what_it_verified() {
 
 #[test]
 fn a_defect_in_a_finished_feature_goes_back_to_its_lead_and_the_feature_in_hand_stays_as_it_was() {
-    let l = leads(true);
+    let l = leads();
     let a = l.feature_built_by("A", &l.w1);
     l.board.task_finish(&l.lead, None, "hello.txt holds hi").unwrap();
-    l.board.task_check(l.chief(), &l.project, a.id, "read it").unwrap();
+    l.board.task_check(&l.chief, &l.project, a.id, "read it").unwrap();
     // The lead is at B, with a task of B's out with w2.
-    let b = give_feature(&l.board, l.chief(), &l.project, &l.lead, "B", "Next.");
+    let b = give_feature(&l.board, &l.chief, &l.project, &l.lead, "B", "Next.");
     let b_task = l.board.task_new_given(&l.lead, &l.project, "B: the file", "Write it.", "w2").unwrap();
     let b_before = (l.board.reread(b.id).unwrap(), l.board.reread(b_task.id).unwrap());
 
-    let reopened = l.board.rework(l.chief(), &l.project, a.id, "hello.txt holds hi! now, not hi").unwrap();
+    let reopened = l.board.rework(&l.chief, &l.project, a.id, "hello.txt holds hi! now, not hi").unwrap();
     assert_eq!(reopened.state, TaskState::Reopened);
     assert_eq!(reopened.check, None, "a feature sent back is not checked");
     let defect = l.unread_for(&l.lead);
@@ -169,18 +168,18 @@ fn a_defect_in_a_finished_feature_goes_back_to_its_lead_and_the_feature_in_hand_
     // Named, A is finished again; the Chief is brought one new result, and B is untouched.
     let again = l.board.task_finish(&l.lead, Some(a.id), "hello.txt holds hi again").unwrap();
     assert_eq!(again.state, TaskState::Finished);
-    assert_eq!(l.results_about(l.chief(), &a), 2);
+    assert_eq!(l.results_about(&l.chief, &a), 2);
     assert_eq!(l.board.reread(b.id).unwrap(), b_before.0);
     assert_eq!(l.board.ledger().open_task_of(member_of(&l.lead).id).unwrap().map(|t| t.id), Some(b.id));
     // A feature that is not finished is not sent back.
-    assert!(matches!(l.board.rework(l.chief(), &l.project, b.id, "no"), Err(BoardError::Refused(_))));
+    assert!(matches!(l.board.rework(&l.chief, &l.project, b.id, "no"), Err(BoardError::Refused(_))));
 }
 
 #[test]
 fn a_lead_that_ends_its_turn_with_its_feature_open_and_nothing_out_is_asked_once() {
-    let l = leads(true);
+    let l = leads();
     let lead = member_of(&l.lead).id;
-    let a = give_feature(&l.board, l.chief(), &l.project, &l.lead, "A", "As briefed.");
+    let a = give_feature(&l.board, &l.chief, &l.project, &l.lead, "A", "As briefed.");
     let task = l.board.task_new_given(&l.lead, &l.project, "A: the file", "Write it.", "w1").unwrap();
     // A task of its own is out: the lead waits for it, and is asked nothing.
     assert!(!l.board.turn_end_counts(lead, None).unwrap());
@@ -206,16 +205,16 @@ fn a_lead_that_ends_its_turn_with_its_feature_open_and_nothing_out_is_asked_once
     assert!(l.board.turn_end_counts(lead, None).unwrap());
     assert!(l.board.turn_ended(lead, None).unwrap());
     assert!(l.unread_for(&l.lead).is_empty());
-    let escalated = l.unread_for(l.chief());
+    let escalated = l.unread_for(&l.chief);
     assert_eq!(escalated.len(), 1);
     assert!(escalated[0].body.contains("Lead lead1") && escalated[0].body.contains("T-1"), "{}", escalated[0].body);
     assert!(l.board.ledger().unread_for_person(l.project.id).unwrap().is_empty());
-    l.board.inbox(l.chief(), &l.project).unwrap();
+    l.board.inbox(&l.chief, &l.project).unwrap();
     // Third silent turn: neither nudged nor escalated again.
     assert!(!l.board.turn_end_counts(lead, None).unwrap());
     assert!(!l.board.turn_ended(lead, None).unwrap());
     assert!(l.unread_for(&l.lead).is_empty());
-    assert!(l.unread_for(l.chief()).is_empty());
+    assert!(l.unread_for(&l.chief).is_empty());
 }
 
 /// A lead that holds B with A sent back to it: A finished, checked and reopened with a
@@ -223,16 +222,16 @@ fn a_lead_that_ends_its_turn_with_its_feature_open_and_nothing_out_is_asked_once
 fn a_reopened_beside_b(l: &Leads) -> (Task, Task, Task) {
     let a = l.feature_built_by("A", &l.w1);
     l.board.task_finish(&l.lead, None, "hello.txt holds hi").unwrap();
-    let b = give_feature(&l.board, l.chief(), &l.project, &l.lead, "B", "Next.");
+    let b = give_feature(&l.board, &l.chief, &l.project, &l.lead, "B", "Next.");
     let b_task = l.board.task_new_given(&l.lead, &l.project, "B: the file", "Write it.", "w2").unwrap();
-    l.board.rework(l.chief(), &l.project, a.id, "hello.txt holds hi!").unwrap();
+    l.board.rework(&l.chief, &l.project, a.id, "hello.txt holds hi!").unwrap();
     assert_eq!(l.board.inbox(&l.lead, &l.project).unwrap().len(), 1, "the defect, read");
     (l.board.reread(a.id).unwrap(), l.board.reread(b.id).unwrap(), l.board.reread(b_task.id).unwrap())
 }
 
 #[test]
 fn a_question_about_a_reopened_feature_leaves_the_feature_in_hand_as_it_was_and_its_answer_returns_to_it() {
-    let l = leads(true);
+    let l = leads();
     let (a, b, b_task) = a_reopened_beside_b(&l);
     // Which feature is not guessed: a question that names none is refused, naming both.
     let Err(BoardError::Refused(why)) = l.board.ask(&l.lead, None, "Which bytes?") else {
@@ -242,12 +241,12 @@ fn a_question_about_a_reopened_feature_leaves_the_feature_in_hand_as_it_was_and_
     assert!(!why.contains("cf4 "), "{why}");
 
     let asked = l.board.ask(&l.lead, Some(a.id), "Is a line end after hi a defect too?").unwrap();
-    assert_eq!((asked.task_id, asked.to), (Some(a.id), Party::Member(member_of(l.chief()).id)));
+    assert_eq!((asked.task_id, asked.to), (Some(a.id), Party::Member(member_of(&l.chief).id)));
     // A stays sent back; B and its worker's task are as they were.
     assert_eq!(l.board.reread(a.id).unwrap().state, TaskState::Reopened);
     assert_eq!((l.board.reread(b.id).unwrap(), l.board.reread(b_task.id).unwrap()), (b.clone(), b_task.clone()));
 
-    let answer = l.board.answer(l.chief(), &l.project, asked.id, "Yes: exactly the two bytes hi.").unwrap();
+    let answer = l.board.answer(&l.chief, &l.project, asked.id, "Yes: exactly the two bytes hi.").unwrap();
     assert_eq!((answer.task_id, answer.to), (Some(a.id), Party::Member(member_of(&l.lead).id)));
     let read = l.board.inbox(&l.lead, &l.project).unwrap();
     assert_eq!((read.len(), read[0].kind, read[0].task_id), (1, MessageKind::Answer, Some(a.id)));
@@ -264,12 +263,12 @@ fn a_question_about_a_reopened_feature_leaves_the_feature_in_hand_as_it_was_and_
 
 #[test]
 fn no_lead_is_asked_whether_it_is_finished_while_a_question_of_its_is_outstanding() {
-    let l = leads(true);
+    let l = leads();
     let lead = member_of(&l.lead).id;
     // A sent back while the lead holds nothing else, and its question about A put.
     let a = l.feature_built_by("A", &l.w1);
     l.board.task_finish(&l.lead, None, "hello.txt holds hi").unwrap();
-    l.board.rework(l.chief(), &l.project, a.id, "hello.txt holds hi!").unwrap();
+    l.board.rework(&l.chief, &l.project, a.id, "hello.txt holds hi!").unwrap();
     l.board.inbox(&l.lead, &l.project).unwrap();
     let asked = l.board.ask(&l.lead, None, "Is a line end a defect too?").unwrap();
     assert_eq!(asked.task_id, Some(a.id), "the one open feature, unnamed");
@@ -278,14 +277,14 @@ fn no_lead_is_asked_whether_it_is_finished_while_a_question_of_its_is_outstandin
     assert!(l.unread_for(&l.lead).is_empty());
 
     // Answered and read: now, quiet with A open, it is asked once.
-    l.board.answer(l.chief(), &l.project, asked.id, "Yes.").unwrap();
+    l.board.answer(&l.chief, &l.project, asked.id, "Yes.").unwrap();
     l.board.inbox(&l.lead, &l.project).unwrap();
     assert!(l.board.turn_ended(lead, None).unwrap());
     let nudge = l.unread_for(&l.lead);
     assert_eq!((nudge.len(), nudge[0].kind, nudge[0].task_id), (1, MessageKind::Nudge, Some(a.id)));
 
     // With B in hand and a question about reopened A outstanding: nothing either.
-    let l = leads(true);
+    let l = leads();
     let (a, _, _) = a_reopened_beside_b(&l);
     let lead = member_of(&l.lead).id;
     // B's task reported and accepted, and the report read: nothing is out.
@@ -301,93 +300,32 @@ fn no_lead_is_asked_whether_it_is_finished_while_a_question_of_its_is_outstandin
 
 #[test]
 fn a_question_about_a_feature_finished_since_does_not_silence_the_lead_for_its_next() {
-    let l = leads(true);
+    let l = leads();
     let lead = member_of(&l.lead).id;
     let a = l.feature_built_by("A", &l.w1);
     l.board.task_finish(&l.lead, None, "hello.txt holds hi").unwrap();
-    l.board.rework(l.chief(), &l.project, a.id, "hello.txt holds hi!").unwrap();
+    l.board.rework(&l.chief, &l.project, a.id, "hello.txt holds hi!").unwrap();
     l.board.inbox(&l.lead, &l.project).unwrap();
     l.board.ask(&l.lead, Some(a.id), "Line end too?").unwrap();
     // The Chief says it rather than answering the question, and the lead finishes A.
-    l.board.say(l.chief(), &l.project, "lead1", "Yes, no line end.").unwrap();
+    l.board.say(&l.chief, &l.project, "lead1", "Yes, no line end.").unwrap();
     l.board.inbox(&l.lead, &l.project).unwrap();
     l.board.task_finish(&l.lead, Some(a.id), "hello.txt holds hi").unwrap();
     // B, quiet with nothing out: the question about A, finished, holds nothing back.
-    give_feature(&l.board, l.chief(), &l.project, &l.lead, "B", "Next.");
+    give_feature(&l.board, &l.chief, &l.project, &l.lead, "B", "Next.");
     assert!(l.board.turn_end_counts(lead, None).unwrap());
     assert!(l.board.turn_ended(lead, None).unwrap());
 }
 
 #[test]
 fn a_lead_waiting_for_an_answer_is_not_asked_whether_it_is_finished() {
-    let l = leads(true);
+    let l = leads();
     let lead = member_of(&l.lead).id;
-    give_feature(&l.board, l.chief(), &l.project, &l.lead, "A", "As briefed.");
+    give_feature(&l.board, &l.chief, &l.project, &l.lead, "A", "As briefed.");
     l.board.ask(&l.lead, None, "Which file?").unwrap();
     assert!(!l.board.turn_end_counts(lead, None).unwrap());
     assert!(!l.board.turn_ended(lead, None).unwrap());
     assert!(l.unread_for(&l.lead).is_empty());
-}
-
-#[test]
-fn legacy_no_chief_store_keeps_finishing_existing_feature_to_person_and_blocks_new_person_assign() {
-    let l = leads(false);
-    // Person can no longer assign new features to a Lead even in a legacy Chief-less store.
-    assert!(matches!(
-        l.board.task_new_given(&Caller::Person, &l.project, "Blocked", "", "lead1"),
-        Err(BoardError::Refused(_))
-    ));
-    // A pre-existing feature already held by lead1 (from before upgrade) can still finish cleanly.
-    let f = l.board.ledger().task_add(l.project.id, "A", "Legacy.", 1_000).unwrap();
-    l.board.ledger().task_set_assignee(f.id, Some(member_of(&l.lead).id), 1_000).unwrap();
-    l.board.ledger().task_set_state(f.id, TaskState::Working, 1_000).unwrap();
-    l.board.task_finish(&l.lead, Some(f.id), "hello.txt holds hi").unwrap();
-    let told = l.board.ledger().unread_for_person(l.project.id).unwrap();
-    assert_eq!(told.len(), 1);
-    assert_eq!((told[0].kind, told[0].task_id), (MessageKind::Result, Some(f.id)));
-    let checked = l.board.task_check(&Caller::Person, &l.project, f.id, "read it myself").unwrap();
-    assert_eq!(checked.state, TaskState::Checked);
-    assert_eq!(checked.check.map(|c| c.by), Some(Party::Person));
-}
-
-#[test]
-fn adding_a_chief_to_a_legacy_leads_only_project_takes_no_existing_work_from_leads() {
-    let l = leads(false);
-    let you = Caller::Person;
-    let lead2 = Caller::Member(
-        l.board.member_add(&you, &l.project, "lead2", MemberRole::Lead, "pi", None, &[], "p-l2").unwrap(),
-    );
-    let f1 = l.board.ledger().task_add(l.project.id, "Legacy feature", "In flight.", 1_000).unwrap();
-    l.board.ledger().task_set_assignee(f1.id, Some(member_of(&l.lead).id), 1_000).unwrap();
-    l.board.ledger().task_set_state(f1.id, TaskState::Working, 1_000).unwrap();
-    let w_task =
-        l.board.task_new_routed(&l.lead, &l.project, "Subtask 1", "Do it", MemberRole::Worker, Tier::Standard).unwrap();
-    let q = l.board.ask(&l.w1, Some(w_task.id), "Which format?").unwrap();
-    assert_eq!(q.to, Party::Member(member_of(&l.lead).id));
-
-    // Add a Chief to restore a legacy Chief-less store: lead1's existing work stays untouched.
-    let chief = Caller::Member(
-        l.board.member_add(&you, &l.project, "chief", MemberRole::Chief, "pi", None, &[], "p-ch").unwrap(),
-    );
-    assert_eq!(l.board.ledger().task(f1.id).unwrap().unwrap().assignee, Some(member_of(&l.lead).id));
-    assert_eq!(
-        l.board.owner_of(&l.board.ledger().task(w_task.id).unwrap().unwrap()).unwrap(),
-        Party::Member(member_of(&l.lead).id)
-    );
-
-    // lead1 still answers its worker, accepts its worker's task, and finishes F1; F1's result now
-    // routes to the newly added Chief!
-    l.board.answer(&l.lead, &l.project, q.id, "JSON").unwrap();
-    while !l.board.inbox(&l.w1, &l.project).unwrap().is_empty() {}
-    l.board.task_finish(&l.w1, Some(w_task.id), "done").unwrap();
-    let acc = l.board.may_accept(&l.lead, &l.project, w_task.id).unwrap();
-    l.board.accepted(acc.id).unwrap();
-    l.board.task_finish(&l.lead, Some(f1.id), "F1 complete").unwrap();
-    let chief_unread = l.board.ledger().unread_for_member(member_of(&chief).id).unwrap();
-    assert_eq!(chief_unread.len(), 1);
-    assert_eq!(chief_unread[0].kind, MessageKind::Result);
-    assert_eq!(chief_unread[0].task_id, Some(f1.id));
-    assert!(l.board.ledger().unread_for_member(member_of(&lead2).id).unwrap().is_empty());
 }
 
 #[test]
@@ -485,26 +423,6 @@ fn a_lead_with_a_feature_sent_back_beside_one_in_hand_is_not_fired_and_keeps_bot
 }
 
 #[test]
-fn a_busy_lead_with_no_chief_is_not_fired_and_nothing_reaches_the_person() {
-    let leads = leads(false);
-    let (board, project) = (&leads.board, &leads.project);
-    let lead_id = member_of(&leads.lead).id;
-    // A feature lead1 held from before the upgrade (a Chief-less store cannot give new ones).
-    let feature = board.ledger().task_add(project.id, "Feature", "Build it.", 1_000).unwrap();
-    board.ledger().task_set_assignee(feature.id, Some(lead_id), 1_000).unwrap();
-    board.ledger().task_set_state(feature.id, TaskState::Working, 1_000).unwrap();
-    let sub = board.task_new_given(&leads.lead, project, "Sub", "Do it.", "w1").unwrap();
-    let question = board.ask(&leads.w1, Some(sub.id), "Which port?").unwrap();
-    assert_eq!(question.to, Party::Member(lead_id));
-
-    assert_eq!(fire_refused(board, project, "lead1"), holds_still("lead1", feature.id));
-    assert!(board.ledger().unread_for_person(project.id).unwrap().is_empty());
-    // Its feature finished: its worker's task, still out, blocks next.
-    board.ledger().task_set_state(feature.id, TaskState::Finished, 1_000).unwrap();
-    assert_eq!(fire_refused(board, project, "lead1"), owns_still("lead1", sub.id));
-}
-
-#[test]
 fn the_last_lead_busy_is_not_fired_and_its_feature_task_and_question_stay_its_own() {
     let demo = demo();
     let you = Caller::Person;
@@ -590,8 +508,7 @@ fn two_leads_with_overlapping_work_cannot_accept_or_rework_each_others_tasks() {
 fn five_leads_shared_fifo_queue_with_needs_dispatches_all_without_stranding() {
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
     let you = Caller::Person;
-    let project = board.project_add(&you, "/work/leads5", None).unwrap();
-    board.member_add(&you, &project, "chief", MemberRole::Chief, "pi", None, &[], "p-chief").unwrap();
+    let project = started(&board, "/work/leads5", None, "p-chief");
     for n in 1..=5 {
         board
             .member_add(&you, &project, &format!("lead{n}"), MemberRole::Lead, "pi", None, &[], &format!("p-l{n}"))
@@ -696,9 +613,9 @@ fn a_lead_waiting_on_its_own_question_is_not_fired_until_its_feature_is_finished
 #[test]
 fn a_failed_turn_alert_gets_its_later_turn_once_in_place_for_its_own_reader() {
     let said = "API Error: 404 model not found";
-    let l = leads(true);
+    let l = leads();
     let lead = member_of(&l.lead).clone();
-    let chief = member_of(l.chief()).clone();
+    let chief = member_of(&l.chief).clone();
     for (who, to) in [(&lead, Party::Member(chief.id)), (&chief, Party::Person)] {
         for read in [false, true] {
             let ledger = l.board.ledger();
@@ -739,10 +656,10 @@ fn a_failed_turn_alert_gets_its_later_turn_once_in_place_for_its_own_reader() {
 #[test]
 fn coordinator_attention_for_a_lead_offers_a_backup_switch_only_with_an_active_backup() {
     // No backup at all: the backup CTA is omitted.
-    let l = leads(true);
+    let l = leads();
     let lead_id = member_of(&l.lead).id;
     assert!(l.board.tell_coordinator_attention(lead_id, "quota reached", Some("quota")).unwrap());
-    let told = l.unread_for(l.chief());
+    let told = l.unread_for(&l.chief);
     assert_eq!(told.len(), 1);
     assert!(!told[0].body.contains("Switch @lead1 to its backup now"), "{}", told[0].body);
     assert!(
@@ -752,21 +669,21 @@ fn coordinator_attention_for_a_lead_offers_a_backup_switch_only_with_an_active_b
     );
 
     // An active backup: the backup CTA is included.
-    let l = leads(true);
+    let l = leads();
     let lead_id = member_of(&l.lead).id;
     l.board.member_backup(&Caller::Person, &l.project, "lead1", None, &runs_on("codex"), "p-b1").unwrap();
     assert!(l.board.tell_coordinator_attention(lead_id, "quota reached", None).unwrap());
-    let told = l.unread_for(l.chief());
+    let told = l.unread_for(&l.chief);
     assert_eq!(told.len(), 1);
     assert!(told[0].body.contains("Switch @lead1 to its backup now"), "{}", told[0].body);
 
     // Only a stopped backup: the backup CTA is omitted again.
-    let l = leads(true);
+    let l = leads();
     let lead_id = member_of(&l.lead).id;
     let backup = l.board.member_backup(&Caller::Person, &l.project, "lead1", None, &runs_on("codex"), "p-b1").unwrap();
     l.board.ledger().member_set_stopped(backup.id, true).unwrap();
     assert!(l.board.tell_coordinator_attention(lead_id, "quota reached", None).unwrap());
-    let told = l.unread_for(l.chief());
+    let told = l.unread_for(&l.chief);
     assert_eq!(told.len(), 1);
     assert!(!told[0].body.contains("Switch @lead1 to its backup now"), "{}", told[0].body);
     assert!(
@@ -776,12 +693,12 @@ fn coordinator_attention_for_a_lead_offers_a_backup_switch_only_with_an_active_b
     );
 
     // Only a removed backup: the backup CTA is omitted again.
-    let l = leads(true);
+    let l = leads();
     let lead_id = member_of(&l.lead).id;
     l.board.member_backup(&Caller::Person, &l.project, "lead1", None, &runs_on("codex"), "p-b1").unwrap();
     l.board.member_remove(&Caller::Person, &l.project, "lead1-backup").unwrap();
     assert!(l.board.tell_coordinator_attention(lead_id, "quota reached", None).unwrap());
-    let told = l.unread_for(l.chief());
+    let told = l.unread_for(&l.chief);
     assert_eq!(told.len(), 1);
     assert!(!told[0].body.contains("Switch @lead1 to its backup now"), "{}", told[0].body);
     assert!(
@@ -808,7 +725,7 @@ fn notes_about(board: &Board, to: &Caller, task: i64) -> Vec<Message> {
 #[test]
 fn a_leads_new_task_is_for_the_feature_it_holds_and_with_two_or_more_for_the_one_it_names() {
     let you = Caller::Person;
-    let one = leads(true);
+    let one = leads();
     // Holding none: a task is no feature's, and naming one is refused.
     assert_eq!(one.board.task_new(&one.lead, &one.project, "Loose", "").unwrap().parent_feature_id, None);
     let Err(BoardError::Refused(why)) =
@@ -819,7 +736,7 @@ fn a_leads_new_task_is_for_the_feature_it_holds_and_with_two_or_more_for_the_one
     assert!(why.contains("holds no feature") && why.contains("T-1"), "{why}");
 
     // Holding one: its tasks are that feature's, named or not; another named is refused.
-    let a = give_feature(&one.board, one.chief(), &one.project, &one.lead, "A", "Build A.");
+    let a = give_feature(&one.board, &one.chief, &one.project, &one.lead, "A", "Build A.");
     let auto = one.board.task_new(&one.lead, &one.project, "A: one", "").unwrap();
     assert_eq!(auto.parent_feature_id, Some(a.id));
     let named = one.board.task_new_with_needs(&one.lead, &one.project, "A: two", "", &[], Some(a.id)).unwrap();
@@ -832,7 +749,7 @@ fn a_leads_new_task_is_for_the_feature_it_holds_and_with_two_or_more_for_the_one
     assert!(why.contains(&format!("{} is not a feature lead1 holds", task_label(auto.id))), "{why}");
 
     // Holding two (B in hand, A sent back): which is not guessed, on every way a task is written.
-    let l = leads(true);
+    let l = leads();
     let (a, b, b_task) = a_reopened_beside_b(&l);
     let both = format!("{} and {}", task_label(a.id), task_label(b.id));
     let ways: [(&str, Box<WriteFor<'_>>); 4] = [
@@ -874,7 +791,7 @@ fn a_leads_new_task_is_for_the_feature_it_holds_and_with_two_or_more_for_the_one
 
     // Only a lead names the feature a task is for: never the Chief nor the person, and a worker
     // writes no task at all.
-    for (who, caller) in [("chief", l.chief()), ("person", &you)] {
+    for (who, caller) in [("chief", &l.chief), ("person", &you)] {
         let Err(BoardError::Refused(why)) = l.board.task_new_with_needs(caller, &l.project, "X", "", &[], Some(a.id))
         else {
             panic!("{who} names no feature")
@@ -1071,7 +988,7 @@ fn a_cancelled_feature_cancelled_again_cancels_what_of_it_was_left_and_only_by_w
 
 #[test]
 fn the_same_task_for_another_feature_is_a_new_task_on_every_way_it_is_written() {
-    let l = leads(true);
+    let l = leads();
     let (a, b, _) = a_reopened_beside_b(&l);
     let is_this_task = |written: Result<Task, BoardError>| matches!(written, Err(BoardError::Refused(why)) if why.contains("is this task"));
     // By name (`--to`): w1, free, takes the first; the second, for B, waits in its line.
@@ -1484,8 +1401,8 @@ fn seeded(board: &Board, project: &Project, to: Party, from: Party, kind: Messag
 
 #[test]
 fn a_lead_is_not_fired_while_its_feature_is_queued_working_waiting_or_sent_back() {
-    let l = leads(true);
-    let feature = l.board.task_new_given(l.chief(), &l.project, "A", "Build A.", "lead1").unwrap();
+    let l = leads();
+    let feature = l.board.task_new_given(&l.chief, &l.project, "A", "Build A.", "lead1").unwrap();
     let blocked = holds_still("lead1", feature.id);
     let state = || l.board.reread(feature.id).unwrap().state;
     assert_eq!(state(), TaskState::Queued);
@@ -1496,25 +1413,25 @@ fn a_lead_is_not_fired_while_its_feature_is_queued_working_waiting_or_sent_back(
     let question = l.board.ask(&l.lead, None, "Which file?").unwrap();
     assert_eq!(state(), TaskState::Waiting);
     assert_eq!(fire_refused(&l.board, &l.project, "lead1"), blocked);
-    l.board.answer(l.chief(), &l.project, question.id, "a.txt").unwrap();
+    l.board.answer(&l.chief, &l.project, question.id, "a.txt").unwrap();
     l.board.inbox(&l.lead, &l.project).unwrap();
     l.board.task_finish(&l.lead, None, "a.txt built").unwrap();
-    l.board.rework(l.chief(), &l.project, feature.id, "a.txt is empty").unwrap();
+    l.board.rework(&l.chief, &l.project, feature.id, "a.txt is empty").unwrap();
     assert_eq!(state(), TaskState::Reopened);
     assert_eq!(fire_refused(&l.board, &l.project, "lead1"), blocked);
 
     // Fixed, finished and checked: it holds nothing now, and goes.
     l.board.inbox(&l.lead, &l.project).unwrap();
     l.board.task_finish(&l.lead, Some(feature.id), "a.txt holds A").unwrap();
-    l.board.task_check(l.chief(), &l.project, feature.id, "read a.txt").unwrap();
+    l.board.task_check(&l.chief, &l.project, feature.id, "read a.txt").unwrap();
     fired(&l.board, &l.project, "lead1");
 }
 
 #[test]
 fn a_lead_is_not_fired_while_a_feature_waits_in_its_line_and_the_first_that_blocks_is_named() {
-    let l = leads(true);
-    let a = give_feature(&l.board, l.chief(), &l.project, &l.lead, "A", "Build A.");
-    let b = l.board.task_new_given(l.chief(), &l.project, "B", "Build B.", "lead1").unwrap();
+    let l = leads();
+    let a = give_feature(&l.board, &l.chief, &l.project, &l.lead, "A", "Build A.");
+    let b = l.board.task_new_given(&l.chief, &l.project, "B", "Build B.", "lead1").unwrap();
     assert_eq!((b.state, b.assignee), (TaskState::Lined, Some(member_of(&l.lead).id)));
     assert_eq!(fire_refused(&l.board, &l.project, "lead1"), holds_still("lead1", a.id));
     // A out of its hand by a store of before, B still in its line: B blocks alone.
@@ -1524,8 +1441,8 @@ fn a_lead_is_not_fired_while_a_feature_waits_in_its_line_and_the_first_that_bloc
 
 #[test]
 fn a_lead_is_not_fired_while_a_task_it_gave_is_open_for_a_feature_or_for_none() {
-    let l = leads(true);
-    let feature = give_feature(&l.board, l.chief(), &l.project, &l.lead, "A", "Build A.");
+    let l = leads();
+    let feature = give_feature(&l.board, &l.chief, &l.project, &l.lead, "A", "Build A.");
     let task = l.board.task_new_given(&l.lead, &l.project, "A: the file", "Write it.", "w1").unwrap();
     assert_eq!(task.parent_feature_id, Some(feature.id));
     // Its feature finished by a store of before, its worker's task still out.
@@ -1562,11 +1479,11 @@ fn a_lead_is_not_fired_while_a_task_it_gave_is_open_for_a_feature_or_for_none() 
 
 #[test]
 fn a_lead_and_its_backup_alone_are_not_fired_while_the_backup_holds_or_gave_open_work() {
-    let l = leads(true);
+    let l = leads();
     let you = Caller::Person;
     let backup = l.board.member_backup(&you, &l.project, "lead1", None, &runs_on("codex"), "pass-lb").unwrap();
     assert_eq!(backup.name, "lead1-backup");
-    let feature = give_feature(&l.board, l.chief(), &l.project, &l.lead, "A", "Build A.");
+    let feature = give_feature(&l.board, &l.chief, &l.project, &l.lead, "A", "Build A.");
     let task = l.board.task_new_given(&l.lead, &l.project, "A: the file", "Write it.", "w1").unwrap();
     // Its backup took both over (a takeover): the feature in its hand, the task given by it.
     let ledger = l.board.ledger();
@@ -1590,9 +1507,9 @@ fn a_lead_and_its_backup_alone_are_not_fired_while_the_backup_holds_or_gave_open
 
 #[test]
 fn a_lead_is_not_fired_while_a_question_waits_on_it_and_one_that_waits_for_nobody_blocks_nothing() {
-    let l = leads(true);
+    let l = leads();
     let lead = member_of(&l.lead).id;
-    let chief = member_of(l.chief()).id;
+    let chief = member_of(&l.chief).id;
     // A question to it about no task, read already: unanswered, not unread, is what blocks.
     let question =
         seeded(&l.board, &l.project, Party::Member(lead), Party::Member(chief), MessageKind::Question, "Login next?");
@@ -1605,31 +1522,31 @@ fn a_lead_is_not_fired_while_a_question_waits_on_it_and_one_that_waits_for_nobod
     let task = l.board.task_new_given(&l.lead, &l.project, "Loose", "Do.", "w1").unwrap();
     l.board.inbox(&l.w1, &l.project).unwrap();
     let stale = l.board.ask(&l.w1, Some(task.id), "Which file?").unwrap();
-    l.board.task_cancel(l.chief(), &l.project, task.id, None).unwrap();
+    l.board.task_cancel(&l.chief, &l.project, task.id, None).unwrap();
     l.board.ledger().mark_unread(stale.id).unwrap();
     assert!(!l.board.question_waits(&stale).unwrap());
     fired(&l.board, &l.project, "lead1");
     // Read where it was, and brought to nobody.
     let left = l.board.ledger().message(stale.id).unwrap().unwrap();
     assert!(left.read_at_ms.is_some() && left.to == Party::Member(lead), "{left:?}");
-    assert!(l.unread_for(l.chief()).iter().all(|m| m.id != stale.id));
+    assert!(l.unread_for(&l.chief).iter().all(|m| m.id != stale.id));
 }
 
 #[test]
 fn a_free_lead_is_fired_with_its_history_kept_and_its_backlog_given_to_the_chief() {
-    let l = leads(true);
-    let (lead, chief) = (member_of(&l.lead).id, member_of(l.chief()).id);
+    let l = leads();
+    let (lead, chief) = (member_of(&l.lead).id, member_of(&l.chief).id);
     let checked = l.feature_built_by("A", &l.w1);
     l.board.task_finish(&l.lead, None, "hello.txt holds hi").unwrap();
-    l.board.task_check(l.chief(), &l.project, checked.id, "read it").unwrap();
-    let finished = give_feature(&l.board, l.chief(), &l.project, &l.lead, "B", "Build B.");
+    l.board.task_check(&l.chief, &l.project, checked.id, "read it").unwrap();
+    let finished = give_feature(&l.board, &l.chief, &l.project, &l.lead, "B", "Build B.");
     l.board.task_finish(&l.lead, Some(finished.id), "B built").unwrap();
-    let cancelled = give_feature(&l.board, l.chief(), &l.project, &l.lead, "C", "Build C.");
-    l.board.task_cancel(l.chief(), &l.project, cancelled.id, None).unwrap();
+    let cancelled = give_feature(&l.board, &l.chief, &l.project, &l.lead, "C", "Build C.");
+    l.board.task_cancel(&l.chief, &l.project, cancelled.id, None).unwrap();
     let later = l.board.task_new(&l.lead, &l.project, "Later", "Some day.").unwrap();
     assert_eq!((later.state, later.given_by), (TaskState::Backlog, Some(lead)));
     while !l.board.inbox(&l.lead, &l.project).unwrap().is_empty() {}
-    while !l.board.inbox(l.chief(), &l.project).unwrap().is_empty() {}
+    while !l.board.inbox(&l.chief, &l.project).unwrap().is_empty() {}
     let before = l.board.ledger().tasks(l.project.id).unwrap();
 
     fired(&l.board, &l.project, "lead1");
@@ -1641,7 +1558,7 @@ fn a_free_lead_is_fired_with_its_history_kept_and_its_backlog_given_to_the_chief
         assert_eq!(*is, Task { given_by, ..was.clone() });
     }
     // The Chief is told once.
-    let told = l.unread_for(l.chief());
+    let told = l.unread_for(&l.chief);
     assert_eq!(told.len(), 1, "{told:?}");
     assert_eq!((told[0].kind, told[0].from), (MessageKind::Handover, Party::Board));
     assert!(told[0].body.contains("lead1") && told[0].body.contains(&task_label(later.id)), "{}", told[0].body);
@@ -1649,31 +1566,12 @@ fn a_free_lead_is_fired_with_its_history_kept_and_its_backlog_given_to_the_chief
 }
 
 #[test]
-fn a_free_lead_with_no_chief_leaves_its_backlog_and_its_waiting_note_to_the_person() {
-    let l = leads(false);
-    let lead = member_of(&l.lead).id;
-    let later = l.board.task_new(&l.lead, &l.project, "Later", "Some day.").unwrap();
-    let w2 = Party::Member(member_of(&l.w2).id);
-    let note = seeded(&l.board, &l.project, Party::Member(lead), w2, MessageKind::Note, "A note for the lead.");
-
-    fired(&l.board, &l.project, "lead1");
-    assert_eq!(l.board.reread(later.id).unwrap().given_by, None, "the person's");
-    assert!(l.board.ledger().unread_for_member(lead).unwrap().is_empty());
-    let for_person = l.board.ledger().unread_for_person(l.project.id).unwrap();
-    assert!(for_person.iter().any(|m| m.id == note.id), "{for_person:?}");
-    let handovers: Vec<&Message> = for_person.iter().filter(|m| m.kind == MessageKind::Handover).collect();
-    assert_eq!(handovers.len(), 1, "{for_person:?}");
-    let body = &handovers[0].body;
-    assert!(body.contains(&task_label(later.id)) && body.contains(&message_label(note.id)), "{body}");
-}
-
-#[test]
 fn a_free_lead_goes_with_its_backup_and_leaves_no_message_unread_on_either() {
-    let l = leads(true);
-    let (lead, chief) = (member_of(&l.lead).id, member_of(l.chief()).id);
+    let l = leads();
+    let (lead, chief) = (member_of(&l.lead).id, member_of(&l.chief).id);
     let backup =
         l.board.member_backup(&Caller::Person, &l.project, "lead1", None, &runs_on("codex"), "pass-lb").unwrap();
-    let to_lead = l.board.say(l.chief(), &l.project, "lead1", "Keep it simple.").unwrap();
+    let to_lead = l.board.say(&l.chief, &l.project, "lead1", "Keep it simple.").unwrap();
     let to_backup =
         seeded(&l.board, &l.project, Party::Member(backup.id), Party::Member(chief), MessageKind::Note, "Stand by.");
 
@@ -1682,7 +1580,7 @@ fn a_free_lead_goes_with_its_backup_and_leaves_no_message_unread_on_either() {
         assert!(l.board.ledger().member(gone).unwrap().unwrap().left);
         assert!(l.board.ledger().unread_for_member(gone).unwrap().is_empty());
     }
-    let told = l.unread_for(l.chief());
+    let told = l.unread_for(&l.chief);
     for note in [&to_lead, &to_backup] {
         assert!(told.iter().any(|m| m.id == note.id), "{told:?}");
     }
@@ -1736,12 +1634,12 @@ fn a_handover_named_on_a_fire_is_refused_alike_for_every_role_and_changes_nothin
 #[test]
 fn a_leads_own_task_racing_its_fire_either_blocks_the_fire_or_is_refused_as_from_a_member_gone() {
     // The lead's task lands first: the fire is refused, naming it.
-    let l = leads(true);
+    let l = leads();
     let task = l.board.task_new_given(&l.lead, &l.project, "Loose", "Do.", "w1").unwrap();
     assert_eq!(fire_refused(&l.board, &l.project, "lead1"), owns_still("lead1", task.id));
 
     // The fire lands first: the lead's next call is from nobody, and nothing is written for it.
-    let l = leads(true);
+    let l = leads();
     fired(&l.board, &l.project, "lead1");
     let tasks = l.board.ledger().tasks(l.project.id).unwrap();
     let Err(BoardError::NotAllowed(why)) = l.board.caller(Some("pass-lead1")) else {

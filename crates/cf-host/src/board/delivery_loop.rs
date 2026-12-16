@@ -202,9 +202,19 @@ impl BoardRuntime {
         // being started again, or a first attempt from going (the same clock), by what the pass
         // that was just made found.
         let mut link_rest_until: Option<EpochMs> = None;
+        // Read rest-gated ledger keys BEFORE taking `self.slots()` (strict ledger -> slots lock order).
+        let mut pending_rest_keys = HashSet::new();
+        for (member_id, _) in self.board.ledger().switches().unwrap_or_default() {
+            pending_rest_keys.insert(PaneKey::own(member_id));
+        }
+        for handoff in self.board.ledger().manual_moves_unsettled().unwrap_or_default() {
+            if handoff.after_turn && !handoff.blocked {
+                pending_rest_keys.insert(PaneKey { member: handoff.from_member, task: Some(handoff.task_id) });
+            }
+        }
         {
             let slots = self.slots();
-            for slot in slots.values() {
+            for (key, slot) in slots.iter() {
                 let Some(live) = slot.live.as_ref() else {
                     continue;
                 };
@@ -219,21 +229,23 @@ impl BoardRuntime {
                 }
                 let held = may_step(live) == MayStep::Hold;
                 // Nothing is told to one that is held, but one whose link is lost may be started
-                // again once its harness, and the person, have left it alone long enough.
+                // again, and one waiting to come to rest (a pending switch, in-place change, or
+                // after-turn backup move) still needs its rest-transition deadlines (`SW-02`).
                 let may_restart = live.link.as_ref().is_some_and(|link| matches!(link.state, LinkState::Lost(_)))
                     && slot.link_incident.is_some_and(|incident| !incident.relaunched);
-                if held && !may_restart {
+                let wants_rest = slot.change_at_rest || may_restart || pending_rest_keys.contains(key);
+                if held && !wants_rest {
                     continue;
                 }
                 if let Some(deadline_ms) = live.telling.next_deadline_ms(pass_now.as_u64()) {
                     let delta = UptimeMs::from_raw(deadline_ms).saturating_sub(pass_now);
                     consider(pass_instant + Duration::from_millis(delta));
                 }
-                if held {
-                    continue;
-                }
                 if let Some(early) = live.early_read.filter(|early| early.deliver_at > pass_now) {
                     consider(pass_instant + Duration::from_millis(early.deliver_at.saturating_sub(pass_now)));
+                }
+                if held {
+                    continue;
                 }
                 if let DeliveryDoor::File { path } = &live.door {
                     file_doors.push(path.clone());

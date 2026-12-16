@@ -720,6 +720,17 @@ struct Scene {
 
 impl Scene {
     async fn new() -> Self {
+        let (mut scene, _chief, _pane) = Self::with_chief("plain", "chief").await;
+        scene.person(&["team", "stop", "chief"]).await;
+        scene
+            .until_shown("chief stopped", |board| {
+                board.members.iter().find(|m| m.name == "chief").is_some_and(|m| !m.running && m.stopped)
+            })
+            .await;
+        scene
+    }
+
+    async fn with_chief(harness: &str, name: &str) -> (Self, i64, Pane) {
         let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let scratch = tmp.path().to_path_buf();
         let (launched, launches) = mpsc::unbounded_channel();
@@ -742,9 +753,11 @@ impl Scene {
         let changed = person.subscribe();
         let ledger = Ledger::open_beside_its_host(&host.ledger_path).unwrap();
         let mut scene = Self { host, scratch, person, changed, ledger, project: 0, launches, aliases: 0 };
-        scene.person(&["project", "add", ".", "--name", "demo"]).await;
+        scene.person(&["project", "add", ".", "--name", "demo", "--harness", harness, "--chief-name", name]).await;
         scene.project = scene.ledger.project_by_slug("demo").unwrap().unwrap().id;
-        scene
+        let chief = scene.ledger.member_by_name(scene.project, name).unwrap().unwrap().id;
+        let pane = scene.terminal(name, "chief").await;
+        (scene, chief, pane)
     }
 
     /// Runs `cf4` as the person.
@@ -784,7 +797,6 @@ impl Scene {
             effort: None,
             read: None,
             args: Vec::new(),
-            own_hands: None,
         };
         let added = board_call(&self.person, None, Some("demo"), add).await;
         assert!(matches!(added, HostResponse::Board { .. }), "{added:?}");
@@ -866,7 +878,12 @@ impl Scene {
         let tasks = self.ledger.tasks(self.project).unwrap();
         let members = self.ledger.members(self.project).unwrap();
         let mut messages = self.ledger.messages_of(self.project).unwrap();
-        messages.retain(|message| !is_link_notice(message));
+        let is_stopped_chief_alert = |message: &cf_ledger::Message| {
+            message.from == Party::Board
+                && message.to == Party::Person
+                && message.body.starts_with("The Chief (chief) has not read")
+        };
+        messages.retain(|message| !is_link_notice(message) && !is_stopped_chief_alert(message));
         Kept {
             messages,
             turns: members.iter().map(|member| self.ledger.turn_under_way(member.id).unwrap()).collect(),
@@ -939,13 +956,14 @@ impl Scene {
         unread.into_iter().map(|message| (message.id, message.task_id)).collect()
     }
 
-    /// What the board itself wrote to the person about `task` (`T-<n>`): its notices of the board
+    /// What the board itself wrote to the Chief about `task` (`T-<n>`): its notices of the board
     /// link, and everything else (not read, silent, refused, ended).
     fn board_said(&self, task: &str) -> (Vec<String>, Vec<String>) {
         let task = task.strip_prefix("T-").unwrap().parse().unwrap();
+        let chief = self.ledger.chief(self.project).unwrap().unwrap().id;
         let said = self.ledger.messages_of(self.project).unwrap().into_iter();
         let (links, others): (Vec<_>, Vec<_>) = said
-            .filter(|said| (said.from, said.to, said.task_id) == (Party::Board, Party::Person, Some(task)))
+            .filter(|said| (said.from, said.to, said.task_id) == (Party::Board, Party::Member(chief), Some(task)))
             .partition(is_link_notice);
         (links.into_iter().map(|said| said.body).collect(), others.into_iter().map(|said| said.body).collect())
     }
@@ -975,7 +993,10 @@ impl Scene {
         assert_eq!(self.board_said(task).1, Vec::<String>::new());
         assert!(self.ledger.pending_handoff_get(id).unwrap().is_none());
         let messages = self.ledger.messages_of(self.project).unwrap();
-        assert!(messages.iter().filter(|said| said.task_id == Some(id)).all(|said| !said.said_unreached));
+        assert!(messages
+            .iter()
+            .filter(|said| said.task_id == Some(id) && said.to == Party::Member(member))
+            .all(|said| !said.said_unreached));
         assert!(messages.iter().filter(|said| said.task_id == Some(id)).all(|said| said.kind != MessageKind::Nudge));
         let name = self.ledger.member(member).unwrap().unwrap().name;
         let shown = self.board().await.members.into_iter().find(|shown| shown.name == name).unwrap();
@@ -1743,13 +1764,12 @@ async fn cid_m06_a_fresh_run_is_typed_its_first_line_and_then_told_by_command() 
 /// A Chief whose harness's own command hands its messages in: its connection up, and its root
 /// conversation proven by a call on it, as a new connection leaves nothing proven before. It is
 /// not at its prompt yet, so it is told nothing until it is.
-async fn proven_chief(scene: &mut Scene) -> (i64, Pane, Child) {
-    let chief = scene.member("linked-queue", "boss", MemberRole::Chief, None).await;
-    let mut pane = scene.terminal("boss", "chief").await;
-    pane.names_its_session(scene, ROOT).await;
-    let mut child = pane.ready_child(scene, &IN_ROOT).await;
+async fn proven_chief() -> (Scene, i64, Pane, Child) {
+    let (mut scene, chief, mut pane) = Scene::with_chief("linked-queue", "boss").await;
+    pane.names_its_session(&mut scene, ROOT).await;
+    let mut child = pane.ready_child(&mut scene, &IN_ROOT).await;
     child.looks().await;
-    (chief, pane, child)
+    (scene, chief, pane, child)
 }
 
 /// A worker on a task that the Chief in `boss` gives it, in a terminal of its own: what it writes
@@ -1812,8 +1832,7 @@ async fn told_turn_by_turn(
 /// Each is told of by one reminder of its own, and read by the real board server in one turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cid_m07_five_senders_five_reminders_five_reads() {
-    let mut scene = Scene::new().await;
-    let (chief, mut pane, child) = proven_chief(&mut scene).await;
+    let (mut scene, chief, mut pane, child) = proven_chief().await;
     let mut senders = Vec::new();
     for at in 1..=4 {
         let mut sender = worker_for(&mut scene, &mut pane, &format!("w{at}"), &format!("T-{at}")).await;
@@ -1837,8 +1856,7 @@ async fn cid_m07_five_senders_five_reminders_five_reads() {
 /// reminder and one turn for the two.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cid_m07_a_note_and_its_result_take_one_reminder() {
-    let mut scene = Scene::new().await;
-    let (chief, mut pane, child) = proven_chief(&mut scene).await;
+    let (mut scene, chief, mut pane, child) = proven_chief().await;
     let mut senders = Vec::new();
     for at in 1..=3 {
         let mut sender = worker_for(&mut scene, &mut pane, &format!("w{at}"), &format!("T-{at}")).await;
@@ -2055,7 +2073,7 @@ async fn eof_while_idle_holds_with_one_notice() {
     let ids = scene.unread_ids(w1);
     assert_eq!(scene.unread(w1), waiting);
     assert!(ids.iter().all(|(_, task)| *task == Some(1)), "{ids:?}");
-    assert_eq!(before.turns, [None, None]);
+    assert_eq!(before.turns, [None, None, None]);
     assert!(scene.links().await.is_empty());
     for (member, pane, child) in [(w1, &mut pane, &mut child), (w2, &mut other, &mut sibling)] {
         child.cut_off();
@@ -2150,9 +2168,7 @@ async fn eof_while_idle_holds_what_comes_after() {
 /// worker has, and is told as any other after it has read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn standing_seat_first_attempt_once() {
-    let mut scene = Scene::new().await;
-    let chief = scene.member("linked", "boss", MemberRole::Chief, None).await;
-    let mut pane = scene.terminal("boss", "chief").await;
+    let (mut scene, chief, mut pane) = Scene::with_chief("linked", "boss").await;
     pane.idles(&mut scene).await;
     let mut control = scene.control().await;
     pane.quiet(&scene).await;
@@ -2306,7 +2322,8 @@ impl Five {
         assert_eq!(scene.kept(), *before);
         pane.quiet(scene).await;
         pane.turn_ends_saying(scene, *w1, Some("words of the turn that failed")).await;
-        before.turns[0] = None;
+        let w1_at = before.members.iter().position(|member| member.id == *w1).unwrap();
+        before.turns[w1_at] = None;
         assert_eq!(scene.kept(), *before);
         let (w2, _, sibling) = &mut self.sibling;
         assert!(sibling.looks().await.contains("w2"));

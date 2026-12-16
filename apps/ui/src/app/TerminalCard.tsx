@@ -8,10 +8,10 @@ import { useCooldownNow, useStopStart } from "./hooks";
 import { MemberNote } from "./MemberNote";
 import { Icon, ICONS, IconButton, Lamp } from "./parts";
 import { HistoryDialog, SwitchDialog } from "./ProjectDialogs";
-import { hasOwnHands, outlivesTasks, takesTasks } from "./roles";
+import { outlivesTasks, takesTasks } from "./roles";
 import {
-  asTerminal, heldBesideLink, limitPlain, limitWords, linkNeedsAttention, memberLine, memberNow, movingWords, notRunningWords,
-  restartPending, runsNow, taskTerminalSlots, type TerminalSlot, terminalTitle, unsaid,
+  asTerminal, heldBesideLink, limitPlain, limitWords, linkNeedsAttention, memberLine, memberNow, type MoveWords, movingWords, notRunningWords,
+  pendingSwitchWords, restartPending, runsNow, SWITCH_NOW_CONSEQUENCES, switchOutcomeWords, taskTerminalSlots, type TerminalSlot, terminalTitle, unsaid,
 } from "./words";
 
 /** A card in a terminal column: a member's one terminal, or one task's terminal of a taking member. */
@@ -40,9 +40,10 @@ export function cardAsked(cards: Card[], member: string, task: string | null): s
 }
 
 /** A note in a card's head the person can dismiss, drawn as `MemberNote` draws one. */
-function CardNote({ text, label, onDismiss }: { text: string; label: string; onDismiss: () => void }) {
+function CardNote({ text, tone, label, onDismiss }: { text: string; tone?: MoveWords["tone"]; label: string; onDismiss: () => void }) {
+  const bad = tone === "bad";
   return (
-    <span className="row-note" role="note">
+    <span className={bad ? "row-note terminal-note" : "row-note"} role={bad ? "alert" : "note"} data-tone={tone}>
       <span className="row-note-text">{text}</span>
       <button type="button" className="note-dismiss" aria-label={label} title="Dismiss note" onClick={onDismiss}>
         ×
@@ -52,10 +53,10 @@ function CardNote({ text, label, onDismiss }: { text: string; label: string; onD
 }
 
 /**
- * One terminal card: identity, live status lamp, actions (`Own hands` on Chief only, `Switch`,
- * which is also where a new session on the same model is started, `History`, `Stop`, `Hide` on
- * revealed Leads and workers), dismissible `MemberNote`, dismissible switch and input notes, and
- * mounted `TerminalPane`.
+ * One terminal card: identity, live status lamp, actions (`Switch`, which is also where a new
+ * session on the same model is started, `History`, `Stop` on all but the Chief, whose terminal
+ * ends with its project's Close, `Hide` on revealed Leads and workers), dismissible `MemberNote`,
+ * dismissible switch and input notes, and mounted `TerminalPane`.
  */
 export function TerminalCard({
   bridge,
@@ -98,10 +99,10 @@ export function TerminalCard({
   const isChief = member.role === "chief";
   const isCounsel = member.role === "counsel";
   const standing = outlivesTasks(member.role) && member.backupOf === null;
-  const canOwnHands = hasOwnHands(member.role) && member.backupOf === null;
-  const [handsProblem, setHandsProblem] = useState<string | null>(null);
   const [switching, setSwitching] = useState(false);
-  const [switchSaid, setSwitchSaid] = useState<string | null>(null);
+  const [switchSaid, setSwitchSaid] = useState<MoveWords | null>(null);
+  const [confirmSwitchNow, setConfirmSwitchNow] = useState(false);
+  const [switchNowBusy, setSwitchNowBusy] = useState(false);
   const [reading, setReading] = useState(false);
   // What did not go into a pane, kept with that pane: on another pane, or none, it is not shown.
   const [notSent, setNotSent] = useState<{ paneId: string; text: string } | null>(null);
@@ -113,16 +114,6 @@ export function TerminalCard({
   // This card's own limit: its task's, or the member's pause. Another task's is on that task's card.
   const limit = limitWords(member, nowMs);
   const moving = movingWords(terminal);
-
-  const turnHands = async () => {
-    setHandsProblem(null);
-    const answer = await ask(bridge, project, { call: "memberHands", name: member.name, own_hands: !member.ownHands });
-    if (answer.ok) {
-      onChanged();
-    } else {
-      setHandsProblem(answer.why);
-    }
-  };
 
   const now = memberNow(member, nowMs, collapsed);
   const held = heldBesideLink(member, whole);
@@ -142,13 +133,38 @@ export function TerminalCard({
   const canStart =
     !paused &&
     !member.running &&
+    member.off !== "starting" &&
     !restartPending(whole) &&
     (member.stopped || member.off === "ended" || (member.role === "lead" && standing && member.off === "ready") || held !== null);
   // Try again from the host's facts. After the person's Stop, Start is the one button; a lead's
   // backup row is never started by itself.
-  const retry = !paused && !member.stopped && member.off !== "stopped" && !restartPending(whole) && !(member.role === "lead" && member.backupOf !== null)
+  const retry = !paused && !member.stopped && member.off !== "stopped" && member.off !== "starting" && !restartPending(whole) && !(member.role === "lead" && member.backupOf !== null)
     ? (limit?.retry ?? null)
     : null;
+  const pendingText = pendingSwitchWords(member);
+  const canSwitchNow = member.pendingSwitch !== undefined && !member.pendingSwitch.swap;
+  const runSwitchNow = async () => {
+    if (!canSwitchNow || switchNowBusy) {
+      return;
+    }
+    setSwitchNowBusy(true);
+    setSwitchSaid(null);
+    const skipHistory = member.pendingSwitch?.skipHistory ?? false;
+    const answer = await ask(bridge, project, { call: "memberSwitchNow", name: member.name });
+    setSwitchNowBusy(false);
+    setConfirmSwitchNow(false);
+    if (!answer.ok) {
+      setSwitchSaid({ tone: "bad", text: answer.why });
+      return;
+    }
+    if (answer.reply.reply === "memberSwitched") {
+      const switched = answer.reply.member;
+      const start = answer.reply.start;
+      const isDeferred = start?.kind === "deferred" || (start === undefined && Boolean(switched.pendingSwitch || switched.switchingTo));
+      setSwitchSaid(isDeferred ? null : switchOutcomeWords(switched, start, { skipHistory }));
+    }
+    onChanged();
+  };
   const tryAgain = retry ? (
     <TryAgain member={member.name} name={retry} disabled={busy} onClick={() => void stopOrStart("memberStart")} />
   ) : null;
@@ -218,24 +234,15 @@ export function TerminalCard({
               {member.unread} unread
             </span>
           ) : null}
-          {canOwnHands ? (
-            <button
-              type="button"
-              role="switch"
-              aria-checked={member.ownHands}
-              className="quiet-button hands-switch"
-              title="On: does the work directly. Off: delegates work as board tasks."
-              onClick={() => void turnHands()}
-            >
-              {member.ownHands ? "Own hands: on" : "Own hands: off"}
-            </button>
-          ) : null}
           {standing ? (
             <button
               type="button"
               className="quiet-button"
               title={`Switch ${title} to another harness or model, or start a new session on this one`}
-              onClick={() => setSwitching(true)}
+              onClick={() => {
+                setConfirmSwitchNow(false);
+                setSwitching(true);
+              }}
             >
               Switch
             </button>
@@ -250,7 +257,7 @@ export function TerminalCard({
           </button>
           {/* With no screen at all, the panel below holds the one button. */}
           {member.running || (member.paneId !== null && !canStart) ? tryAgain : null}
-          {member.running ? (
+          {member.running && !isChief ? (
             stopping ? (
               <>
                 <button
@@ -320,11 +327,46 @@ export function TerminalCard({
               </button>
             </span>
           ) : null}
-          {handsProblem ? <span className="terminal-note" data-tone="bad">{handsProblem}</span> : null}
-          {member.switchingTo ? (
-            <span className="terminal-note">Switching to {member.switchingTo} after this turn</span>
-          ) : switchSaid ? (
-            <CardNote text={switchSaid} label={`Dismiss switch note for ${title}`} onDismiss={() => setSwitchSaid(null)} />
+          {pendingText ? (
+            <span className="terminal-note terminal-switch-wait">
+              <span className="terminal-switch-wait-text">{pendingText}</span>
+              {canSwitchNow && !confirmSwitchNow ? (
+                <button
+                  type="button"
+                  className="quiet-button terminal-switch-now"
+                  disabled={switchNowBusy}
+                  onClick={() => setConfirmSwitchNow(true)}
+                >
+                  Switch now…
+                </button>
+              ) : null}
+              {canSwitchNow && confirmSwitchNow ? (
+                <span className="terminal-switch-confirm" role="group" aria-label={`Confirm immediate switch for ${title}`}>
+                  <span className="terminal-switch-consequences">{SWITCH_NOW_CONSEQUENCES}</span>
+                  <span className="terminal-switch-confirm-actions">
+                    <button
+                      type="button"
+                      className="danger-button"
+                      disabled={switchNowBusy}
+                      onClick={() => void runSwitchNow()}
+                    >
+                      {switchNowBusy ? "Switching…" : "Yes, switch now"}
+                    </button>
+                    <button
+                      type="button"
+                      className="quiet-button"
+                      disabled={switchNowBusy}
+                      onClick={() => setConfirmSwitchNow(false)}
+                    >
+                      Cancel
+                    </button>
+                  </span>
+                </span>
+              ) : null}
+            </span>
+          ) : null}
+          {switchSaid ? (
+            <CardNote text={switchSaid.text} tone={switchSaid.tone} label={`Dismiss switch note for ${title}`} onDismiss={() => setSwitchSaid(null)} />
           ) : null}
           {unsaid(problem, member) ? <span className="terminal-note" data-tone="bad">{unsaid(problem, member)}</span> : null}
         </div>
@@ -334,8 +376,8 @@ export function TerminalCard({
           bridge={bridge}
           project={project}
           member={member}
-          onSaid={(words) => {
-            setSwitchSaid(words);
+          onSaid={(words, tone) => {
+            setSwitchSaid({ text: words, tone: tone ?? "ok" });
             onChanged();
           }}
           // Put off to the turn's end: `member.switchingTo` says so above while it waits, so no

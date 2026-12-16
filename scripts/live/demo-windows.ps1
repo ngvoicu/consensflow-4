@@ -93,7 +93,6 @@ try {
     if (-not $up) { throw "the host did not answer" }
 
     Push-Location $project
-    & $cf4 project add | Out-Null
     # The harness's own arguments come after `--`, passed as they are. Codex's: its sandbox on,
     # no question asked, and this folder trusted for this launch only, as a TOML literal
     # string (single quotes: a Windows path holds backslashes, which a TOML basic string reads
@@ -104,11 +103,11 @@ try {
     } else {
         @("--", "--no-session", "--thinking", "low")
     }
+    $projectAdd = @("project", "add", "--harness", $Harness, "--model", $Model) + $own
     $worker = @("team", "add", "w1", "--harness", $Harness, "--model", $Model) + $own
-    $chief = @("team", "add", "chief", "--role", "chief", "--harness", $Harness, "--model", $Model) + $own
     "Session $session; $Harness, $Model; their own arguments: $($own[1..($own.Count - 1)] -join ' ')"
+    & $cf4 @projectAdd | Out-Null
     & $cf4 @worker | Out-Null
-    & $cf4 @chief | Out-Null
     & $cf4 say chief ("This is yours from start to end; I will not click or approve anything. Please get a file named hello.txt " +
         "added to this project, containing the single word hi. Write one task for it and give it to w1; say in the task that the " +
         "file is to be written directly, with no shell command and no git command. When w1 reports, check it yourself: read " +

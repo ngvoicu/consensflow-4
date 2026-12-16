@@ -132,27 +132,25 @@ mod tests {
         ]
     }
 
-    /// Every role's brief at its longest, in both channels and with "do with your own hands" on and
-    /// off: every role held on the team, its project's specs where it has them (the longest
-    /// skill), and `rules` filling both global-rules blocks.
-    fn worst_briefs(rules: &str) -> Vec<(cf_proto::MemberRole, bool, cf_engine::text::Channel, String)> {
+    /// Every role's brief at its longest, in both channels: every role held on the team, its
+    /// project's specs where it has them (the longest skill), and `rules` filling both
+    /// global-rules blocks.
+    fn worst_briefs(rules: &str) -> Vec<(cf_proto::MemberRole, cf_engine::text::Channel, String)> {
         use cf_engine::text::{self, Channel};
         use cf_proto::MemberRole;
         let skill = "/Users/example-user/Library/Application Support/ConsensFlow4/skills/specmint/SKILL.md";
         let mut briefs = Vec::new();
         for role in MemberRole::ALL {
-            for own_hands in [true, false] {
-                for channel in [Channel::Cli, Channel::Mcp] {
-                    let mut brief = text::role_brief(role.word(), role, own_hands, &MemberRole::ALL, channel);
-                    if text::receives_project_specs(role) {
-                        brief = cf_proto::SpecVariant::ALL
-                            .iter()
-                            .map(|variant| text::with_project_specs(brief.clone(), *variant, ".specs", skill))
-                            .max_by_key(String::len)
-                            .unwrap();
-                    }
-                    briefs.push((role, own_hands, channel, text::with_global_rules(brief, role, rules, rules)));
+            for channel in [Channel::Cli, Channel::Mcp] {
+                let mut brief = text::role_brief(role.word(), role, &MemberRole::ALL, channel);
+                if text::receives_project_specs(role) {
+                    brief = cf_proto::SpecVariant::ALL
+                        .iter()
+                        .map(|variant| text::with_project_specs(brief.clone(), role, *variant, ".specs", skill))
+                        .max_by_key(String::len)
+                        .unwrap();
                 }
+                briefs.push((role, channel, text::with_global_rules(brief, role, rules, rules)));
             }
         }
         briefs
@@ -225,9 +223,9 @@ mod tests {
         let mut longest = std::collections::BTreeMap::new();
         let mut past = 0;
         for (kind, rules) in rules_kinds() {
-            for (role, own_hands, channel, brief) in worst_briefs(&rules) {
+            for (role, channel, brief) in worst_briefs(&rules) {
                 let said = answer(&brief).len();
-                let at = format!("{kind} {role:?} own_hands={own_hands} {channel:?}: {said} bytes");
+                let at = format!("{kind} {role:?} {channel:?}: {said} bytes");
                 let most = longest.entry((kind, format!("{channel:?}"))).or_insert(0);
                 *most = (*most).max(said);
                 let instead = cf_engine::text::role_brief_too_long_for_a_hook(channel);
@@ -266,13 +264,12 @@ mod tests {
         let mut longest = std::collections::BTreeMap::new();
         let mut past = 0;
         for (kind, rules) in rules_kinds() {
-            for (role, own_hands, channel, brief) in worst_briefs(&rules) {
+            for (role, channel, brief) in worst_briefs(&rules) {
                 let launch = member_launch(role, &brief, &server, &env);
                 for harness in [&Codex as &dyn Harness, &Claude as &dyn Harness] {
                     let spec = harness.launch(&launch);
                     let bytes = argv_bytes(&spec.program, &spec.args);
-                    let at =
-                        format!("{} {kind} {role:?} own_hands={own_hands} {channel:?}: {bytes} bytes", harness.id());
+                    let at = format!("{} {kind} {role:?} {channel:?}: {bytes} bytes", harness.id());
                     assert!(bytes <= ARGV_SAFE_BOUND, "{at}");
                     let instructions = spec.args.iter().any(|arg| arg.starts_with("developer_instructions="));
                     assert_eq!(instructions, harness.id() == "codex" && spec.briefed, "{at}");
@@ -302,10 +299,10 @@ mod tests {
         let (server, env) = board_server();
         let mut longest = 0;
         for (kind, rules) in rules_kinds() {
-            for (role, own_hands, channel, brief) in worst_briefs(&rules) {
+            for (role, channel, brief) in worst_briefs(&rules) {
                 let spec = cf_harness::Agy.launch(&member_launch(role, &brief, &server, &env));
                 let rule = spec.files.iter().find(|file| file.path.ends_with("consensflow-role.md")).unwrap();
-                let at = format!("{kind} {role:?} own_hands={own_hands} {channel:?}: {} bytes", rule.contents.len());
+                let at = format!("{kind} {role:?} {channel:?}: {} bytes", rule.contents.len());
                 assert!(spec.briefed && rule.contents.len() <= AGY_RULE_MOST, "{at}");
                 longest = longest.max(rule.contents.len());
             }

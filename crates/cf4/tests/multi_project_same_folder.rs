@@ -147,18 +147,59 @@ async fn a_second_project_in_a_folder_is_added_only_with_new_and_the_folder_alon
     let (dir, at) = (shared.dir.as_path(), shared.at());
     let outside = dir.parent().unwrap();
 
+    // Empty folder without --harness is refused before any DB write.
+    let missing = shared.refused(outside, &["project", "add", at, "--name", "Alpha"]).await;
+    assert!(missing.contains("a new project requires a Chief: pass --harness <harness>"), "{missing}");
+    assert!(shared.ok(outside, &["project", "list"]).await.contains("No projects yet."));
+
+    // Atomic creation with --harness creates Alpha + Chief and auto-starts Chief.
+    assert_eq!(
+        shared.ok(outside, &["project", "add", at, "--name", "Alpha", "--harness", "mcp-idle"]).await,
+        format!("Project Alpha (alpha) is started at {at}\n")
+    );
+    // Existing-folder lookup (no --new, no Chief flags) is read-only: returns Alpha without
+    // creating a project, modifying staff, or starting a stopped Chief.
+    shared.ok(dir, &["team", "stop", "chief"]).await;
     let alpha = format!("Project Alpha (alpha) is at {at}.\n");
-    assert_eq!(shared.ok(outside, &["project", "add", at, "--name", "Alpha"]).await, alpha);
     assert_eq!(shared.ok(outside, &["project", "add", at]).await, alpha);
     assert_eq!(shared.ok(dir, &["project", "add"]).await, alpha);
-    let beta = shared.ok(outside, &["project", "add", at, "--new", "--name", "Beta"]).await;
-    assert_eq!(beta, format!("Project Beta (beta) is at {at}.\n"));
+    let alpha_board = shared.board("alpha").await;
+    assert_eq!(alpha_board.members.len(), 1);
+    assert!(!alpha_board.members[0].running && alpha_board.members[0].stopped, "{alpha_board:?}");
+
+    // Chief creation flags without --new on an existing folder are refused explicitly before any write.
+    for args in [
+        &["project", "add", at, "--harness", "mcp-idle"][..],
+        &["project", "add", at, "--chief-name", "boss"][..],
+        &["project", "add", at, "--model", "any"][..],
+        &["project", "add", at, "--effort", "low"][..],
+        &["project", "add", at, "--", "--extra"][..],
+    ] {
+        let why = shared.refused(outside, args).await;
+        assert!(
+            why.contains(&format!(
+                "project already exists in {at}; pass --new to create another project here, or omit Chief options to \
+                 look it up"
+            )),
+            "{args:?}: {why}"
+        );
+    }
+    // --new without --harness is refused before any DB write.
+    let no_harness = shared.refused(outside, &["project", "add", at, "--new", "--name", "Beta"]).await;
+    assert!(no_harness.contains("a new project requires a Chief: pass --harness <harness>"), "{no_harness}");
+
+    let beta = shared.ok(outside, &["project", "add", at, "--new", "--name", "Beta", "--harness", "mcp-idle"]).await;
+    assert_eq!(beta, format!("Project Beta (beta) is started at {at}\n"));
 
     let which = format!(
-        "multiple projects already share {at}: alpha, beta — pass --new to create another project here, \
-         or use --project <slug>"
+        "multiple projects already share {at}: alpha, beta — pass --new --harness <harness> to create another \
+         project here, or use --project <slug>"
     );
-    for (cwd, args) in [(outside, &["project", "add", at][..]), (dir, &["project", "add"][..])] {
+    for (cwd, args) in [
+        (outside, &["project", "add", at][..]),
+        (dir, &["project", "add"][..]),
+        (outside, &["project", "add", at, "--harness", "mcp-idle"][..]),
+    ] {
         let why = shared.refused(cwd, args).await;
         assert!(why.contains(&which), "{args:?}: {why}");
     }
@@ -199,8 +240,10 @@ async fn a_second_project_in_a_folder_is_added_only_with_new_and_the_folder_alon
 
     let sub = dir.join("sub");
     std::fs::create_dir_all(sub.join("deep")).unwrap();
-    let gamma = shared.ok(outside, &["project", "add", sub.to_str().unwrap(), "--name", "Gamma"]).await;
-    assert_eq!(gamma, format!("Project Gamma (gamma) is at {}.\n", sub.display()));
+    let gamma = shared
+        .ok(outside, &["project", "add", sub.to_str().unwrap(), "--name", "Gamma", "--harness", "mcp-idle"])
+        .await;
+    assert_eq!(gamma, format!("Project Gamma (gamma) is started at {}\n", sub.display()));
     for cwd in [sub.clone(), sub.join("deep")] {
         assert_eq!(shared.board_from(&cwd, &[]).await.project.slug, "gamma", "{}", cwd.display());
     }
@@ -217,17 +260,11 @@ async fn a_second_project_in_a_folder_is_added_only_with_new_and_the_folder_alon
 async fn two_projects_in_one_folder_with_the_same_team_never_reach_each_other() {
     let shared = Shared::new().await;
     let (dir, at) = (shared.dir.as_path(), shared.at());
-    shared.ok(dir, &["project", "add", "--name", "Alpha"]).await;
-    shared.ok(dir, &["project", "add", "--new", "--name", "Beta"]).await;
+    shared.ok(dir, &["project", "add", "--name", "Alpha", "--harness", "mcp-idle"]).await;
+    shared.ok(dir, &["project", "add", "--new", "--name", "Beta", "--harness", "mcp-idle"]).await;
     let mut chiefs = Vec::new();
     for slug in ["alpha", "beta"] {
-        for args in [
-            &["team", "add", "chief", "--role", "chief", "--harness", "mcp-idle"][..],
-            &["team", "add", "w1", "--harness", "cli-idle"],
-            &["team", "start", "chief"],
-        ] {
-            shared.ok(dir, &[&["--project", slug], args].concat()).await;
-        }
+        shared.ok(dir, &["--project", slug, "team", "add", "w1", "--harness", "cli-idle"]).await;
         chiefs.push(shared.host.live_grant(slug, "chief", None).await);
     }
     assert_ne!(chiefs[0], chiefs[1]);
@@ -243,9 +280,9 @@ async fn two_projects_in_one_folder_with_the_same_team_never_reach_each_other() 
     assert_eq!(code, 0, "{err}");
     let BoardReply::Board { board } = serde_json::from_str(&out).unwrap() else { panic!("{out}") };
     assert_eq!(board.project.slug, "alpha");
-    let sneaky = ["project", "add", "--new", "--name", "Sneaky"];
+    let sneaky = ["project", "add", "--new", "--name", "Sneaky", "--harness", "mcp-idle"];
     let (code, _, why) = shared.cf4_with(dir, &alpha_chief, &sneaky, "").await;
-    assert!(code == 1 && why.contains("only the person may add a project"), "{code}: {why}");
+    assert!(code == 1 && why.contains("only the person may start a project"), "{code}: {why}");
     assert_eq!(shared.ok(dir, &["project", "list"]).await.lines().filter(|line| line.contains(at)).count(), 2);
 
     // Beta's Chief over MCP, from the same folder.

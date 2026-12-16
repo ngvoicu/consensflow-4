@@ -7,41 +7,9 @@ use super::*;
 async fn member_start_refuses_chief_and_lead_while_project_is_paused() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
-    let project_dir = tmp.path().join("paused-proj");
-    std::fs::create_dir_all(&project_dir).unwrap();
-    rt.handle(
-        None,
-        None,
-        None,
-        None,
-        BoardCall::ProjectAdd {
-            dir: project_dir.to_string_lossy().into_owned(),
-            name: Some("p".into()),
-            new_project: false,
-        },
-    )
-    .unwrap();
+    project_with_chief(&rt, tmp.path(), "p");
     rt.handle(None, Some("p"), None, None, BoardCall::ProjectClose).unwrap();
-    for (name, role) in [("chief", MemberRole::Chief), ("lead1", MemberRole::Lead)] {
-        rt.handle(
-            None,
-            Some("p"),
-            None,
-            None,
-            BoardCall::MemberAdd {
-                name: name.into(),
-                role,
-                tier: None,
-                harness: "mock".into(),
-                model: None,
-                effort: None,
-                read: None,
-                args: Vec::new(),
-                own_hands: None,
-            },
-        )
-        .unwrap();
-    }
+    rt.handle(None, Some("p"), None, None, hired("lead1", MemberRole::Lead, "mock", &[])).unwrap();
     let lead = rt.board.ledger().member_by_name(1, "lead1").unwrap().unwrap();
     rt.board.ledger().member_set_stopped(lead.id, true).unwrap();
 
@@ -60,57 +28,12 @@ async fn member_start_refuses_chief_and_lead_while_project_is_paused() {
 async fn project_remove_clears_all_rows_and_launches_without_touching_project_dir() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(20_000)));
-    let dir_a = tmp.path().join("proj-a");
-    let dir_b = tmp.path().join("proj-b");
-    std::fs::create_dir_all(&dir_a).unwrap();
-    std::fs::create_dir_all(&dir_b).unwrap();
-    let keep_file = dir_a.join("keep.txt");
+    let alpha = project_with_chief(&rt, tmp.path(), "alpha");
+    let w1 = member_on(&rt, &alpha, "w1", MemberRole::Worker, "mock", None, None);
+    project_with_chief(&rt, tmp.path(), "beta");
+    let keep_file = Path::new(&alpha.dir).join("keep.txt");
     std::fs::write(&keep_file, "important code").unwrap();
 
-    rt.handle(
-        None,
-        None,
-        None,
-        None,
-        BoardCall::ProjectAdd {
-            dir: dir_a.to_string_lossy().into_owned(),
-            name: Some("alpha".into()),
-            new_project: false,
-        },
-    )
-    .unwrap();
-    rt.handle(
-        None,
-        None,
-        None,
-        None,
-        BoardCall::ProjectAdd {
-            dir: dir_b.to_string_lossy().into_owned(),
-            name: Some("beta".into()),
-            new_project: false,
-        },
-    )
-    .unwrap();
-    for (name, role, tier) in [("chief", MemberRole::Chief, None), ("w1", MemberRole::Worker, Some(Tier::Standard))] {
-        rt.handle(
-            None,
-            Some("alpha"),
-            None,
-            None,
-            BoardCall::MemberAdd {
-                name: name.into(),
-                role,
-                tier,
-                harness: "mock".into(),
-                model: None,
-                effort: None,
-                read: None,
-                args: Vec::new(),
-                own_hands: None,
-            },
-        )
-        .unwrap();
-    }
     rt.handle(
         None,
         Some("alpha"),
@@ -127,7 +50,6 @@ async fn project_remove_clears_all_rows_and_launches_without_touching_project_di
         },
     )
     .unwrap();
-    let w1 = rt.board.ledger().member_by_name(1, "w1").unwrap().unwrap();
     // Create T-1, archive conversation + said line, create continued T-2 (--after T-1), plus a threaded message.
     rt.handle(
         None,
@@ -186,7 +108,6 @@ async fn project_remove_clears_all_rows_and_launches_without_touching_project_di
     )
     .unwrap();
     let q = rt.board.ask(&Caller::Member(w1.clone()), Some(2), "Question?").unwrap();
-    let alpha = rt.board.ledger().project_by_slug("alpha").unwrap().unwrap();
     rt.board.answer(&Caller::Person, &alpha, q.id, "Answer.").unwrap();
 
     // Seed per-project launches folder to confirm host cleans it up.
@@ -198,7 +119,7 @@ async fn project_remove_clears_all_rows_and_launches_without_touching_project_di
     let denied = rt.board.project_remove(&Caller::Member(w1.clone()), &alpha);
     assert!(denied.is_err(), "members must not be allowed to remove projects");
 
-    // Person removes `alpha`: succeeds, removes launch dir & all ledger rows, leaves `dir_a` and `beta` intact.
+    // Person removes `alpha`: succeeds, removes launch dir & all ledger rows, leaves its folder and `beta` intact.
     let reply = rt.handle(None, Some("alpha"), None, None, BoardCall::ProjectRemove).unwrap();
     let BoardReply::ProjectRemoved { project, all_ended, .. } = reply else {
         panic!("expected ProjectRemoved, got {reply:?}");
@@ -211,6 +132,34 @@ async fn project_remove_clears_all_rows_and_launches_without_touching_project_di
     assert_eq!(std::fs::read_to_string(&keep_file).unwrap(), "important code", "project folder on disk untouched");
 }
 
+/// A folder is looked up where it leads, however it is written, and nothing comes of it: no
+/// project, no member and no terminal. One that is not there names nothing, and it is the
+/// person's alone to ask.
+#[tokio::test]
+async fn project_lookup_resolves_the_folder_and_starts_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let root = cf_base::paths::canonical(tmp.path()).unwrap();
+    let alpha = project_with_chief(&rt, &root, "alpha");
+    let chief = rt.board.ledger().chief(alpha.id).unwrap().unwrap();
+    rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, 10_000).unwrap();
+    std::fs::create_dir_all(root.join("alpha/src")).unwrap();
+    let look = |caller: Option<&str>, dir: &str| {
+        let dir = root.join(dir).to_string_lossy().into_owned();
+        rt.handle(caller, None, None, None, BoardCall::ProjectLookup { dir })
+    };
+    for dir in ["alpha", "alpha/src/.."] {
+        let BoardReply::Project { project } = look(None, dir).unwrap() else { panic!("expected a project") };
+        assert_eq!((project.slug.as_str(), project.dir.as_str()), ("alpha", alpha.dir.as_str()), "{dir}");
+    }
+    assert!(matches!(look(None, "alpha/src"), Err(BoardError::NotFound(why)) if why.contains("--harness <harness>")));
+    assert!(look(None, "alpha/gone").is_err());
+    assert!(matches!(look(Some("rg-chief"), "alpha"), Err(BoardError::NotAllowed(_))));
+    assert_eq!(rt.board.ledger().projects().unwrap(), std::slice::from_ref(&alpha));
+    assert_eq!(rt.board.ledger().members(alpha.id).unwrap(), [chief]);
+    assert!(rt.slots().is_empty());
+}
+
 /// `UPD-17`: what a restart of the host would cut, over every project, from live terminals only.
 #[cfg(unix)]
 #[tokio::test]
@@ -218,42 +167,12 @@ async fn update_readiness_lists_busy_live_terminals_and_open_or_live_projects() 
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     for slug in ["demo", "shut", "shut-live"] {
-        let dir = tmp.path().join(slug);
-        std::fs::create_dir_all(&dir).unwrap();
-        rt.handle(
-            None,
-            None,
-            None,
-            None,
-            BoardCall::ProjectAdd {
-                dir: dir.to_string_lossy().into_owned(),
-                name: Some(slug.into()),
-                new_project: false,
-            },
-        )
-        .unwrap();
+        project_with_chief(&rt, tmp.path(), slug);
     }
     rt.handle(None, Some("shut"), None, None, BoardCall::ProjectClose).unwrap();
     rt.handle(None, Some("shut-live"), None, None, BoardCall::ProjectClose).unwrap();
     let add = |project: &str, name: &str| {
-        rt.handle(
-            None,
-            Some(project),
-            None,
-            None,
-            BoardCall::MemberAdd {
-                name: name.into(),
-                role: MemberRole::Worker,
-                tier: Some(Tier::Standard),
-                harness: "mock".into(),
-                model: None,
-                effort: None,
-                read: None,
-                args: Vec::new(),
-                own_hands: None,
-            },
-        )
-        .unwrap();
+        rt.handle(None, Some(project), None, None, hired(name, MemberRole::Worker, "mock", &[])).unwrap();
         let project = rt.board.ledger().project_by_slug(project).unwrap().unwrap();
         rt.board.ledger().member_by_name(project.id, name).unwrap().unwrap()
     };
@@ -509,7 +428,7 @@ async fn reassigning_a_lined_task_starts_it_once_when_its_needs_are_met() {
 async fn an_accept_retried_with_its_op_id_while_the_first_holds_the_turn_gets_the_first_reply() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
     let task_new = BoardCall::TaskNew {
         title: "Build".into(),
@@ -653,6 +572,27 @@ async fn dismissing_one_question_refreshes_both_counts_and_replays_after_reopeni
 }
 
 #[tokio::test]
+async fn reading_the_persons_inbox_leaves_failed_starts_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let key = PaneKey::own(worker.id);
+    rt.slots().entry(key).or_default().failed_starts = START_TRIES;
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    rt.board.ask(&Caller::Member(chief), None, "Need a start?").unwrap();
+
+    // Passive inbox read by the person must not rearm failed starts.
+    let reply = rt.handle(None, Some("p"), None, None, BoardCall::Inbox).unwrap();
+    assert!(matches!(reply, BoardReply::Inbox { messages, .. } if messages.len() == 1));
+    assert_eq!(rt.slots()[&key].failed_starts, START_TRIES);
+
+    // An actual act of the person's in the project still rearms failed starts.
+    rt.handle(None, Some("p"), None, None, BoardCall::ProjectDescribe { description: "Updated.".into() }).unwrap();
+    assert_eq!(rt.slots()[&key].failed_starts, 0);
+}
+
+#[tokio::test]
 async fn question_dismiss_refuses_members_wrong_projects_and_invalid_labels_without_changes() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
@@ -758,7 +698,7 @@ async fn a_change_of_what_waits_for_the_person_is_one_the_list_of_projects_shows
 async fn a_task_edit_retried_with_its_op_id_is_done_once_and_task_show_names_its_owner() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
     let task_new = |title: &str, assignee: Option<&str>, needs: Option<Vec<String>>| BoardCall::TaskNew {
         title: title.into(),
@@ -782,7 +722,15 @@ async fn a_task_edit_retried_with_its_op_id_is_done_once_and_task_show_names_its
         (before.state, before.cancelled_needs.as_slice()),
         (cf_proto::TaskState::Lined, ["T-1".to_owned()].as_slice())
     );
-    assert_eq!((before.owner.as_deref(), before.caller_owns), (Some(cf_proto::board::PERSON), true));
+    // What the person gave is its Chief's to decide on.
+    assert_eq!((before.owner.as_deref(), before.caller_owns), (Some("chief"), false));
+    let chief = rt.board.ledger().chief(p.id).unwrap().unwrap();
+    rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, 10_000).unwrap();
+    let call = BoardCall::TaskShow { task_id: Some("T-2".into()) };
+    let BoardReply::Task { task } = rt.handle(Some("rg-chief"), Some("p"), None, None, call).unwrap() else {
+        panic!("expected Task")
+    };
+    assert_eq!((task.owner.as_deref(), task.caller_owns), (Some("chief"), true));
 
     let edit = BoardCall::TaskEdit { task_id: "T-2".into(), brief: Some("Fixed".into()), needs: Some(Vec::new()) };
     let first = rt.handle(None, Some("p"), None, Some("op-edit"), edit.clone()).unwrap();
@@ -814,24 +762,12 @@ fn start_board(
     slug: &str,
     specs: Option<cf_proto::SpecsOverride>,
 ) -> cf_ledger::Project {
-    let spec = |name: &str, role, backup_of: Option<&str>| cf_proto::board::MemberSpec {
-        name: name.into(),
-        role,
-        harness: "mock".into(),
-        model: None,
-        effort: None,
-        read: None,
-        args: Vec::new(),
-        own_hands: false,
-        tier: None,
-        backup_of: backup_of.map(str::to_owned),
-    };
     let members = vec![
-        spec("chief", MemberRole::Chief, None),
-        spec("lead1", MemberRole::Lead, None),
-        spec("w1", MemberRole::Worker, None),
-        spec("w1-backup", MemberRole::Worker, Some("w1")),
-        spec("counsel", MemberRole::Counsel, None),
+        spec("chief", MemberRole::Chief, "mock"),
+        spec("lead1", MemberRole::Lead, "mock"),
+        spec("w1", MemberRole::Worker, "mock"),
+        cf_proto::board::MemberSpec { backup_of: Some("w1".into()), ..spec("w1-backup", MemberRole::Worker, "mock") },
+        spec("counsel", MemberRole::Counsel, "mock"),
     ];
     let call =
         BoardCall::ProjectStart { dir: dir.to_string_lossy().into_owned(), name: Some(slug.into()), members, specs };
@@ -1104,13 +1040,7 @@ async fn two_boards_in_one_folder_with_the_same_team_names_share_nothing() {
 
     // A board in a folder inside the shared one is the innermost: found by its folder alone.
     let sub = dir.join("sub");
-    let add = BoardCall::ProjectAdd {
-        dir: sub.to_string_lossy().into_owned(),
-        name: Some("gamma".into()),
-        new_project: false,
-    };
-    let BoardReply::Project { project: gamma } = call(None, None, add).unwrap() else { panic!("expected a project") };
-    assert_eq!(gamma.slug, "gamma");
+    start_board(&rt, &sub, "gamma", None);
     for named in [sub.clone(), sub.join("deep")] {
         assert_eq!(shown(None, &named.to_string_lossy()).unwrap(), "gamma");
     }
@@ -1342,7 +1272,6 @@ fn hired(name: &str, role: MemberRole, harness: &str, args: &[&str]) -> BoardCal
         effort: None,
         read: None,
         args: args_of(args),
-        own_hands: None,
     }
 }
 
@@ -1377,22 +1306,11 @@ async fn the_latest_conversation_in_a_shared_folder_is_refused_and_one_named_by_
     in_alpha(hired("lead2", MemberRole::Lead, "claude", &["--continue"])).unwrap();
 
     // A second board started in the folder with them is refused whole.
-    let spec = cf_proto::board::MemberSpec {
-        name: "chief".into(),
-        role: MemberRole::Chief,
-        harness: "claude".into(),
-        model: None,
-        effort: None,
-        read: None,
-        args: args_of(&["-c"]),
-        own_hands: false,
-        tier: None,
-        backup_of: None,
-    };
+    let chief = cf_proto::board::MemberSpec { args: args_of(&["-c"]), ..spec("chief", MemberRole::Chief, "claude") };
     let call = BoardCall::ProjectStart {
         dir: dir.to_string_lossy().into_owned(),
         name: Some("beta".into()),
-        members: vec![spec],
+        members: vec![chief],
         specs: None,
     };
     let why = refused(rt.handle(None, None, None, None, call), "alpha", "--resume <id>");

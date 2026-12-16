@@ -20,11 +20,6 @@ read: string | null,
  */
 args: Array<string>, 
 /**
- * For a Chief or a lead: it does the work itself, and gives tasks to workers only when
- * the person asks. Off unless the person turns it on.
- */
-ownHands: boolean, 
-/**
  * For a member that takes tasks: its work tier; standard when none is named. A Chief and
  * a lead have none.
  */

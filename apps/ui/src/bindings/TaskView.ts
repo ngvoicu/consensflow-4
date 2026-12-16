@@ -19,8 +19,8 @@ id: string, title: string, brief: string, state: TaskState, assignee: string | n
  */
 changedAtMs: number, 
 /**
- * What the Chief (the person, with no Chief) recorded it verified itself of a lead's
- * finished feature, and who: there while the feature is checked.
+ * What the Chief recorded it verified itself of a lead's finished feature, and who: there
+ * while the feature is checked.
  */
 checked: CheckView | null, 
 /**

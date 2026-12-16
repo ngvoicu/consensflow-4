@@ -68,7 +68,7 @@ fn rest_of(rt: &BoardRuntime, member_id: i64) -> Option<(u64, String)> {
 async fn an_error_on_a_first_turn_is_told_with_what_the_record_found_by_its_launch_says() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = export_runtime(tmp.path());
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "export", None, None);
     let key = routed_task_on(&rt, &p, &w1);
     in_error(&rt, key, "p1");
@@ -106,7 +106,7 @@ async fn an_error_on_a_first_turn_is_told_with_what_the_record_found_by_its_laun
 async fn a_second_error_in_a_row_on_a_new_task_rests_the_member_alone_for_fifteen_minutes() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = export_runtime(tmp.path());
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None, None);
     // On the same harness and quota bucket: a refusal would rest it too, its errors do not.
     let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "shared", None, None);
@@ -143,7 +143,7 @@ async fn a_second_error_in_a_row_on_a_new_task_rests_the_member_alone_for_fiftee
 async fn a_turn_that_ended_well_or_a_start_by_the_person_starts_the_count_again() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = export_runtime(tmp.path());
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None, None);
     let key = routed_task_on(&rt, &p, &w1);
     in_error(&rt, key, "p1");
@@ -178,7 +178,7 @@ async fn a_turn_that_ended_well_or_a_start_by_the_person_starts_the_count_again(
 async fn an_error_after_its_task_was_reported_done_counts_toward_no_rest() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = export_runtime(tmp.path());
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None, None);
     let key = routed_task_on(&rt, &p, &w1);
     assert!(rt.board.work_under_way(w1.id, key.task).unwrap());
@@ -196,7 +196,7 @@ async fn an_error_after_its_task_was_reported_done_counts_toward_no_rest() {
 async fn what_a_terminal_said_of_its_error_is_told_as_it_was_said() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = export_runtime(tmp.path());
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None, None);
     let key = routed_task_on(&rt, &p, &w1);
     in_error(&rt, key, "p1");
@@ -212,7 +212,7 @@ async fn what_a_terminal_said_of_its_error_is_told_as_it_was_said() {
 async fn a_refusal_or_a_member_that_takes_no_tasks_is_no_error_in_a_row() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = export_runtime(tmp.path());
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None, None);
     let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "shared", None, None);
     let key = routed_task_on(&rt, &p, &w1);
@@ -280,7 +280,7 @@ async fn a_long_quota_reset_rests_no_one_and_keeps_the_worker_held_past_it() {
 async fn an_error_on_a_first_turn_is_told_with_what_the_thread_found_among_its_sessions_says() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), vec![Arc::new(cf_harness::Codex)]);
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "codex", None, None);
     let key = routed_task_on(&rt, &p, &w1);
     in_error(&rt, key, "p1");
@@ -327,7 +327,7 @@ async fn an_error_on_a_first_turn_is_told_with_what_the_thread_found_among_its_s
 async fn a_second_error_on_the_same_task_in_the_same_round_rests_the_member_and_tells_no_one_again() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = export_runtime(tmp.path());
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "shared", None, None);
     let key = routed_task_on(&rt, &p, &w1);
     for pane in ["p1", "p2"] {
@@ -364,7 +364,7 @@ fn agy_quota_said() -> cf_harness::record::Refusal {
 async fn agy_quota_reached_said_only_in_its_terminal_holds_a_worker_with_no_backup_and_rests_no_one() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = named_runtime(tmp.path());
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", Some("gemini-3.1-pro-high"), None);
     let key = routed_task_on(&rt, &p, &w1);
     in_error(&rt, key, "p1");
@@ -412,7 +412,7 @@ async fn agy_quota_reached_said_only_in_its_terminal_holds_a_worker_with_no_back
 async fn agy_quota_reached_said_only_in_its_terminal_holds_only_the_lead() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = named_runtime(tmp.path());
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let lead1 = member_on(&rt, &p, "lead1", MemberRole::Lead, "agy", Some("gemini-3.1-pro-high"), None);
     let lead2 = member_on(&rt, &p, "lead2", MemberRole::Lead, "agy", Some("gemini-3-flash"), None);
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", Some("gemini-3-flash"), None);
@@ -500,7 +500,7 @@ async fn a_quota_said_in_a_terminal_with_no_reset_asks_its_harnesss_own_command_
     use std::os::unix::fs::PermissionsExt as _;
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), vec![Arc::new(ProbedHarness)]);
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "probed", Some("m1"), None);
     let key = routed_task_on(&rt, &p, &w1);
     in_error(&rt, key, "p1");
@@ -547,7 +547,7 @@ async fn a_quota_said_in_a_terminal_with_no_reset_asks_its_harnesss_own_command_
 async fn claude_status_only_limit_uses_the_named_family_keeps_the_provider_reset_and_rests_no_one() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let source = member_on(&rt, &p, "fe2", MemberRole::Frontend, "claude", None, None);
     let key = routed_task_on(&rt, &p, &source);
     in_error(&rt, key, "p1");
@@ -584,7 +584,7 @@ async fn qm_rate_neither_moves_nor_counts_as_an_error() {
             Arc::new(ManualClock::at(NOW)),
             vec![Arc::new(MockHarness("mock")), Arc::new(cf_harness::Claude), Arc::new(cf_harness::Devin)],
         );
-        let p = project_of(&rt, tmp.path(), "p");
+        let p = project_with_chief(&rt, tmp.path(), "p");
         let w = member_on(&rt, &p, "w1", MemberRole::Worker, harness, Some("opus"), None);
         if backup {
             member_on(&rt, &p, "w1-b", MemberRole::Worker, "mock", None, Some(w.id));
@@ -615,7 +615,7 @@ async fn qm_completed_turn_with_a_rate_refusal_stays_on_its_worker() {
         Arc::new(ManualClock::at(NOW)),
         vec![Arc::new(MockHarness("mock")), Arc::new(cf_harness::Devin)],
     );
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let worker = member_on(&rt, &p, "w1", MemberRole::Worker, "devin", None, None);
     member_on(&rt, &p, "w1-b", MemberRole::Worker, "mock", None, Some(worker.id));
     let key = routed_task_on(&rt, &p, &worker);
@@ -640,7 +640,7 @@ async fn qm_completed_turn_with_a_rate_refusal_stays_on_its_worker() {
 async fn qm_pi_status_cannot_revive_a_discarded_attempt() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), vec![Arc::new(cf_harness::Pi)]);
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w = member_on(&rt, &p, "w1", MemberRole::Worker, "pi", None, None);
     let key = routed_task_on(&rt, &p, &w);
     let at = EpochMs::from_raw(1_796_140_800_000);
@@ -720,7 +720,7 @@ async fn qm_record_only_rate_never_falls_through_to_an_ordinary_error() {
                 Arc::new(ManualClock::at(NOW)),
                 vec![Arc::new(MockHarness("mock")), Arc::new(cf_harness::Devin), Arc::new(cf_harness::Agy)],
             );
-            let p = project_of(&rt, tmp.path(), "p");
+            let p = project_with_chief(&rt, tmp.path(), "p");
             let worker = member_on(&rt, &p, "w1", MemberRole::Worker, id, None, None);
             if backup {
                 member_on(&rt, &p, "w1-b", MemberRole::Worker, "mock", None, Some(worker.id));

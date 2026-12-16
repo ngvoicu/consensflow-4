@@ -699,9 +699,7 @@ export function App({
                       type="button"
                       className="quiet-button"
                       aria-label={`Resume ${saidOf(one)}`}
-                      // Known only for the project loaded here: others are refused by the host, in words.
-                      disabled={sidebarBusy === one.slug || (board?.project.slug === one.slug && chief === null)}
-                      title={board?.project.slug === one.slug && chief === null ? "Add a Chief in Project settings before resuming" : undefined}
+                      disabled={sidebarBusy === one.slug}
                       onClick={() => void resumeProjectFor(one.slug)}
                     >
                       {sidebarBusy === one.slug ? "Resuming…" : "Resume"}
@@ -800,7 +798,6 @@ export function App({
                   onToggle={() => toggleWorkspaceColumn(col)}
                   onFocusColumn={() => setFocusedColumn("chief")}
                   onLit={() => chief && setLit(chief.name)}
-                  onOpenSettings={() => setDialog({ kind: "settings", slug: board.project.slug, fromMenu: false })}
                   onChanged={refresh}
                 />
               ) : col.id === "board" ? (

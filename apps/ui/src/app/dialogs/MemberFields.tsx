@@ -34,7 +34,7 @@ export function useHarnesses(bridge: Bridge): { harnesses: HarnessView[] | null;
   return { harnesses, problem };
 }
 
-export const emptyDraft = (name: string): MemberDraft => ({ name, harness: "", model: "", effort: "", read: null, args: [], ownHands: false, role: "worker", tier: "" });
+export const emptyDraft = (name: string): MemberDraft => ({ name, harness: "", model: "", effort: "", read: null, args: [], role: "worker", tier: "" });
 
 /** What a member runs on, as one line: "Pi · openai/gpt-5.6-luna · low". */
 export const runsOnWords = (member: MemberView) => [harnessName(member.harness), member.modelName ?? member.model, member.effort].filter(Boolean).join(" · ");
@@ -381,16 +381,5 @@ export function RoleAndTier({ draft, onChange, about, tierOnly = false }: { draf
         </label>
       )}
     </>
-  );
-}
-
-/** Chief's "do with your own hands" toggle. */
-export function OwnHands({ draft, onChange, about }: { draft: MemberDraft; onChange: (draft: MemberDraft) => void; about: string }) {
-  return (
-    <label className="own-hands">
-      <input type="checkbox" aria-label={`Do with its own hands: ${about}`} checked={draft.ownHands} onChange={(event) => onChange({ ...draft, ownHands: event.target.checked })} />
-      Do with its own hands
-      <span className="dialog-help">On: does the work directly. Off: delegates work as tasks on the board. Toggle anytime on its terminal.</span>
-    </label>
   );
 }

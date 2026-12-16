@@ -249,7 +249,7 @@ export function AddMachineDialog({
             </label>
             <fieldset className="project-section">
               <legend>Background service</legend>
-              <label className="own-hands">
+              <label className="choice-row">
                 <input
                   type="radio"
                   name="runMode"
@@ -259,7 +259,7 @@ export function AddMachineDialog({
                 />
                 User service (default — no admin required, uses your desktop keychain)
               </label>
-              <label className="own-hands">
+              <label className="choice-row">
                 <input
                   type="radio"
                   name="runMode"

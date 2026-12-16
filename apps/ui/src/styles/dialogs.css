@@ -32,7 +32,9 @@ dialog.dialog-wide > .dialog-form { gap: 18px; padding: 24px 28px 26px; }
 .dialog-header { display: grid; gap: 4px; min-width: 0; }
 .dialog-form h2 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -.015em; line-height: 1.25; }
 .dialog-form label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; font-size: 12px; color: var(--muted); }
-.dialog-form label.own-hands { grid-template-columns: auto minmax(0, 1fr); }
+/* A checkbox or a radio with its words beside it, and what it means under them. */
+.dialog-form label.choice-row { grid-template-columns: auto minmax(0, 1fr); column-gap: 8px; align-items: center; }
+.dialog-form label.choice-row > .dialog-help { grid-column: 2; }
 .dialog-form input, .dialog-form select, .dialog-form textarea {
   padding: 6px 10px;
   border-radius: 6px;
@@ -50,7 +52,7 @@ dialog.dialog-wide > .dialog-form { gap: 18px; padding: 24px 28px 26px; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.dialog-form label.own-hands > input[type="checkbox"] { width: 15px; height: 15px; margin: 0; accent-color: var(--violet); }
+.dialog-form label.choice-row > input { width: 15px; height: 15px; margin: 0; padding: 0; accent-color: var(--violet); }
 .dialog-form textarea { resize: vertical; }
 .dialog-form .strips { margin: 0; }
 .dialog-help { margin: 0; font-size: 12px; line-height: 1.48; color: var(--muted); }
@@ -91,9 +93,9 @@ dialog.dialog-wide .project-section > .dialog-help { max-width: 96ch; }
   background: rgba(255, 255, 255, .012);
 }
 dialog.dialog-wide .project-section { padding: 14px 18px 16px; gap: 12px; }
-.project-section legend, .staff-add legend, .switch-when legend { padding: 0 6px; font: 700 10px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--muted); }
-/* Switch: when it takes effect for one mid-turn. A quiet group, as a project's section is. */
-.switch-when {
+.project-section legend, .staff-add legend, .switch-when legend, .switch-context legend { padding: 0 6px; font: 700 10px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--muted); }
+/* Switch: timing and context groups, styled quietly like a project section. */
+.switch-when, .switch-context {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 8px;
@@ -104,8 +106,20 @@ dialog.dialog-wide .project-section { padding: 14px 18px 16px; gap: 12px; }
   padding: 10px 14px 12px;
   background: rgba(255, 255, 255, .012);
 }
-.switch-when label.own-hands > input[type="radio"] { width: 15px; height: 15px; margin: 0; padding: 0; accent-color: var(--violet); }
-.switch-when label.own-hands:has(> input:checked) { color: var(--text); }
+:is(.switch-when, .switch-context) label.choice-row:has(> input:checked) { color: var(--text); }
+.switch-pending {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 10px 14px;
+  border: 1px solid var(--line-soft);
+  border-left: 2px solid var(--amber);
+  border-radius: 8px;
+  background: rgba(252, 211, 77, .05);
+}
+.switch-pending-head { margin: 0; font-size: 12px; line-height: 1.45; color: var(--text); overflow-wrap: anywhere; }
+.switch-pending-head strong { color: var(--amber); }
+.switch-pending-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
 /* A member's form, where it was opened: lit violet, as what the person is about to add or change. */
 .staff-add {
   display: flex;
@@ -156,7 +170,6 @@ dialog.dialog-wide .project-section { padding: 14px 18px 16px; gap: 12px; }
 .staff-add label.model-filter { flex-basis: 210px; }
 .staff-add label.model-field { flex: 1 1 250px; min-width: 210px; max-width: min(440px, 100%); }
 .staff-add label:has(.name-edit-row) { flex: 0 1 286px; min-width: 220px; max-width: 100%; }
-.staff-add label.own-hands { grid-template-columns: auto minmax(0, 1fr); flex: 1 0 100%; max-width: none; order: 3; }
 .staff-add > .model-read { order: 2; flex-basis: 100%; }
 .staff-add > .member-args { order: 2; flex-basis: 100%; margin: 0; font-size: 12px; color: var(--muted); }
 .staff-add > .dialog-note:not(.model-read):not(.slot-names-preview),

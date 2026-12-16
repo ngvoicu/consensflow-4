@@ -89,8 +89,8 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   startedOn: null,
   restartsAtRest: false,
   switchingTo: null,
+  atRest: false,
   note: null,
-  ownHands: false,
   backupOf: null,
   tier: "standard",
   terminals: [],
@@ -160,6 +160,62 @@ const press = (page: HTMLElement, label: string) => {
   );
   if (!button) throw new Error(`no button ${label}`);
   act(() => button.click());
+};
+
+const hostInfo = (bootId: string) => ({ hostId: "h1", bootId, os: "macos", arch: "aarch64", hostname: "local", homeDir: "/Users/test", pathSep: "/", capabilities: [] as string[] });
+
+/** A link to a host that shows `currentBoard`, and that goes and comes back as the test says. */
+function linkThroughDrops(currentBoard = board([chief], [])) {
+  let linkState: LinkState = { kind: "connected", hostVersion: "4.0.0-alpha.10", since: 1, host: hostInfo("b1") };
+  const stateListeners = new Set<() => void>();
+  const attaches: Array<{ pane: string; since: number | null }> = [];
+  const detaches: Array<{ pane: string; attach: number | null | undefined }> = [];
+  const link: Link = {
+    state: () => linkState,
+    onState: (fn) => {
+      stateListeners.add(fn);
+      return () => stateListeners.delete(fn);
+    },
+    onEvent: () => () => undefined,
+    request: async (req: HostRequest): Promise<HostResponse> => {
+      if (req.op === "paneAttach") {
+        attaches.push({ pane: req.pane_id, since: req.since_seq });
+        return {
+          kind: "paneAttached",
+          attach: attaches.length,
+          pane: { paneId: req.pane_id, cols: 100, rows: 30, seq: 5, alive: true, exitCode: null, rootStatus: null, subStatuses: [] },
+          replay_base64: "",
+          replay_end_seq: 5,
+          truncated: false,
+          replay_chunked: false,
+        };
+      }
+      if (req.op === "paneDetach") {
+        detaches.push({ pane: req.pane_id, attach: req.attach });
+        return { kind: "ok" };
+      }
+      if (req.op === "board" && req.call.call === "projectList") {
+        return { kind: "board", reply: { reply: "projects", projects: [currentBoard.project] } };
+      }
+      if (req.op === "board" && req.call.call === "show") {
+        return { kind: "board", reply: { reply: "board", board: currentBoard } };
+      }
+      return { kind: "ok" };
+    },
+  };
+  const become = (next: LinkState) => {
+    linkState = next;
+    act(() => {
+      for (const fn of stateListeners) fn();
+    });
+  };
+  return { link, attaches, detaches, become };
+}
+
+const flush = async () => {
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 10));
+  });
 };
 
 afterEach(() => {
@@ -259,7 +315,8 @@ describe("a member's note shown in two places (R5)", () => {
 
 describe("a Chief or Counsel whose pane ended and is kept (R4)", () => {
   const counsel = member("counsel", { role: "counsel", tier: null });
-  for (const [who, seat] of [["Chief", chief], ["Counsel", counsel]] as const) {
+  // While it runs, only the Counsel's can be stopped from here.
+  for (const [who, seat, whileRunning] of [["Chief", chief, ["Switch", "History"]], ["Counsel", counsel, ["Switch", "History", "Stop"]]] as const) {
     it(`offers Start in the ${who}'s card head, never beside Stop`, async () => {
       const calls: BoardCall[] = [];
       const recording: Bridge = {
@@ -273,8 +330,7 @@ describe("a Chief or Counsel whose pane ended and is kept (R4)", () => {
       const page = live(<TerminalCard bridge={recording} project="p" member={dead} since={1} lit={false} onKeys={nothing} onChanged={nothing} />);
       const head = page.querySelector(".terminal-head .terminal-tools");
       const labels = [...(head?.querySelectorAll("button") ?? [])].map((one) => one.textContent);
-      expect(labels).toContain("Start");
-      expect(labels).not.toContain("Stop");
+      expect(labels).toEqual(["Switch", "History", "Start"]);
       // The kept pane is still shown, not the off panel.
       expect(page.querySelector(".terminal-off")).toBeNull();
       await act(async () => press(page, "Start"));
@@ -285,10 +341,158 @@ describe("a Chief or Counsel whose pane ended and is kept (R4)", () => {
       const running = { ...dead, running: true, status: { state: "idle" as const } };
       const again = live(<TerminalCard bridge={recording} project="p" member={running} since={1} lit={false} onKeys={nothing} onChanged={nothing} />);
       const now = [...again.querySelectorAll(".terminal-head .terminal-tools button")].map((one) => one.textContent);
-      expect(now).toContain("Stop");
-      expect(now).not.toContain("Start");
+      expect(now).toEqual(whileRunning);
     });
   }
+});
+
+describe("which terminals can be stopped from their card", () => {
+  const CHIEF_TOOLS = ["Switch", "History"];
+  const tools = (card: Element | null) => [...(card?.querySelectorAll(".terminal-tools button") ?? [])].map(text);
+  const seat = (name: string, over: Partial<MemberView>) =>
+    member(name, { tier: null, running: true, paneId: `pane-${name}`, status: { state: "working" }, terminals: [terminal(null, `pane-${name}`)], ...over });
+  const recorder = () => {
+    const calls: BoardCall[] = [];
+    const recording: Bridge = {
+      request: async (req) => {
+        if (req.op === "board") calls.push(req.call);
+        return { kind: "ok" };
+      },
+      onEvent: () => () => undefined,
+    };
+    return { calls, recording };
+  };
+  const cardOf = (recording: Bridge, one: MemberView) =>
+    live(<TerminalCard bridge={recording} project="p" member={one} since={1} lit={false} onKeys={nothing} onChanged={nothing} />);
+
+  // Neither a Chief's name nor its harness says what it is: only its role does.
+  const chiefs = [["chief", "claude"], ["boss", "codex"], ["w1", "pi"], ["lead1", "agy"]] as const;
+  const columns = [["open", false, false], ["collapsed", true, false], ["railed", true, true]] as const;
+  const states = [{ state: "idle" }, { state: "working", msg: "on it" }, { state: "blocked", kind: "permission", msg: "allow it?" }, { state: "error", msg: "rate limit" }] as const;
+  it.each(chiefs)("offers no Stop for a Chief named %s on %s, whatever it does and however its column stands", (name, harness) => {
+    for (const [stands, collapsed, autoRailed] of columns) {
+      for (const status of states) {
+        const page = drawn(
+          <ChiefColumn bridge={bridge} project="p" chief={seat(name, { role: "chief", harness, status })} since={1} lit collapsed={collapsed} autoRailed={autoRailed} foldsTo="left" reveal={null} onToggle={nothing} onFocusColumn={nothing} onLit={nothing} onChanged={nothing} />,
+        );
+        // Exactly these two: no Stop, none disabled in its place, and nothing to confirm.
+        expect(tools(page.querySelector(".terminal-card")), `${stands}, ${status.state}`).toEqual(CHIEF_TOOLS);
+        expect(page.querySelector(".terminal-tools :is(:disabled, .danger-button)"), `${stands}, ${status.state}`).toBeNull();
+      }
+    }
+  });
+
+  it("keeps Stop off the Chief, and on everyone else, through every arrangement of the window's columns", async () => {
+    const boss = seat("boss", { role: "chief" });
+    const team = [boss, seat("counsel", { role: "counsel" }), seat("lead1", { role: "lead" }), w1];
+    const { link } = linkThroughDrops(board(team, [task(1, "working", "w1")]));
+    const page = live(<App link={link} />);
+    await flush();
+    await flush();
+    const railed = () =>
+      [...page.querySelectorAll(".workspace-col:not([hidden])")].map((one) => `${one.getAttribute("data-column")}${one.hasAttribute("data-collapsed") ? " (rail)" : ""}`);
+    const seen = new Set<string>();
+    const check = () => {
+      seen.add(railed().join(" | "));
+      expect(tools(page.querySelector(".chief-col .terminal-card")), railed().join(" | ")).toEqual(CHIEF_TOOLS);
+      expect(page.querySelector(".chief-col .danger-button")).toBeNull();
+      expect(tools(page.querySelector(".terminal-card[data-role='counsel']"))).toEqual(["Switch", "History", "Stop"]);
+    };
+    check();
+    for (const turn of ["Show @lead1's terminal", "Show @w1's terminal", "Hide Terminals", "Hide Chief", "Show Chief", "Hide Board", "Show Terminals"]) {
+      press(page, turn);
+      await flush();
+      check();
+    }
+    expect(tools(page.querySelector(".terminal-card[data-role='lead']"))).toContain("Stop");
+    expect(tools(page.querySelector(".terminal-card[data-role='worker']"))).toContain("Stop");
+    // The turns above did rearrange the window, the Chief's column railed among them.
+    expect(seen.size).toBeGreaterThan(4);
+    expect([...seen].some((one) => one.includes("chief (rail)"))).toBe(true);
+  });
+
+  it.each([
+    ["Counsel", seat("counsel", { role: "counsel" })],
+    ["lead", seat("lead1", { role: "lead" })],
+    ["worker", member("w2", { running: true, paneId: "pane-w2", status: { state: "working" } })],
+    // Named as a Chief often is, and not one.
+    ["worker named chief", member("chief", { running: true, paneId: "pane-chief", status: { state: "working" } })],
+  ])("asks before it stops a %s, and stops it once told", async (_who, one) => {
+    const { calls, recording } = recorder();
+    const page = cardOf(recording, one);
+    const before = tools(page);
+    expect(before).toContain("Stop");
+    press(page, "Stop");
+    expect(tools(page)).toEqual([...before.filter((label) => label !== "Stop"), "Yes, stop", "Cancel"]);
+    press(page, "Cancel");
+    expect(tools(page)).toEqual(before);
+    expect(calls).toEqual([]);
+    press(page, "Stop");
+    await act(async () => press(page, "Yes, stop"));
+    expect(calls).toEqual([{ call: "memberStop", name: one.name }]);
+  });
+
+  it.each([
+    ["stopped from the command line", { stopped: true, off: "stopped" as const }],
+    ["ended by itself", { off: "ended" as const }],
+  ])("starts again a Chief whose terminal was %s", async (_how, how) => {
+    const { calls, recording } = recorder();
+    const page = cardOf(recording, seat("boss", { role: "chief", running: false, paneId: null, status: null, terminals: [], ...how }));
+    expect(tools(page)).toEqual(CHIEF_TOOLS);
+    const start = [...page.querySelectorAll<HTMLButtonElement>(".terminal-off button")];
+    expect(start.map(text)).toEqual(["Start"]);
+    await act(async () => start[0]?.click());
+    expect(calls).toEqual([{ call: "memberStart", name: "boss" }]);
+  });
+
+  it("ends the Chief's terminal with its project's Close, and has it back with Resume", async () => {
+    const boss = seat("boss", { role: "chief" });
+    const asleep = { ...boss, running: false, paneId: null, status: null, off: "paused" as const, terminals: [] };
+    const calls: string[] = [];
+    let shown = board([boss], []);
+    const { link } = linkThroughDrops(shown);
+    const listeners = new Set<(event: HostEvent) => void>();
+    const become = (paused: boolean) => {
+      shown = { ...shown, project: { ...shown.project, paused }, members: [paused ? asleep : boss], change: shown.change + 1 };
+      for (const fn of listeners) fn({ event: "boardChanged", project: "p", change: shown.change, listed: true });
+      return shown.project;
+    };
+    const host: Link = {
+      ...link,
+      onEvent: (fn) => {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+      request: async (req) => {
+        const call = req.op === "board" ? req.call.call : null;
+        if (call === "projectList") return { kind: "board", reply: { reply: "projects", projects: [shown.project] } };
+        if (call === "show") return { kind: "board", reply: { reply: "board", board: shown } };
+        if (call !== "projectClose" && call !== "projectResume") return link.request(req);
+        calls.push(call);
+        return call === "projectClose"
+          ? { kind: "board", reply: { reply: "projectClosed", project: become(true), ended: ["boss"], all_ended: true } }
+          : { kind: "board", reply: { reply: "projectResumed", project: become(false), started: ["boss"], not_started: [] } };
+      },
+    };
+    const page = live(<App link={host} />);
+    await flush();
+    await flush();
+    const own = () => page.querySelector(".chief-col .terminal-card");
+    expect(own()?.querySelector(".terminal-host")).not.toBeNull();
+    press(page, "Close p");
+    await flush();
+    await flush();
+    expect(own()?.querySelector(".terminal-host")).toBeNull();
+    expect(tools(own())).toEqual(CHIEF_TOOLS);
+    const resume = page.querySelector<HTMLButtonElement>("button[aria-label='Resume p']");
+    expect(resume?.disabled).toBe(false);
+    press(page, "Resume p");
+    await flush();
+    await flush();
+    expect(calls).toEqual(["projectClose", "projectResume"]);
+    expect(own()?.querySelector(".terminal-host")).not.toBeNull();
+    expect(tools(own())).toEqual(CHIEF_TOOLS);
+  });
 });
 
 describe("notes in a terminal card's head (T-173)", () => {
@@ -434,7 +638,7 @@ describe("notes in a terminal card's head (T-173)", () => {
       await settled();
       expect(field("Harness for the switch of chief").value).toBe("pi");
       if (model !== null) pick("Model for the switch of chief", model);
-      if (!history) act(() => page.querySelector<HTMLInputElement>("[aria-label='Read earlier history: the switch of chief']")?.click());
+      if (!history) act(() => page.querySelector<HTMLInputElement>("[aria-label='Start fresh']")?.click());
       expect(page.querySelector("form button[type=submit]")?.textContent).toBe(model === null ? "New session" : "Switch");
       await act(async () => page.querySelector("form")?.requestSubmit());
       await settled();
@@ -494,7 +698,7 @@ describe("notes in a terminal card's head (T-173)", () => {
           one.dispatchEvent(new Event("change", { bubbles: true }));
         });
       }
-      if (!history) act(() => page.querySelector<HTMLInputElement>("[aria-label='Read earlier history: the switch of chief']")?.click());
+      if (!history) act(() => page.querySelector<HTMLInputElement>("[aria-label='Start fresh']")?.click());
       await act(async () => page.querySelector("form")?.requestSubmit());
       await settled();
       expect(page.querySelector("#switch-title")).toBeNull();
@@ -1375,6 +1579,7 @@ describe("board link displays", () => {
     expect(text(own.querySelector(".terminal-limit .limit-line"))).toMatch(/^Usage limit reached · refused .*14:02 · provider gave no reset time$/);
     const again = [...own.querySelectorAll<HTMLButtonElement>(".terminal-tools button")].find((one) => text(one) === "Try @chief again now")!;
     expect(again.getAttribute("aria-label")).toBe("Try @chief again now");
+    expect([...own.querySelectorAll(".terminal-tools button")].map(text)).toEqual(["Switch", "History", "Try @chief again now"]);
     // Its Board row says the same and holds no control: the seat's retry is on its card and in Settings.
     expect(text(page.querySelector("tr.chief-lane .limit-coverage"))).toBe("Its work on hold · no backup");
     expect(page.querySelector("tr.chief-lane button[aria-label^='Try ']")).toBeNull();
@@ -1610,7 +1815,6 @@ describe("zero unmount / exactly 1 paneAttach per pane across workspace changes 
     await flush();
     expect(visibleCols(page)).toEqual(["counsel", "chief", "board", "terminals"]);
     expect(page.querySelector<HTMLElement>(".terminal-card[data-member='lead1']")?.hidden).toBe(false);
-    expect(page.querySelector(".terminal-card[data-member='lead1'] .hands-switch")).toBeNull();
 
     press(page, "Show @w1's terminal");
     await flush();
@@ -1690,62 +1894,6 @@ describe("zero unmount / exactly 1 paneAttach per pane across workspace changes 
 });
 
 describe("a brief drop of the host (R1)", () => {
-  const hostInfo = (bootId: string) => ({ hostId: "h1", bootId, os: "macos", arch: "aarch64", hostname: "local", homeDir: "/Users/test", pathSep: "/", capabilities: [] as string[] });
-
-  function linkThroughDrops() {
-    const currentBoard = board([chief], []);
-    let linkState: LinkState = { kind: "connected", hostVersion: "4.0.0-alpha.10", since: 1, host: hostInfo("b1") };
-    const stateListeners = new Set<() => void>();
-    const attaches: Array<{ pane: string; since: number | null }> = [];
-    const detaches: Array<{ pane: string; attach: number | null | undefined }> = [];
-    const link: Link = {
-      state: () => linkState,
-      onState: (fn) => {
-        stateListeners.add(fn);
-        return () => stateListeners.delete(fn);
-      },
-      onEvent: () => () => undefined,
-      request: async (req: HostRequest): Promise<HostResponse> => {
-        if (req.op === "paneAttach") {
-          attaches.push({ pane: req.pane_id, since: req.since_seq });
-          return {
-            kind: "paneAttached",
-            attach: attaches.length,
-            pane: { paneId: req.pane_id, cols: 100, rows: 30, seq: 5, alive: true, exitCode: null, rootStatus: null, subStatuses: [] },
-            replay_base64: "",
-            replay_end_seq: 5,
-            truncated: false,
-            replay_chunked: false,
-          };
-        }
-        if (req.op === "paneDetach") {
-          detaches.push({ pane: req.pane_id, attach: req.attach });
-          return { kind: "ok" };
-        }
-        if (req.op === "board" && req.call.call === "projectList") {
-          return { kind: "board", reply: { reply: "projects", projects: [currentBoard.project] } };
-        }
-        if (req.op === "board" && req.call.call === "show") {
-          return { kind: "board", reply: { reply: "board", board: currentBoard } };
-        }
-        return { kind: "ok" };
-      },
-    };
-    const become = (next: LinkState) => {
-      linkState = next;
-      act(() => {
-        for (const fn of stateListeners) fn();
-      });
-    };
-    return { link, attaches, detaches, become };
-  }
-
-  const flush = async () => {
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 10));
-    });
-  };
-
   it("keeps the Chief's terminal mounted and resumes it by since_seq on the same boot, clearing it once when the boot changed", async () => {
     const resets = vi.spyOn(Terminal.prototype, "reset");
     try {
@@ -1818,5 +1966,246 @@ describe("names and words that agree", () => {
       expect(page.querySelector(".terminal-off"), who.name).toBeNull();
       expect(page.querySelectorAll('button[aria-label^="Try "]'), who.name).toHaveLength(1);
     }
+  });
+});
+
+describe("Switch handover, inline Switch now, and Off::Starting (SW-02, SW-04)", () => {
+  const PI: HarnessView = { id: "pi", displayName: "Pi", installed: true, canGenerateImages: false, supportsMcp: true };
+  const fable: ModelChoice = { id: "fable", provider: "anthropic", label: "Fable", efforts: [] };
+  const luna: ModelChoice = { id: "luna", provider: "openai", label: "Luna", efforts: [] };
+  const settled = async () => {
+    await act(async () => {
+      await new Promise((done) => setTimeout(done, 0));
+    });
+  };
+
+  it("shows waitingOn, inline Switch now… with consequence confirmation, and surfaces RPC refusal without hiding pending switch", async () => {
+    const calls: BoardCall[] = [];
+    let changed = 0;
+    let switchNowResponse: HostResponse = { kind: "error", code: "refused", message: "chief: its terminal did not confirm its stop" };
+    const host: Bridge = {
+      onEvent: () => () => undefined,
+      request: async (req): Promise<HostResponse> => {
+        if (req.op === "paneAttach") {
+          return {
+            kind: "paneAttached",
+            attach: 1,
+            pane: { paneId: req.pane_id, cols: 100, rows: 30, seq: 0, alive: true, exitCode: null, rootStatus: null, subStatuses: [] },
+            replay_base64: "",
+            replay_end_seq: 0,
+            truncated: false,
+            replay_chunked: false,
+          };
+        }
+        if (req.op === "board") {
+          calls.push(req.call);
+          if (req.call.call === "memberSwitchNow") return switchNowResponse;
+        }
+        return { kind: "ok" };
+      },
+    };
+    const waitingChief: MemberView = {
+      ...chief,
+      harness: "pi",
+      model: "anthropic/fable",
+      modelName: "anthropic/fable",
+      switchingTo: "pi (openai/luna)",
+      pendingSwitch: { to: "pi (openai/luna)", skipHistory: false, swap: false, waitingOn: "working" },
+    };
+    const page = live(<TerminalCard bridge={host} project="p" member={waitingChief} since={1} lit={false} onKeys={nothing} onChanged={() => (changed += 1)} />);
+    await settled();
+
+    // Chief still NEVER has a Stop button, even while a pending switch waits.
+    expect([...page.querySelectorAll(".terminal-tools button")].map(text)).toEqual(["Switch", "History"]);
+    expect(text(page.querySelector(".terminal-switch-wait-text"))).toBe("Switching to pi (openai/luna) after this turn — working");
+
+    // Inline Switch now… requires explicit consequence confirmation before sending RPC.
+    press(page, "Switch now…");
+    expect(calls).toEqual([]);
+    const confirm = page.querySelector(".terminal-switch-confirm");
+    expect(text(confirm)).toMatch(/stops the current terminal mid-turn/i);
+    expect(text(confirm)).toMatch(/comes back where rules apply/i);
+    expect(text(confirm)).toMatch(/half-done work will need checking/i);
+
+    // Cancel closes the confirmation without sending any RPC.
+    press(page, "Cancel");
+    expect(page.querySelector(".terminal-switch-confirm")).toBeNull();
+    expect(calls).toEqual([]);
+
+    // Confirming sends ONLY memberSwitchNow (no model/harness probe) and shows RPC refusal without hiding pending switch.
+    press(page, "Switch now…");
+    await act(async () => press(page, "Yes, switch now"));
+    await settled();
+    expect(calls).toEqual([{ call: "memberSwitchNow", name: "chief" }]);
+    expect(changed).toBe(0);
+    expect(text(page.querySelector(".terminal-switch-wait-text"))).toBe("Switching to pi (openai/luna) after this turn — working");
+    expect(text(page.querySelector(".terminal-about [role='alert'][data-tone='bad']"))).toContain("chief: its terminal did not confirm its stop");
+
+    // Next attempt returns SwitchStart outcomes cleanly and triggers onChanged.
+    const outcomes = [
+      {
+        start: { kind: "handoverQueued" as const },
+        tone: "pending",
+        role: "note",
+        expected: "Switched @chief to Pi · openai/luna; handover queued, starting terminal.",
+      },
+      {
+        start: { kind: "spawned" as const },
+        tone: "ok",
+        role: "note",
+        expected: "Switched @chief to Pi · openai/luna; new terminal started.",
+      },
+      {
+        start: { kind: "notStarted" as const, why: "project is paused" },
+        tone: "pending",
+        role: "note",
+        expected: "Switched @chief to Pi · openai/luna; terminal not started (project is paused).",
+      },
+      {
+        start: { kind: "startFailed" as const, why: "pi is not installed" },
+        tone: "bad",
+        role: "alert",
+        expected: "Switched @chief to Pi · openai/luna, but its terminal failed to start: pi is not installed",
+      },
+    ];
+    for (const one of outcomes) {
+      const beforeChanged = changed;
+      switchNowResponse = {
+        kind: "board",
+        reply: {
+          reply: "memberSwitched",
+          member: { ...chief, harness: "pi", model: "openai/luna", modelName: "openai/luna", switchingTo: null },
+          start: one.start,
+        },
+      };
+      press(page, "Switch now…");
+      await act(async () => press(page, "Yes, switch now"));
+      await settled();
+      expect(changed, one.start.kind).toBe(beforeChanged + 1);
+      const note = page.querySelector(`.terminal-about .row-note[role='${one.role}']`);
+      expect(note?.getAttribute("data-tone"), one.start.kind).toBe(one.tone);
+      expect(text(note?.querySelector(".row-note-text")), one.start.kind).toBe(one.expected);
+    }
+  });
+
+  it("hides inline Switch now… for a Lead's backup swap pending switch (swap: true)", () => {
+    const swappedLead: MemberView = {
+      ...lead1,
+      switchingTo: "codex (gpt-5.6)",
+      pendingSwitch: { to: "codex (gpt-5.6)", skipHistory: false, swap: true, waitingOn: "working" },
+    };
+    const page = drawn(<TerminalCard bridge={bridge} project="p" member={swappedLead} since={1} lit={false} onKeys={nothing} onChanged={nothing} />);
+    expect(text(page.querySelector(".terminal-switch-wait-text"))).toBe("Switching to codex (gpt-5.6) after this turn — working");
+    expect([...page.querySelectorAll("button")].map(text)).not.toContain("Switch now…");
+  });
+
+  it("surfaces SwitchStart outcomes from SwitchDialog inside TerminalCard without claiming ready early", async () => {
+    let nextStart: { kind: "deferred" } | { kind: "handoverQueued" } | { kind: "spawned" } | { kind: "notStarted"; why: string } | { kind: "startFailed"; why: string } = { kind: "handoverQueued" };
+    const host: Bridge = {
+      onEvent: () => () => undefined,
+      request: async (req): Promise<HostResponse> => {
+        if (req.op === "paneAttach") {
+          return {
+            kind: "paneAttached",
+            attach: 1,
+            pane: { paneId: req.pane_id, cols: 100, rows: 30, seq: 0, alive: true, exitCode: null, rootStatus: null, subStatuses: [] },
+            replay_base64: "",
+            replay_end_seq: 0,
+            truncated: false,
+            replay_chunked: false,
+          };
+        }
+        if (req.op === "board") {
+          if (req.call.call === "harnesses") return { kind: "board", reply: { reply: "harnesses", harnesses: [PI] } };
+          if (req.call.call === "models") return { kind: "board", reply: { reply: "models", harness: "pi", listing: { models: [fable, luna], readAt: 1, freshness: { state: "fresh" }, how: "" }, read: "r.1" } };
+          if (req.call.call === "memberSwitch") {
+            return {
+              kind: "board",
+              reply: {
+                reply: "memberSwitched",
+                member: {
+                  ...chief,
+                  harness: "pi",
+                  model: "anthropic/fable",
+                  modelName: "anthropic/fable",
+                  ...(nextStart.kind === "deferred"
+                    ? { switchingTo: "pi (anthropic/fable)", pendingSwitch: { to: "pi (anthropic/fable)", skipHistory: false, swap: false, waitingOn: "working" } }
+                    : {}),
+                },
+                start: nextStart,
+              },
+            };
+          }
+        }
+        return { kind: "ok" };
+      },
+    };
+    const onFable = { ...chief, harness: "pi", model: "anthropic/fable", modelName: "anthropic/fable", atRest: true };
+    const page = live(<TerminalCard bridge={host} project="p" member={onFable} since={1} lit={false} onKeys={nothing} onChanged={nothing} />);
+    await settled();
+
+    const submitDialog = async () => {
+      press(page, "Switch");
+      await settled();
+      await act(async () => page.querySelector("form")?.requestSubmit());
+      await settled();
+    };
+
+    nextStart = { kind: "handoverQueued" };
+    await submitDialog();
+    expect(page.querySelector(".terminal-about .row-note")?.getAttribute("data-tone")).toBe("pending");
+    expect(text(page.querySelector(".terminal-about .row-note-text"))).toBe("New session for @chief on Pi · anthropic/fable; handover queued, starting terminal.");
+
+    nextStart = { kind: "spawned" };
+    await submitDialog();
+    expect(page.querySelector(".terminal-about .row-note")?.getAttribute("data-tone")).toBe("ok");
+    expect(text(page.querySelector(".terminal-about .row-note-text"))).toBe("Started a new session for @chief on Pi · anthropic/fable.");
+
+    nextStart = { kind: "notStarted", why: "member is stopped" };
+    await submitDialog();
+    expect(page.querySelector(".terminal-about .row-note")?.getAttribute("data-tone")).toBe("pending");
+    expect(text(page.querySelector(".terminal-about .row-note-text"))).toBe("New session for @chief on Pi · anthropic/fable; terminal not started (member is stopped).");
+
+    nextStart = { kind: "startFailed", why: "claude is not installed" };
+    await submitDialog();
+    expect(page.querySelector(".terminal-about .row-note[role='alert']")?.getAttribute("data-tone")).toBe("bad");
+    expect(text(page.querySelector(".terminal-about .row-note-text"))).toBe("New session for @chief on Pi · anthropic/fable, but its terminal failed to start: claude is not installed");
+
+    // Deferred clears the earlier switch note via onDeferred.
+    nextStart = { kind: "deferred" };
+    await submitDialog();
+    expect(page.querySelector(".terminal-about .row-note")).toBeNull();
+  });
+
+  it("renders Off::Starting as neutral non-green Starting… with no Start button on TerminalCard and BoardPage", () => {
+    const startingChief = member("chief", { role: "chief", tier: null, running: false, paneId: null, off: "starting", held: "terminal has not started yet" });
+    const startingLead = member("lead1", { role: "lead", tier: null, running: false, paneId: null, off: "starting", held: "terminal has not started yet" });
+    const startingWorker = member("w1", { role: "worker", running: false, paneId: null, off: "starting", held: "terminal has not started yet" });
+
+    for (const one of [startingChief, startingLead]) {
+      const card = drawn(<TerminalCard bridge={bridge} project="p" member={one} since={1} lit={false} onKeys={nothing} onChanged={nothing} />);
+      expect(card.querySelector(".lamp")?.getAttribute("data-state"), one.name).toBe("unknown");
+      expect(text(card.querySelector(".terminal-status")), one.name).toBe("Starting…");
+      expect(text(card.querySelector(".terminal-off-what")), one.name).toBe("Starting…");
+      expect(text(card.querySelector(".terminal-off-why")), one.name).toBe("terminal has not started yet");
+      expect(text(card.body), one.name).not.toMatch(/\bReady\b|Terminal closed/);
+      expect([...card.querySelectorAll("button")].map(text), one.name).not.toContain("Start");
+      expect([...card.querySelectorAll("button")].map(text), one.name).not.toContain("Stop");
+    }
+
+    const page = drawn(
+      <BoardPage
+        bridge={bridge}
+        board={board([startingChief, startingLead, startingWorker], [])}
+        actions={{ shown: [], onShowTerminal: nothing, onHideTerminal: nothing, onOpenTask: nothing, onOpenStack: nothing, onInbox: nothing, onChanged: nothing }}
+      />,
+    );
+    for (const name of ["lead1", "w1"]) {
+      const row = page.querySelector(`tr[data-member='${name}']`);
+      expect(row?.querySelector(".lamp")?.getAttribute("data-state"), name).toBe("unknown");
+      expect(text(row?.querySelector(".row-status")), name).toBe("Starting…");
+      expect([...(row?.querySelectorAll("button") ?? [])].map(text), name).not.toContain("Start");
+    }
+    expect(page.querySelector("tr[data-role='chief'] .lamp")?.getAttribute("data-state")).toBe("unknown");
   });
 });

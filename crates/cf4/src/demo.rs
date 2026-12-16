@@ -287,7 +287,6 @@ mod tests {
 
     fn member(name: &str, role: MemberRole) -> MemberView {
         MemberView {
-            own_hands: false,
             tier: None,
             backup_of: None,
             name: name.to_owned(),
@@ -307,6 +306,8 @@ mod tests {
             started_on: None,
             restarts_at_rest: false,
             switching_to: None,
+            at_rest: false,
+            pending_switch: None,
             note: None,
             terminals: Vec::new(),
             cooldown_reason: None,

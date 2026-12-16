@@ -40,7 +40,7 @@ fn a_task_goes_from_the_chief_to_a_worker_and_back_to_be_accepted() {
 fn a_prerequisite_not_on_this_board_is_refused_with_how_to_name_one() {
     let demo = demo();
     let you = Caller::Person;
-    let other = demo.board.project_add(&you, "/work/other", None).unwrap();
+    let other = started(&demo.board, "/work/other", None, "p-other-chief");
     let elsewhere = demo.board.task_new(&you, &other, "Elsewhere", "Not here").unwrap();
     for need in [elsewhere.id, elsewhere.id + 40] {
         // Written as it is, given to a member by name, and routed by tier and role.
@@ -539,7 +539,7 @@ fn a_deleted_task_keeps_its_log_alone_or_with_every_finished_one() {
         let demo = demo();
         let you = Caller::Person;
         let ledger = demo.board.ledger();
-        let other = demo.board.project_add(&you, "/work/other", None).unwrap();
+        let other = started(&demo.board, "/work/other", None, "p-other-chief");
         demo.board.member_add(&you, &demo.project, "c1", MemberRole::Counsel, "pi", None, &[], "p-c1").unwrap();
         let sibling = demo.board.member_add(&you, &demo.project, "c2", MemberRole::Counsel, "pi", None, &[], "p-c2");
         let sibling = sibling.unwrap();
@@ -637,44 +637,42 @@ fn a_deleted_task_keeps_its_log_alone_or_with_every_finished_one() {
 
 #[test]
 fn tasks_delete_finished_clears_terminal_states_and_keeps_referenced_ones() {
-    let l = leads(true);
+    let l = leads();
     let you = Caller::Person;
     let w1 = member_of(&l.w1).id;
 
     // Checked lead feature (a) + its finished worker subtask — both deletable.
     let feat = l.feature_built_by("A", &l.w1);
     l.board.task_finish(&l.lead, None, "verified").unwrap();
-    l.board.task_check(l.chief(), &l.project, feat.id, "checked").unwrap();
+    l.board.task_check(&l.chief, &l.project, feat.id, "checked").unwrap();
 
     // Plain cancelled task — deletable.
-    let cancelled_free = l.board.task_new(l.chief(), &l.project, "Drop me", "Unused").unwrap();
-    l.board.task_cancel(l.chief(), &l.project, cancelled_free.id, Some("no longer needed")).unwrap();
+    let cancelled_free = l.board.task_new(&l.chief, &l.project, "Drop me", "Unused").unwrap();
+    l.board.task_cancel(&l.chief, &l.project, cancelled_free.id, Some("no longer needed")).unwrap();
 
     // Cancelled prerequisite needed by an unfinished task — MUST be kept so waiting task stays blocked.
-    let cancelled_needed = l.board.task_new(l.chief(), &l.project, "Cancelled dep", "Dep").unwrap();
+    let cancelled_needed = l.board.task_new(&l.chief, &l.project, "Cancelled dep", "Dep").unwrap();
     let blocked = l
         .board
-        .task_new_with_needs(l.chief(), &l.project, "Blocked", "Needs dep", &[cancelled_needed.id], None)
+        .task_new_with_needs(&l.chief, &l.project, "Blocked", "Needs dep", &[cancelled_needed.id], None)
         .unwrap();
-    l.board.task_cancel(l.chief(), &l.project, cancelled_needed.id, Some("halted")).unwrap();
+    l.board.task_cancel(&l.chief, &l.project, cancelled_needed.id, Some("halted")).unwrap();
 
     // Finished prerequisite needed by an unfinished task — safe to delete (already satisfied).
-    let finished_dep = l.board.task_new_given(l.chief(), &l.project, "Done dep", "Do", "w1").unwrap();
+    let finished_dep = l.board.task_new_given(&l.chief, &l.project, "Done dep", "Do", "w1").unwrap();
     l.board.task_finish(&l.w1, Some(finished_dep.id), "done").unwrap();
-    l.board.accepted(l.board.may_accept(l.chief(), &l.project, finished_dep.id).unwrap().id).unwrap();
-    let after_done_dep = l
-        .board
-        .task_new_with_needs(l.chief(), &l.project, "Ready", "Needs done dep", &[finished_dep.id], None)
-        .unwrap();
+    l.board.accepted(l.board.may_accept(&l.chief, &l.project, finished_dep.id).unwrap().id).unwrap();
+    let after_done_dep =
+        l.board.task_new_with_needs(&l.chief, &l.project, "Ready", "Needs done dep", &[finished_dep.id], None).unwrap();
 
     // Finished task pending `--after` continuation by an unstarted task — MUST be kept.
-    let finished_cont = l.board.task_new_given(l.chief(), &l.project, "Cont source", "Part 1", "w1").unwrap();
+    let finished_cont = l.board.task_new_given(&l.chief, &l.project, "Cont source", "Part 1", "w1").unwrap();
     l.board.ledger().conversation_set(w1, Some(finished_cont.id), "codex", "sess-cont", 500).unwrap();
     l.board.task_finish(&l.w1, Some(finished_cont.id), "part 1").unwrap();
-    l.board.accepted(l.board.may_accept(l.chief(), &l.project, finished_cont.id).unwrap().id).unwrap();
+    l.board.accepted(l.board.may_accept(&l.chief, &l.project, finished_cont.id).unwrap().id).unwrap();
     let continuer = l
         .board
-        .task_new_after(l.chief(), &l.project, "Cont follow-up", "Part 2", finished_cont.id, None, &[], None)
+        .task_new_after(&l.chief, &l.project, "Cont follow-up", "Part 2", finished_cont.id, None, &[], None)
         .unwrap();
 
     // Individual deletes on the two kept tasks are refused with the keep reason.
@@ -1010,48 +1008,48 @@ fn a_question_about_a_task_accepted_or_a_feature_finished_is_not_brought_to_the_
     assert!(matches!(refused, BoardError::Refused(_)), "{refused}");
 
     // A lead's question about its feature, which it finishes before the Chief reads it.
-    let l = leads(true);
-    let feature = give_feature(&l.board, l.chief(), &l.project, &l.lead, "Feature", "Build it.");
+    let l = leads();
+    let feature = give_feature(&l.board, &l.chief, &l.project, &l.lead, "Feature", "Build it.");
     let asked = l.board.ask(&l.lead, Some(feature.id), "Which branch?").unwrap();
     l.board.task_finish(&l.lead, Some(feature.id), "built").unwrap();
     assert!(l.board.ledger().message(asked.id).unwrap().unwrap().read_at_ms.is_some());
-    assert!(!l.unread_for(l.chief()).iter().any(|m| m.id == asked.id));
+    assert!(!l.unread_for(&l.chief).iter().any(|m| m.id == asked.id));
 }
 
-/// `T-378`: with no Chief, a worker's question goes to the person, who is shown it until they
-/// answer it. Once its task is cancelled, it is shown once more, read as it is shown, and not
-/// again: it is answered no more. One about a task under way stays until it is answered.
+/// `T-378`: a worker's question that an earlier store kept to the person is shown to them until
+/// they answer it. Once its task is cancelled, it is shown once more, read as it is shown, and
+/// not again: it is answered no more. One about a task under way stays until it is answered.
 #[test]
 fn the_person_is_shown_a_question_about_a_cancelled_task_once() {
-    let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
-    let you = Caller::Person;
-    let project = board.project_add(&you, "/work/alone", None).unwrap();
-    let mut asked = Vec::new();
-    for (name, title) in [("w1", "Gone"), ("w2", "Live")] {
-        let pass = format!("pass-{name}");
-        let tier = if name == "w1" { Tier::Standard } else { Tier::Complex };
-        board.member_add_tiered(&you, &project, name, MemberRole::Worker, Some(tier), "pi", None, &[], &pass).unwrap();
-        let worker = board.caller(Some(&pass)).unwrap();
-        let task = board.task_new_given(&you, &project, title, "Do.", name).unwrap();
-        board.inbox(&worker, &project).unwrap();
-        let question = board.ask(&worker, Some(task.id), &format!("{title}: which file?")).unwrap();
-        assert_eq!(question.to, Party::Person);
-        asked.push((task.id, question.id));
-    }
-    let [(gone, about_gone), (_, about_live)] = asked[..] else { unreachable!() };
-    board.task_cancel(&you, &project, gone, None).unwrap();
-    assert!(matches!(board.question_dismiss(&you, &project, about_gone), Err(BoardError::Refused(_))));
+    let l = leads();
+    let (board, project, you) = (&l.board, &l.project, Caller::Person);
+    let [(gone, about_gone), (_, about_live)] = [("w1", &l.w1), ("w2", &l.w2)].map(|(name, worker)| {
+        let task = board.task_new_given(&l.chief, project, name, "Do.", name).unwrap();
+        board.inbox(worker, project).unwrap();
+        let asked = NewMessage {
+            project_id: project.id,
+            to: Party::Person,
+            from: Party::Member(member_of(worker).id),
+            task_id: Some(task.id),
+            kind: MessageKind::Question,
+            body: "Which file?",
+            reply_to: None,
+        };
+        (task.id, board.ledger().message_add(&asked, 1_000).unwrap().id)
+    });
+    board.task_cancel(&you, project, gone, None).unwrap();
+    assert!(matches!(board.question_dismiss(&you, project, about_gone), Err(BoardError::Refused(_))));
     assert!(board.ledger().message(about_gone).unwrap().unwrap().read_at_ms.is_none());
 
     let shown = |read: &[Message], id: i64| read.iter().find(|m| m.id == id).map(|m| m.read_at_ms.is_some());
-    let first = board.inbox(&you, &project).unwrap();
+    let first = board.inbox(&you, project).unwrap();
     assert_eq!((shown(&first, about_gone), shown(&first, about_live)), (Some(true), Some(false)), "{first:?}");
-    let second = board.inbox(&you, &project).unwrap();
+    let second = board.inbox(&you, project).unwrap();
     assert_eq!((shown(&second, about_gone), shown(&second, about_live)), (None, Some(false)), "{second:?}");
-    let refused = board.answer(&you, &project, about_gone, "main.rs").unwrap_err();
+    let refused = board.answer(&you, project, about_gone, "main.rs").unwrap_err();
     assert!(matches!(refused, BoardError::Refused(_)), "{refused}");
-    board.answer(&you, &project, about_live, "lib.rs").unwrap();
-    let third = board.inbox(&you, &project).unwrap();
+    board.answer(&you, project, about_live, "lib.rs").unwrap();
+    let third = board.inbox(&you, project).unwrap();
     assert_eq!(shown(&third, about_live), None, "{third:?}");
 }
 
@@ -1061,20 +1059,20 @@ fn the_person_is_shown_a_question_about_a_cancelled_task_once() {
 /// that one sets it to work again.
 #[test]
 fn an_answer_to_a_question_about_no_task_leaves_a_waiting_feature_waiting() {
-    let l = leads(true);
+    let l = leads();
     let about_nothing = l.board.ask(&l.lead, None, "Anything for me?").unwrap();
     assert_eq!(about_nothing.task_id, None);
-    let feature = give_feature(&l.board, l.chief(), &l.project, &l.lead, "Feature", "Build it.");
+    let feature = give_feature(&l.board, &l.chief, &l.project, &l.lead, "Feature", "Build it.");
     let about_feature = l.board.ask(&l.lead, Some(feature.id), "Which branch?").unwrap();
     assert_eq!(l.board.reread(feature.id).unwrap().state, TaskState::Waiting);
 
-    let first = l.board.answer(l.chief(), &l.project, about_nothing.id, "Not yet.").unwrap();
+    let first = l.board.answer(&l.chief, &l.project, about_nothing.id, "Not yet.").unwrap();
     assert_eq!(first.task_id, None);
     let read = l.board.inbox(&l.lead, &l.project).unwrap();
     assert_eq!(read.iter().map(|m| m.id).collect::<Vec<_>>(), [first.id]);
     assert_eq!(l.board.reread(feature.id).unwrap().state, TaskState::Waiting);
 
-    let second = l.board.answer(l.chief(), &l.project, about_feature.id, "main").unwrap();
+    let second = l.board.answer(&l.chief, &l.project, about_feature.id, "main").unwrap();
     assert_eq!(l.board.inbox(&l.lead, &l.project).unwrap()[0].id, second.id);
     assert_eq!(l.board.reread(feature.id).unwrap().state, TaskState::Working);
 }
@@ -1423,7 +1421,7 @@ fn qm05_only_the_assignees_own_hold_on_the_task_makes_it_eligible() {
         refusal(&backlog, "w2"),
         format!("{} is not on hold: it is not given to anyone yet", task_label(backlog.id))
     );
-    let other = board.project_add(&you, "/work/other", None).unwrap();
+    let other = started(&board, "/work/other", None, "p-other-chief");
     let elsewhere = board.task_new(&you, &other, "Elsewhere", "").unwrap();
     assert_eq!(refusal(&elsewhere, "w2"), format!("{} is not on this board", task_label(elsewhere.id)));
 
@@ -1981,74 +1979,6 @@ fn qm05_the_slot_a_held_task_leaves_gives_its_own_next_task_and_nothing_spills_t
     assert_eq!(ledger.open_tasks_of(w1).unwrap().iter().map(|t| t.id).collect::<Vec<_>>(), [fresh.id]);
 }
 
-/// QM-05, QM-A01's notes for a held move: in a project with no Chief, work the person gave is
-/// the person's. The person moves T-9, held on w1, to w2, free, and T-10, held on w3, to w2,
-/// busy now: the first is given at once, the second waits in w2's line. Neither move writes the
-/// person anything, nor any member a line: each is kept in the task's history only, as the
-/// board's record written to the member it was moved from, read.
-#[test]
-fn qm05_a_held_move_of_the_persons_own_work_tells_nobody_and_its_history_keeps_it() {
-    let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
-    let you = Caller::Person;
-    let project = board.project_add(&you, "/work/own", None).unwrap();
-    for name in ["w1", "w2", "w3"] {
-        board.member_add(&you, &project, name, MemberRole::Worker, "pi", None, &[], &format!("p-{name}")).unwrap();
-    }
-    let ledger = board.ledger();
-    let caller = |name: &str| board.caller(Some(&format!("p-{name}"))).unwrap();
-    let id = |name: &str| member_of(&caller(name)).id;
-    let held = |on: &str, title: &str| {
-        let task = board.task_new_given(&you, &project, title, "Write it.", on).unwrap();
-        board.inbox(&caller(on), &project).unwrap();
-        let task = board.reread(task.id).unwrap();
-        assert_eq!((task.given_by, board.owner_of(&task).unwrap()), (None, Party::Person));
-        hold(&board, &task);
-        task
-    };
-    let first = held("w1", "First");
-    let second = held("w3", "Second");
-    let to_person = ledger.messages_for_person(project.id).unwrap();
-    let notes = |task: &Task| {
-        let all = ledger.messages_of(project.id).unwrap();
-        all.into_iter().filter(|m| m.task_id == Some(task.id) && m.kind == MessageKind::Note).collect::<Vec<_>>()
-    };
-    assert!(notes(&first).is_empty() && notes(&second).is_empty());
-
-    let run = hold_stop(&board, &first, true);
-    let stage = stage_held(&board, &run, id("w2"), Party::Person, None, None);
-    let (moved, _) = board.move_held_task(&you, &project, &run, id("w2"), stage, None).unwrap();
-    assert_eq!((moved.state, moved.assignee), (TaskState::Queued, Some(id("w2"))));
-    // w3's own terminal: another pane than w1's.
-    let run = cf_ledger::StopRun { pane_id: "w3's".into(), ..hold_stop_run(&board, &second) };
-    ledger.protect_stop(&run).unwrap();
-    assert!(ledger.record_stop_proof(&run, 1_000).unwrap());
-    let stage = stage_held(&board, &run, id("w2"), Party::Person, None, None);
-    let (lined, _) = board.move_held_task(&you, &project, &run, id("w2"), stage, None).unwrap();
-    assert_eq!((lined.state, lined.assignee), (TaskState::Lined, Some(id("w2"))));
-
-    assert_eq!(ledger.messages_for_person(project.id).unwrap(), to_person, "the person is written nothing");
-    for (task, from, there) in
-        [(&first, "w1", "It finishes there."), (&second, "w3", "It waits in @w2's line, and finishes there.")]
-    {
-        let label = task_label(task.id);
-        let notes = notes(task);
-        assert_eq!(
-            notes.iter().map(|m| (m.to, m.from, m.body.clone(), m.read_at_ms.is_some())).collect::<Vec<_>>(),
-            vec![(
-                Party::Member(id(from)),
-                Party::Board,
-                format!("{label} is moved from @{from} to @w2, as the user asked: @{from} could not run it (Usage limit reached). {there}"),
-                true
-            )],
-            "only the move's record, in the task's history"
-        );
-    }
-    for name in ["w1", "w2", "w3"] {
-        let unread = ledger.unread_for_member(id(name)).unwrap();
-        assert!(unread.iter().all(|m| m.kind == MessageKind::Task), "{name}: {unread:?}");
-    }
-}
-
 /// QM-05 step 5, given on from the line: T-9, held on w1 with a question it left waiting, is
 /// moved by lead1 to w2, busy, and waits in w2's line; lead1 then gives it on to w3, busy too.
 /// That ends the move's fact (no stale destination, no new refusal), w2 is given nothing, and
@@ -2142,8 +2072,8 @@ fn deliveries(board: &Board, project: &Project, to: &Caller, task: &Task) -> Vec
 /// Once T-3 is accepted, T-2 is given to w2 exactly once, with its corrected brief.
 #[test]
 fn a_cancelled_need_replaced_holds_its_dependent_until_the_new_need_is_accepted_then_gives_it_once() {
-    let l = leads(true);
-    let (board, project, chief) = (&l.board, &l.project, l.chief());
+    let l = leads();
+    let (board, project, chief) = (&l.board, &l.project, &l.chief);
     let t1 = board.task_new_given(chief, project, "Needed", "First.", "w1").unwrap();
     let t2 = board.task_new_given_as(chief, project, "Depends", "Old brief.", "w2", None, &[t1.id], None).unwrap();
     assert_eq!(t2.state, TaskState::Lined);
@@ -2177,8 +2107,8 @@ fn a_cancelled_need_replaced_holds_its_dependent_until_the_new_need_is_accepted_
 /// task in line at once, exactly once.
 #[test]
 fn an_edit_to_a_checked_need_gives_the_task_in_line_at_once() {
-    let l = leads(true);
-    let (board, project, chief) = (&l.board, &l.project, l.chief());
+    let l = leads();
+    let (board, project, chief) = (&l.board, &l.project, &l.chief);
     let t1 = board.task_new(chief, project, "Never done", "").unwrap();
     let t2 = board.task_new_given_as(chief, project, "Depends", "", "w2", None, &[t1.id], None).unwrap();
     let checked = board.task_new(chief, project, "Verified", "").unwrap();
@@ -2193,8 +2123,8 @@ fn an_edit_to_a_checked_need_gives_the_task_in_line_at_once() {
 /// cancelled need is retired.
 #[test]
 fn clearing_needs_lets_a_task_go_once_in_its_place_in_the_line() {
-    let l = leads(true);
-    let (board, project, chief) = (&l.board, &l.project, l.chief());
+    let l = leads();
+    let (board, project, chief) = (&l.board, &l.project, &l.chief);
     let busy = board.task_new_given(chief, project, "Busy", "", "w2").unwrap();
     let t1 = board.task_new(chief, project, "Needed", "").unwrap();
     let first = board.task_new_given_as(chief, project, "First", "", "w2", None, &[t1.id], None).unwrap();
@@ -2224,8 +2154,8 @@ fn clearing_needs_lets_a_task_go_once_in_its_place_in_the_line() {
 /// edit. Only the person or the coordinator that owns the task edits it.
 #[test]
 fn an_edit_corrects_a_brief_alone_or_with_its_needs() {
-    let l = leads(true);
-    let (board, project, chief) = (&l.board, &l.project, l.chief());
+    let l = leads();
+    let (board, project, chief) = (&l.board, &l.project, &l.chief);
     let need = board.task_new(chief, project, "Need", "").unwrap();
     let other = board.task_new(chief, project, "Other", "").unwrap();
     let task = board.task_new_with_needs(chief, project, "Task", "Old.", &[need.id], None).unwrap();
@@ -2255,7 +2185,7 @@ fn an_edit_refused_changes_nothing() {
     let chief = board.caller(Some("p-chief")).unwrap();
     board.member_add(&Caller::Person, &project, "counsel1", MemberRole::Counsel, "pi", None, &[], "p-counsel").unwrap();
     let counsel = board.caller(Some("p-counsel")).unwrap();
-    let other_project = board.project_add(&Caller::Person, "/work/elsewhere", None).unwrap();
+    let other_project = started(&board, "/work/elsewhere", None, "p-other-chief");
     let elsewhere = board.task_new(&Caller::Person, &other_project, "Elsewhere", "").unwrap();
     // lead1's chain: a ← b ← c (c needs b, b needs a); `gone` cancelled.
     let a = board.task_new(&lead1, &project, "A", "Keep.").unwrap();
@@ -2320,8 +2250,8 @@ fn an_edit_refused_changes_nothing() {
 /// line goes to its member at once.
 #[test]
 fn an_edit_keeps_the_continuation_until_the_task_it_continues_is_cancelled() {
-    let l = leads(true);
-    let (board, project, chief) = (&l.board, &l.project, l.chief());
+    let l = leads();
+    let (board, project, chief) = (&l.board, &l.project, &l.chief);
     let prev = board.task_new_given(chief, project, "Prev", "", "w1").unwrap();
     let extra = board.task_new(chief, project, "Extra", "").unwrap();
     let after = board.task_new_after(chief, project, "After", "", prev.id, None, &[], None).unwrap();
@@ -2369,8 +2299,8 @@ fn an_edit_keeps_the_continuation_until_the_task_it_continues_is_cancelled() {
 /// `task assign`, once.
 #[test]
 fn a_nobodys_continuation_freed_by_an_edit_is_given_by_its_owner() {
-    let l = leads(true);
-    let (board, project, chief) = (&l.board, &l.project, l.chief());
+    let l = leads();
+    let (board, project, chief) = (&l.board, &l.project, &l.chief);
     board.task_new_given(chief, project, "Busy", "", "w1").unwrap();
     let prev = board.task_new_routed(chief, project, "Prev", "", MemberRole::Worker, Tier::Standard).unwrap();
     assert_eq!((prev.state, prev.assignee), (TaskState::Lined, None));

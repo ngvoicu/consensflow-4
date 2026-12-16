@@ -9,12 +9,13 @@ use std::time::Duration;
 
 use cf_host::HostClient;
 use cf_ledger::Ledger;
+use cf_proto::board::MemberSpec;
 use cf_proto::{BoardCall, BoardReply, HostResponse, MemberRole, MessageKind, TaskState, Tier};
 use serde_json::{json, Value};
 
 #[path = "common/mini_host.rs"]
 mod mini_host;
-use mini_host::{board_call, MiniHost};
+use mini_host::{board_call, start_project, MiniHost};
 
 /// Waits until `IdleHarness` has launched a terminal for `(member_name, task_id)` and written its
 /// live `rg-...` grant token into `launches/<slug>/<member>[/T-n]/grant.txt`.
@@ -63,49 +64,16 @@ async fn wait_file_contains(file: &Path, needle: &str) -> String {
 #[tokio::test]
 async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
     let host = MiniHost::start().await;
-    let dir = host.project_dir.to_string_lossy().into_owned();
     let (client, _) = HostClient::connect(&host.socket, "person").await.unwrap();
 
     // Create project and add Chief (`mcp-idle`), Lead (`cli-idle`), multi-role Worker+Reviewer w1
     // (`mcp-idle`), and backup w1-backup (`cli-idle`).
-    let slug = match board_call(
-        &client,
-        None,
-        None,
-        BoardCall::ProjectAdd { dir, name: Some("P3".to_owned()), new_project: false },
-    )
-    .await
-    {
-        HostResponse::Board { reply } => match *reply {
-            BoardReply::Project { project } => project.slug,
-            other => panic!("unexpected: {other:?}"),
-        },
-        other => panic!("unexpected: {other:?}"),
-    };
-    for (name, role, tier, harness) in [
+    let members = [
         ("chief", MemberRole::Chief, None, "mcp-idle"),
         ("lead1", MemberRole::Lead, None, "cli-idle"),
         ("w1", MemberRole::Worker, Some(Tier::Standard), "mcp-idle"),
-    ] {
-        let resp = board_call(
-            &client,
-            None,
-            Some(&slug),
-            BoardCall::MemberAdd {
-                name: name.to_owned(),
-                role,
-                tier,
-                harness: harness.to_owned(),
-                model: None,
-                effort: None,
-                read: None,
-                args: Vec::new(),
-                own_hands: None,
-            },
-        )
-        .await;
-        assert!(matches!(resp, HostResponse::Board { .. }), "{name}: {resp:?}");
-    }
+    ];
+    let slug = start_project(&client, &host.project_dir, "P3", &members).await;
     let _ = board_call(
         &client,
         None,
@@ -375,6 +343,24 @@ async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
     host.stop().await;
 }
 
+/// A project in `dir` on `board`, and its Chief.
+fn started(board: &cf_engine::Board, dir: &str) -> (cf_ledger::Project, cf_ledger::Member) {
+    let chief = MemberSpec {
+        name: "chief".to_owned(),
+        role: MemberRole::Chief,
+        tier: None,
+        harness: "pi".to_owned(),
+        model: None,
+        effort: None,
+        read: None,
+        args: Vec::new(),
+        backup_of: None,
+    };
+    let (project, mut members) =
+        board.project_start(&cf_engine::Caller::Person, dir, None, &[chief], &["p-c".to_owned()]).unwrap();
+    (project, members.remove(0))
+}
+
 /// A note already waiting when the worker asks can reach it before anyone answers (`T-652`).
 /// Render the board's actual replies in both channels, reading each message just once.
 #[test]
@@ -383,12 +369,10 @@ fn a_note_before_the_answer_leaves_the_worker_waiting_for_its_question() {
     use cf_proto::board::message_label;
 
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(cf_base::time::ManualClock::at(1_000)));
-    let project = board.project_add(&Caller::Person, "/work/demo", None).unwrap();
-    let member = |name, role| {
-        Caller::Member(board.member_add(&Caller::Person, &project, name, role, "pi", None, &[], name).unwrap())
-    };
-    let chief = member("chief", MemberRole::Chief);
-    let worker = member("w1", MemberRole::Worker);
+    let (project, chief) = started(&board, "/work/demo");
+    let chief = Caller::Member(chief);
+    let worker = board.member_add(&Caller::Person, &project, "w1", MemberRole::Worker, "pi", None, &[], "p-w1");
+    let worker = Caller::Member(worker.unwrap());
     let task = board.task_new_given(&chief, &project, "Say hi", "Write a greeting.", "w1").unwrap();
     let state = || {
         let current = board.ledger().task(task.id).unwrap().unwrap();
@@ -445,10 +429,7 @@ fn dag_cycle_detection_and_coordinator_attention_work() {
     let clock = Arc::new(cf_base::time::ManualClock::at(10_000));
     let board = cf_engine::Board::new(ledger, clock);
     let tmp = tempfile::tempdir().unwrap();
-    let project = board.project_add(&cf_engine::Caller::Person, tmp.path().to_str().unwrap(), Some("Dag")).unwrap();
-    let chief = board
-        .member_add(&cf_engine::Caller::Person, &project, "chief", MemberRole::Chief, "pi", None, &[], "p-c")
-        .unwrap();
+    let (project, chief) = started(&board, tmp.path().to_str().unwrap());
     let w1 = board
         .member_add(&cf_engine::Caller::Person, &project, "w1", MemberRole::Worker, "pi", None, &[], "p-w1")
         .unwrap();
@@ -492,48 +473,15 @@ async fn refusal_of(client: &HostClient, slug: &str, call: BoardCall) -> String 
 #[tokio::test]
 async fn coordinator_removal_guard_and_offline_chief_recovery_over_real_host() {
     let mut host = MiniHost::start().await;
-    let dir = host.project_dir.to_string_lossy().into_owned();
     let (client, _) = HostClient::connect(&host.socket, "person").await.unwrap();
 
-    let slug = match board_call(
-        &client,
-        None,
-        None,
-        BoardCall::ProjectAdd { dir, name: Some("Leads15".to_owned()), new_project: false },
-    )
-    .await
-    {
-        HostResponse::Board { reply } => match *reply {
-            BoardReply::Project { project } => project.slug,
-            other => panic!("unexpected: {other:?}"),
-        },
-        other => panic!("unexpected: {other:?}"),
-    };
-    for (name, role, tier) in [
-        ("chief", MemberRole::Chief, None),
-        ("lead1", MemberRole::Lead, None),
-        ("lead2", MemberRole::Lead, None),
-        ("w1", MemberRole::Worker, Some(Tier::Standard)),
-    ] {
-        let resp = board_call(
-            &client,
-            None,
-            Some(&slug),
-            BoardCall::MemberAdd {
-                name: name.to_owned(),
-                role,
-                tier,
-                harness: "cli-idle".to_owned(),
-                model: None,
-                effort: None,
-                read: None,
-                args: Vec::new(),
-                own_hands: None,
-            },
-        )
-        .await;
-        assert!(matches!(resp, HostResponse::Board { .. }), "{name}: {resp:?}");
-    }
+    let members = [
+        ("chief", MemberRole::Chief, None, "cli-idle"),
+        ("lead1", MemberRole::Lead, None, "cli-idle"),
+        ("lead2", MemberRole::Lead, None, "cli-idle"),
+        ("w1", MemberRole::Worker, Some(Tier::Standard), "cli-idle"),
+    ];
+    let slug = start_project(&client, &host.project_dir, "Leads15", &members).await;
 
     // Start chief, lead1, and lead2, then stop chief so feature finishes queue offline.
     for who in ["chief", "lead1", "lead2"] {

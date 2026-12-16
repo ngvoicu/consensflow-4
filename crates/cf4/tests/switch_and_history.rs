@@ -14,27 +14,13 @@ fn the_host_as_a_process_of_its_own() {
 
 #[test]
 fn a_coordinators_model_changed_in_its_harness_starts_its_terminal_again_on_its_conversation_once_at_rest() {
-    let scene = Scene::new(Door::TypedLine);
+    let scene = Scene::bare_new(Door::TypedLine);
     let file = scene.root.join("chief.steps");
     // Its first turn takes a while: it is changed in the middle of it.
     std::fs::write(&file, format!("cf4 inbox > /dev/null && touch {} && sleep 3\n", scene.o("busy"))).unwrap();
     let steps = file.to_string_lossy().into_owned();
     let read = |what: &str| std::fs::read_to_string(format!("{steps}.{what}")).unwrap_or_default();
-    scene.cf4(&[
-        "team",
-        "add",
-        "chief",
-        "--role",
-        "chief",
-        "--harness",
-        "scripted",
-        "--model",
-        "m-1",
-        "--effort",
-        "low",
-        "--",
-        &steps,
-    ]);
+    scene.cf4(&["project", "add", "--harness", "scripted", "--model", "m-1", "--effort", "low", "--", &steps]);
     scene.cf4(&["say", "chief", "Think about it."]);
     wait(20, "the Chief to be in its turn", || scene.out.join("busy").exists());
     scene.cf4(&[
@@ -102,12 +88,15 @@ fn a_lead_switched_after_its_turn_is_handed_what_is_open_on_a_new_conversation_a
     let handover = scene.out("handover-1.txt");
     for words in [
         "You are lead @lead1 now. The user switched lead @lead1 from scripted (m-1 · low) to you, other (m-2 · high).",
+        "This handover is reference context only",
         "your board history",
         "The Chief's last message to the earlier lead on the board, not answered on the board: \"Think about it.\"",
-        "Then tell the Chief that you have taken over and what you see as next.",
+        "Review the current board state and recent context above.",
+        "continue from where the previous session left off.",
     ] {
         assert!(handover.contains(words), "{words:?} in {handover}");
     }
+    assert!(!handover.contains("Then tell the Chief"), "{handover}");
     assert!(!handover.contains("cut off"), "{handover}");
     let lead1 = member_shown(&scene, "lead1");
     assert_eq!(
@@ -373,7 +362,7 @@ fn a_chief_or_a_lead_goes_to_another_harness_by_a_switch_alone_and_a_worker_is_n
     wait(20, "lead1 to be in its turn", || scene.out.join("busy").exists());
     scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
     assert!(member_shown(&scene, "lead1").switching_to.is_some());
-    // A Save that changes nothing it runs on (the window's, of its own hands alone) is no act.
+    // A Save that changes nothing it runs on is a no-op.
     scene.cf4(&["team", "change", "lead1", "--harness", "scripted", "--model", "m-1", "--effort", "low", "--", &steps]);
     assert!(member_shown(&scene, "lead1").switching_to.is_some());
     scene.cf4(&["team", "change", "lead1", "--harness", "scripted", "--model", "m-2", "--", &steps]);
@@ -390,25 +379,12 @@ fn a_chief_or_a_lead_goes_to_another_harness_by_a_switch_alone_and_a_worker_is_n
 
 #[test]
 fn the_chief_is_switched_within_its_harness_and_its_old_model_in_its_arguments_does_not_win() {
-    let scene = Scene::new(Door::TypedLine);
+    let scene = Scene::bare_new(Door::TypedLine);
     let file = scene.root.join("chief.steps");
     std::fs::write(&file, format!("cf4 inbox > /dev/null\ncf4 inbox > {}\n", scene.o("handover.txt"))).unwrap();
     let file = file.to_string_lossy().into_owned();
     // As a Chief was given its model before models were picked from lists: in its arguments.
-    scene.cf4(&[
-        "team",
-        "add",
-        "chief",
-        "--role",
-        "chief",
-        "--harness",
-        "scripted",
-        "--",
-        &file,
-        "--model",
-        "m-9",
-        "--keep",
-    ]);
+    scene.cf4(&["project", "add", "--harness", "scripted", "--", &file, "--model", "m-9", "--keep"]);
     scene.cf4(&["say", "chief", "Hello."]);
     wait(20, "the Chief's first turn to end", || {
         std::fs::read_to_string(format!("{file}.turn")).is_ok_and(|turn| turn.trim() == "1")
@@ -895,8 +871,10 @@ fn the_handover_says_what_is_open_for_the_lead_on_the_board() {
 #[test]
 fn a_conversation_the_agent_left_for_a_new_one_is_kept_for_its_history() {
     let harness = Scripted { door: Door::Command, start: Start::Normal, briefed: true, says: Says::Nothing };
-    let scene = Scene::on(|root| Host::apart(root, &harness));
-    scene.member("chief", "chief", &["cf4 inbox > /dev/null && STANDIN_SESSION=sess-2 cf4 board > /dev/null"]);
+    let scene = Scene::on_chief(
+        |root| Host::apart(root, &harness),
+        &["cf4 inbox > /dev/null && STANDIN_SESSION=sess-2 cf4 board > /dev/null"],
+    );
     scene.cf4(&["say", "chief", "Hello."]);
     let named = |name: &str| {
         store_of(&scene).conversation_of(1, None).unwrap() == Some(("scripted".to_owned(), name.to_owned()))

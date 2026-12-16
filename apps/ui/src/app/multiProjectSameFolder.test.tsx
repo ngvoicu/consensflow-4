@@ -51,7 +51,6 @@ const elsewhere = project("solo", { dir: "/work/solo" });
 const member = (name: string, role: MemberView["role"]): MemberView => ({
   name,
   role,
-  ownHands: false,
   tier: role === "worker" ? "standard" : null,
   backupOf: null,
   harness: "pi",
@@ -68,6 +67,7 @@ const member = (name: string, role: MemberView["role"]): MemberView => ({
   startedOn: null,
   restartsAtRest: false,
   switchingTo: null,
+  atRest: false,
   note: null,
   terminals: [],
   off: "ready",

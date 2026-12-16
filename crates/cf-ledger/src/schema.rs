@@ -6,7 +6,7 @@ use rusqlite::Row;
 use crate::{Check, LedgerError, Member, Message, Party, Project, Route, Task};
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-pub const SCHEMA_VERSION: i64 = 42;
+pub const SCHEMA_VERSION: i64 = 43;
 
 /// The first layout a store is brought up from (the owner, 2026-12-01: "preserve the previous
 /// board layout before asking me to put a real project on it"). A store of it or of a later
@@ -38,6 +38,7 @@ pub(crate) const UPGRADES: &[&str] = &[
     include_str!("../upgrades/40.sql"),
     include_str!("../upgrades/41.sql"),
     include_str!("../upgrades/42.sql"),
+    include_str!("../upgrades/43.sql"),
 ];
 
 pub(crate) const SCHEMA: &str = "
@@ -57,10 +58,9 @@ CREATE TABLE projects (
 );
 CREATE INDEX projects_dir ON projects (dir);
 -- A team member: its role, the harness it runs on, and the pass its terminal is handed.
--- One the person stopped stays stopped when the host is started again. own_hands: a Chief's
--- or a lead's 'do with your own hands', set by the person. tier: the work tier of a member that
--- takes tasks (critical, complex, standard, light); none for a Chief or a lead. model: what its
--- launch passes (Devin's id with the effort in it, Pi's provider/id); effort: the effort picked
+-- One the person stopped stays stopped when the host is started again. tier: the work tier of a
+-- member that takes tasks (critical, complex, standard, light); none for a Chief or a lead.
+-- model: what its launch passes (Devin's id with the effort in it, Pi's provider/id); effort: the effort picked
 -- from the model's list; model_name: the model as its harness's list names it. None of the
 -- three: the harness's own. roles: every role it holds, a JSON list, its first its role; a member
 -- that takes tasks holds each at its one tier, a slot each (a role and tier holds one member).
@@ -78,7 +78,6 @@ CREATE TABLE members (
     pass          TEXT NOT NULL UNIQUE,
     created_at_ms INTEGER NOT NULL,
     stopped       INTEGER NOT NULL DEFAULT 0,
-    own_hands     INTEGER NOT NULL DEFAULT 0,
     tier          TEXT,
     effort        TEXT,
     model_name    TEXT,
@@ -420,8 +419,7 @@ pub(crate) const NO_TASK: i64 = 0;
 pub(crate) const THE_PERSON: i64 = 0;
 
 pub(crate) const PROJECT_COLS: &str = "id, slug, name, dir, description, specs_on, specs_folder, specs_variant";
-pub(crate) const MEMBER_COLS: &str =
-    "id, project_id, name, role, harness, model, args, pass, stopped, own_hands, tier, effort, \
+pub(crate) const MEMBER_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped, tier, effort, \
      model_name, roles, backup_of, left_at_ms";
 pub(crate) const TASK_COLS: &str =
     "id, project_id, title, brief, state, assignee, result, nudged, told, said, given_by, updated_at_ms, \
@@ -573,12 +571,11 @@ pub(crate) fn member_row(row: &Row<'_>) -> Raw<Member> {
     let (id, project_id, name) = (row.get(0)?, row.get(1)?, row.get(2)?);
     let (harness, model, pass) = (row.get(4)?, row.get(5)?, row.get(7)?);
     let stopped: i64 = row.get(8)?;
-    let own_hands: i64 = row.get(9)?;
-    let tier: Option<String> = row.get(10)?;
-    let (effort, model_name) = (row.get(11)?, row.get(12)?);
-    let roles: String = row.get(13)?;
-    let backup_of: Option<i64> = row.get(14)?;
-    let left_at: Option<i64> = row.get(15)?;
+    let tier: Option<String> = row.get(9)?;
+    let (effort, model_name) = (row.get(10)?, row.get(11)?);
+    let roles: String = row.get(12)?;
+    let backup_of: Option<i64> = row.get(13)?;
+    let left_at: Option<i64> = row.get(14)?;
     Ok((|| {
         Ok(Member {
             id,
@@ -590,7 +587,6 @@ pub(crate) fn member_row(row: &Row<'_>) -> Raw<Member> {
             args: list(&args)?,
             pass,
             stopped: stopped != 0,
-            own_hands: own_hands != 0,
             tier: tier_from(tier)?,
             effort,
             model_name,

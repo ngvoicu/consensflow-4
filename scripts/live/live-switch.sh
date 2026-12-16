@@ -39,7 +39,8 @@ mkdir -p "$RUN/project" && cd "$RUN/project" && echo demo > README.md
 HOST=$!
 trap '"$CF4" messages --all > "$RUN/messages.txt" 2>/dev/null || true; "$CF4" history --of lead1 > "$RUN/history.txt" 2>&1 || true; "$CF4" host stop > /dev/null 2>&1 || kill $HOST 2>/dev/null; wait $HOST 2>/dev/null || true; settings_times > "$RUN/settings-after.txt"; log "kept: $RUN"' EXIT
 until_ 20 test -S "$CF4_SOCKET" || fail "the host did not come up"
-"$CF4" project add > /dev/null
+"$CF4" project add --harness "$FROM" --model "$FROM_MODEL" --effort "$EFFORT" > /dev/null
+"$CF4" team stop chief > /dev/null
 "$CF4" team add lead1 --role lead --harness "$FROM" --model "$FROM_MODEL" --effort "$EFFORT" > /dev/null
 log "lead1: $(line)"
 

@@ -303,7 +303,7 @@ fn after_a_killed_host_each_members_own_command_is_ended_and_whatever_else_works
     // command is ended at that member's own start, and said on that member's own line; and
     // whatever else worked in the folder, or under it, and was written down for no member
     // runs on. Not told by the folder: all of them work in the same one.
-    let mut scene = Scene::apart();
+    let mut scene = Scene::bare_apart();
     let out = scene.out.clone();
     let at = |name: &str| out.join(format!("{name}.pid"));
     let _ends = EndsItsOwn {
@@ -315,7 +315,7 @@ fn after_a_killed_host_each_members_own_command_is_ended_and_whatever_else_works
         let first =
             format!("cf4 inbox > /dev/null; {}", a_command_in_a_session_of_its_own(&at(name).to_string_lossy()));
         if name == "chief" {
-            scene.member(name, "chief", &[&first, "cf4 inbox > /dev/null"]);
+            scene.start_chief(&[&first, "cf4 inbox > /dev/null"]);
         } else {
             scene.member_tiered(
                 name,
@@ -381,7 +381,7 @@ fn when_a_harness_ended_by_itself_its_next_start_ends_its_own_command_and_nothin
     // same folder with a command of its own; the Chief's harness runs there; the person
     // works there too. w1 is written to and starts again: its old command is ended, and
     // whatever else works in the folder and was not written down for w1 runs on.
-    let scene = Scene::apart();
+    let scene = Scene::apart_chief(&["cf4 inbox > /dev/null; sleep 600"]);
     let out = scene.out.clone();
     let at = |name: &str| out.join(format!("{name}.pid"));
     let _ends = EndsItsOwn {
@@ -389,7 +389,6 @@ fn when_a_harness_ended_by_itself_its_next_start_ends_its_own_command_and_nothin
         mark: out.to_string_lossy().into_owned(),
     };
     let detach = a_command_whose_starter_goes(&out);
-    scene.member("chief", "chief", &["cf4 inbox > /dev/null; sleep 600"]);
     scene.member(
         "w1",
         "worker",
@@ -982,17 +981,13 @@ fn a_member_started_on_a_new_conversation_is_still_told_what_was_asked_to_end() 
 #[test]
 fn a_chief_started_on_a_new_conversation_reads_what_was_asked_to_end_with_its_first_read() {
     let harness = Scripted { door: Door::TypedLine, start: Start::CannotTakeUp, briefed: true, says: Says::Nothing };
-    let mut scene = Scene::on(|root| Host::apart(root, &harness));
+    let mut scene = Scene::make(None, |root| Host::apart(root, &harness));
     let left = scene.out.join("command.pid");
     let _ends = EndsItsOwn { files: vec![left.clone()], mark: scene.o("") };
-    scene.member(
-        "chief",
-        "chief",
-        &[
-            &format!("cf4 inbox >/dev/null; {}", a_command_in_a_session_of_its_own(&left.to_string_lossy())),
-            &format!("cf4 inbox > {}", scene.o("inbox")),
-        ],
-    );
+    scene.start_chief(&[
+        &format!("cf4 inbox >/dev/null; {}", a_command_in_a_session_of_its_own(&left.to_string_lossy())),
+        &format!("cf4 inbox > {}", scene.o("inbox")),
+    ]);
     scene.cf4(&["say", "chief", "One."]);
     wait(10, "recorded command", || number_in(&left).is_some_and(|p| is_written_down_as(&scene, "chief", p)));
     let pid = number_in(&left).unwrap();
@@ -1058,7 +1053,7 @@ while (1) { sleep 20; }
 #[cfg(target_os = "macos")]
 #[test]
 fn a_child_of_a_process_that_ended_before_its_terminal_is_not_said_to_have_been_left_by_it() {
-    let mut scene = Scene::apart();
+    let mut scene = Scene::bare_apart();
     let left = scene.out.join("parent.pid");
     let child = scene.out.join("child.pid");
     let _ends = EndsItsOwn { files: vec![child.clone(), left.clone()], mark: scene.o("") };
@@ -1073,18 +1068,14 @@ my $p=fork(); exit 0 if $p; open(F,">$d/child.pid"); print F $$; close F; sleep 
 "#,
     )
     .unwrap();
-    scene.member(
-        "chief",
-        "chief",
-        &[
-            &format!(
-                "cf4 inbox >/dev/null; perl {} {} </dev/null >/dev/null 2>&1 & sleep 1.3",
-                script.display(),
-                out.display()
-            ),
-            "cf4 inbox >/dev/null",
-        ],
-    );
+    scene.start_chief(&[
+        &format!(
+            "cf4 inbox >/dev/null; perl {} {} </dev/null >/dev/null 2>&1 & sleep 1.3",
+            script.display(),
+            out.display()
+        ),
+        "cf4 inbox >/dev/null",
+    ]);
     scene.cf4(&["say", "chief", "Run it."]);
     wait(10, "recorded parent", || number_in(&left).is_some_and(|p| is_written_down_as(&scene, "chief", p)));
     wait(10, "parent exited", || number_in(&child).is_some() && !is_running(number_in(&left).unwrap()));
@@ -1159,23 +1150,19 @@ put('job0.pid',$$); sleep 30;"#,
 #[test]
 fn a_preview_left_by_a_stop_is_said_once_when_the_member_comes_back_on_a_new_conversation() {
     let harness = Scripted { door: Door::TypedLine, start: Start::CannotTakeUp, briefed: true, says: Says::Nothing };
-    let mut scene = Scene::on(|root| Host::apart(root, &harness));
+    let mut scene = Scene::make(None, |root| Host::apart(root, &harness));
     let left = scene.out.join("preview");
     let _ends = EndsItsOwn { files: vec![left.clone()], mark: scene.o("") };
     let starter = a_command_whose_starter_goes(&scene.out);
-    scene.member(
-        "chief",
-        "chief",
-        &[
-            &format!(
-                "cf4 inbox >/dev/null; sh {} {}; echo ready > {}",
-                starter.display(),
-                left.display(),
-                scene.o("ready")
-            ),
-            &format!("cf4 inbox > {}", scene.o("answer")),
-        ],
-    );
+    scene.start_chief(&[
+        &format!(
+            "cf4 inbox >/dev/null; sh {} {}; echo ready > {}",
+            starter.display(),
+            left.display(),
+            scene.o("ready")
+        ),
+        &format!("cf4 inbox > {}", scene.o("answer")),
+    ]);
     scene.cf4(&["say", "chief", "One."]);
     wait(10, "preview orphaned and recorded", || {
         scene.out.join("ready").is_file() && number_in(&left).is_some_and(|p| is_written_down_as(&scene, "chief", p))
@@ -1827,9 +1814,9 @@ fn a_project_opens_paused_and_one_resume_brings_its_members_back() {
     // The owner, 2026-11-29: "Projects reopen paused. One Resume brings back the Chief and
     // each worker with unfinished work, in their own conversations. A member I explicitly
     // stopped stays stopped."
-    let mut scene = Scene::apart();
+    let mut scene = Scene::bare_apart();
     let (chief_read, w1_read) = (scene.o("chief-read.txt"), scene.o("w1-read.txt"));
-    scene.member("chief", "chief", &["cf4 inbox > /dev/null", &format!("cf4 inbox > {chief_read}")]);
+    scene.start_chief(&["cf4 inbox > /dev/null", &format!("cf4 inbox > {chief_read}")]);
     scene.member(
         "w1",
         "worker",
@@ -1937,9 +1924,9 @@ fn a_harness_that_names_its_own_session_is_taken_up_by_the_name_the_board_heard(
     // Codex names its own session; the board hears the name with the agent's first call,
     // and that is the name its conversation is taken up by.
     let harness = Scripted { door: Door::Command, start: Start::Normal, briefed: true, says: Says::Nothing };
-    let mut scene = Scene::on(|root| Host::apart(root, &harness));
+    let mut scene = Scene::make(None, |root| Host::apart(root, &harness));
     let read = scene.o("chief-read.txt");
-    scene.member("chief", "chief", &["cf4 inbox > /dev/null", &format!("cf4 inbox > {read}")]);
+    scene.start_chief(&["cf4 inbox > /dev/null", &format!("cf4 inbox > {read}")]);
     scene.cf4(&["say", "chief", "Hello."]);
     wait(10, "the Chief to have read", || member_shown(&scene, "chief").unread == 0);
 
@@ -1968,22 +1955,18 @@ fn a_harness_that_names_its_own_session_is_taken_up_by_the_name_the_board_heard(
 fn a_harness_that_names_its_conversation_in_its_record_is_followed_and_taken_up_by_that_name() {
     let harness =
         Scripted { door: Door::TypedLine, start: Start::NamesInItsRecord, briefed: true, says: Says::Nothing };
-    let mut scene = Scene::on(|root| Host::apart(root, &harness));
+    let mut scene = Scene::make(None, |root| Host::apart(root, &harness));
     let read = scene.o("chief-read.txt");
     let own = scene.root.join("chief.steps.own-session");
-    scene.member(
-        "chief",
-        "chief",
-        &[
-            "cf4 inbox > /dev/null",
-            &format!("cf4 inbox > {read}"),
-            // Begun anew, as by `/new`: its log names the new one at once, as Devin's does.
-            &format!(
-                "echo rec-anew > {}; printf 'session\\trec-anew\\n' >> \"$STANDIN_SESSION_LOG\"; cf4 inbox > /dev/null",
-                own.display()
-            ),
-        ],
-    );
+    scene.start_chief(&[
+        "cf4 inbox > /dev/null",
+        &format!("cf4 inbox > {read}"),
+        // Begun anew, as by `/new`: its log names the new one at once, as Devin's does.
+        &format!(
+            "echo rec-anew > {}; printf 'session\\trec-anew\\n' >> \"$STANDIN_SESSION_LOG\"; cf4 inbox > /dev/null",
+            own.display()
+        ),
+    ]);
     let named = |scene: &Scene, name: &str| {
         store_of(scene).conversation_of(1, None).unwrap() == Some(("scripted".to_owned(), name.to_owned()))
     };
@@ -2030,14 +2013,10 @@ fn a_harness_that_names_its_conversation_in_its_record_is_followed_and_taken_up_
 fn a_terminal_stopped_in_its_first_turn_is_taken_up_by_the_name_its_log_gave() {
     let harness =
         Scripted { door: Door::TypedLine, start: Start::NamesInItsRecord, briefed: true, says: Says::Nothing };
-    let mut scene = Scene::on(|root| Host::apart(root, &harness));
+    let mut scene = Scene::make(None, |root| Host::apart(root, &harness));
     let read = scene.o("chief-read.txt");
     let busy = scene.o("busy");
-    scene.member(
-        "chief",
-        "chief",
-        &[&format!("cf4 inbox > /dev/null; touch {busy}; sleep 60"), &format!("cf4 inbox > {read}")],
-    );
+    scene.start_chief(&[&format!("cf4 inbox > /dev/null; touch {busy}; sleep 60"), &format!("cf4 inbox > {read}")]);
     scene.cf4(&["say", "chief", "Hello."]);
     wait(10, "the Chief in its first turn", || scene.out.join("busy").exists());
     wait(10, "the Chief's conversation named as its turn began", || {
@@ -2065,9 +2044,9 @@ fn a_conversation_that_cannot_be_taken_up_gets_one_start_as_a_new_one() {
     // there with "its harness ended as it started". It is started once more, on a new
     // conversation, and its line says so.
     let harness = Scripted { door: Door::TypedLine, start: Start::CannotTakeUp, briefed: true, says: Says::Nothing };
-    let mut scene = Scene::on(|root| Host::apart(root, &harness));
+    let mut scene = Scene::make(None, |root| Host::apart(root, &harness));
     let read = scene.o("chief-read.txt");
-    scene.member("chief", "chief", &["cf4 inbox > /dev/null", &format!("cf4 inbox > {read}")]);
+    scene.start_chief(&["cf4 inbox > /dev/null", &format!("cf4 inbox > {read}")]);
     scene.cf4(&["say", "chief", "Hello."]);
     wait(10, "the Chief to have read", || member_shown(&scene, "chief").unread == 0);
 
@@ -2094,47 +2073,6 @@ fn a_conversation_that_cannot_be_taken_up_gets_one_start_as_a_new_one() {
     assert_eq!(chief.note.as_deref(), Some("Started a fresh session — previous session couldn't be resumed"));
     assert!(scene.cf4(&["board"]).contains("note: Started a fresh session"));
     assert_eq!(scene.cf4(&["inbox"]), "Nothing new.\n");
-}
-
-/// Legacy Chief-less stores (e.g. upgraded from alpha.9) open paused, refuse `project resume`
-/// with a clear message naming how to add a Chief, accept hiring a Chief while paused, and then
-/// resume cleanly (with the previously unused Lead staying `Ready` on demand).
-#[test]
-fn a_legacy_project_with_leads_and_no_chief_blocks_resume_until_a_chief_is_added() {
-    let mut scene = Scene::apart();
-    scene.member("lead1", "lead", &["cf4 inbox > /dev/null"]);
-    scene.member("lead2", "lead", &["cf4 inbox > /dev/null"]);
-    scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
-    // Simulate a legacy open feature held by lead1 before upgrade.
-    {
-        let store = store_of(&scene);
-        let pid = store.projects().unwrap()[0].id;
-        let lead1 = store.member_by_name(pid, "lead1").unwrap().unwrap();
-        let f = store.task_add(pid, "One", "Legacy feature", 1_000).unwrap();
-        store.task_set_assignee(f.id, Some(lead1.id), 1_000).unwrap();
-        store.task_set_state(f.id, TaskState::Working, 1_000).unwrap();
-    }
-
-    scene.kill_host();
-    scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
-    let board = scene.cf4(&["board"]);
-    assert!(board.contains("Paused"), "{board}");
-    // Resume refused while no Chief exists!
-    let refused = scene.cf4_fails(&["project", "resume"]);
-    assert!(refused.contains("Add a Chief in Project settings before resuming"), "{refused}");
-    assert!(!member_shown(&scene, "lead1").running);
-    assert!(!member_shown(&scene, "lead2").running);
-
-    // Hiring a Chief while paused unlocks Resume; lead1 (holds T-1) starts unasked, while
-    // lead2 (no conversation, no feature) stays `Off::Ready` on demand!
-    scene.member("chief", "chief", &["cf4 inbox > /dev/null"]);
-    let (ok, resumed, err) = scene.cf4_raw(&["project", "resume"]);
-    assert!(ok, "resume failed: {err}");
-    assert!(resumed.contains("chief") && resumed.contains("lead1") && !resumed.contains("lead2"), "{resumed}");
-    assert!(member_shown(&scene, "chief").running);
-    assert!(member_shown(&scene, "lead1").running);
-    let l2 = member_shown(&scene, "lead2");
-    assert!(!l2.running && l2.off == Some(cf_proto::Off::Ready), "{l2:?}");
 }
 
 /// A host killed while two worker slots each hold a task in the middle of a turn (and a third task
@@ -2199,19 +2137,6 @@ fn a_host_killed_while_workers_hold_tasks_brings_each_back_on_its_own_conversati
     wait(20, "T-3 to start after T-1 accepted", || scene.out.join("went-3").exists());
     assert_eq!(scene.task_state("T-3"), Some(TaskState::Working));
     assert!(member_shown(&scene, "w2").terminals.is_empty());
-}
-
-/// The Chief's own hands is kept across a host that was killed (Lead own hands is refused).
-#[test]
-fn own_hands_is_kept_across_a_host_that_was_killed() {
-    let mut scene = Scene::apart();
-    scene.member("chief", "chief", &["cf4 inbox > /dev/null"]);
-    scene.member("lead1", "lead", &["cf4 inbox > /dev/null"]);
-    assert!(scene.cf4_fails(&["team", "hands", "lead1", "on"]).contains("own hands"));
-    scene.cf4(&["team", "hands", "chief", "on"]);
-    scene.kill_host();
-    scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
-    assert!(scene.cf4(&["board"]).contains("chief  chief (own hands: on)"), "{}", scene.cf4(&["board"]));
 }
 
 #[test]

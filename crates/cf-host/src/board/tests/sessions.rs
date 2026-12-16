@@ -35,41 +35,16 @@ async fn a2_04_a_switch_onto_the_same_runs_is_a_new_session_that_preserves_histo
     let clock = Arc::new(ManualClock::at(10_000));
     let rt = make_runtime(tmp.path(), Arc::clone(&clock));
 
-    let project_dir = tmp.path().join("a204-proj");
-    std::fs::create_dir_all(&project_dir).unwrap();
-    rt.handle(
-        None,
-        None,
-        None,
-        None,
-        BoardCall::ProjectAdd {
-            dir: project_dir.to_string_lossy().into_owned(),
-            name: Some("p".into()),
-            new_project: false,
-        },
-    )
-    .unwrap();
-    rt.handle(
-        None,
-        Some("p"),
-        None,
-        None,
-        BoardCall::MemberAdd {
-            name: "chief".into(),
-            role: MemberRole::Chief,
-            tier: None,
-            harness: "mock".into(),
-            model: None,
-            effort: None,
-            read: None,
-            args: Vec::new(),
-            own_hands: None,
-        },
-    )
-    .unwrap();
+    let start = BoardCall::ProjectStart {
+        dir: tmp.path().to_string_lossy().into_owned(),
+        name: Some("p".into()),
+        members: vec![spec("chief", MemberRole::Chief, "mock")],
+        specs: None,
+    };
+    rt.handle(None, None, None, None, start).unwrap();
     let chief = rt.board.ledger().member_by_name(1, "chief").unwrap().unwrap();
     rt.board.ledger().conversation_set(chief.id, None, "mock", "sess-old", 1_000).unwrap();
-    // Its terminal, started as it was added, is at rest (idle seen, between turns, no command of
+    // Its terminal, started with its project, is at rest (idle seen, between turns, no command of
     // its harness's running): the new session is begun at once, as `switch_when_at_rest` would.
     {
         let mut slots = rt.slots();
@@ -82,7 +57,10 @@ async fn a2_04_a_switch_onto_the_same_runs_is_a_new_session_that_preserves_histo
     // A Switch onto the same harness/model/effort archives `sess-old` into
     // `earlier_conversations` and clears the active pointer (no same-runs refusal).
     let reply = rt.handle(None, Some("p"), None, None, same_runs("chief", false, false)).unwrap();
-    assert!(matches!(reply, BoardReply::MemberSwitched { .. }), "{reply:?}");
+    assert!(
+        matches!(reply, BoardReply::MemberSwitched { start: Some(cf_proto::SwitchStart::HandoverQueued), .. }),
+        "{reply:?}"
+    );
     assert!(rt.board.ledger().switches().unwrap().is_empty(), "done at once, at rest");
     assert_eq!(rt.board.ledger().conversation_of(chief.id, None).unwrap(), None);
     let earlier = rt.board.ledger().earlier_conversations(chief.id).unwrap();
@@ -219,6 +197,279 @@ async fn a_fresh_switch_with_no_terminal_starts_only_one_started_unasked() {
     }
 }
 
+/// `SW-02` / `SW-04`: `BoardCall::MemberSwitchNow` enforces person-only auth, requires a saved
+/// non-swap `switches` row, never re-probes harness models, respects `start_blocked`, and executes
+/// the saved switch with honest `SwitchStart` outcomes across all variants.
+#[tokio::test]
+async fn member_switch_now_and_switch_start_outcomes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ProbedHarness {
+        id: &'static str,
+        program: String,
+        probes: Arc<AtomicUsize>,
+    }
+
+    impl Harness for ProbedHarness {
+        fn id(&self) -> &'static str {
+            self.id
+        }
+
+        fn flags(&self) -> &'static [Flag] {
+            &[]
+        }
+
+        fn model_read(&self, _place: &cf_harness::models::ReadPlace<'_>) -> Option<cf_harness::models::ModelRead> {
+            self.probes.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+
+        fn launch(&self, _member: &MemberLaunch<'_>) -> LaunchSpec {
+            LaunchSpec {
+                program: self.program.clone(),
+                args: if self.program == noop_program() { noop_args() } else { Vec::new() },
+                env: Vec::new(),
+                files: Vec::new(),
+                door: DeliveryDoor::TypedLine { enter_after_ms: 250 },
+                status: StatusSource { settle_ms: 400, first_turn_within_ms: 0 },
+                briefed: true,
+                conversation: Named::NotKept,
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let probes = Arc::new(AtomicUsize::new(0));
+    let rt = make_runtime_with(
+        tmp.path(),
+        Arc::new(ManualClock::at(10_000)),
+        vec![
+            Arc::new(ProbedHarness { id: "good", program: noop_program(), probes: Arc::clone(&probes) }),
+            Arc::new(ProbedHarness {
+                id: "broken",
+                program: "cf4-test-not-installed-binary".to_owned(),
+                probes: Arc::clone(&probes),
+            }),
+        ],
+    );
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "good", None, None);
+    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "good", None, None);
+    let _lead_b = member_on(&rt, &p, "lead1-b", MemberRole::Lead, "good", None, Some(lead.id));
+    let ledger = rt.board.ledger();
+    let chief_key = PaneKey::own(chief.id);
+    let lead_key = PaneKey::own(lead.id);
+
+    // Put Chief in an active turn so `MemberSwitch { now: false }` defers cleanly.
+    let working_pane = |pane_id: &str| {
+        let mut telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
+        telling.status(0, Some(ProgramState::Idle));
+        telling.status(0, Some(ProgramState::Working));
+        dummy_live_pane(pane_id, "rg-work", telling)
+    };
+    rt.slots().insert(chief_key, TerminalSlot { live: Some(working_pane("p-chief-1")), ..Default::default() });
+    ledger.run_grant_issue("rg-work", chief.id, None, 1, 10_000).unwrap();
+
+    // No pending switch -> refused.
+    let err = rt.handle(None, Some("p"), None, None, BoardCall::MemberSwitchNow { name: "chief".into() }).unwrap_err();
+    assert_eq!(err.code(), "refused");
+
+    // Save a deferred person switch on Chief.
+    let deferred = rt
+        .handle(
+            None,
+            Some("p"),
+            None,
+            None,
+            BoardCall::MemberSwitch {
+                name: "chief".into(),
+                harness: "good".into(),
+                model: Some("next-model".into()),
+                effort: None,
+                read: None,
+                now: false,
+                skip_history: false,
+            },
+        )
+        .unwrap();
+    let BoardReply::MemberSwitched { member, moves, start } = deferred else { panic!("{deferred:?}") };
+    assert!(moves.is_empty());
+    assert_eq!(start, Some(cf_proto::SwitchStart::Deferred));
+    assert!(!member.at_rest);
+    assert_eq!(
+        member.pending_switch,
+        Some(cf_proto::PendingSwitchView {
+            to: "good (next-model)".to_owned(),
+            skip_history: false,
+            swap: false,
+            waiting_on: Some(Hold::Working.reason().to_owned()),
+        })
+    );
+
+    // Non-person caller is refused (`member_to_switch` is person-only).
+    let err = rt
+        .handle(Some("rg-work"), Some("p"), None, None, BoardCall::MemberSwitchNow { name: "chief".into() })
+        .unwrap_err();
+    assert_eq!(err.code(), "not-allowed");
+
+    // `start_blocked` refuses `MemberSwitchNow` without dropping the saved switch row.
+    rt.slots().get_mut(&chief_key).unwrap().stop_guard =
+        Some(StopGuard { pane_id: "p-old".into(), run_gen: 99, state: StopState::Ending });
+    let err = rt.handle(None, Some("p"), None, None, BoardCall::MemberSwitchNow { name: "chief".into() }).unwrap_err();
+    assert_eq!(err.code(), "refused");
+    assert!(ledger.switch_of(chief.id).unwrap().is_some());
+    rt.slots().get_mut(&chief_key).unwrap().stop_guard = None;
+
+    // Executing `MemberSwitchNow` NEVER re-probes harness models and commits with `HandoverQueued` + `Off::Starting`.
+    let probes_before = probes.load(Ordering::SeqCst);
+    let executed = rt.handle(None, Some("p"), None, None, BoardCall::MemberSwitchNow { name: "chief".into() }).unwrap();
+    assert_eq!(probes.load(Ordering::SeqCst), probes_before, "MemberSwitchNow must never probe harness models");
+    let BoardReply::MemberSwitched { member, moves, start } = executed else { panic!("{executed:?}") };
+    assert!(moves.is_empty());
+    assert_eq!(start, Some(cf_proto::SwitchStart::HandoverQueued));
+    assert_eq!(member.model.as_deref(), Some("next-model"));
+    assert_eq!(member.off, Some(cf_proto::Off::Starting));
+    assert!(member.pending_switch.is_none());
+
+    // A pending `swap == true` row (Lead backup exchange) is refused by `MemberSwitchNow`.
+    ledger
+        .switch_set(
+            lead.id,
+            &cf_ledger::Switch {
+                harness: "good".into(),
+                model: None,
+                effort: None,
+                model_name: None,
+                asked_at_ms: 10_000,
+                swap: true,
+                why: None,
+                skip_history: false,
+            },
+        )
+        .unwrap();
+    let err = rt.handle(None, Some("p"), None, None, BoardCall::MemberSwitchNow { name: "lead1".into() }).unwrap_err();
+    assert_eq!(err.code(), "refused");
+    ledger.switch_clear(lead.id).unwrap();
+
+    // `SwitchStart::NotStarted` for unstarted on-demand Lead (`--fresh`), paused project, and stopped seat.
+    let unstarted = rt
+        .handle(
+            None,
+            Some("p"),
+            None,
+            None,
+            BoardCall::MemberSwitch {
+                name: "lead1".into(),
+                harness: "good".into(),
+                model: None,
+                effort: None,
+                read: None,
+                now: true,
+                skip_history: true,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        unstarted,
+        BoardReply::MemberSwitched { start: Some(cf_proto::SwitchStart::NotStarted { .. }), .. }
+    ));
+
+    rt.set_paused(p.id, true);
+    let paused = rt
+        .handle(
+            None,
+            Some("p"),
+            None,
+            None,
+            BoardCall::MemberSwitch {
+                name: "chief".into(),
+                harness: "good".into(),
+                model: None,
+                effort: None,
+                read: None,
+                now: true,
+                skip_history: false,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        paused,
+        BoardReply::MemberSwitched { start: Some(cf_proto::SwitchStart::NotStarted { ref why }), .. }
+        if why.contains("paused")
+    ));
+    rt.set_paused(p.id, false);
+
+    ledger.member_set_stopped(chief.id, true).unwrap();
+    let stopped = rt
+        .handle(
+            None,
+            Some("p"),
+            None,
+            None,
+            BoardCall::MemberSwitch {
+                name: "chief".into(),
+                harness: "good".into(),
+                model: None,
+                effort: None,
+                read: None,
+                now: true,
+                skip_history: true,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        stopped,
+        BoardReply::MemberSwitched { start: Some(cf_proto::SwitchStart::NotStarted { ref why }), .. }
+        if why.contains("stopped")
+    ));
+    ledger.member_set_stopped(chief.id, false).unwrap();
+
+    // `SwitchStart::Spawned` on `--fresh` with a working harness, and `StartFailed` with a missing binary.
+    let spawned = rt
+        .handle(
+            None,
+            Some("p"),
+            None,
+            None,
+            BoardCall::MemberSwitch {
+                name: "chief".into(),
+                harness: "good".into(),
+                model: None,
+                effort: None,
+                read: None,
+                now: true,
+                skip_history: true,
+            },
+        )
+        .unwrap();
+    assert!(matches!(spawned, BoardReply::MemberSwitched { start: Some(cf_proto::SwitchStart::Spawned), .. }));
+
+    let failed = rt
+        .handle(
+            None,
+            Some("p"),
+            None,
+            None,
+            BoardCall::MemberSwitch {
+                name: "chief".into(),
+                harness: "broken".into(),
+                model: None,
+                effort: None,
+                read: None,
+                now: true,
+                skip_history: true,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        failed,
+        BoardReply::MemberSwitched { start: Some(cf_proto::SwitchStart::StartFailed { ref why }), .. }
+        if !why.is_empty()
+    ));
+    let _ = lead_key;
+    rt.panes.kill_all();
+}
+
 #[tokio::test]
 async fn a2_04_after_task_launch_takes_up_archived_conversation_and_persists_it_for_chaining() {
     use std::sync::Mutex as StdMutex;
@@ -275,39 +526,9 @@ async fn a2_04_after_task_launch_takes_up_archived_conversation_and_persists_it_
     )
     .unwrap();
 
-    let project_dir = tmp.path().join("after-proj");
-    std::fs::create_dir_all(&project_dir).unwrap();
-    rt.handle(
-        None,
-        None,
-        None,
-        None,
-        BoardCall::ProjectAdd {
-            dir: project_dir.to_string_lossy().into_owned(),
-            name: Some("p".into()),
-            new_project: false,
-        },
-    )
-    .unwrap();
-    rt.handle(
-        None,
-        Some("p"),
-        None,
-        None,
-        BoardCall::MemberAdd {
-            name: "w1".into(),
-            role: MemberRole::Worker,
-            tier: Some(Tier::Standard),
-            harness: "rec".into(),
-            model: None,
-            effort: None,
-            read: None,
-            args: Vec::new(),
-            own_hands: None,
-        },
-    )
-    .unwrap();
-    let w1 = rt.board.ledger().member_by_name(1, "w1").unwrap().unwrap();
+    let p = project_of(&rt, tmp.path(), "p");
+    member_on(&rt, &p, "chief", MemberRole::Chief, "rec", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "rec", None, None);
     // Create T-1, record its conversation `sess-t1`, finish and accept T-1 -> archives into `earlier_conversations`.
     rt.handle(
         None,
@@ -435,39 +656,8 @@ async fn a_session_heard_again_under_the_same_name_is_not_written_again() {
     let tmp = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::at(10_000));
     let rt = make_runtime(tmp.path(), Arc::clone(&clock));
-    let project_dir = tmp.path().join("same-session");
-    std::fs::create_dir_all(&project_dir).unwrap();
-    rt.handle(
-        None,
-        None,
-        None,
-        None,
-        BoardCall::ProjectAdd {
-            dir: project_dir.to_string_lossy().into_owned(),
-            name: Some("p".into()),
-            new_project: false,
-        },
-    )
-    .unwrap();
-    rt.handle(
-        None,
-        Some("p"),
-        None,
-        None,
-        BoardCall::MemberAdd {
-            name: "chief".into(),
-            role: MemberRole::Chief,
-            tier: None,
-            harness: "mock".into(),
-            model: None,
-            effort: None,
-            read: None,
-            args: Vec::new(),
-            own_hands: None,
-        },
-    )
-    .unwrap();
-    let chief = rt.board.ledger().member_by_name(1, "chief").unwrap().unwrap();
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
     rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, 50_000).unwrap();
     let mut live = dummy_live_pane("chief-pane", "rg-chief", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     live.named_by_the_agent = Some((None, "mock".to_owned()));
@@ -526,7 +716,7 @@ fn task_after(rt: &BoardRuntime, p: &cf_ledger::Project, after: Option<i64>) -> 
 async fn an_agy_conversation_taken_up_after_an_earlier_task_starts_in_the_launch_folder_that_began_it() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", None, None);
     let c = member_on(&rt, &p, "c1", MemberRole::Worker, "claude", None, None);
     let dir_of = |member: &cf_ledger::Member, task: i64| {
@@ -623,7 +813,7 @@ async fn a_launch_folder_a_terminal_uses_is_not_deleted() {
 async fn a_continued_agy_task_runs_in_the_folder_that_began_its_conversation_and_its_accept_deletes_it() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(10_000)), vec![Arc::new(MockHarness("agy"))]);
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", None, None);
     let new_task = |after: Option<&str>| {
         rt.handle(
@@ -677,8 +867,7 @@ async fn a_continued_agy_task_runs_in_the_folder_that_began_its_conversation_and
 async fn a_lead_that_ran_is_still_started_unasked_after_a_fresh_switch_and_one_never_started_is_not() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
-    let p = project_of(&rt, tmp.path(), "p");
-    member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let ran = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
     let never = member_on(&rt, &p, "lead2", MemberRole::Lead, "mock", None, None);
     let ledger = rt.board.ledger();
@@ -838,7 +1027,10 @@ async fn a_new_session_waits_while_a_command_of_its_harness_runs_between_turns()
     rt.slots().insert(PaneKey::own(chief.id), TerminalSlot { live: Some(live), ..Default::default() });
 
     let reply = rt.handle(None, Some("p"), None, None, same_runs("chief", false, false)).unwrap();
-    assert!(matches!(reply, BoardReply::MemberSwitched { .. }), "{reply:?}");
+    assert!(
+        matches!(reply, BoardReply::MemberSwitched { start: Some(cf_proto::SwitchStart::Deferred), .. }),
+        "{reply:?}"
+    );
     // Waits: the Switch is kept, the pane runs on, its conversation is not left yet.
     assert_eq!(rt.board.ledger().switches().unwrap().iter().map(|(id, _)| *id).collect::<Vec<_>>(), [chief.id]);
     assert_eq!(
@@ -997,7 +1189,8 @@ async fn a_fresh_unused_session_switched_is_kept_unnamed_and_not_copied() {
         assert_eq!(earlier[0].name, None, "{earlier:?}");
         assert!(!earlier[0].cut);
         assert!(handover.contains("No earlier conversation was recorded before this switch."), "{handover}");
-        assert!(!handover.contains("Before you act, check your earlier conversations"), "{handover}");
+        assert!(!handover.contains("Earlier recorded history is available"), "{handover}");
+        assert!(!handover.contains("did not save a readable transcript"), "{handover}");
         // The cases below see their copy within this time: here none comes.
         assert_eq!(said_copy_of(&rt, chief.id, "sess-new", Duration::from_millis(500)).await, None);
     }
@@ -1015,8 +1208,10 @@ async fn a_resumed_session_switched_before_a_turn_keeps_its_conversation() {
 
     let earlier = rt.board.ledger().earlier_conversations(chief.id).unwrap();
     assert_eq!(earlier.iter().map(|one| one.name.as_deref()).collect::<Vec<_>>(), [Some("sess-new")]);
-    assert!(handover.contains("Before you act, check your earlier conversations"), "{handover}");
-    assert!(!handover.contains("No earlier conversation was recorded"), "{handover}");
+    // Under SW-03, an empty EarlierConversation row never masks missing transcript lines: the
+    // handover explicitly reports that the outgoing harness saved no readable transcript.
+    assert!(handover.contains("outgoing session's harness did not save a readable transcript"), "{handover}");
+    assert!(!handover.contains("Earlier recorded history is available"), "{handover}");
     // Its record is looked for and copied (here, said to be missing).
     assert!(said_copy_of(&rt, chief.id, "sess-new", Duration::from_secs(5)).await.is_some());
 }
@@ -1041,7 +1236,10 @@ async fn an_unused_session_not_found_gone_on_disk_keeps_its_conversation() {
 
         let earlier = rt.board.ledger().earlier_conversations(chief.id).unwrap();
         assert_eq!(earlier.iter().map(|one| one.name.as_deref()).collect::<Vec<_>>(), [Some("sess-new")], "{harness}");
-        assert!(handover.contains("Before you act, check your earlier conversations"), "{handover}");
+        assert!(
+            handover.contains("outgoing session's harness did not save a readable transcript"),
+            "{harness}: {handover}"
+        );
         assert!(said_copy_of(&rt, chief.id, "sess-new", Duration::from_secs(5)).await.is_some(), "{harness}");
     }
 }
@@ -1128,41 +1326,9 @@ fn chief_that_names_its_session(
         Arc::new(ManualClock::at(10_000)),
         vec![Arc::new(MockHarness("mock")), Arc::clone(&harness) as Arc<dyn Harness>],
     );
-    let project_dir = tmp.join("names-proj");
-    std::fs::create_dir_all(&project_dir).unwrap();
-    rt.handle(
-        None,
-        None,
-        None,
-        None,
-        BoardCall::ProjectAdd {
-            dir: project_dir.to_string_lossy().into_owned(),
-            name: Some("p".into()),
-            new_project: false,
-        },
-    )
-    .unwrap();
-    rt.handle(
-        None,
-        Some("p"),
-        None,
-        None,
-        BoardCall::MemberAdd {
-            name: "chief".into(),
-            role: MemberRole::Chief,
-            tier: None,
-            harness: "names".into(),
-            model: None,
-            effort: None,
-            read: None,
-            args: Vec::new(),
-            own_hands: None,
-        },
-    )
-    .unwrap();
-    let chief = rt.board.ledger().member_by_name(1, "chief").unwrap().unwrap();
-    rt.slots().remove(&PaneKey::own(chief.id));
-    (rt, harness, chief, project_dir)
+    let p = project_of(&rt, tmp, "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "names", None, None);
+    (rt, harness, chief, PathBuf::from(p.dir))
 }
 
 /// The session the agent's call names while its terminal is being started (its pane not yet in
@@ -1603,7 +1769,7 @@ async fn an_agy_continuation_cancelled_after_a_restart_removes_the_folder_it_ran
     use cf_proto::board::task_label;
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", None, None);
     let first = task_after(&rt, &p, None);
     let next = task_after(&rt, &p, Some(first));
@@ -2220,7 +2386,6 @@ mod standing_resume {
                     effort: None,
                     read: None,
                     args: vec![],
-                    own_hands: false,
                     tier: None,
                     backup_of: None,
                 }],
@@ -2370,7 +2535,6 @@ mod standing_resume {
                     args: &[],
                     pass: "second-hire",
                     backup_of: None,
-                    own_hands: false,
                 },
                 1,
             )
@@ -2440,7 +2604,7 @@ mod standing_resume {
         let tmp = tempfile::tempdir().unwrap();
         let harness = Arc::new(LocalRecord::default());
         let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(10_000)), vec![harness.clone()]);
-        let p = project_of(&rt, tmp.path(), "p");
+        let p = project_with_chief(&rt, tmp.path(), "p");
         let ledger = rt.board.ledger();
         let mut cases = Vec::new();
         for (i, case) in ["unused", "rehired", "active", "launching"].into_iter().enumerate() {
@@ -2480,7 +2644,6 @@ mod standing_resume {
                         effort: None,
                         read: None,
                         args: Vec::new(),
-                        own_hands: None,
                     };
                     rt.handle(None, Some("p"), None, None, add).unwrap();
                     let new = ledger.member(w.id).unwrap().unwrap();
@@ -2978,4 +3141,145 @@ mod codex_thread_proof {
             (false, Some(Hold::ThreadUnconfirmed))
         );
     }
+}
+
+/// `SW-03`: synchronous off-turn `copy_said` and active specs registry lookup populate the
+/// handover BEFORE `member_switch` commits, both on person Switch and when specs are enabled/disabled.
+#[tokio::test]
+async fn sw03_synchronous_copy_said_and_active_specs_populate_handover_before_member_switch() {
+    use cf_harness::record::{Entry, RecordAt, RecordPlace, Who};
+
+    struct TranscriptHarness {
+        record_file: PathBuf,
+    }
+
+    impl Harness for TranscriptHarness {
+        fn id(&self) -> &'static str {
+            "txmock"
+        }
+
+        fn flags(&self) -> &'static [Flag] {
+            &[]
+        }
+
+        fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+            MockHarness("txmock").launch(member)
+        }
+
+        fn record_at(&self, _place: &RecordPlace<'_>, _name: &str) -> Result<RecordAt, String> {
+            Ok(RecordAt::File(self.record_file.clone()))
+        }
+
+        fn record_entries(&self, text: &str) -> Vec<Entry> {
+            text.lines()
+                .filter_map(|line| {
+                    let mut parts = line.splitn(3, '\t');
+                    let who = match parts.next()? {
+                        "person" => Who::Person,
+                        "agent" => Who::Agent,
+                        "tool" => Who::Tool,
+                        _ => return None,
+                    };
+                    let at_ms = parts.next()?.parse::<u64>().ok();
+                    let body = parts.next()?.to_owned();
+                    Some(Entry { who, text: body, at_ms })
+                })
+                .collect()
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let record_file = tmp.path().join("sess-tx.log");
+    std::fs::write(
+        &record_file,
+        "person\t1000\tImplement exponential backoff on webhook retries.\n\
+         tool\t1100\tRAW_TOOL_DUMP curl https://example.invalid\n\
+         agent\t1200\tPlanned exponential backoff with jitter. Proceed?\n\
+         person\t1300\tOK\n",
+    )
+    .unwrap();
+
+    let rt = make_runtime_with(
+        tmp.path(),
+        Arc::new(ManualClock::at(10_000)),
+        vec![Arc::new(TranscriptHarness { record_file: record_file.clone() }), Arc::new(MockHarness("mock"))],
+    );
+    let p = project_of(&rt, tmp.path(), "p");
+    // Create `.specs/registry.md` in project dir with active + completed specs.
+    let specs_dir = Path::new(&p.dir).join(".specs");
+    std::fs::create_dir_all(&specs_dir).unwrap();
+    std::fs::write(
+        specs_dir.join("registry.md"),
+        "# Spec Registry\n\n\
+         | ID | Title | Status | Priority | Progress | Updated |\n\
+         |---|---|---|---|---|---|\n\
+         | done-spec | Already shipped | completed | high | 5/5 | 2026-12-01 |\n\
+         | webhook-retries | Webhook retry backoff | active | high | 1/3 | 2026-12-16 |\n",
+    )
+    .unwrap();
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "txmock", None, None);
+    let ledger = rt.board.ledger();
+    ledger.conversation_set(chief.id, None, "txmock", "sess-tx", 1_000).unwrap();
+    // Enable specs at the app level.
+    rt.handle(None, None, None, None, BoardCall::SpecsSet { on: true, folder: None, variant: None }).unwrap();
+    // Nothing in `said_of` before the Switch — synchronous off-turn `copy_said` must populate it!
+    assert!(ledger.said_of(chief.id).unwrap().is_empty());
+
+    let reply = rt
+        .handle(
+            None,
+            Some("p"),
+            None,
+            None,
+            BoardCall::MemberSwitch {
+                name: "chief".into(),
+                harness: "mock".into(),
+                model: None,
+                effort: None,
+                read: None,
+                now: true,
+                skip_history: false,
+            },
+        )
+        .unwrap();
+    assert!(matches!(reply, BoardReply::MemberSwitched { .. }), "{reply:?}");
+
+    // Read handover IMMEDIATELY (zero sleep/polling) — must ALREADY contain synced transcript + specs!
+    let handovers = handovers_to(&rt, &p, chief.id);
+    assert_eq!(handovers.len(), 1);
+    let body = &handovers[0].1;
+    assert!(body.contains("Implement exponential backoff on webhook retries."), "{body}");
+    assert!(body.contains("followed by \"OK\""), "{body}");
+    assert!(body.contains("Planned exponential backoff with jitter. Proceed?"), "{body}");
+    assert!(!body.contains("RAW_TOOL_DUMP"), "{body}");
+    assert!(body.contains("Active project specifications (reference):"), "{body}");
+    assert!(body.contains("Registry: .specs/registry.md"), "{body}");
+    assert!(body.contains("webhook-retries (active, 1/3): Webhook retry backoff"), "{body}");
+    assert!(!body.contains("done-spec"), "completed spec must be excluded: {body}");
+    assert!(body.contains("This handover is reference context only"), "{body}");
+    assert!(!body.contains("Then tell "), "{body}");
+
+    // Disable specs and switch again -> active specs pointer must be absent.
+    rt.handle(None, None, None, None, BoardCall::SpecsSet { on: false, folder: None, variant: None }).unwrap();
+    let reply = rt
+        .handle(
+            None,
+            Some("p"),
+            None,
+            None,
+            BoardCall::MemberSwitch {
+                name: "chief".into(),
+                harness: "txmock".into(),
+                model: None,
+                effort: None,
+                read: None,
+                now: true,
+                skip_history: false,
+            },
+        )
+        .unwrap();
+    assert!(matches!(reply, BoardReply::MemberSwitched { .. }), "{reply:?}");
+    let latest = handovers_to(&rt, &p, chief.id).pop().unwrap().1;
+    assert!(!latest.contains("Active project specifications"), "{latest}");
+    assert!(!latest.contains(".specs/registry.md"), "{latest}");
 }

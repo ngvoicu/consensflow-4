@@ -133,9 +133,9 @@ pub fn feature_result_body_with_outcome(task: &str, lead: &str, result: &str, ou
 /// Notice sent to a lead when its finished feature is reopened with a defect.
 pub fn feature_rework_body(task: &str, by: &str, defect: &str, in_hand: Option<&str>) -> String {
     let mut text = format!(
-        "{task}, which you finished, was sent back by {by}: {defect}\n\nDelegate the defect fix to \
-         a team member on this board, verify it yourself, and finish {task} again with what changed \
-         and what you verified. If you need to ask about it, name {task} in your question."
+        "{task}, which you finished, was sent back by {by}: {defect}\n\nAddress and verify the fixes \
+         (directly or by delegating to a team member on this board), then finish {task} again with what \
+         changed and what you verified. If you need to ask about it, name {task} in your question."
     );
     if let Some(in_hand) = in_hand {
         text.push_str(&format!(" {in_hand} remains open alongside it; continue it and finish it by name too."));
@@ -144,7 +144,7 @@ pub fn feature_rework_body(task: &str, by: &str, defect: &str, in_hand: Option<&
 }
 
 /// One-time reminder sent to a lead whose turn ended with open feature(s) and no delegated tasks running.
-pub fn finished_yet_body(features: &[String], to: &str) -> String {
+pub fn finished_yet_body(features: &[String]) -> String {
     let (named, them) = match features {
         [one] => (one.clone(), "it"),
         _ => (and_list(features), "each"),
@@ -152,7 +152,7 @@ pub fn finished_yet_body(features: &[String], to: &str) -> String {
     format!(
         "Your turn ended with {named} open and no delegated tasks running. Is {them} finished? If so, \
          finish {them} by its task id with what was asked, what changed, what you checked and how, and \
-         any known gap. Only finishing sends the result to {to}; otherwise continue delegating."
+         any known gap. Only finishing sends the result to the Chief; otherwise continue working on {them}."
     )
 }
 

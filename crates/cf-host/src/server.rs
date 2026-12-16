@@ -116,7 +116,6 @@ impl HostIdentity {
             "global-rules".to_owned(),
             "question-dismiss".to_owned(),
             "message-revise".to_owned(),
-            "project-add-new".to_owned(),
             "task-outcomes".to_owned(),
             MEMBER_MCP_CAPABILITY.to_owned(),
         ];
@@ -238,6 +237,9 @@ pub struct HostServer {
     panes: Arc<PaneRegistry>,
     leases: Arc<DesktopLeaseManager>,
     shutdown_tx: watch::Sender<bool>,
+    /// Kept alive from construction so `shutdown_handle().send(true)` never fails or drops the
+    /// signal if called before or during `HostServer::run` startup.
+    shutdown_rx: watch::Receiver<bool>,
     board: std::sync::Mutex<Option<BoardConfig>>,
     /// Empty, and nothing noted, until a test asks for it.
     #[cfg(all(unix, feature = "fault-inject"))]
@@ -246,12 +248,13 @@ pub struct HostServer {
 
 impl HostServer {
     pub fn new(socket_path: impl AsRef<Path>) -> Self {
-        let (shutdown_tx, _) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         Self {
             socket_path: socket_path.as_ref().to_path_buf(),
             panes: Arc::new(PaneRegistry::new()),
             leases: Arc::new(DesktopLeaseManager::new()),
             shutdown_tx,
+            shutdown_rx,
             board: std::sync::Mutex::new(None),
             #[cfg(all(unix, feature = "fault-inject"))]
             open_lines: std::sync::OnceLock::new(),
@@ -354,6 +357,12 @@ impl HostServer {
     }
 
     pub async fn run(&self) -> Result<(), ServerError> {
+        // Subscribe before startup (cloning the receiver kept from `new`) so a shutdown sent
+        // before or during startup is never dropped or missed.
+        let mut shutdown_rx = self.shutdown_rx.clone();
+        if *shutdown_rx.borrow() {
+            return Ok(());
+        }
         if let Some(parent) = self.socket_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -372,6 +381,9 @@ impl HostServer {
             Some(store) => Some(self.take_home_lock(&store).await?),
             None => None,
         };
+        if *shutdown_rx.borrow() {
+            return Ok(());
+        }
         if self.socket_path.exists() {
             let _ = std::fs::remove_file(&self.socket_path);
         }
@@ -393,32 +405,37 @@ impl HostServer {
         );
         let identity = Arc::new(HostIdentity::load(identity_dir.as_deref(), &host_env));
 
-        let board = match self.board.lock().ok().and_then(|mut slot| slot.take()) {
-            Some(config) => {
-                let runtime = BoardRuntime::open(
-                    config,
-                    &self.socket_path,
-                    Arc::clone(&self.panes),
-                    tokio::runtime::Handle::current(),
-                )
-                .map_err(|e| ServerError::Board(e.to_string()))?;
-                tokio::spawn(Arc::clone(&runtime).run(self.shutdown_tx.subscribe()));
-                Some(runtime)
+        let board = if *shutdown_rx.borrow() {
+            None
+        } else {
+            match self.board.lock().ok().and_then(|mut slot| slot.take()) {
+                Some(config) => {
+                    let runtime = BoardRuntime::open(
+                        config,
+                        &self.socket_path,
+                        Arc::clone(&self.panes),
+                        tokio::runtime::Handle::current(),
+                    )
+                    .map_err(|e| ServerError::Board(e.to_string()))?;
+                    tokio::spawn(Arc::clone(&runtime).run(self.shutdown_tx.subscribe()));
+                    Some(runtime)
+                }
+                None => None,
             }
-            None => None,
         };
 
-        let mut shutdown_rx = self.shutdown_tx.subscribe();
-        let leases_reaper = Arc::clone(&self.leases);
-        let mut reaper_shutdown = self.shutdown_tx.subscribe();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(1));
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => { let _ = leases_reaper.expire_stale(); }
-                    _ = reaper_shutdown.changed() => break,
+        let reaper = (!*shutdown_rx.borrow()).then(|| {
+            let leases_reaper = Arc::clone(&self.leases);
+            let mut reaper_shutdown = self.shutdown_tx.subscribe();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                loop {
+                    tokio::select! {
+                        _ = ticker.tick() => { let _ = leases_reaper.expire_stale(); }
+                        _ = wait_shutdown(&mut reaper_shutdown) => break,
+                    }
                 }
-            }
+            })
         });
 
         let ctx = Arc::new(ClientContext {
@@ -430,13 +447,10 @@ impl HostServer {
             shutdown_tx: self.shutdown_tx.clone(),
         });
 
-        loop {
+        while !*shutdown_rx.borrow() {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
+                biased;
+                _ = wait_shutdown(&mut shutdown_rx) => break,
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok((stream, peer)) => {
@@ -464,6 +478,9 @@ impl HostServer {
             }
         }
 
+        if let Some(reaper) = reaper {
+            reaper.abort();
+        }
         // Every terminal is ended now, by the host: none of them ends by itself.
         if let Some(board) = &board {
             board.closing();
@@ -476,6 +493,12 @@ impl HostServer {
         let _ = std::fs::remove_file(&self.socket_path);
         Ok(())
     }
+}
+
+/// Resolves once `rx` observes `true` (immediately if already set) or its sender closes,
+/// dropping the non-`Send` watch guard before returning so callers can `.await` in `select!` arms.
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&stopped| stopped).await;
 }
 
 fn is_transient_accept_error(e: &std::io::Error) -> bool {
@@ -1372,3 +1395,62 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
 #[cfg(test)]
 #[cfg(unix)]
 mod tests;
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn run_exits_promptly_when_shutdown_arrives_before_or_during_startup() {
+        // Case 1: shutdown sent before `HostServer::run` starts.
+        let tmp = tempfile::tempdir().unwrap();
+        let before_sock = tmp.path().join("before.sock");
+        let server = HostServer::new(&before_sock);
+        server.shutdown_handle().send(true).unwrap();
+        let done = tokio::time::timeout(Duration::from_secs(2), server.run()).await;
+        assert!(matches!(done, Ok(Ok(()))), "shutdown before run must return cleanly: {done:?}");
+        assert!(!before_sock.exists());
+
+        // Case 2: shutdown sent after `HostServer::run` has started and is mid-startup
+        // (waiting on the home lock after taking the instance lock).
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let store = home.join("board.sqlite3");
+        let mut home_lock_path = store.clone().into_os_string();
+        home_lock_path.push(".lock");
+        let home_lock =
+            std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&home_lock_path).unwrap();
+        home_lock.try_lock().unwrap();
+
+        let during_sock = tmp.path().join("during.sock");
+        let mut sock_lock_path = during_sock.clone().into_os_string();
+        sock_lock_path.push(".lock");
+        let config = BoardConfig {
+            ledger_path: store,
+            launches_root: home.join("launches"),
+            cf4: PathBuf::from("cf4"),
+            env: cf_base::env::Env::default(),
+            harnesses: Vec::new(),
+            leftovers: crate::Leftovers::default(),
+            #[cfg(feature = "fault-inject")]
+            crash_at: None,
+        };
+        let server = Arc::new(HostServer::new(&during_sock).with_board(config));
+        let shutdown = server.shutdown_handle();
+        let run_task = {
+            let srv = Arc::clone(&server);
+            tokio::spawn(async move { srv.run().await })
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !Path::new(&sock_lock_path).exists() {
+            assert!(tokio::time::Instant::now() < deadline, "server never reached startup lock");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        shutdown.send(true).unwrap();
+        drop(home_lock);
+
+        let done = tokio::time::timeout(Duration::from_secs(2), run_task).await;
+        assert!(matches!(done, Ok(Ok(Ok(())))), "shutdown during startup must return cleanly: {done:?}");
+        assert!(!during_sock.exists());
+    }
+}

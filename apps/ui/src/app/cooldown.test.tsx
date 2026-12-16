@@ -37,7 +37,6 @@ const MIN = 60_000;
 const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   name,
   role: "worker",
-  ownHands: false,
   tier: "standard",
   backupOf: null,
   harness: "codex",
@@ -54,6 +53,7 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   startedOn: null,
   restartsAtRest: false,
   switchingTo: null,
+  atRest: false,
   note: null,
   terminals: [],
   off: "ready",
@@ -1179,7 +1179,7 @@ describe("why a task is in line", () => {
   });
 
   it("shows only the slot's own facts if its member is missing, ending at the slot's time even without a member timer", () => {
-    const page = drawn(board([member("w1")], false, [lined({ slotWait: { reason: "resting", member: "fe2", until_ms: NOW + 10_000 } })]));
+    const page = drawn(board([member("chief", { role: "chief", tier: null }), member("w1")], false, [lined({ slotWait: { reason: "resting", member: "fe2", until_ms: NOW + 10_000 } })]));
     expect(page.querySelector(".card-resting")?.textContent).toBe("@fe2 · Board pause");
     expect(page.textContent).not.toMatch(/limit|Try (@\S+ )?again|reset/i);
     act(() => void vi.advanceTimersByTime(10_000));

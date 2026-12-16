@@ -7,7 +7,7 @@
 
 use std::future::{poll_fn, Future as _};
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
@@ -18,7 +18,8 @@ use cf_harness::{
     StatusSource,
 };
 use cf_host::{BoardConfig, HostClient, HostServer, Leftovers};
-use cf_proto::{BoardCall, HostRequest, HostResponse};
+use cf_proto::board::MemberSpec;
+use cf_proto::{BoardCall, BoardReply, HostRequest, HostResponse, MemberRole, Tier};
 use tokio::sync::watch;
 use tokio::time::timeout;
 
@@ -259,4 +260,32 @@ pub async fn board_call(
         })
         .await
         .unwrap()
+}
+
+/// A member a project is started with: its name, role, tier and harness.
+pub type Hire<'a> = (&'a str, MemberRole, Option<Tier>, &'a str);
+
+/// The short name of a project started in `dir` with `members`, its Chief among them.
+pub async fn start_project(client: &HostClient, dir: &Path, name: &str, members: &[Hire<'_>]) -> String {
+    let members = members.iter().map(|&(name, role, tier, harness)| MemberSpec {
+        name: name.to_owned(),
+        role,
+        tier,
+        harness: harness.to_owned(),
+        model: None,
+        effort: None,
+        read: None,
+        args: Vec::new(),
+        backup_of: None,
+    });
+    let call = BoardCall::ProjectStart {
+        dir: dir.to_string_lossy().into_owned(),
+        name: Some(name.to_owned()),
+        members: members.collect(),
+        specs: None,
+    };
+    let started = board_call(client, None, None, call).await;
+    let HostResponse::Board { reply } = started else { panic!("{started:?}") };
+    let BoardReply::ProjectStarted { project, .. } = *reply else { panic!("{reply:?}") };
+    project.slug
 }

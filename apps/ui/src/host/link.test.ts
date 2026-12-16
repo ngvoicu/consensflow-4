@@ -235,7 +235,7 @@ describe("the window's connection to the host", () => {
     const calls: BoardCall[] = [
       { call: "projectRemove" },
       { call: "taskDelete", task_id: "T-1" },
-      { call: "memberHands", name: "w1", own_hands: true },
+      { call: "memberTier", name: "w1", tier: "light" },
       { call: "messageApprove", message_id: "m-1" },
       { call: "questionDismiss", message_id: "m-2" },
       { call: "inbox" },

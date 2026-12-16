@@ -105,10 +105,9 @@ finish() {
 trap finish EXIT
 while [ ! -S "$CF4_SOCKET" ]; do sleep 0.2; done
 
-"$CF4" project add >/dev/null
+"$CF4" project add --harness "$HARNESS" ${MODEL:+--model "$MODEL"} ${EFFORT:+--effort "$EFFORT"} >/dev/null
 # A team member, with the harness's own arguments: this script's own "$@".
 add_member() { "$CF4" team add "$1" --role "$2" --harness "$HARNESS" ${3:+--tier "$3"} ${MODEL:+--model "$MODEL"} ${EFFORT:+--effort "$EFFORT"} >/dev/null; }
-add_member chief chief
 add_member lead1 lead
 add_member w1 worker standard
 add_member w2 worker light

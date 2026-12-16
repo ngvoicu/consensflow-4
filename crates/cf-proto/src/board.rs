@@ -116,11 +116,6 @@ impl MemberRole {
         self.takes_tasks() && !matches!(self, Self::Designer)
     }
 
-    /// Whether it may toggle "do with your own hands": Chief only.
-    pub const fn has_own_hands(self) -> bool {
-        matches!(self, Self::Chief)
-    }
-
     /// Maximum active primary instances per slot (`(role, tier)` for tiered roles; whole project for
     /// tier-less roles).
     pub const fn slot_cap(self) -> usize {
@@ -245,10 +240,9 @@ pub enum TaskState {
     /// Its member reported the result; not accepted yet.
     Done,
     /// A worker's task: its result accepted. A lead's feature: finished by its lead, which
-    /// is free for its next; its one result went to the Chief (to the person with none).
+    /// is free for its next; its one result went to the Chief.
     Finished,
-    /// A lead's feature, finished, and checked by the Chief (by the person with no Chief):
-    /// it recorded what it verified itself.
+    /// A lead's feature, finished, and checked by the Chief: it recorded what it verified itself.
     Checked,
     /// A lead's feature, sent back with a defect after it was finished. Its lead fixes it
     /// beside whatever feature it holds now, and finishes it again.
@@ -432,10 +426,6 @@ pub struct MemberSpec {
     pub read: Option<String>,
     /// The person's own arguments for the harness, each as one argument.
     pub args: Vec<String>,
-    /// For a Chief or a lead: it does the work itself, and gives tasks to workers only when
-    /// the person asks. Off unless the person turns it on.
-    #[serde(default)]
-    pub own_hands: bool,
     /// For a member that takes tasks: its work tier; standard when none is named. A Chief and
     /// a lead have none.
     #[serde(default)]
@@ -496,9 +486,6 @@ pub struct HarnessView {
 pub struct MemberView {
     pub name: String,
     pub role: MemberRole,
-    /// A Chief's or a lead's "do with your own hands": on, it does the work itself.
-    #[serde(default)]
-    pub own_hands: bool,
     /// A member that takes tasks: its work tier. A Chief and a lead have none.
     pub tier: Option<Tier>,
     /// A backup: the name of the member whose tasks it takes when they are moved to it.
@@ -545,6 +532,15 @@ pub struct MemberView {
     /// ("pi (openai/gpt-5.6-luna · low)").
     #[serde(default)]
     pub switching_to: Option<String>,
+    /// Whether this member's terminal is currently at rest (between turns, settled, no command or
+    /// early read in flight, no unsent input or recent typing, and no stop guard blocking it).
+    #[serde(default)]
+    pub at_rest: bool,
+    /// A Switch asked for after the member's turn and not yet executed, with its mode and what it
+    /// is waiting on (`SW-02`). Left off the wire when none is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pending_switch: Option<PendingSwitchView>,
     /// Something its reader should know of the terminal that runs now, and that holds
     /// nothing back: its conversation could not be taken up, and it was started on a new
     /// one.
@@ -642,6 +638,41 @@ pub enum BoardLinkAction {
     PersonInspect,
 }
 
+/// A Switch saved for after the member's turn, with why it is waiting (`SW-02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PendingSwitchView {
+    /// What the member is to run on once the Switch executes ("pi (openai/gpt-5.6-luna · low)").
+    pub to: String,
+    /// Whether the Switch skips writing a hand-over (`Start fresh`).
+    pub skip_history: bool,
+    /// Whether this pending Switch is a Lead's backup swap rather than a person's Switch.
+    pub swap: bool,
+    /// Why the terminal is not yet at rest, when it is waiting on something.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub waiting_on: Option<String>,
+}
+
+/// What became of starting the member's new terminal after a Switch (`SW-04`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[ts(export)]
+pub enum SwitchStart {
+    /// Saved for after the current turn; the Switch has not executed yet.
+    Deferred,
+    /// Switch committed and wrote a hand-over; the delivery loop will start the new terminal.
+    HandoverQueued,
+    /// Switch committed and immediately spawned a new terminal pane.
+    Spawned,
+    /// Switch committed without starting a terminal (for example paused project, stopped seat,
+    /// or an unstarted on-demand Lead).
+    NotStarted { why: String },
+    /// Switch committed and attempted to start a terminal immediately, which failed.
+    StartFailed { why: String },
+}
+
 /// Why a team member has no running terminal: `None` while one runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
@@ -651,6 +682,8 @@ pub enum Off {
     Stopped,
     /// Project is paused; starts on Resume.
     Paused,
+    /// Queued/waiting for its first start (not yet spawned/ready).
+    Starting,
     /// Waiting for work (taking member with no task, or lead with nothing assigned yet).
     Ready,
     /// Terminal ended or failed to start; `held` explains why.
@@ -695,8 +728,8 @@ pub struct TaskView {
     /// was accepted.
     #[ts(type = "number")]
     pub changed_at_ms: u64,
-    /// What the Chief (the person, with no Chief) recorded it verified itself of a lead's
-    /// finished feature, and who: there while the feature is checked.
+    /// What the Chief recorded it verified itself of a lead's finished feature, and who: there
+    /// while the feature is checked.
     pub checked: Option<CheckView>,
     /// The role and tier it was given by, when the board picked its member: with no member
     /// yet, it waits in that tier's line for the first of them to be free.
@@ -1057,18 +1090,13 @@ pub struct NotStarted {
 #[serde(tag = "call", rename_all = "camelCase")]
 #[ts(export)]
 pub enum BoardCall {
-    ProjectAdd {
+    /// The one project in a folder: not found where there is none, and refused, naming each,
+    /// where several share it. Adds nothing, changes no team and starts no terminal. The person's
+    /// alone.
+    ProjectLookup {
         dir: String,
-        name: Option<String>,
-        /// When true (`cf4 project add --new`), always create a new independent project in `dir`
-        /// even if one or more projects already live there.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        #[ts(as = "Option<bool>", optional)]
-        new_project: bool,
     },
     ProjectList,
-    /// A project with its staff, all of it or nothing: the folder is added as a project and
-    /// each member is added to it, and then its Chief's terminal is started. The person's alone.
     /// Brings a paused project back: its Chief and its leads, and each worker that holds
     /// unfinished work, each in its own conversation. A member the person stopped stays stopped. The
     /// person's alone.
@@ -1076,6 +1104,9 @@ pub enum BoardCall {
     /// Ends every terminal of the project, and pauses it. No member is marked as stopped: one
     /// Resume brings them back. The person's alone.
     ProjectClose,
+    /// A project with its staff, all of it or nothing: the folder is added as a project and
+    /// each member is added to it, one Chief among them, and then its Chief's terminal is
+    /// started. The one way a project is made. The person's alone.
     ProjectStart {
         dir: String,
         name: Option<String>,
@@ -1122,10 +1153,6 @@ pub enum BoardCall {
         #[serde(default)]
         read: Option<String>,
         args: Vec<String>,
-        /// For a Chief or a lead hired post-creation: whether it does work with its own hands (`A2-03`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        own_hands: Option<bool>,
     },
     /// What a member runs on from its next start: its harness, its model and effort, and the
     /// person's own arguments. A terminal that is running keeps what it was started with. The
@@ -1169,6 +1196,11 @@ pub enum BoardCall {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[ts(as = "Option<bool>", optional)]
         skip_history: bool,
+    },
+    /// Executes a pending after-turn person Switch immediately, cutting any turn under way,
+    /// without re-probing harness models (`SW-02`). The person's alone.
+    MemberSwitchNow {
+        name: String,
     },
     /// Moves a team member to its configured backup: a Lead's row and its backup's row exchange
     /// what they run on; a taking member rests and its active task moves to its backup.
@@ -1252,12 +1284,6 @@ pub enum BoardCall {
     MemberStart {
         name: String,
     },
-    /// Turns a Chief's or a lead's "do with your own hands" on or off. It is told so, once,
-    /// when it changes. The person's alone.
-    MemberHands {
-        name: String,
-        own_hands: bool,
-    },
     Show,
     Say {
         to: String,
@@ -1329,8 +1355,8 @@ pub enum BoardCall {
         task_id: String,
         note: String,
     },
-    /// The Chief (the person, with no Chief) records what it verified itself of a lead's
-    /// finished feature: the feature is checked. It is written to the person.
+    /// The Chief records what it verified itself of a lead's finished feature: the feature is
+    /// checked. It is written to the person.
     TaskCheck {
         task_id: String,
         what: String,
@@ -1510,8 +1536,7 @@ impl BoardCall {
     /// `apps/ui/src/host/link.ts` to it. A call added to [`BoardCall`] is decided here.
     pub const fn is_durable_mutation(&self) -> bool {
         match self {
-            Self::ProjectAdd { .. }
-            | Self::ProjectStart { .. }
+            Self::ProjectStart { .. }
             | Self::ProjectClose
             | Self::ProjectResume
             | Self::ProjectRename { .. }
@@ -1526,7 +1551,6 @@ impl BoardCall {
             | Self::MemberToBackup { .. }
             | Self::MemberTier { .. }
             | Self::MemberBackup { .. }
-            | Self::MemberHands { .. }
             | Self::MemberRemove { .. }
             | Self::TaskNew { .. }
             | Self::TaskAssign { .. }
@@ -1547,12 +1571,16 @@ impl BoardCall {
             | Self::MessageRevise { .. }
             | Self::MessageDecline { .. } => true,
             // Change the board, yet keep no receipt: each leaves the board as it finds it when
-            // sent again (a stopped member stays stopped, a started one started, and a flushed
-            // team notice has nothing left to send), and a stop's or start's reply says how the
-            // member's terminals stand now, which a replayed receipt would say stale.
-            Self::MemberStop { .. } | Self::MemberStart { .. } | Self::TeamNotify => false,
+            // sent again (a stopped member stays stopped, a started one started, a flushed team
+            // notice has nothing left to send, and an already-executed pending switch is gone),
+            // and their replies say how the member's terminals stand now, which a replayed receipt
+            // would say stale.
+            Self::MemberSwitchNow { .. } | Self::MemberStop { .. } | Self::MemberStart { .. } | Self::TeamNotify => {
+                false
+            }
             // Only look.
-            Self::ProjectList
+            Self::ProjectLookup { .. }
+            | Self::ProjectList
             | Self::Harnesses
             | Self::Models { .. }
             | Self::History { .. }
@@ -1578,6 +1606,7 @@ impl BoardCall {
     pub const fn is_read_only(&self) -> bool {
         match self {
             Self::Show
+            | Self::ProjectLookup { .. }
             | Self::ProjectList
             | Self::Harnesses
             | Self::Models { .. }
@@ -1593,8 +1622,7 @@ impl BoardCall {
             | Self::SpecsFile { .. }
             | Self::GlobalRulesGet
             | Self::Screen { .. } => true,
-            Self::ProjectAdd { .. }
-            | Self::ProjectStart { .. }
+            Self::ProjectStart { .. }
             | Self::ProjectClose
             | Self::ProjectResume
             | Self::ProjectRename { .. }
@@ -1606,10 +1634,10 @@ impl BoardCall {
             | Self::MemberAdd { .. }
             | Self::MemberChange { .. }
             | Self::MemberSwitch { .. }
+            | Self::MemberSwitchNow { .. }
             | Self::MemberToBackup { .. }
             | Self::MemberTier { .. }
             | Self::MemberBackup { .. }
-            | Self::MemberHands { .. }
             | Self::MemberRemove { .. }
             | Self::MemberStop { .. }
             | Self::MemberStart { .. }
@@ -1693,6 +1721,11 @@ pub enum BoardReply {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[ts(as = "Option<Vec<MoveView>>", optional)]
         moves: Vec<MoveView>,
+        /// What became of starting the member's new terminal after a standing seat's Switch
+        /// (`SW-04`). Left off the wire for worker backup moves and older hosts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        start: Option<SwitchStart>,
     },
     /// What a member runs on was changed. It runs on it from its next start: `member.running`
     /// says whether a terminal started before is still up, and `member.restarts_at_rest`
@@ -1708,10 +1741,6 @@ pub enum BoardReply {
         /// Each lead whose terminal could not be started with the project, and why.
         #[serde(default)]
         not_started: Vec<NotStarted>,
-    },
-    /// A Chief's or a lead's "do with your own hands" as it is now.
-    MemberHands {
-        member: MemberView,
     },
     /// A project was resumed: the members whose terminals are up for it, and those that
     /// could not be started, each with why.
@@ -1938,13 +1967,12 @@ mod tests {
                 .find(|line| line.starts_with(&prefix))
                 .unwrap_or_else(|| panic!("missing role {:?} in {path}", role.word()));
             let expected = format!(
-                "  {}: {{ coordinates: {}, outlivesTasks: {}, takesTasks: {}, hasTier: {}, hasOwnHands: {}, slotCap: {}, allowsBackup: {}, holdsWork: {} }},",
+                "  {}: {{ coordinates: {}, outlivesTasks: {}, takesTasks: {}, hasTier: {}, slotCap: {}, allowsBackup: {}, holdsWork: {} }},",
                 role.word(),
                 role.coordinates(),
                 role.outlives_tasks(),
                 role.takes_tasks(),
                 role.has_tier(),
-                role.has_own_hands(),
                 role.slot_cap(),
                 role.allows_backup(),
                 role.holds_work(),
@@ -1959,7 +1987,7 @@ mod tests {
     fn one_call_of_each_kind() -> Vec<BoardCall> {
         let s = || "x".to_owned();
         vec![
-            BoardCall::ProjectAdd { dir: s(), name: None, new_project: false },
+            BoardCall::ProjectLookup { dir: s() },
             BoardCall::ProjectList,
             BoardCall::ProjectResume,
             BoardCall::ProjectClose,
@@ -1978,7 +2006,6 @@ mod tests {
                 effort: None,
                 read: None,
                 args: Vec::new(),
-                own_hands: None,
             },
             BoardCall::MemberChange {
                 name: s(),
@@ -1998,6 +2025,7 @@ mod tests {
                 now: false,
                 skip_history: false,
             },
+            BoardCall::MemberSwitchNow { name: s() },
             BoardCall::MemberToBackup { name: s(), now: false },
             BoardCall::History {
                 message_id: None,
@@ -2021,7 +2049,6 @@ mod tests {
             BoardCall::MemberRemove { name: s(), handover_to: None },
             BoardCall::MemberStop { name: s() },
             BoardCall::MemberStart { name: s() },
-            BoardCall::MemberHands { name: s(), own_hands: true },
             BoardCall::Show,
             BoardCall::Say { to: s(), body: s(), task_id: None },
             BoardCall::TaskNew {
@@ -2121,24 +2148,18 @@ mod tests {
         }
     }
 
-    /// `MPSF-02`: `new_project` is additive. Left out on the wire when false, so an alpha.30 host
-    /// reads a plain add as before, and an add written without it reads as false.
+    /// `SC-02`: a folder is looked up with a call that only looks; a project is made by
+    /// `projectStart` alone.
     #[test]
-    fn project_add_new_project_is_additive_and_omitted_when_false() {
-        let add = |new_project| BoardCall::ProjectAdd {
-            dir: "/work/demo".to_owned(),
-            name: Some("Second".to_owned()),
-            new_project,
-        };
-        let plain = serde_json::json!({"call": "projectAdd", "dir": "/work/demo", "name": "Second"});
-        let new = serde_json::json!({"call": "projectAdd", "dir": "/work/demo", "name": "Second", "new_project": true});
-        assert_eq!(serde_json::to_value(add(false)).unwrap(), plain);
-        assert_eq!(serde_json::to_value(add(true)).unwrap(), new);
-        assert_eq!(serde_json::from_value::<BoardCall>(plain).unwrap(), add(false));
-        assert_eq!(serde_json::from_value::<BoardCall>(new).unwrap(), add(true));
-        let old = serde_json::json!({"call": "projectAdd", "dir": "/work/demo", "name": null});
-        assert!(matches!(serde_json::from_value(old).unwrap(), BoardCall::ProjectAdd { new_project: false, .. }));
-        assert!(add(true).is_durable_mutation() && !add(true).is_read_only());
+    fn project_lookup_names_a_folder_and_only_looks() {
+        let call = BoardCall::ProjectLookup { dir: "/work/demo".to_owned() };
+        let wire = serde_json::json!({"call": "projectLookup", "dir": "/work/demo"});
+        assert_eq!(serde_json::to_value(&call).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), call);
+        assert!(call.is_read_only() && !call.is_durable_mutation());
+        // An unstaffed project can no longer be asked for.
+        let add = serde_json::json!({"call": "projectAdd", "dir": "/work/demo", "name": null});
+        assert!(serde_json::from_value::<BoardCall>(add).is_err());
     }
 
     #[test]
@@ -2201,8 +2222,8 @@ mod tests {
         }
         let neither: Vec<String> =
             calls.iter().filter(|call| !call.is_read_only() && !call.is_durable_mutation()).map(wire_tag).collect();
-        assert_eq!(neither, ["memberStop", "memberStart", "teamNotify"]);
-        assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 16);
+        assert_eq!(neither, ["memberSwitchNow", "memberStop", "memberStart", "teamNotify"]);
+        assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 17);
     }
 
     #[test]
@@ -2248,8 +2269,8 @@ mod tests {
     }
 
     /// `T-606`: a draft's revision, the revision an approval reviewed, and a Counsel's revise are
-    /// additive under protocol 21: left off the wire when empty, so what an older client sends
-    /// (and the digest of its receipt) is as it was.
+    /// additive: left off the wire when empty, so what an older client sends (and the digest of
+    /// its receipt) is as it was.
     #[test]
     fn draft_revisions_are_additive_and_old_approvals_read_as_before() {
         let old = serde_json::json!({"call": "messageApprove", "message_id": "m-7"});
@@ -2292,7 +2313,7 @@ mod tests {
         assert!(serde_json::from_value::<TaskView>(value).unwrap().answer_queued);
     }
 
-    /// `TO-01`: an outcome, and the needs held back by one, are additive under protocol 21: left
+    /// `TO-01`: an outcome, and the needs held back by one, are additive: left
     /// off the wire when not said, so an older client's calls (and the digests of their receipts)
     /// and an older host's tasks read as they did.
     #[test]
@@ -2390,7 +2411,7 @@ mod tests {
         assert_eq!(serde_json::from_value::<BoardReply>(value).unwrap(), told);
     }
 
-    /// `BC-12`: a member's board links are additive under protocol 21. `None` is left off the
+    /// `BC-12`: a member's board links are additive. `None` is left off the
     /// wire, so what an older client reads is as it was; a view from an older host, with no
     /// `boardLinks` or with `null`, reads as `None`; and every state and action has its one word.
     #[test]
@@ -2730,10 +2751,10 @@ mod tests {
         let view: MemberView = from_value(member.clone()).unwrap();
         let shown = to_value(&view).unwrap();
 
-        // An older host's reply, and a Lead's swap from this one: no `moves`, either way.
+        // An older host's reply, and a Lead's swap from this one: no `moves` or `start`, either way.
         let older = json!({"reply": "memberSwitched", "member": member});
         let read: BoardReply = from_value(older).unwrap();
-        assert_eq!(read, BoardReply::MemberSwitched { member: view.clone(), moves: Vec::new() });
+        assert_eq!(read, BoardReply::MemberSwitched { member: view.clone(), moves: Vec::new(), start: None });
         assert_eq!(to_value(&read).unwrap(), json!({"reply": "memberSwitched", "member": shown}));
         let empty = json!({"reply": "memberSwitched", "member": shown, "moves": []});
         assert_eq!(from_value::<BoardReply>(empty).unwrap(), read);
@@ -2769,7 +2790,7 @@ mod tests {
                 why: None,
             },
         ];
-        let reply = BoardReply::MemberSwitched { member: view, moves };
+        let reply = BoardReply::MemberSwitched { member: view, moves, start: None };
         let wire = json!({
             "reply": "memberSwitched",
             "member": shown,
@@ -2786,10 +2807,112 @@ mod tests {
         assert_eq!(to_value(&reply).unwrap(), wire);
         assert_eq!(from_value::<BoardReply>(wire).unwrap(), reply);
 
-        // Its TypeScript: optional, since an older host leaves it off (its doc comes between).
+        // Its TypeScript: both `moves` and `start` are optional, since older hosts leave them off.
         let ts = BoardReply::decl(&ts_rs::Config::new());
         let (_, switched) = ts.split_once(r#"{ "reply": "memberSwitched", member: MemberView, "#).unwrap();
         let (switched, _) = switched.split_once(r#" } | { "reply": "memberChanged""#).unwrap();
-        assert!(switched.ends_with("\nmoves?: Array<MoveView>,"), "{switched}");
+        assert!(switched.contains("\nmoves?: Array<MoveView>,"), "{switched}");
+        assert!(switched.ends_with("\nstart?: SwitchStart,"), "{switched}");
+    }
+
+    /// Protocol 22 switch readiness/rest/outcomes: `Off::Starting`, `PendingSwitchView`,
+    /// `MemberView.{at_rest, pending_switch}`, `BoardCall::MemberSwitchNow`, and
+    /// `BoardReply::MemberSwitched.start` (`SwitchStart`) round-trip on JSON and TS while older
+    /// payloads keep reading cleanly.
+    #[test]
+    fn protocol_22_switch_readiness_and_outcomes_round_trip() {
+        use serde_json::{from_value, json, to_value};
+        let config = ts_rs::Config::new();
+        let words = |ts: String| -> Vec<String> { ts.split('"').skip(1).step_by(2).map(str::to_owned).collect() };
+
+        // `Off::Starting` serializes as `"starting"` and matches its TypeScript union.
+        let offs = [
+            (Off::Stopped, "stopped"),
+            (Off::Paused, "paused"),
+            (Off::Starting, "starting"),
+            (Off::Ready, "ready"),
+            (Off::Ended, "ended"),
+        ];
+        for (off, word) in offs {
+            assert_eq!(to_value(off).unwrap(), json!(word));
+            assert_eq!(from_value::<Off>(json!(word)).unwrap(), off);
+        }
+        assert_eq!(words(Off::inline(&config)), offs.map(|(_, word)| word));
+
+        // `BoardCall::MemberSwitchNow` is non-read-only and non-durable.
+        let call = BoardCall::MemberSwitchNow { name: "chief".to_owned() };
+        let call_wire = json!({"call": "memberSwitchNow", "name": "chief"});
+        assert_eq!(to_value(&call).unwrap(), call_wire);
+        assert_eq!(from_value::<BoardCall>(call_wire).unwrap(), call);
+        assert!(!call.is_durable_mutation() && !call.is_read_only());
+
+        // `PendingSwitchView` omits `waitingOn` when `None` and round-trips when populated.
+        let bare = PendingSwitchView {
+            to: "pi (openai/gpt-5.6-luna · low)".to_owned(),
+            skip_history: true,
+            swap: false,
+            waiting_on: None,
+        };
+        let bare_wire = json!({"to": "pi (openai/gpt-5.6-luna · low)", "skipHistory": true, "swap": false});
+        assert_eq!(to_value(&bare).unwrap(), bare_wire);
+        assert_eq!(from_value::<PendingSwitchView>(bare_wire).unwrap(), bare);
+        let waiting = PendingSwitchView { waiting_on: Some("working".to_owned()), ..bare.clone() };
+        let waiting_wire = json!({
+            "to": "pi (openai/gpt-5.6-luna · low)",
+            "skipHistory": true,
+            "swap": false,
+            "waitingOn": "working"
+        });
+        assert_eq!(to_value(&waiting).unwrap(), waiting_wire);
+        assert_eq!(from_value::<PendingSwitchView>(waiting_wire).unwrap(), waiting);
+        let pending_ts = PendingSwitchView::decl(&config);
+        assert!(pending_ts.contains("skipHistory: boolean"), "{pending_ts}");
+        assert!(pending_ts.contains("waitingOn?: string"), "{pending_ts}");
+
+        // Older `MemberView` payload without `atRest` or `pendingSwitch` defaults cleanly.
+        let legacy = json!({
+            "name": "chief", "role": "chief", "tier": null, "harness": "claude", "model": null,
+            "args": [], "paneId": "pane-1", "running": true, "status": null, "unread": 0, "held": null,
+            "stopped": false
+        });
+        let old: MemberView = from_value(legacy).unwrap();
+        assert!(!old.at_rest);
+        assert_eq!(old.pending_switch, None);
+        assert!(to_value(&old).unwrap().get("pendingSwitch").is_none());
+
+        let populated = MemberView { at_rest: true, pending_switch: Some(waiting.clone()), ..old };
+        let pop_wire = to_value(&populated).unwrap();
+        assert_eq!(pop_wire["atRest"], json!(true));
+        assert_eq!(pop_wire["pendingSwitch"]["waitingOn"], json!("working"));
+        assert_eq!(from_value::<MemberView>(pop_wire).unwrap(), populated);
+
+        // Every `SwitchStart` variant round-trips on JSON and in `BoardReply::MemberSwitched`.
+        let starts = [
+            (SwitchStart::Deferred, json!({"kind": "deferred"})),
+            (SwitchStart::HandoverQueued, json!({"kind": "handoverQueued"})),
+            (SwitchStart::Spawned, json!({"kind": "spawned"})),
+            (
+                SwitchStart::NotStarted { why: "project is paused".to_owned() },
+                json!({"kind": "notStarted", "why": "project is paused"}),
+            ),
+            (
+                SwitchStart::StartFailed { why: "claude is not installed".to_owned() },
+                json!({"kind": "startFailed", "why": "claude is not installed"}),
+            ),
+        ];
+        for (start, expected) in &starts {
+            assert_eq!(&to_value(start).unwrap(), expected);
+            assert_eq!(&from_value::<SwitchStart>(expected.clone()).unwrap(), start);
+            let reply =
+                BoardReply::MemberSwitched { member: populated.clone(), moves: Vec::new(), start: Some(start.clone()) };
+            let wire = to_value(&reply).unwrap();
+            assert_eq!(&wire["start"], expected);
+            assert_eq!(from_value::<BoardReply>(wire).unwrap(), reply);
+        }
+        assert!(from_value::<SwitchStart>(json!({"kind": "unknown"})).is_err());
+        let start_ts = SwitchStart::decl(&config);
+        for tag in ["deferred", "handoverQueued", "spawned", "notStarted", "startFailed"] {
+            assert!(start_ts.contains(&format!("\"{tag}\"")), "{start_ts}");
+        }
     }
 }

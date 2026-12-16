@@ -60,8 +60,13 @@ use crate::osc7501::Osc7501Record;
 // `TaskView::outcome` and `TaskView::outcome_needs`, each left out of the wire when there is none,
 // served by a host that advertises `"task-outcomes"`: one from before drops a call's, and its
 // finished task reads as a success.
-pub const PROTOCOL_VERSION: u32 = 21;
-pub const MIN_PROTOCOL_VERSION: u32 = 21;
+// 22: every project has its Chief, and nobody has a "do with your own hands" (`v4.0.0-alpha.33`):
+// removed `BoardCall::ProjectAdd`, which made a project with no team, and its capability
+// `"project-add-new"`; `BoardCall::ProjectStart` alone makes a project, and the new
+// `BoardCall::ProjectLookup` only finds the one in a folder. Removed `BoardCall::MemberHands` /
+// `BoardReply::MemberHands`, and `own_hands` of `MemberAdd`, `MemberSpec` and `MemberView`.
+pub const PROTOCOL_VERSION: u32 = 22;
+pub const MIN_PROTOCOL_VERSION: u32 = 22;
 /// Only send `MemberMcpBind` and `MemberMcpReady` to a host advertising this capability.
 pub const MEMBER_MCP_CAPABILITY: &str = "member-mcp";
 /// Hard ceiling on a single client request or chunked replay wire frame (1 MiB, `RM-01`/`RM-02`).
@@ -584,15 +589,15 @@ mod tests {
     fn member_mcp_wire_round_trips() {
         use serde_json::{from_value, json, to_value};
 
-        // An older v21 Hello still negotiates, but grants no member MCP capability.
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (21, 21));
+        // A v22 Hello that names no capabilities negotiates, but grants no member MCP capability.
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (22, 22));
         assert_eq!(MEMBER_MCP_CAPABILITY, "member-mcp");
-        let hello = json!({"kind":"hello", "protocol_version":21, "host_version":"4", "host_pid":1});
+        let hello = json!({"kind":"hello", "protocol_version":22, "host_version":"4", "host_pid":1});
         assert!(matches!(
             from_value::<HostResponse>(hello).unwrap(),
             HostResponse::Hello { min_protocol, max_protocol, capabilities, .. }
                 if capabilities.is_empty()
-                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(21)
+                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(22)
         ));
 
         let empty = HostRequest::MemberMcpBind { member: None, role: None, prior: None };

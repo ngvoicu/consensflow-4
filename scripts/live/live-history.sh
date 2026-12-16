@@ -82,7 +82,8 @@ i=0
 until [ -S "$SOCK" ]; do i=$((i + 1)); [ "$i" -le 30 ] || fail "the host did not start"; sleep 0.5; done
 
 # H1. The project and lead1.
-cf project add "$PROJECT" --name "History check" > "$OUT/project-add.txt" 2>&1 || fail "project add: $(head -2 "$OUT/project-add.txt")"
+cf project add "$PROJECT" --name "History check" --harness "$HARNESS" ${HARNESS_MODEL:+--model "$HARNESS_MODEL"} > "$OUT/project-add.txt" 2>&1 || fail "project add: $(head -2 "$OUT/project-add.txt")"
+cf team stop chief > /dev/null 2>&1 || true
 cf team add lead1 --role lead --harness "$HARNESS" ${HARNESS_MODEL:+--model "$HARNESS_MODEL"} > "$OUT/team-add.txt" 2>&1 \
   || fail "team add: $(head -2 "$OUT/team-add.txt")"
 pass "H1 lead1 on $HARNESS ${HARNESS_MODEL:-(its own model)}"

@@ -1,6 +1,6 @@
 #!/bin/sh
-# One complete run inside the built window, against real agents: a plain-folder project with one
-# Lead and one standard worker made with the New project form; the Lead's question left waiting
+# One complete run inside the built window, against real agents: a plain-folder project with a
+# Chief, one Lead and one standard worker made with the New project form; the Lead's question left waiting
 # for you while the app quits and the host stops, still there when it opens again, and answered
 # in the inbox; the work given by role and tier; a wrong file sent back from the feature's card;
 # the correction checked; then closed, quit, stopped and opened once more with the history the
@@ -47,8 +47,8 @@
 #                   on Codex and Pi, team members on Muse Code and Claude Code, building a small
 #                   package from one brief to the Chief, with a restart mid-work; run it with
 #                   PROJECT_DIR=~/cf4-claude-check and the harness claude
-#   SCENARIO=leads  the whole team with three leads (scripts/live/app-run-team.sh): lead3 with its own
-#                   hands on, two team members shared by lead1 and lead2, and the restart while
+#   SCENARIO=leads  the whole team with three leads (scripts/live/app-run-team.sh): lead3 working
+#                   directly without delegating (DIRECT_LEADS), two team members shared by lead1 and lead2, and the restart while
 #                   the Chief's question of the version waits for you; run it as SCENARIO=team
 #   SCENARIO=memory a Chief and a lead instead (scripts/live/app-run-memory.sh): a decision typed into
 #                   each one's terminal, both switched to another harness (TO=codex), a restart,
@@ -445,33 +445,45 @@ role_slot_words() {
     *) echo "standard $1" ;;
   esac
 }
+pick_member_in_form() {
+  who=$1
+  door "window.__t.set('select[aria-label=\"Harness for $who\"]', '$HARNESS'); return 1" > /dev/null \
+    || fail "the harness could not be chosen for $who"
+  n=0
+  until [ "$(door "const s = document.querySelector('select[aria-label=\"Model for $who\"]'); return s !== null && s.value !== ''")" = true ]; do
+    n=$((n + 1))
+    if [ "$n" -gt 90 ]; then
+      fail "no model to pick for $who ($HARNESS) within 90 s: $(door "return window.__t.text('dialog .model-wait')")"
+    fi
+    sleep 1
+  done
+  door "const t = window.__t; const s = document.querySelector('select[aria-label=\"Model for $who\"]'); const listed = [...s.options].map((o) => o.value).filter((v) => v !== ''); const want = '$MODEL'; const model = want === '' ? null : listed.find((v) => v.includes(want)); if (want !== '' && !model) throw new Error('$HARNESS lists no model with ' + want + ': ' + listed.join(', ')); if (model) t.set('select[aria-label=\"Model for $who\"]', model); if ('$EFFORT') t.set('select[aria-label=\"Effort for $who\"]', '$EFFORT'); return s.value + ' at ' + (document.querySelector('select[aria-label=\"Effort for $who\"]').value || 'its own effort') + ' (' + listed.length + ' listed)'" \
+    || fail "the model could not be picked for $who"
+}
 OWN_SLOT=$(role_slot_words "$ROLE")
-door "const t = window.__t; t.set('input[name=directory]', $(printf '%s' "$PROJECT" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')); t.btn('Fire Chief', 'dialog'); t.btn('Hire Lead', 'dialog'); document.querySelector('dialog button[aria-label=\"Hire $OWN_SLOT\"]').click(); return 1" > /dev/null \
-  || fail "the form could not be filled"
+door "window.__t.set('input[name=directory]', $(printf '%s' "$PROJECT" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')); return 1" > /dev/null \
+  || fail "the project folder could not be set"
 sleep 0.5
-door "const t = window.__t; t.set('select[aria-label=\"Harness for lead 1\"]', '$HARNESS'); t.set('select[aria-label=\"Harness for worker 1\"]', '$HARNESS'); return 1" > /dev/null \
-  || fail "the harnesses could not be chosen"
-# Each member's model, from the list the harness gave the form as it opened: no arguments.
-n=0
-until [ "$(door "const s = document.querySelector('select[aria-label=\"Model for lead 1\"]'); return s && s.value !== '' && document.querySelector('select[aria-label=\"Model for worker 1\"]').value !== ''")" = true ]; do
-  n=$((n + 1))
-  if [ "$n" -gt 90 ]; then
-    fail "no model to pick for $HARNESS within 90 s: $(door "return window.__t.text('dialog .model-read')")"
-  fi
-  sleep 1
-done
-PICKED=$(door "const t = window.__t; const listed = [...document.querySelector('select[aria-label=\"Model for lead 1\"]').options].map((o) => o.value).filter((v) => v !== ''); const want = '$MODEL'; const model = want === '' ? null : listed.find((v) => v.includes(want)); if (want !== '' && !model) throw new Error('$HARNESS lists no model with ' + want + ': ' + listed.join(', ')); for (const who of ['lead 1', 'worker 1']) { if (model) t.set('select[aria-label=\"Model for ' + who + '\"]', model); if ('$EFFORT') t.set('select[aria-label=\"Effort for ' + who + '\"]', '$EFFORT'); } return document.querySelector('select[aria-label=\"Model for lead 1\"]').value + ' at ' + (document.querySelector('select[aria-label=\"Effort for lead 1\"]').value || 'its own effort') + ' (' + listed.length + ' listed)'") \
-  || fail "the model could not be picked: $PICKED"
+PICKED=$(pick_member_in_form "the Chief")
+door "window.__t.btn('Hire Lead', 'dialog'); return 1" > /dev/null || fail "Hire Lead could not be pressed"
+sleep 0.5
+pick_member_in_form "lead 1" > /dev/null
+door "document.querySelector('dialog button[aria-label=\"Hire $OWN_SLOT\"]').click(); return 1" > /dev/null \
+  || fail "Hire $OWN_SLOT could not be pressed"
+sleep 0.5
+if [ "$ROLE" != designer ]; then
+  pick_member_in_form "worker 1" > /dev/null
+fi
 log "picked from $HARNESS's list: $PICKED"
 if [ "${SCENARIO:-}" = slots ]; then
   . "$ROOT/scripts/live/app-run-slots.sh"
   slots_checked_in_the_form
 fi
 door "window.__t.btn('Start project', 'dialog'); return 1" > /dev/null || fail "Start project was not pressed"
-wait_for 60 "lead1 to start with the project" "M('lead1') and M('lead1')['running'] and not any(m['role']=='chief' for m in b['members'])"
-holds "M('w1')['role']=='$ROLE' and M('w1')['tier']=='standard'" || fail "w1 is not a standard $ROLE"
-holds "M('lead1')['args']==[] and M('w1')['args']==[]" || fail "a member was given arguments"
-pass "1 team: one Lead ($HARNESS) and one standard $ROLE from the New project form, no Chief; model picked from $HARNESS's list: $PICKED; no arguments"
+wait_for 60 "chief to start with the project" "M('chief') and M('chief')['running'] and M('lead1') is not None"
+holds "M('w1')['role']=='$ROLE' and ('$ROLE'=='designer' or M('w1')['tier']=='standard')" || fail "w1 is not a standard $ROLE"
+holds "M('chief')['args']==[] and M('lead1')['args']==[] and M('w1')['args']==[]" || fail "a member was given arguments"
+pass "1 team: Chief, one Lead ($HARNESS), and one standard $ROLE from the New project form; model picked from $HARNESS's list: $PICKED; no arguments"
 # What lead1 runs on, as the board has it: a reopen leaves it so, with no "picked in its
 # terminal" (nobody typed a /model here).
 RUNS1=$(q "print((M('lead1')['modelName'] or M('lead1')['model'] or '') + ' ' + (M('lead1')['effort'] or ''))")
@@ -479,6 +491,7 @@ RUNS1=$(q "print((M('lead1')['modelName'] or M('lead1')['model'] or '') + ' ' + 
 # The harness's own slash commands, in the Lead's terminal: "/" alone opens its menu of them;
 # Esc closes it. No turn is taken, and nothing is chosen.
 if [ -n "${SLASH:-}" ]; then
+  holds "M('lead1')['running']" || cf team start lead1 > /dev/null
   wait_for 120 "lead1 to be at rest before /" "ready('lead1')"
   cf screen lead1 > "$OUT/lead1-screen-before-slash.txt" 2>&1 || true
   door "return window.__t.type('lead1', '/')" > /dev/null || fail "/ could not be typed in lead1's terminal"
@@ -522,6 +535,7 @@ fi
 
 if [ -z "${OWN_MODEL_ONLY:-}" ]; then
 # 2. The brief, typed into the Lead's terminal; the Lead asks first.
+holds "M('lead1')['running']" || cf team start lead1 > /dev/null
 wait_for 120 "lead1 to be idle before it is typed to" "ready('lead1')"
 door "return window.__t.type('lead1', 'Please get a file named hello.txt added to this project, holding a single word. Before anything else, ask me which word with cf4 ask, and wait for my answer. Then put the feature on the board, give the writing of the file to a standard worker by its tier (not by name), read the file yourself when it reports, and finish the feature. Any later change to the file also goes to a standard worker by tier.')" > /dev/null || fail "lead1's terminal could not be typed in"
 sleep 1
@@ -649,6 +663,7 @@ fi
 
 # The person's own /model in the Lead's terminal, kept across a reopen.
 if [ -n "${OWN_MODEL:-}" ]; then
+  holds "M('lead1')['running']" || cf team start lead1 > /dev/null
   wait_for 120 "lead1 to be at rest before /model" "ready('lead1')"
   door "return window.__t.type('lead1', '/model $OWN_MODEL')" > /dev/null || fail "/model could not be typed"
   sleep 1

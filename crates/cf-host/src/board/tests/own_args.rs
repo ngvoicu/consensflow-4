@@ -120,7 +120,7 @@ fn given(args: &[String], option: &str) -> Vec<String> {
 async fn a_members_own_arguments_are_kept_as_given_and_dropped_from_its_launch_only() {
     let tmp = tempfile::tempdir().unwrap();
     let (rt, launched) = seen_runtime(tmp.path(), &["claude"]);
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     std::fs::write(
         Path::new(&p.dir).join("s.json"),
         r#"{"model":"opus","hooks":{"Stop":[{"hooks":[{"type":"command","command":"his stop"}]}]}}"#,
@@ -138,7 +138,6 @@ async fn a_members_own_arguments_are_kept_as_given_and_dropped_from_its_launch_o
             effort: None,
             read: None,
             args: own.clone(),
-            own_hands: None,
         },
     );
     assert_eq!(view_of(&rt, "w1").args, own);
@@ -222,7 +221,7 @@ async fn a_model_kept_from_the_terminal_keeps_the_members_own_arguments_as_they_
     let record = tmp.path().join("record.jsonl");
     std::fs::write(&record, "{}\n").unwrap();
     let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), vec![Arc::new(PickedInIt { record })]);
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "picked", None, None);
     let own = words("--settings s.json --permission-mode plan --verbose");
     let ledger = rt.board.ledger();
@@ -244,7 +243,7 @@ async fn a_model_kept_from_the_terminal_keeps_the_members_own_arguments_as_they_
 async fn every_devin_launch_is_in_bypass_mode_whatever_its_own_arguments_say() {
     let tmp = tempfile::tempdir().unwrap();
     let (rt, launched) = seen_runtime(tmp.path(), &["devin", "claude"]);
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let ledger = rt.board.ledger();
     let own = words("--respect-workspace-trust --permission-mode normal --verbose");
     let bypassed = |what: &str| {
@@ -314,7 +313,7 @@ async fn every_devin_launch_is_in_bypass_mode_whatever_its_own_arguments_say() {
 async fn agys_working_line_is_its_title_and_is_not_said() {
     let tmp = tempfile::tempdir().unwrap();
     let (rt, _) = seen_runtime(tmp.path(), &["agy", "claude"]);
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let reporting = |state, msg: &str| cf_proto::Osc7501Record {
         state,
         kind: None,

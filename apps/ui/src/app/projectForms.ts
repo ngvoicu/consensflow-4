@@ -59,8 +59,8 @@ export function roleName(role: MemberRole): string {
 /** The four work tiers, highest first. */
 export const TIERS: Tier[] = ["critical", "complex", "standard", "light"];
 
-import { hasOwnHands, hasTier, slotCap, takesTasks } from "./roles";
-export { allowsBackup, hasOwnHands, hasTier, holdsWork, isCoordinator, outlivesTasks, slotCap, takesTasks } from "./roles";
+import { hasTier, slotCap, takesTasks } from "./roles";
+export { allowsBackup, hasTier, holdsWork, isCoordinator, outlivesTasks, slotCap, takesTasks } from "./roles";
 
 /** The first `<prefix>N` not taken, from 1. */
 export const nextName = (prefix: string, taken: readonly string[]) => {
@@ -196,8 +196,6 @@ export interface MemberDraft {
    * as they are, shown, and cleared on asking. A new member has none; none are typed.
    */
   args: string[];
-  /** Chief's "do with your own hands" setting (Chief only). */
-  ownHands: boolean;
   /** Role and optional tier for `SlotGrid` members (Leads and taking roles). */
   role: SlotRole;
   tier: Tier | "";
@@ -211,7 +209,6 @@ export function draftOf(member: MemberView): MemberDraft {
     effort: member.effort ?? "",
     read: null,
     args: member.args,
-    ownHands: hasOwnHands(member.role) && member.ownHands,
     role: member.role === "lead" || takesTasks(member.role) ? (member.role as SlotRole) : "worker",
     tier: member.tier ?? "",
   };
@@ -233,7 +230,6 @@ export function specOf(draft: MemberDraft, kind: "chief" | "lead" | "counsel" | 
     effort: designer || draft.model === "" || draft.effort === "" ? null : draft.effort,
     read: designer ? null : draft.read,
     args: draft.args,
-    ownHands: hasOwnHands(role) && draft.ownHands,
     tier: hasTier(role) && draft.tier !== "" ? draft.tier : null,
     backupOf: null,
   };

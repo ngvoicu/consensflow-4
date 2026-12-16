@@ -18,6 +18,9 @@ const MAX_ENTRIES: usize = 400;
 const MAX_FILE_BYTES: usize = 512 * 1024;
 const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ASSET_BYTES: usize = 512 * 1024;
+const MAX_HANDOVER_SPEC_ROWS: usize = 8;
+const MAX_HANDOVER_SPEC_TITLE_CHARS: usize = 80;
+const MAX_HANDOVER_SPEC_CHARS: usize = 1000;
 
 fn image_mime_for(path: &str) -> Option<&'static str> {
     let ext = path.rsplit('.').next()?.to_ascii_lowercase();
@@ -208,6 +211,144 @@ pub fn read_specs_file(project_dir: &Path, folder: &str, rel_path: &str) -> Resu
     })
 }
 
+/// Reads `<specs-folder>/registry.md` safely off-turn when project specs are enabled and builds a
+/// compact, bounded active-specs pointer and summary for a Switch handover (`SW-03`).
+///
+/// Returns `None` when specs are disabled or `registry.md` is absent/unreadable.
+pub fn read_active_specs_summary(project_dir: &Path, effective: &EffectiveSpecs) -> Option<String> {
+    if !effective.on {
+        return None;
+    }
+    let folder = check_specs_folder(&effective.folder).ok()?;
+    let file = read_specs_file(project_dir, &folder, "registry.md").ok()?;
+    let registry_path = format!("{folder}/registry.md");
+    Some(summarize_registry(&registry_path, &file.content))
+}
+
+fn split_md_row(line: &str) -> Option<Vec<&str>> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('|') {
+        return None;
+    }
+    let inner = trimmed.trim_start_matches('|').trim_end_matches('|');
+    let cols: Vec<&str> = inner.split('|').map(str::trim).collect();
+    (!cols.is_empty()).then_some(cols)
+}
+
+fn is_separator_row(cols: &[&str]) -> bool {
+    cols.iter().all(|c| {
+        let t = c.trim();
+        !t.is_empty() && t.chars().all(|ch| matches!(ch, '-' | ':' | ' '))
+    })
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max {
+        return collapsed;
+    }
+    let prefix: String = collapsed.chars().take(max.saturating_sub(1)).collect();
+    format!("{}…", prefix.trim_end())
+}
+
+fn summarize_registry(registry_path: &str, content: &str) -> String {
+    struct Row {
+        priority: u8,
+        id: String,
+        status: String,
+        progress: String,
+        title: String,
+    }
+
+    let mut id_col = None;
+    let mut title_col = None;
+    let mut status_col = None;
+    let mut progress_col = None;
+    let mut in_table = false;
+    let mut rows = Vec::new();
+
+    for line in content.lines() {
+        let Some(cols) = split_md_row(line) else {
+            if in_table {
+                break;
+            }
+            continue;
+        };
+        if !in_table {
+            for (idx, col) in cols.iter().enumerate() {
+                let lower = col.to_ascii_lowercase();
+                if id_col.is_none() && matches!(lower.as_str(), "id" | "spec" | "spec id") {
+                    id_col = Some(idx);
+                } else if title_col.is_none() && matches!(lower.as_str(), "title" | "name") {
+                    title_col = Some(idx);
+                } else if status_col.is_none() && lower == "status" {
+                    status_col = Some(idx);
+                } else if progress_col.is_none() && lower == "progress" {
+                    progress_col = Some(idx);
+                }
+            }
+            if id_col.is_some() {
+                in_table = true;
+            }
+            continue;
+        }
+        if is_separator_row(&cols) {
+            continue;
+        }
+        let id = id_col.and_then(|i| cols.get(i)).copied().unwrap_or_default().trim();
+        if id.is_empty() {
+            continue;
+        }
+        let status = status_col.and_then(|i| cols.get(i)).copied().unwrap_or_default().trim();
+        let status_lower = status.to_ascii_lowercase();
+        if matches!(status_lower.as_str(), "completed" | "done" | "archived" | "cancelled" | "canceled") {
+            continue;
+        }
+        let priority = if matches!(status_lower.as_str(), "active" | "in-progress" | "in_progress") { 0 } else { 1 };
+        let progress = progress_col.and_then(|i| cols.get(i)).copied().unwrap_or_default().trim().to_owned();
+        let title = title_col
+            .and_then(|i| cols.get(i))
+            .copied()
+            .map(|t| truncate_chars(t, MAX_HANDOVER_SPEC_TITLE_CHARS))
+            .unwrap_or_default();
+        rows.push(Row { priority, id: id.to_owned(), status: status.to_owned(), progress, title });
+    }
+
+    if rows.is_empty() {
+        return format!("Registry: {registry_path} (no active specs listed)");
+    }
+    rows.sort_by_key(|row| row.priority);
+    let total = rows.len();
+    let mut out = format!("Registry: {registry_path}");
+    let mut shown = 0usize;
+    for row in rows.iter().take(MAX_HANDOVER_SPEC_ROWS) {
+        let meta = match (row.status.is_empty(), row.progress.is_empty()) {
+            (false, false) => format!(" ({}, {})", row.status, row.progress),
+            (false, true) => format!(" ({})", row.status),
+            (true, false) => format!(" ({})", row.progress),
+            (true, true) => String::new(),
+        };
+        let entry = if row.title.is_empty() {
+            format!("\n- {}{meta}", row.id)
+        } else {
+            format!("\n- {}{meta}: {}", row.id, row.title)
+        };
+        if shown > 0 && out.chars().count() + entry.chars().count() > MAX_HANDOVER_SPEC_CHARS {
+            break;
+        }
+        out.push_str(&entry);
+        shown += 1;
+    }
+    if total > shown {
+        let more = total - shown;
+        out.push_str(&format!(
+            "\n- ... and {more} more non-completed spec{} in {registry_path}",
+            if more == 1 { "" } else { "s" }
+        ));
+    }
+    out
+}
+
 fn read_bounded_asset(root: &Path, base_dir: &Path, href: &str) -> Option<String> {
     if href.contains("://") || href.starts_with('/') || href.starts_with('\\') || href.contains('\0') {
         return None;
@@ -310,5 +451,39 @@ mod tests {
         assert_eq!(img.image_mime.as_deref(), Some("image/png"));
         assert!(img.image_base64.is_some());
         assert_eq!(img.size, 8);
+    }
+
+    #[test]
+    fn active_specs_summary_filters_completed_prioritizes_active_and_caps_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let specs = proj.join(".specs");
+        fs::create_dir_all(&specs).unwrap();
+        let mut table = String::from(
+            "# Spec Registry\n\n| ID | Title | Status | Priority | Progress | Updated |\n|---|---|---|---|---|---|\n",
+        );
+        table.push_str("| old-done | Finished work | completed | high | 5/5 | 2026-12-01 |\n");
+        table.push_str("| paused-one | Paused feature | paused | medium | 2/6 | 2026-12-10 |\n");
+        table.push_str("| live-spec | Switch and context handover | active | high | 1/4 | 2026-12-16 |\n");
+        for i in 0..10 {
+            table.push_str(&format!("| extra-{i} | Extra item {i} | paused | low | 0/2 | 2026-12-15 |\n"));
+        }
+        fs::write(specs.join("registry.md"), &table).unwrap();
+
+        let off = EffectiveSpecs { on: false, folder: ".specs".to_owned(), variant: SpecVariant::Core };
+        assert_eq!(read_active_specs_summary(&proj, &off), None);
+
+        let on = EffectiveSpecs { on: true, folder: ".specs".to_owned(), variant: SpecVariant::Core };
+        let summary = read_active_specs_summary(&proj, &on).expect("summary");
+        assert!(summary.starts_with("Registry: .specs/registry.md\n"), "{summary}");
+        assert!(!summary.contains("old-done"), "completed specs must be omitted: {summary}");
+        let live_pos = summary.find("live-spec (active, 1/4): Switch and context handover").expect("active spec");
+        let paused_pos = summary.find("paused-one (paused, 2/6): Paused feature").expect("paused spec");
+        assert!(live_pos < paused_pos, "active specs must precede paused specs: {summary}");
+        assert!(summary.contains("more non-completed spec"), "must bound and report overflow: {summary}");
+
+        // Missing registry returns None without error.
+        fs::remove_file(specs.join("registry.md")).unwrap();
+        assert_eq!(read_active_specs_summary(&proj, &on), None);
     }
 }

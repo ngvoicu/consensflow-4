@@ -774,13 +774,10 @@ impl Board {
     /// Who owns a piece of work: whoever hears what comes of it (its result, a question,
     /// that its worker forgot to report, was not reached, or its harness failed) and decides
     /// on it. The coordinator that gave the task, while it is a coordinator of the project
-    /// still; with none such, the project's Chief; with no Chief, the person.
+    /// still; with none such, the project's Chief. The one place that says so.
     ///
-    /// The one place that says so. A project has one coordinator today, its Chief, so the
-    /// answer is what it always was; with leads, each lead's tasks answer to that lead.
-    ///
-    /// A task a lead holds is its feature: it answers to the project's Chief, or with no
-    /// Chief to the person, and never to the lead itself, whoever opened it.
+    /// A task a lead holds is its feature: it answers to the project's Chief, and never to the
+    /// lead itself, whoever opened it. The Chief's own work answers to the person.
     pub fn owner_of(&self, task: &Task) -> Result<Party, BoardError> {
         let held_by_coordinator = match task.assignee {
             Some(holder) => self.ledger.member(holder)?.filter(|member| member.standing() && member.role.coordinates()),
@@ -790,7 +787,7 @@ impl Board {
             if holder.role == MemberRole::Chief {
                 return Ok(Party::Person);
             }
-            return Ok(self.ledger.chief(task.project_id)?.map_or(Party::Person, |chief| Party::Member(chief.id)));
+            return Ok(Party::Member(self.chief_of(task.project_id)?.id));
         }
         if let Some(giver) = task.given_by {
             let still_coordinates = self
@@ -802,7 +799,7 @@ impl Board {
                 return Ok(Party::Member(giver));
             }
         }
-        Ok(self.ledger.chief(task.project_id)?.map_or(Party::Person, |chief| Party::Member(chief.id)))
+        Ok(Party::Member(self.chief_of(task.project_id)?.id))
     }
 
     /// Whether a message's writer is whoever leads a member: the person, or the one the member
@@ -813,7 +810,7 @@ impl Board {
 
     /// Who a member answers to: a worker to the owner of the work it is about (`task`, or
     /// with none the task it holds ([`Board::held_task`]), or with none of that the project's
-    /// coordinator); a coordinator to the person.
+    /// Chief); a lead to the Chief; the Chief and Counsel to the person.
     pub fn answers_to(&self, member: &Member, task: Option<&Task>) -> Result<Party, BoardError> {
         if matches!(member.role, MemberRole::Chief | MemberRole::Counsel) {
             return Ok(Party::Person);
@@ -828,7 +825,7 @@ impl Board {
         };
         match task {
             Some(task) => self.owner_of(task),
-            None => Ok(self.ledger.chief(member.project_id)?.map_or(Party::Person, |chief| Party::Member(chief.id))),
+            None => Ok(Party::Member(self.chief_of(member.project_id)?.id)),
         }
     }
 
@@ -1534,8 +1531,8 @@ impl Board {
         self.dispatch_all_free_slots(member.project_id)
     }
 
-    /// A member reports its task's result. The result goes to the Chief, or to the person when
-    /// the project has no Chief.
+    /// A member reports its task's result. The result goes to whoever owns the work
+    /// ([`Board::owner_of`]).
     pub fn task_finish(&self, caller: &Caller, task_id: Option<i64>, result: &str) -> Result<Task, BoardError> {
         self.task_finish_with_outcome(caller, task_id, result, None)
     }
@@ -1700,9 +1697,9 @@ impl Board {
         })
     }
 
-    /// The Chief (the person, with no Chief) records what it verified itself of a lead's
-    /// finished feature: the feature is checked. Nothing is written to the person: the Chief
-    /// tells the user itself, in its own terminal. A check by whoever made the change is not
+    /// The Chief records what it verified itself of a lead's finished feature: the feature is
+    /// checked. Nothing is written to the person: the Chief tells the user itself, in its own
+    /// terminal. A check by whoever made the change is not
     /// independent: the lead's own feature is not its to check.
     pub fn task_check(&self, caller: &Caller, project: &Project, task_id: i64, what: &str) -> Result<Task, BoardError> {
         self.task_check_with_outcome(caller, project, task_id, what, None)

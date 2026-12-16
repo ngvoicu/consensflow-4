@@ -66,6 +66,38 @@ pub enum Outcome {
     TimedOut,
 }
 
+/// Why a pane is not yet at rest ([`Telling::rest_blocker`]): mirrors [`Telling::at_rest`] 1:1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestBlocker {
+    /// Held by a standard pane or prompt hold (`Starting`, `Working`, `Blocked`, `Errored`,
+    /// `Silent`, `Settling`, `UnsentInput`, `DraftUnsure`, `PersonAtIt`, or `ScreenOpen`).
+    Hold(Hold),
+    /// A held line sits in the prompt until the person submits or clears it.
+    PromptHeld,
+    /// A board message delivery is currently in flight.
+    Delivering,
+}
+
+impl RestBlocker {
+    /// The reason, as the person reads it beside a pending switch.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Hold(hold) => hold.reason(),
+            Self::PromptHeld => "the terminal prompt has held input",
+            Self::Delivering => "a board message is being delivered",
+        }
+    }
+
+    /// The reason, as a member's agent reads it on the board (never calls the reader "you").
+    pub fn reason_for_a_member(self) -> &'static str {
+        match self {
+            Self::Hold(hold) => hold.reason_for_a_member(),
+            Self::PromptHeld => "the terminal prompt has held input",
+            Self::Delivering => "a board message is being delivered",
+        }
+    }
+}
+
 /// What the host is to do now. After each, it says so with the matching call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
@@ -348,17 +380,38 @@ impl Telling {
         }
     }
 
+    /// Why this pane is not yet at rest, or `None` when [`Self::at_rest`] is `true`.
+    /// Single source of truth: `self.at_rest(now_ms) == self.rest_blocker(now_ms).is_none()`.
+    pub fn rest_blocker(&self, now_ms: u64) -> Option<RestBlocker> {
+        if !self.idle_seen {
+            return Some(RestBlocker::Hold(Hold::Starting));
+        }
+        if self.in_turn {
+            return Some(RestBlocker::Hold(match self.state {
+                Some(ProgramState::Blocked) => Hold::Blocked,
+                Some(ProgramState::Error) => Hold::Errored,
+                _ => Hold::Working,
+            }));
+        }
+        if self.prompt_held {
+            return Some(RestBlocker::PromptHeld);
+        }
+        if !matches!(self.phase, DeliveryPhase::Idle | DeliveryPhase::NotStarted) {
+            return Some(RestBlocker::Delivering);
+        }
+        if let Err(hold) = self.may_write_with(now_ms, self.error_stood.is_some()) {
+            return Some(RestBlocker::Hold(hold));
+        }
+        None
+    }
+
     /// Whether the pane may be ended and started again now with nothing cut: its harness has
     /// reported idle and stayed so for its settle time, no turn is under way, nothing of the
     /// board's is being told to it, the person has nothing in its prompt and has left it
     /// alone, and no screen of the harness's own is open. A coordinator whose model was
     /// changed within its harness is started again on its conversation then.
     pub fn at_rest(&self, now_ms: u64) -> bool {
-        self.idle_seen
-            && !self.prompt_held
-            && !self.in_turn
-            && matches!(self.phase, DeliveryPhase::Idle | DeliveryPhase::NotStarted)
-            && self.may_write_with(now_ms, self.error_stood.is_some()).is_ok()
+        self.rest_blocker(now_ms).is_none()
     }
 
     /// Keys the person typed into the pane.
@@ -1297,6 +1350,83 @@ mod tests {
         t.keys(10_000, b"half a thought");
         assert!(!t.at_rest(11_000));
         assert!(!t.at_rest(600_000));
+    }
+
+    #[test]
+    fn rest_blocker_mirrors_at_rest_across_every_blocker() {
+        let mut t = Telling::new(TYPED, SETTLE, 0);
+        assert_eq!(t.rest_blocker(1_000), Some(RestBlocker::Hold(Hold::Starting)));
+        assert!(!t.at_rest(1_000));
+
+        t.status(0, Some(Idle));
+        assert_eq!(t.rest_blocker(300), Some(RestBlocker::Hold(Hold::Settling)));
+        assert!(!t.at_rest(300));
+        assert_eq!(t.rest_blocker(SETTLE), None);
+        assert!(t.at_rest(SETTLE));
+
+        // Delivery in flight.
+        t.line_typed(SETTLE, 1);
+        assert_eq!(t.rest_blocker(SETTLE + 100), Some(RestBlocker::Delivering));
+        t.enter_pressed(SETTLE + 300);
+        assert_eq!(t.rest_blocker(SETTLE + 400), Some(RestBlocker::Delivering));
+
+        // Turn under way through Working, Blocked, Error, then settled after Done.
+        t.status(2_000, Some(Working));
+        assert_eq!(t.rest_blocker(2_100), Some(RestBlocker::Hold(Hold::Working)));
+        t.status(2_500, Some(Blocked));
+        assert_eq!(t.rest_blocker(2_600), Some(RestBlocker::Hold(Hold::Blocked)));
+        t.status(3_000, Some(ProgramState::Error));
+        assert_eq!(t.rest_blocker(3_100), Some(RestBlocker::Hold(Hold::Errored)));
+        t.status(4_000, Some(Done));
+        assert_eq!(t.rest_blocker(4_000 + SETTLE), None);
+        assert!(t.at_rest(4_000 + SETTLE));
+
+        // Prompt held.
+        t.hold_prompt();
+        assert_eq!(t.rest_blocker(5_000), Some(RestBlocker::PromptHeld));
+        t.keys(5_000, b"\x03");
+        assert_eq!(t.rest_blocker(5_000), Some(RestBlocker::Hold(Hold::PersonAtIt)));
+        assert_eq!(t.rest_blocker(5_000 + PERSON_QUIET_MS), None);
+
+        // Unsent draft and open screen.
+        t.keys(20_000, b"draft");
+        assert_eq!(t.rest_blocker(20_000 + PERSON_QUIET_MS), Some(RestBlocker::Hold(Hold::UnsentInput)));
+        t.keys(40_000, b"\r");
+        t.keys(40_000, b"/model");
+        t.keys(40_000, b"\r");
+        assert_eq!(t.rest_blocker(40_000 + PERSON_QUIET_MS), Some(RestBlocker::Hold(Hold::ScreenOpen)));
+        t.keys(60_000, b"\x1b");
+        assert_eq!(t.rest_blocker(60_000 + PERSON_QUIET_MS), None);
+
+        // Stood error allows rest once settled; unstood error blocks.
+        t.status(80_000, Some(ProgramState::Error));
+        assert_eq!(t.rest_blocker(80_000 + SETTLE), Some(RestBlocker::Hold(Hold::Errored)));
+        t.error_stood(false);
+        assert_eq!(t.rest_blocker(80_000 + SETTLE), None);
+
+        // Silent state blocks.
+        t.status(90_000, None);
+        assert_eq!(t.rest_blocker(90_000 + SETTLE), Some(RestBlocker::Hold(Hold::Silent)));
+
+        // Every blocker has non-empty person/member wording and member wording never says "you".
+        for blocker in [
+            RestBlocker::PromptHeld,
+            RestBlocker::Delivering,
+            RestBlocker::Hold(Hold::Starting),
+            RestBlocker::Hold(Hold::Working),
+            RestBlocker::Hold(Hold::Blocked),
+            RestBlocker::Hold(Hold::Errored),
+            RestBlocker::Hold(Hold::Silent),
+            RestBlocker::Hold(Hold::Settling),
+            RestBlocker::Hold(Hold::UnsentInput),
+            RestBlocker::Hold(Hold::DraftUnsure),
+            RestBlocker::Hold(Hold::PersonAtIt),
+            RestBlocker::Hold(Hold::ScreenOpen),
+        ] {
+            assert!(!blocker.reason().is_empty(), "{blocker:?}");
+            assert!(!blocker.reason_for_a_member().is_empty(), "{blocker:?}");
+            assert!(!blocker.reason_for_a_member().contains("you"), "{blocker:?}");
+        }
     }
 
     #[test]

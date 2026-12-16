@@ -91,8 +91,8 @@ const bridge: Bridge = {
             startedOn: null,
             restartsAtRest: false,
             switchingTo: null,
+            atRest: false,
             note: null,
-            ownHands: call.call === "memberAdd" ? Boolean(call.own_hands) : false,
             backupOf: call.call === "memberBackup" ? call.of : null,
             terminals: [],
             tier: call.call === "memberAdd" ? call.tier : "standard",
@@ -147,8 +147,8 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   startedOn: null,
   restartsAtRest: false,
   switchingTo: null,
+  atRest: false,
   note: null,
-  ownHands: false,
   backupOf: null,
   terminals: [],
   tier: "standard",
@@ -454,16 +454,12 @@ describe("Project settings: Leadership & team slots", () => {
     expect(calls.filter((call) => call.call === "memberTier")).toEqual([{ call: "memberTier", name: "w1", tier: "complex" }]);
   });
 
-  it("hires tier-less Leads inside Team slots without Own hands and supports Switch to backup", async () => {
+  it("hires tier-less Leads inside Team slots and supports Switch to backup", async () => {
     const page = await drawn(<ProjectSettingsDialog bridge={bridge} board={board(team)} onChanged={() => undefined} onClose={() => undefined} />);
     await press(page, "Hire lead");
     set(field(page, "Harness for the new team member"), "pi");
-    expect(page.querySelector("input[aria-label*='own hands' i]")).toBeNull();
     await press(page.querySelector("form.staff-add")!, "Hire");
-    const addedLeads = calls.filter((call): call is Extract<BoardCall, { call: "memberAdd" }> => call.call === "memberAdd");
-    expect(addedLeads).toMatchObject([{ role: "lead", tier: null }]);
-    expect(addedLeads[0]?.own_hands).toBeFalsy();
-    expect(calls.filter((call) => call.call === "memberHands")).toEqual([]);
+    expect(calls.filter((call) => call.call === "memberAdd")).toMatchObject([{ role: "lead", tier: null }]);
 
     // Running Lead with a backup exposes Switch to backup with After turn / Now confirmation.
     const withLeadBackup = [

@@ -689,11 +689,12 @@ PROJECT="$T/project"
 mkdir -p "$PROJECT"
 echo e2e > "$PROJECT/README.md"
 cf() { CONSENSFLOW4_HOME="$HOME_DIR" CF4_SOCKET="$SOCK" HOME="$FAKE_HOME" "$APP/Contents/MacOS/cf4" "$@"; }
-cf project add "$PROJECT" --name "Updater e2e" >> "$LOGS/cf4.log" 2>&1 || fail "b: cf4 project add (see $LOGS/cf4.log)"
-SLUG=$(get "$(projects)" '[p["slug"] for p in s["reply"]["projects"] if p["dir"] == "'"$PROJECT"'"][0]')
-[ -n "$SLUG" ] || fail "b: the project is not listed"
 HARNESS=$(cf harnesses 2>> "$LOGS/cf4.log" | awk '/installed/ && !/not installed/ {print $1; exit}' || true)
 [ -n "$HARNESS" ] || HARNESS=claude
+cf project add "$PROJECT" --name "Updater e2e" --harness "$HARNESS" >> "$LOGS/cf4.log" 2>&1 || fail "b: cf4 project add (see $LOGS/cf4.log)"
+SLUG=$(get "$(projects)" '[p["slug"] for p in s["reply"]["projects"] if p["dir"] == "'"$PROJECT"'"][0]')
+[ -n "$SLUG" ] || fail "b: the project is not listed"
+cf --project "$SLUG" team stop chief >> "$LOGS/cf4.log" 2>&1 || true
 cf --project "$SLUG" team add w1 --harness "$HARNESS" --role worker >> "$LOGS/cf4.log" 2>&1 || fail "b: cf4 team add (see $LOGS/cf4.log)"
 DB="$HOME_DIR/board.sqlite3"
 CONV="e2e-conversation-$(uuidgen | tr 'A-Z' 'a-z')"

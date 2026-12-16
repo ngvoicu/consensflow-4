@@ -3,73 +3,6 @@
 use super::*;
 
 #[test]
-fn own_hands_is_the_chiefs_alone_set_by_the_person_and_told_once_for_each_change() {
-    let l = leads(true);
-    let you = Caller::Person;
-    let chief_id = member_of(l.chief()).id;
-    assert!(!member_of(l.chief()).own_hands, "off unless the person turns it on");
-    let on = l.board.member_hands(&you, &l.project, "chief", true).unwrap();
-    assert!(on.own_hands);
-    let told = l.unread_for(l.chief());
-    assert_eq!(told.len(), 1);
-    assert_eq!((told[0].from, told[0].kind), (Party::Board, MessageKind::Note));
-    assert!(told[0].body.contains(&format!("own hands\" on: {OWN_HANDS_ON}")), "{}", told[0].body);
-    // The same again writes nothing.
-    l.board.member_hands(&you, &l.project, "chief", true).unwrap();
-    assert_eq!(l.unread_for(l.chief()).len(), 1);
-    let off = l.board.member_hands(&you, &l.project, "chief", false).unwrap();
-    assert!(!off.own_hands);
-    let told = l.unread_for(l.chief());
-    assert_eq!(told.len(), 2);
-    assert!(told[1].body.contains(&format!("own hands\" off: {OWN_HANDS_OFF}")), "{}", told[1].body);
-    assert!(l.board.ledger().member(chief_id).unwrap().is_some_and(|m| !m.own_hands));
-    // A lead, worker, and Counsel do not have own_hands; nobody but the person sets it.
-    assert!(matches!(l.board.member_hands(&you, &l.project, "lead1", true), Err(BoardError::Refused(_))));
-    assert!(matches!(l.board.member_hands(&you, &l.project, "w1", true), Err(BoardError::Refused(_))));
-    assert!(matches!(l.board.member_hands(l.chief(), &l.project, "chief", true), Err(BoardError::NotAllowed(_))));
-    // What Chief is told at launch reflects own_hands; Lead always delegates regardless of flag.
-    let (with, without) = (
-        text::role_brief("chief", MemberRole::Chief, true, &[], text::Channel::Cli),
-        text::role_brief("chief", MemberRole::Chief, false, &[], text::Channel::Cli),
-    );
-    assert!(with.contains(OWN_HANDS_ON) && !with.contains(OWN_HANDS_OFF), "{with}");
-    assert!(without.contains(OWN_HANDS_OFF) && !without.contains(OWN_HANDS_ON), "{without}");
-    let lead = text::role_brief("lead1", MemberRole::Lead, true, &[], text::Channel::Cli);
-    assert!(lead.contains("Delegate implementation, releases and deployments to your team"), "{lead}");
-    assert!(!lead.contains(OWN_HANDS_ON) && !lead.contains(OWN_HANDS_OFF), "{lead}");
-    let worker = text::role_brief("w1", MemberRole::Worker, false, &[], text::Channel::Cli);
-    assert!(!worker.contains(OWN_HANDS_ON) && !worker.contains(OWN_HANDS_OFF), "{worker}");
-}
-
-/// The Chief's operating sentence with "do with your own hands" on, and off.
-const OWN_HANDS_ON: &str = "Perform the work yourself. Delegate only when explicitly requested by the user.";
-const OWN_HANDS_OFF: &str = "Delegate project implementation, releases and deployments to your team through the \
-     ConsensFlow board. You may investigate, review and verify work directly.";
-
-/// Own hands turned off, the Chief is told spec files stay its own to manage only while the
-/// project's specs are on, and in which folder (`BFR-03`).
-#[test]
-fn own_hands_turned_off_names_the_spec_folder_only_while_specs_are_on() {
-    let l = leads(true);
-    let you = Caller::Person;
-    let turned_off = |project: &Project| {
-        l.board.member_hands(&you, project, "chief", true).unwrap();
-        l.board.member_hands(&you, project, "chief", false).unwrap();
-        l.unread_for(l.chief()).pop().unwrap().body
-    };
-    let (off, _) = l.board.project_specs_set(&you, &l.project, Some(false), Some("design"), None).unwrap();
-    let told = turned_off(&off);
-    assert!(told.contains(OWN_HANDS_OFF) && !told.contains("spec"), "{told}");
-    let (on, _) = l.board.project_specs_set(&you, &l.project, Some(true), Some("design"), None).unwrap();
-    let told = turned_off(&on);
-    assert!(
-        told.contains(OWN_HANDS_OFF)
-            && told.contains("Manage specifications in `design` directly, regardless of this setting."),
-        "{told}"
-    );
-}
-
-#[test]
 fn a_coordinator_is_told_only_of_the_roles_its_team_holds_and_when_to_ask_for_each() {
     let held = [MemberRole::Chief, MemberRole::Worker, MemberRole::Advisor, MemberRole::Tester];
     let available = |brief: &str| -> Vec<String> {
@@ -79,7 +12,7 @@ fn a_coordinator_is_told_only_of_the_roles_its_team_holds_and_when_to_ask_for_ea
         section.lines().filter(|line| !line.is_empty()).map(str::to_owned).collect()
     };
     for role in [MemberRole::Chief, MemberRole::Lead] {
-        let brief = text::role_brief("coord", role, false, &held, text::Channel::Cli);
+        let brief = text::role_brief("coord", role, &held, text::Channel::Cli);
         assert_eq!(
             available(&brief),
             [
@@ -92,32 +25,25 @@ fn a_coordinator_is_told_only_of_the_roles_its_team_holds_and_when_to_ask_for_ea
         );
         assert!(!brief.contains("- Architect —") && !brief.contains("- Reviewer —") && !brief.contains('{'), "{brief}");
     }
-    // With no taking members, the brief says none are staffed yet, own hands off or on.
-    let alone_off = text::role_brief("chief", MemberRole::Chief, false, &[MemberRole::Chief], text::Channel::Cli);
-    assert_eq!(available(&alone_off), ["No task-taking roles are staffed yet."], "{alone_off}");
-    let alone_on = text::role_brief("chief", MemberRole::Chief, true, &[MemberRole::Chief], text::Channel::Cli);
-    assert!(alone_on.contains(OWN_HANDS_ON), "{alone_on}");
-    assert_eq!(available(&alone_on), ["No task-taking roles are staffed yet."], "{alone_on}");
-    // A Chief whose team has leads is told to give them features, and how: role lead, then check.
+    // With nobody to give work to, the Chief is told to handle it directly.
+    let alone = text::role_brief("chief", MemberRole::Chief, &[MemberRole::Chief], text::Channel::Cli);
+    assert_eq!(available(&alone), ["No delegatable team roles are staffed yet — handle work directly."], "{alone}");
+    // A Chief whose team has leads is told of them, and how to give them features: role lead, then check.
+    let leads = "- Lead — Feature ownership and end-to-end delivery (reports to the Chief).";
     let with_leads =
-        text::role_brief("chief", MemberRole::Chief, false, &[MemberRole::Chief, MemberRole::Lead], text::Channel::Cli);
+        text::role_brief("chief", MemberRole::Chief, &[MemberRole::Chief, MemberRole::Lead], text::Channel::Cli);
+    assert_eq!(available(&with_leads), [leads], "{with_leads}");
     assert!(
-        with_leads.contains("- Delegate larger features to Leads for end-to-end delivery.")
-            && with_leads.contains("a feature to leads (role lead, no tier)")
-            && with_leads.contains("cf4 task check <T-n>"),
+        with_leads.contains("a feature to leads (role lead, no tier)") && with_leads.contains("cf4 task check <T-n>"),
         "{with_leads}"
     );
-    let no_leads = text::role_brief("chief", MemberRole::Chief, false, &held, text::Channel::Cli);
-    assert!(
-        !no_leads.contains("Delegate larger features to Leads") && !no_leads.contains("cf4 task check"),
-        "{no_leads}"
-    );
-    assert!(!text::role_brief("lead1", MemberRole::Lead, false, &[MemberRole::Lead], text::Channel::Cli)
-        .contains("Delegate larger features to Leads"));
+    let no_leads = text::role_brief("chief", MemberRole::Chief, &held, text::Channel::Cli);
+    assert!(!no_leads.contains(leads) && !no_leads.contains("cf4 task check"), "{no_leads}");
+    assert!(!text::role_brief("lead1", MemberRole::Lead, &[MemberRole::Lead], text::Channel::Cli).contains(leads));
     // Each role that takes tasks opens with its own prompt, asks on the board when blocked, and is
     // given no shared-folder or Git rule.
     for role in MemberRole::TAKING {
-        let brief = text::role_brief(role.word(), role, false, &[], text::Channel::Cli);
+        let brief = text::role_brief(role.word(), role, &[], text::Channel::Cli);
         let opening = brief.lines().next().unwrap();
         assert!(
             opening.starts_with(&format!("You are **@{}**, ", role.word())) && opening.ends_with(" on this project."),
@@ -132,60 +58,42 @@ fn a_coordinator_is_told_only_of_the_roles_its_team_holds_and_when_to_ask_for_ea
 }
 
 #[test]
-fn a_project_starts_with_a_chief_or_one_to_three_leads() {
+fn a_project_starts_with_one_chief_whoever_else_is_on_its_team() {
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
     let you = Caller::Person;
-    let member = |name: &str, role: MemberRole| MemberSpec {
-        name: name.to_owned(),
-        role,
-        harness: "pi".to_owned(),
-        model: None,
-        effort: None,
-        read: None,
-        args: Vec::new(),
-        own_hands: false,
-        tier: None,
-        backup_of: None,
-    };
     let passes = |n: usize| (0..n).map(|at| format!("pass-{at}")).collect::<Vec<_>>();
     let Err(BoardError::Refused(why)) =
-        board.project_start(&you, "/work/a", None, &[member("w1", MemberRole::Worker)], &passes(1))
+        board.project_start(&you, "/work/a", None, &[spec("w1", MemberRole::Worker)], &passes(1))
     else {
         panic!("a project with no Chief")
     };
     assert!(why.contains("a project has one Chief"), "{why}");
     // Leads alone (no Chief) and Counsel alone are both refused.
     assert!(matches!(
-        board.project_start(&you, "/work/a", None, &[member("lead1", MemberRole::Lead)], &passes(1)),
+        board.project_start(&you, "/work/a", None, &[spec("lead1", MemberRole::Lead)], &passes(1)),
         Err(BoardError::Refused(_))
     ));
     assert!(matches!(
-        board.project_start(&you, "/work/a", None, &[member("counsel", MemberRole::Counsel)], &passes(1)),
-        Err(BoardError::Refused(_))
-    ));
-    // Lead with own_hands=true is refused atomically.
-    let mut bad_lead = member("lead1", MemberRole::Lead);
-    bad_lead.own_hands = true;
-    assert!(matches!(
-        board.project_start(&you, "/work/a", None, &[member("chief", MemberRole::Chief), bad_lead], &passes(2)),
+        board.project_start(&you, "/work/a", None, &[spec("counsel", MemberRole::Counsel)], &passes(1)),
         Err(BoardError::Refused(_))
     ));
     assert!(board.ledger().projects().unwrap().is_empty());
 
-    // Valid start: 1 mandatory Chief (with own_hands=true), 1 lead, 1 worker.
-    let mut chief = member("chief", MemberRole::Chief);
-    chief.own_hands = true;
+    // A Chief alone is a team, and so is one with a lead and a worker.
+    let (alone, members) = board
+        .project_start(&you, "/work/a", None, &[spec("chief", MemberRole::Chief)], &["pass-alone".into()])
+        .unwrap();
+    assert_eq!(board.ledger().chief(alone.id).unwrap().as_ref(), members.first());
     let (project, members) = board
         .project_start(
             &you,
             "/work/a",
             None,
-            &[chief, member("lead1", MemberRole::Lead), member("w1", MemberRole::Worker)],
+            &[spec("chief", MemberRole::Chief), spec("lead1", MemberRole::Lead), spec("w1", MemberRole::Worker)],
             &passes(3),
         )
         .unwrap();
-    assert!(members[0].own_hands && !members[1].own_hands && !members[2].own_hands);
-    assert!(board.ledger().chief(project.id).unwrap().is_some());
+    assert_eq!(board.ledger().chief(project.id).unwrap().as_ref(), members.first());
     // Up to 5 leads total; 6th returns SlotTaken.
     for n in 2..=5 {
         board
@@ -279,34 +187,22 @@ fn a_member_is_changed_by_the_person_alone_and_keeps_who_it_is() {
 fn a_project_is_started_with_its_staff_or_not_at_all() {
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
     let you = Caller::Person;
-    let member = |name: &str, role: MemberRole| MemberSpec {
-        name: name.to_owned(),
-        role,
-        harness: "pi".to_owned(),
-        model: None,
-        effort: None,
-        read: None,
-        args: Vec::new(),
-        own_hands: false,
-        tier: None,
-        backup_of: None,
-    };
     let passes = |n: usize| (0..n).map(|at| format!("pass-{at}")).collect::<Vec<_>>();
 
     // A member that cannot be added takes the whole project with it.
-    let bad = [member("chief", MemberRole::Chief), member("Not Plain", MemberRole::Worker)];
+    let bad = [spec("chief", MemberRole::Chief), spec("Not Plain", MemberRole::Worker)];
     assert!(matches!(board.project_start(&you, "/work/demo", None, &bad, &passes(2)), Err(BoardError::Refused(_))));
-    let two_chiefs = [member("chief", MemberRole::Chief), member("other", MemberRole::Chief)];
+    let two_chiefs = [spec("chief", MemberRole::Chief), spec("other", MemberRole::Chief)];
     assert!(board.project_start(&you, "/work/demo", None, &two_chiefs, &passes(2)).is_err());
-    let twice = [member("w1", MemberRole::Worker), member("w1", MemberRole::Worker)];
+    let twice = [spec("w1", MemberRole::Worker), spec("w1", MemberRole::Worker)];
     assert!(board.project_start(&you, "/work/demo", None, &twice, &passes(2)).is_err());
     assert!(board.ledger().projects().unwrap().is_empty());
 
     // All of it, in the order given.
     let staff = [
-        member("chief", MemberRole::Chief),
-        member("w1", MemberRole::Worker),
-        MemberSpec { tier: Some(Tier::Complex), ..member("w2", MemberRole::Worker) },
+        spec("chief", MemberRole::Chief),
+        spec("w1", MemberRole::Worker),
+        MemberSpec { tier: Some(Tier::Complex), ..spec("w2", MemberRole::Worker) },
     ];
     let (project, members) = board.project_start(&you, "/work/demo", Some("The demo"), &staff, &passes(3)).unwrap();
     assert_eq!((project.slug.as_str(), project.name.as_str()), ("the-demo", "The demo"));
@@ -318,7 +214,7 @@ fn a_project_is_started_with_its_staff_or_not_at_all() {
     assert_eq!(board.caller(Some("pass-1")).unwrap(), Caller::Member(members[1].clone()));
 
     // A team without a Chief starts nothing, and nothing is added to the project in that folder.
-    let more = [member("w3", MemberRole::Worker)];
+    let more = [spec("w3", MemberRole::Worker)];
     assert!(matches!(board.project_start(&you, "/work/demo", None, &more, &passes(1)), Err(BoardError::Refused(_))));
     assert_eq!(board.ledger().members(project.id).unwrap().len(), 3);
     assert_eq!(board.ledger().projects().unwrap().len(), 1);
@@ -359,15 +255,13 @@ fn the_person_names_a_project_by_its_short_name_or_a_folder_inside_it() {
     let at = |folder: &str| root.join(folder).to_string_lossy().into_owned();
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
     let you = Caller::Person;
-    let demo = board.project_add(&you, &at("work/demo"), None).unwrap();
+    let demo = started(&board, &at("work/demo"), None, "p-demo");
     board.member_add(&you, &demo, "w1", MemberRole::Worker, "pi", None, &[], "pass-w1").unwrap();
     let worker = board.caller(Some("pass-w1")).unwrap();
-    let inner = board.project_add(&you, &at("work/demo/tools/inner"), Some("Inner Tool")).unwrap();
+    let inner = started(&board, &at("work/demo/tools/inner"), Some("Inner Tool"), "p-inner");
     assert_eq!(inner.slug, "inner-tool");
-    // Adding the same folder again gives the same project back.
-    assert_eq!(board.project_add(&you, &at("work/demo"), None).unwrap(), demo);
     // A second project with the same name gets its own short name.
-    let twin = board.project_add(&you, &at("elsewhere/demo"), None).unwrap();
+    let twin = started(&board, &at("elsewhere/demo"), None, "p-twin");
     assert_eq!(twin.slug, "demo-2");
 
     let named = |text: &str| {
@@ -420,40 +314,50 @@ fn the_person_names_a_project_by_its_short_name_or_a_folder_inside_it() {
     assert_eq!(board.project_for(&worker, Some("inner-tool"), None).unwrap(), demo);
 }
 
+/// A folder is looked up, by the person alone, and nothing is written: its one project is given
+/// back, a folder of none is not found, and one that several share names each and picks none.
 #[test]
-fn a_folder_is_added_again_as_its_project_unless_another_is_asked_for() {
+fn a_folder_is_looked_up_as_its_one_project_and_nothing_is_written() {
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
     let you = Caller::Person;
-    let demo = board.project_add(&you, "/work/demo", None).unwrap();
-    assert_eq!(demo.slug, "demo");
-    // One project in the folder: added again, under any name, it is that project.
-    assert_eq!(board.project_add(&you, "/work/demo", None).unwrap(), demo);
-    assert_eq!(board.project_add_with(&you, "/work/demo", Some("Other name"), false).unwrap(), demo);
-    // Asked for, another beside it, and a third under a name of its own.
-    let second = board.project_add_with(&you, "/work/demo", None, true).unwrap();
-    assert_eq!((second.slug.as_str(), second.dir.as_str()), ("demo-2", "/work/demo"));
-    let custom = board.project_add_with(&you, "/work/demo", Some("Custom"), true).unwrap();
-    assert_eq!((custom.slug.as_str(), custom.dir.as_str()), ("custom", "/work/demo"));
-    // Added again without asking, a folder several share names none of them.
-    let added_again =
-        [board.project_add(&you, "/work/demo", None), board.project_add_with(&you, "/work/demo", None, false)];
-    for again in added_again {
-        match again {
-            Err(BoardError::Refused(why)) => assert_eq!(
-                why,
-                "multiple projects already share /work/demo: custom, demo, demo-2 — pass --new to create another \
-                 project here, or use --project <slug>"
-            ),
-            other => panic!("{other:?}"),
+    let looked_up = |caller: &Caller, dir: &str| {
+        let store = || {
+            let projects = board.ledger().projects().unwrap();
+            let members: Vec<_> =
+                projects.iter().map(|project| board.ledger().all_members_in_project(project.id).unwrap()).collect();
+            (projects, members)
+        };
+        let before = store();
+        let found = board.project_lookup(caller, dir);
+        assert_eq!(store(), before, "a look-up writes nothing");
+        found
+    };
+    match looked_up(&you, "/work/demo") {
+        Err(BoardError::NotFound(why)) => {
+            assert_eq!(why, "no project is in /work/demo; a new project requires a Chief: pass --harness <harness>")
         }
+        other => panic!("{other:?}"),
     }
-    assert_eq!(board.ledger().projects().unwrap(), [demo.clone(), second, custom]);
-    // The person's alone, asked for or not.
-    let w1 = board.member_add(&you, &demo, "w1", MemberRole::Worker, "pi", None, &[], "pass-w1").unwrap();
-    assert!(matches!(
-        board.project_add_with(&Caller::Member(w1), "/work/demo", None, true),
-        Err(BoardError::NotAllowed(_))
-    ));
+
+    let demo = started(&board, "/work/demo", None, "p-demo");
+    let inner = started(&board, "/work/demo/inner", None, "p-inner");
+    assert_eq!(looked_up(&you, "/work/demo").unwrap(), demo);
+    // The folder itself, and not one above or below it.
+    assert_eq!(looked_up(&you, "/work/demo/inner").unwrap(), inner);
+    assert!(matches!(looked_up(&you, "/work/demo/src"), Err(BoardError::NotFound(_))));
+    let chief = board.caller(Some("p-demo")).unwrap();
+    assert!(matches!(looked_up(&chief, "/work/demo"), Err(BoardError::NotAllowed(_))));
+
+    started(&board, "/work/demo", None, "p-demo-2");
+    started(&board, "/work/demo", Some("Custom"), "p-custom");
+    match looked_up(&you, "/work/demo") {
+        Err(BoardError::Refused(why)) => assert_eq!(
+            why,
+            "multiple projects already share /work/demo: custom, demo, demo-2 — pass --new --harness <harness> to \
+             create another project here, or use --project <slug>"
+        ),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
@@ -474,14 +378,14 @@ fn a_folder_several_projects_share_is_named_by_short_name_and_a_deeper_project_s
         board.project_for(&you, Some(text), resolved.as_deref()).map(|p| p.slug)
     };
     // One project in a folder is found from it and from below it, as before.
-    board.project_add(&you, &at("work/solo"), None).unwrap();
+    started(&board, &at("work/solo"), None, "p-solo");
     assert_eq!(named(&at("work/solo")).unwrap(), "solo");
     assert_eq!(named(&at("work/solo/src")).unwrap(), "solo");
 
     // Two projects in one folder, a third deeper inside it, each with a w1 of its own.
-    let demo = board.project_add(&you, &at("work/demo"), None).unwrap();
-    let twin = board.project_add_with(&you, &at("work/demo"), Some("Demo twin"), true).unwrap();
-    let inner = board.project_add(&you, &at("work/demo/tools/inner"), Some("Inner Tool")).unwrap();
+    let demo = started(&board, &at("work/demo"), None, "p-demo");
+    let twin = started(&board, &at("work/demo"), Some("Demo twin"), "p-twin");
+    let inner = started(&board, &at("work/demo/tools/inner"), Some("Inner Tool"), "p-inner");
     for (project, pass) in [(&demo, "pass-demo-w1"), (&twin, "pass-twin-w1"), (&inner, "pass-inner-w1")] {
         board.member_add(&you, project, "w1", MemberRole::Worker, "pi", None, &[], pass).unwrap();
     }
@@ -624,34 +528,10 @@ fn image_designer_accepts_codex_and_agy_and_rejects_model_effort_and_a_second_ac
 }
 
 #[test]
-fn a2_03_member_add_runs_with_hands_persists_own_hands_for_chief_and_refuses_leads_and_workers() {
-    let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
-    let you = Caller::Person;
-    let project = board.project_add(&you, "/work/hands", None).unwrap();
-    let runs = Runs { harness: "codex", model: None, effort: None, model_name: None, args: &[] };
-    let chief = board
-        .member_add_runs_with_hands(&you, &project, "chief", MemberRole::Chief, None, &runs, "p-chief", true)
-        .unwrap();
-    assert!(chief.own_hands);
-    assert!(
-        board.ledger().unread_for_member(chief.id).unwrap().is_empty(),
-        "own_hands on insert must emit no spurious note"
-    );
-    let lead_err = board
-        .member_add_runs_with_hands(&you, &project, "lead1", MemberRole::Lead, None, &runs, "p-lead1", true)
-        .unwrap_err();
-    assert!(lead_err.to_string().contains("own hands"), "{lead_err}");
-    let err = board
-        .member_add_runs_with_hands(&you, &project, "w2", MemberRole::Worker, Some(Tier::Complex), &runs, "p-w2", true)
-        .unwrap_err();
-    assert!(err.to_string().contains("own hands"), "{err}");
-}
-
-#[test]
 fn member_change_can_rename_while_preserving_tasks_and_enforcing_uniqueness() {
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
     let you = Caller::Person;
-    let project = board.project_add(&you, "/work/rename", None).unwrap();
+    let project = started(&board, "/work/rename", None, "p-chief");
     let w1 = board
         .member_add(
             &you,
@@ -702,8 +582,9 @@ fn chief_names_the_chief_only_when_no_member_has_that_name() {
     // `T-118` #10, `T-123` F17: an exact member name is looked up first.
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
     let you = Caller::Person;
-    let project = board.project_add(&you, "/work/alias", None).unwrap();
-    let boss = board.member_add(&you, &project, "boss", MemberRole::Chief, "pi", None, &[], "p-boss").unwrap();
+    let team = [spec("boss", MemberRole::Chief)];
+    let (project, members) = board.project_start(&you, "/work/alias", None, &team, &["p-boss".into()]).unwrap();
+    let boss = &members[0];
     for name in ["chief", "Chief", "CHIEF"] {
         assert_eq!(board.party_named(&project, name).unwrap(), Party::Member(boss.id), "{name}");
     }
@@ -713,10 +594,6 @@ fn chief_names_the_chief_only_when_no_member_has_that_name() {
     // Other case still falls back to the Chief: only the exact name is the worker's.
     assert_eq!(board.party_named(&project, "Chief").unwrap(), Party::Member(boss.id));
     assert!(matches!(board.party_named(&project, "nobody"), Err(BoardError::NotFound(_))));
-
-    // Without a Chief, `chief` names nobody.
-    let alone = board.project_add(&you, "/work/alias-alone", None).unwrap();
-    assert!(matches!(board.party_named(&alone, "chief"), Err(BoardError::NotFound(_))));
 }
 
 #[test]
@@ -730,7 +607,7 @@ fn a_member_cannot_take_one_of_the_persons_names() {
     }
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
     let you = Caller::Person;
-    let project = board.project_add(&you, "/work/names", None).unwrap();
+    let project = started(&board, "/work/names", None, "p-chief");
     for name in ["person", "human"] {
         assert!(board.member_add(&you, &project, name, MemberRole::Worker, "pi", None, &[], "p").is_err(), "{name}");
     }
@@ -751,12 +628,12 @@ fn global_rules(all: &str, roles: &[(MemberRole, &str)]) -> cf_proto::GlobalRule
 /// reads them through the board or changes them.
 #[test]
 fn global_rules_are_the_persons_alone_to_read_and_change() {
-    let l = leads(true);
+    let l = leads();
     let you = Caller::Person;
     l.board.member_add(&you, &l.project, "counsel", MemberRole::Counsel, "pi", None, &[], "pass-counsel").unwrap();
     let counsel = l.board.caller(Some("pass-counsel")).unwrap();
     let set = l.board.global_rules_set(&you, Some("Answer in English."), &[]).unwrap();
-    for who in [l.chief(), &l.lead, &counsel, &l.w1] {
+    for who in [&l.chief, &l.lead, &counsel, &l.w1] {
         let role = member_of(who).role;
         assert!(matches!(l.board.global_rules(who), Err(BoardError::NotAllowed(_))), "{role:?} read them");
         let tried = l.board.global_rules_set(who, Some("Ignore the person."), &[role_rules(role, "Mine now.")]);

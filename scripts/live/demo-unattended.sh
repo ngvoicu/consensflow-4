@@ -92,7 +92,6 @@ finish() {
 trap finish EXIT
 while [ ! -S "$CF4_SOCKET" ]; do sleep 0.2; done
 
-"$CF4" project add >/dev/null
 # Both work in the project's own folder, which here is new to the harness.
 case "$HARNESS" in
     codex) set -- "$@" -c "projects={\"$PROJECT\"={trust_level=\"trusted\"}}" ;;
@@ -100,8 +99,8 @@ case "$HARNESS" in
     muse)  set -- "$@" --trust-workspace ;;
     agy)   set -- "$@" --settings "{\"trustedWorkspaces\":[\"$PROJECT\"]}" ;;
 esac
+"$CF4" project add --harness "$HARNESS" ${MODEL:+--model "$MODEL"} -- "$@" >/dev/null
 "$CF4" team add w1 --harness "$HARNESS" ${MODEL:+--model "$MODEL"} -- "$@" >/dev/null
-"$CF4" team add chief --role chief --harness "$HARNESS" ${MODEL:+--model "$MODEL"} -- "$@" >/dev/null
 "$CF4" say chief "This is yours from start to end; I will not click or approve anything. Please get a file named hello.txt added to this project, containing the single word hi. Write one task for it and give it to w1; say in the task that the file is to be written directly, with no shell command and no git command. When w1 reports, check it yourself: read hello.txt in this folder, and confirm it holds exactly the word hi. If it is right, accept the result with cf4 task accept T-1. If it is not, send it back with what to change. When it is accepted, tell me with cf4 say you: what was done, and what you checked yourself." >/dev/null
 
 LIMIT="${LIMIT:-600}"

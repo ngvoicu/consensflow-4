@@ -121,13 +121,12 @@ $verdict = 1
 try {
     $script:hostProcess = Start-Host
     Push-Location $Project
-    & $cf4 project add | Out-Null
     # The model is checked by the host against the harness's own list; Pi's effort is low. Claude
     # Code keeps its own argument (it would ask for nothing otherwise, and this run shows its asks).
     $own = if ($Harness -eq "claude") { @("--", "--permission-mode", "acceptEdits") } else { @("--effort", "low") }
+    $projectAdd = @("project", "add", "--harness", $Harness, "--model", $Model) + $own
     $worker = @("team", "add", "w1", "--harness", $Harness, "--model", $Model) + $own
-    $chiefAdd = @("team", "add", "chief", "--role", "chief", "--harness", $Harness, "--model", $Model) + $own
-    foreach ($add in @($worker, $chiefAdd)) {
+    foreach ($add in @($projectAdd, $worker)) {
         $said = & $cf4 @add 2>&1
         if ($LASTEXITCODE -ne 0) { throw "cf4 $($add -join ' ') was refused: $said" }
     }

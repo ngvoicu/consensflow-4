@@ -18,7 +18,6 @@ import { type BoardActions, BoardPage } from "./Board";
 const chiefMember = {
   name: "chief",
   role: "chief" as const,
-  ownHands: false,
   tier: null,
   backupOf: null,
   harness: "codex",
@@ -35,13 +34,14 @@ const chiefMember = {
   startedOn: null,
   restartsAtRest: false,
   switchingTo: null,
+  atRest: false,
   note: null,
   terminals: [],
 };
 
-const board = (paused: boolean, withChief = true): BoardView => ({
+const board = (paused: boolean): BoardView => ({
   project: { slug: "p", name: "p", dir: "/p", description: null, paused },
-  members: withChief ? [chiefMember] : [],
+  members: [chiefMember],
   tasks: [],
   unreadForYou: 0,
   change: 1,
@@ -73,11 +73,11 @@ let root: Root | null = null;
 let changed = 0;
 const actions = (): BoardActions => ({ shown: [], onShowTerminal: () => undefined, onHideTerminal: () => undefined, onOpenTask: () => undefined, onOpenStack: () => undefined, onInbox: () => undefined, onChanged: () => (changed += 1) });
 
-function drawn(bridge: Bridge, paused: boolean, withChief = true): HTMLElement {
+function drawn(bridge: Bridge, paused: boolean): HTMLElement {
   const page = document.createElement("div");
   document.body.append(page);
   root = createRoot(page);
-  act(() => root?.render(<BoardPage bridge={bridge} board={board(paused, withChief)} actions={actions()} />));
+  act(() => root?.render(<BoardPage bridge={bridge} board={board(paused)} actions={actions()} />));
   return page;
 }
 
@@ -97,12 +97,6 @@ describe("a paused project on the board", () => {
     act(() => root?.unmount());
     const open = drawn(host([]).bridge, false);
     expect(open.querySelector(".paused")).toBeNull();
-  });
-
-  it("disables Resume on a legacy paused project with no Chief", () => {
-    const legacy = drawn(host([]).bridge, true, false);
-    expect(legacy.querySelector("section[aria-label=Paused]")?.textContent).toContain("no Chief yet");
-    expect(legacy.querySelector<HTMLButtonElement>(".paused button")?.disabled).toBe(true);
   });
 
   it("resumes with one press, and the board is read again", async () => {
@@ -132,10 +126,10 @@ describe("a paused project on the board", () => {
     const withTeam: BoardView = {
       ...board(true),
       members: [
+        chiefMember,
         {
           name: "lead1",
           role: "lead",
-          ownHands: false,
           tier: null,
           backupOf: null,
           harness: "codex",
@@ -152,13 +146,13 @@ describe("a paused project on the board", () => {
           startedOn: null,
           restartsAtRest: false,
           switchingTo: null,
+          atRest: false,
           note: null,
           terminals: [],
         },
         {
           name: "w1",
           role: "worker",
-          ownHands: false,
           tier: "standard",
           backupOf: null,
           harness: "codex",
@@ -175,6 +169,7 @@ describe("a paused project on the board", () => {
           startedOn: null,
           restartsAtRest: false,
           switchingTo: null,
+          atRest: false,
           note: null,
           terminals: [],
         },

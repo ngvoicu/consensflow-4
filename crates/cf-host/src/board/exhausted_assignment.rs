@@ -490,94 +490,20 @@ impl BoardRuntime {
         }
     }
 
-    /// Under the board's turn (during `BoardCall::MemberStop`): collects any `EndUnconfirmed`
-    /// protected task runs of `member_id` that belong to a blocked `BCC-01` reassignment stage.
-    ///
-    /// `end_panes_of` skips `slot.protected_run` under the turn so sweeps never hijack an
-    /// in-flight off-turn wait (`StopState::Ending`). Once a `BCC-01` stop has already finished
-    /// unconfirmed (`StopState::EndUnconfirmed`), `MemberStop` rechecks its `GuardedTree`
-    /// off-turn so confirming the stop proves the `StopRun` and lets the caller retry
-    /// `task assign` directly without restarting `member_id`.
-    pub(super) fn unconfirmed_exhausted_runs(&self, member_id: i64) -> Option<(i64, Vec<(PaneKey, StopRun)>)> {
-        let candidates: Vec<(PaneKey, StopRun)> = self
-            .slots()
-            .iter()
-            .filter(|(key, _)| key.member == member_id && key.task.is_some())
-            .filter_map(|(key, slot)| {
-                let guard = slot.stop_guard.as_ref().filter(|g| g.state == StopState::EndUnconfirmed)?;
-                slot.guarded_tree.as_ref()?;
-                let run = slot
-                    .protected_run
-                    .as_ref()
-                    .filter(|run| run.pane_id == guard.pane_id && run.run_gen == guard.run_gen)?;
-                Some((*key, run.clone()))
-            })
-            .collect();
-        if candidates.is_empty() {
-            return None;
-        }
+    /// Returns whether `(member_id, task_id, run)` belongs to a blocked `BCC-01` exhausted-dispatch
+    /// handoff stage whose `StopRun` proof is still pending.
+    pub(super) fn is_blocked_exhausted_run(&self, member_id: i64, task_id: i64, run: &StopRun) -> bool {
         let ledger = self.board.ledger();
-        let runs: Vec<(PaneKey, StopRun)> = candidates
-            .into_iter()
-            .filter(|(key, run)| {
-                let Some(task_id) = key.task else { return false };
-                let Ok(Some(stage)) = ledger.pending_handoff_get(task_id) else { return false };
-                if !stage.blocked
-                    || stage.from_member != member_id
-                    || ExhaustedDispatch::from_handoff_why(&stage.why).is_none()
-                {
-                    return false;
-                }
-                matches!(
-                    ledger.stop_protection(run),
-                    Ok(Some(proof)) if Some(proof.id) == stage.protection_id && proof.proven_at_ms.is_none()
-                )
-            })
-            .collect();
-        (!runs.is_empty()).then_some((member_id, runs))
-    }
-
-    /// Back under the board's turn after off-turn `end_protected_run` for `MemberStop`'s
-    /// `EndUnconfirmed` `BCC-01` runs: records stop proofs, lifts cleared guards, and refreshes
-    /// `BoardReply::MemberStopped`'s `all_ended` and `member` view.
-    pub(super) fn finish_unconfirmed_exhausted_rechecks(
-        &self,
-        member_id: i64,
-        runs: &[(PaneKey, StopRun)],
-        gone: &[bool],
-        reply: Option<&mut BoardReply>,
-    ) {
-        for ((key, run), ended) in runs.iter().zip(gone) {
-            self.stop_guard_end(*key, &run.pane_id, run.run_gen, *ended);
-            if *ended {
-                if let Some(slot) = self.slots().get_mut(key) {
-                    slot.ends_unconfirmed = false;
-                }
-            }
-        }
-        let Some(BoardReply::MemberStopped { member: shown, all_ended }) = reply else {
-            return;
+        let Ok(Some(stage)) = ledger.pending_handoff_get(task_id) else {
+            return false;
         };
-        let rechecked_gone = gone.iter().all(|g| *g) && runs.iter().all(|(key, _)| self.start_blocked(*key).is_none());
-        let no_programs = {
-            let programs = self.programs();
-            !programs.known.iter().any(|k| k.member_id == member_id)
-                && !programs.unknown.iter().any(|(of, _)| *of == member_id)
-        };
-        let no_guards = !self
-            .slots()
-            .iter()
-            .any(|(key, slot)| key.member == member_id && (slot.stop_guard.is_some() || slot.ends_unconfirmed));
-        let member = self.board.ledger().member(member_id).ok().flatten();
-        let no_unproven =
-            member.as_ref().is_some_and(|m| self.keys_of(m).into_iter().all(|key| self.start_blocked(key).is_none()));
-        if rechecked_gone && no_programs && no_guards && no_unproven {
-            *all_ended = true;
+        if !stage.blocked || stage.from_member != member_id || ExhaustedDispatch::from_handoff_why(&stage.why).is_none()
+        {
+            return false;
         }
-        if let Some(current) = member {
-            if let Ok(view) = self.member_view(&current, Viewer::Person) {
-                *shown = view;
-            }
-        }
+        matches!(
+            ledger.stop_protection(run),
+            Ok(Some(proof)) if Some(proof.id) == stage.protection_id && proof.proven_at_ms.is_none()
+        )
     }
 }

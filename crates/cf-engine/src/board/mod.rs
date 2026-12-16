@@ -314,6 +314,12 @@ pub struct Switching<'a> {
     /// No hand-over is written (`cf4 team switch --fresh`): all else is done as for one that
     /// writes it. Always `false` for a board-made switch (failover, `use-backup`).
     pub skip_history: bool,
+    /// Compact active-specs pointer/summary resolved off-turn by the host (`SW-03`), when specs
+    /// are enabled and `<specs-folder>/registry.md` exists and is readable.
+    pub active_specs: Option<&'a str>,
+    /// Whether an outgoing session existed (a live used terminal, cut turn, or named conversation)
+    /// so `send_handover` can report when the outgoing harness saved no readable transcript.
+    pub had_outgoing_session: bool,
 }
 
 /// What a team member runs on: its harness, the model its launch passes, the effort and the

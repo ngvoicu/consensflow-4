@@ -31,7 +31,6 @@ const DAY = 24 * HOUR;
 const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   name,
   role: "worker",
-  ownHands: false,
   tier: "standard",
   backupOf: null,
   harness: "codex",
@@ -48,6 +47,7 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   startedOn: null,
   restartsAtRest: false,
   switchingTo: null,
+  atRest: false,
   note: null,
   terminals: [],
   off: "ready",

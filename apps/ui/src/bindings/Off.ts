@@ -3,4 +3,4 @@
 /**
  * Why a team member has no running terminal: `None` while one runs.
  */
-export type Off = "stopped" | "paused" | "ready" | "ended";
+export type Off = "stopped" | "paused" | "starting" | "ready" | "ended";

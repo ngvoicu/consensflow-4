@@ -141,26 +141,22 @@ fn message_views_report_delivery_receipts_via_log() {
 
 #[test]
 fn counsel_is_read_only_and_gates_messages_to_chief_and_leads_for_approval() {
-    let l = leads(true);
+    let l = leads();
     let you = Caller::Person;
     let c_member =
         l.board.member_add(&you, &l.project, "counsel", MemberRole::Counsel, "claude", None, &[], "p-counsel").unwrap();
     let counsel = l.board.caller(Some("p-counsel")).unwrap();
 
-    // Counsel cannot have own_hands, cannot create tasks, cannot take tasks.
-    assert!(matches!(l.board.member_hands(&you, &l.project, "counsel", true), Err(BoardError::Refused(_))));
+    // Counsel cannot create tasks, cannot take tasks.
     assert!(matches!(l.board.task_new(&counsel, &l.project, "No", "No"), Err(BoardError::NotAllowed(_))));
-    assert!(matches!(
-        l.board.task_new_given(l.chief(), &l.project, "No", "No", "counsel"),
-        Err(BoardError::Refused(_))
-    ));
+    assert!(matches!(l.board.task_new_given(&l.chief, &l.project, "No", "No", "counsel"), Err(BoardError::Refused(_))));
 
     // Counsel can switch harnesses/models like Chief and leads.
     assert_eq!(l.board.member_to_switch(&you, &l.project, "counsel").unwrap().id, c_member.id);
 
     // Counsel can read the full project message log (unlike workers/Chief/leads).
     assert!(l.board.log_page(&counsel, &l.project, None, None, None, None).is_ok());
-    assert!(matches!(l.board.log_page(l.chief(), &l.project, None, None, None, None), Err(BoardError::NotAllowed(_))));
+    assert!(matches!(l.board.log_page(&l.chief, &l.project, None, None, None, None), Err(BoardError::NotAllowed(_))));
     assert!(matches!(l.board.log_page(&l.w1, &l.project, None, None, None, None), Err(BoardError::NotAllowed(_))));
 
     // Counsel talks directly to the user via `say you`; `ask` is refused (`CCB-18`).
@@ -181,7 +177,7 @@ fn counsel_is_read_only_and_gates_messages_to_chief_and_leads_for_approval() {
     // Messages from Counsel to Chief are held as `Withheld::Pending` until the person approves!
     let draft_chief = l.board.say(&counsel, &l.project, "chief", "Consider reviewing auth.rs first.").unwrap();
     assert_eq!(draft_chief.withheld, Some(cf_proto::Withheld::Pending));
-    assert!(l.unread_for(l.chief()).is_empty(), "pending draft must NOT appear in Chief inbox");
+    assert!(l.unread_for(&l.chief).is_empty(), "pending draft must NOT appear in Chief inbox");
 
     let draft_second = l.board.say(&counsel, &l.project, "chief", "Add regression test for logout.").unwrap();
     assert_eq!(draft_second.withheld, Some(cf_proto::Withheld::Pending));
@@ -195,7 +191,7 @@ fn counsel_is_read_only_and_gates_messages_to_chief_and_leads_for_approval() {
         Err(BoardError::NotAllowed(_))
     ));
     assert!(matches!(
-        l.board.message_decline(l.chief(), &l.project, draft_second.id, None),
+        l.board.message_decline(&l.chief, &l.project, draft_second.id, None),
         Err(BoardError::NotAllowed(_))
     ));
 
@@ -230,7 +226,7 @@ fn counsel_is_read_only_and_gates_messages_to_chief_and_leads_for_approval() {
         .unwrap();
     assert_eq!(approved.withheld, None);
     assert_eq!(approved.body, "Please review auth.rs before merging.");
-    let chief_unread = l.unread_for(l.chief());
+    let chief_unread = l.unread_for(&l.chief);
     assert_eq!(chief_unread.len(), 1);
     assert_eq!(chief_unread[0].body, "Please review auth.rs before merging.");
 
@@ -241,7 +237,7 @@ fn counsel_is_read_only_and_gates_messages_to_chief_and_leads_for_approval() {
     assert!(counsel_unread.iter().any(|m| m.body.contains("declined") && m.body.contains("Already covered")));
 
     // Chief can reply back to Counsel directly once engaged.
-    let reply = l.board.say(l.chief(), &l.project, "counsel", "Checked auth.rs — looks good.").unwrap();
+    let reply = l.board.say(&l.chief, &l.project, "counsel", "Checked auth.rs — looks good.").unwrap();
     assert_eq!(reply.withheld, None);
     assert_eq!(l.board.pending_approvals(&you, &l.project).unwrap().len(), 0);
 
@@ -561,6 +557,8 @@ fn chief_switch_on_approved_counsel_message_redacts_cut_turn_quote_but_marks_it_
                 cause: &SwitchCause::Person,
                 exchange_with: None,
                 skip_history: false,
+                active_specs: None,
+                had_outgoing_session: false,
             },
         )
         .unwrap();
@@ -612,6 +610,8 @@ fn chief_switch_cut_turn_brief_still_quotes_a_non_counsel_message() {
                 cause: &SwitchCause::Person,
                 exchange_with: None,
                 skip_history: false,
+                active_specs: None,
+                had_outgoing_session: false,
             },
         )
         .unwrap();
@@ -642,8 +642,7 @@ fn counsel_revises_its_own_waiting_draft_in_place_and_approval_sends_only_the_re
     };
     let counsel = add(&demo.project, "counsel", MemberRole::Counsel, "p-c1");
     let sibling = add(&demo.project, "counsel2", MemberRole::Counsel, "p-c2");
-    let other = demo.board.project_add(&you, "/work/other", None).unwrap();
-    add(&other, "chief", MemberRole::Chief, "p-other-chief");
+    let other = started(&demo.board, "/work/other", None, "p-other-chief");
     let other_counsel = add(&other, "counsel", MemberRole::Counsel, "p-other-c");
     let ledger = demo.board.ledger();
     let chief_id = member_of(&demo.chief).id;

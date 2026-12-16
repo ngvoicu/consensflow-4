@@ -23,7 +23,16 @@ pub struct Command {
 /// For `Chief`, `task_check` is included only when `has_leads` is `true`.
 pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
     let mut out = vec![
-        Command { op: "inbox_read", cli: "cf4 inbox", what: "Read your next unread message (one per turn)." },
+        Command {
+            op: "inbox_read",
+            cli: "cf4 inbox",
+            // A coordinator's read may bring one member's notes and result on one task together.
+            what: if role.coordinates() {
+                "Read your inbox when notified (one read per turn; same-task notes and result may arrive together)."
+            } else {
+                "Read your next unread message (one per turn)."
+            },
+        },
         Command { op: "role_read", cli: "cf4 role", what: "Re-read your live role brief and team roles." },
     ];
     if role.outlives_tasks() {

@@ -22,8 +22,7 @@ fn demo_verdict(worker: &str, chief: &str, secs: u32) -> (bool, String) {
 /// As [`demo_verdict`], with the Chief's turns given one by one, and with a line of the
 /// person's to the Chief first when `first` names one.
 fn demo_verdict_after(first: Option<&str>, worker: &str, chief: &[&str], secs: u32) -> (bool, String) {
-    let scene = Scene::new(Door::TypedLine);
-    scene.member("chief", "chief", chief);
+    let scene = Scene::new_chief(Door::TypedLine, chief);
     scene.member("w1", "worker", &[worker]);
     if let Some(line) = first {
         scene.cf4(&["say", "chief", line]);
@@ -125,7 +124,7 @@ fn the_demo_fails_in_time_when_the_chief_never_writes_to_the_person() {
 /// discovery with the standard GUI path".
 #[test]
 fn a_members_path_has_the_systems_folders_of_programs_after_the_finders() {
-    let scene = Scene::on(|root| {
+    let scene = Scene::make(None, |root| {
         std::fs::create_dir_all(root.join("brew")).unwrap();
         let folders = std::env::join_paths([root.join("brew"), root.join("gone")]).unwrap();
         let env = Env::from_pairs(
@@ -138,7 +137,7 @@ fn a_members_path_has_the_systems_folders_of_programs_after_the_finders() {
         Host::start_with(root, Arc::new(harness), env)
     });
     let seen = scene.o("member-path.txt");
-    scene.member("chief", "chief", &[&format!("printf '%s' \"$PATH\" > {seen}; cf4 inbox > /dev/null")]);
+    scene.start_chief(&[&format!("printf '%s' \"$PATH\" > {seen}; cf4 inbox > /dev/null")]);
     scene.cf4(&["say", "chief", "Look."]);
     wait(10, "the Chief to have written its PATH", || {
         std::fs::read_to_string(&seen).is_ok_and(|text| !text.is_empty())
@@ -199,7 +198,19 @@ fn a_project_named_by_its_short_name_is_that_project_whatever_folders_there_are(
     let scene = Scene::new(Door::TypedLine);
     let other = scene.root.join("elsewhere");
     a_folder(&other);
-    scene.cf4(&["project", "add", &other.to_string_lossy(), "--name", "src"]);
+    let other_steps = scene.root.join("other-chief.steps");
+    std::fs::write(&other_steps, "\n").unwrap();
+    scene.cf4(&[
+        "project",
+        "add",
+        &other.to_string_lossy(),
+        "--name",
+        "src",
+        "--harness",
+        "scripted",
+        "--",
+        &other_steps.to_string_lossy(),
+    ]);
     let from = |cwd: &Path, args: &[&str]| {
         let done = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
             .args(args.iter().copied())
@@ -245,10 +256,13 @@ fn a_folder_names_the_project_it_is_in_after_it_is_followed_to_where_it_leads() 
     let scene = Scene::new(Door::TypedLine);
     let inner = scene.project.join("modules");
     a_folder(&inner);
-    scene.cf4(&["project", "add", &inner.to_string_lossy()]);
+    let steps = scene.root.join("sub-chief.steps");
+    std::fs::write(&steps, "\n").unwrap();
+    let steps = steps.to_string_lossy().into_owned();
+    scene.cf4(&["project", "add", &inner.to_string_lossy(), "--harness", "scripted", "--", &steps]);
     let third = scene.root.join("third");
     a_folder(&third);
-    scene.cf4(&["project", "add", &third.to_string_lossy()]);
+    scene.cf4(&["project", "add", &third.to_string_lossy(), "--harness", "scripted", "--", &steps]);
     std::os::unix::fs::symlink(&third, inner.join("to-third")).unwrap();
     let from = |cwd: &Path, folder: &str, text: &str| {
         let done = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
@@ -328,7 +342,10 @@ fn a_folder_under_the_persons_home_is_under_their_home_however_it_is_written() {
     let home = scene.root.join("their home");
     let docs = home.join("Team Docs");
     a_folder(&docs);
-    scene.cf4(&["project", "add", &docs.to_string_lossy()]);
+    let steps = scene.root.join("docs-chief.steps");
+    std::fs::write(&steps, "\n").unwrap();
+    let steps = steps.to_string_lossy().into_owned();
+    scene.cf4(&["project", "add", &docs.to_string_lossy(), "--harness", "scripted", "--", &steps]);
     let describe = |folder: &str, text: &str| {
         let done = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
             .args(["--project", folder, "project", "describe", text])
@@ -379,7 +396,7 @@ fn a_folder_under_the_persons_home_is_under_their_home_however_it_is_written() {
     a_folder(&fresh);
     std::fs::create_dir_all(scene.project.join("~/Fresh Repo")).unwrap();
     let added = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
-        .args(["project", "add", "~/Fresh Repo"])
+        .args(["project", "add", "~/Fresh Repo", "--harness", "scripted", "--", &steps])
         .cwd(&scene.project)
         .env("CF4_SOCKET", &scene.host.socket)
         .env("HOME", &home)
@@ -407,7 +424,6 @@ fn a_projects_folder_is_never_read_from_where_the_host_runs() {
                 members: vec![cf_proto::board::MemberSpec {
                     tier: None,
                     backup_of: None,
-                    own_hands: false,
                     name: "chief".to_owned(),
                     role: cf_proto::MemberRole::Chief,
                     harness: "scripted".to_owned(),
@@ -425,9 +441,8 @@ fn a_projects_folder_is_never_read_from_where_the_host_runs() {
         let refused = start(relative);
         let HostResponse::Error { message, .. } = refused else { panic!("{relative}: {refused:?}") };
         assert!(message.contains("written from the top"), "{relative}: {message}");
-        let added =
-            asked(&scene, cf_proto::BoardCall::ProjectAdd { dir: relative.to_owned(), name: None, new_project: false });
-        assert!(matches!(added, HostResponse::Error { .. }), "{relative}: {added:?}");
+        let looked_up = asked(&scene, cf_proto::BoardCall::ProjectLookup { dir: relative.to_owned() });
+        assert!(matches!(looked_up, HostResponse::Error { .. }), "{relative}: {looked_up:?}");
     }
     assert_eq!(scene.cf4(&["project", "list"]).lines().count(), 1);
 
@@ -435,11 +450,8 @@ fn a_projects_folder_is_never_read_from_where_the_host_runs() {
     // what a folder holds, and whether it is a repository of anything.
     let below = scene.project.join("docs");
     std::fs::create_dir_all(&below).unwrap();
-    let added = asked(
-        &scene,
-        cf_proto::BoardCall::ProjectAdd { dir: below.to_string_lossy().into_owned(), name: None, new_project: false },
-    );
-    assert!(matches!(added, HostResponse::Board { .. }), "{added:?}");
+    let started = start(&below.to_string_lossy());
+    assert!(matches!(started, HostResponse::Board { .. }), "{started:?}");
     assert_eq!(scene.cf4(&["project", "list"]).lines().count(), 2);
 
     // `~` is the person's home folder, as it is everywhere: one slash after it or two.
@@ -450,12 +462,10 @@ fn a_projects_folder_is_never_read_from_where_the_host_runs() {
     let HostResponse::Board { reply } = started else { panic!("{started:?}") };
     let BoardReply::ProjectStarted { project, .. } = *reply else { panic!("{reply:?}") };
     assert_eq!(Path::new(&project.dir), std::fs::canonicalize(home.join("fresh")).unwrap());
-    a_folder(&home.join("second"));
-    let added =
-        asked(&scene, cf_proto::BoardCall::ProjectAdd { dir: "~/second".to_owned(), name: None, new_project: false });
-    let HostResponse::Board { reply } = added else { panic!("{added:?}") };
-    let BoardReply::Project { project } = *reply else { panic!("{reply:?}") };
-    assert_eq!(Path::new(&project.dir), std::fs::canonicalize(home.join("second")).unwrap());
+    let looked_up = asked(&scene, cf_proto::BoardCall::ProjectLookup { dir: "~/fresh".to_owned() });
+    let HostResponse::Board { reply } = looked_up else { panic!("{looked_up:?}") };
+    let BoardReply::Project { project: found } = *reply else { panic!("{reply:?}") };
+    assert_eq!(found.slug, project.slug);
 }
 
 #[cfg(unix)]
@@ -465,12 +475,12 @@ fn the_persons_own_settings_are_handed_to_the_launch_and_its_folder_and_files_ar
     // so the launch carries them: the host reads the file the harness names, in the person's
     // config folder, at each launch. A copy of them may be among the launch's files (Devin's
     // config), so the launch's folder and files are its owner's alone.
-    let scene = Scene::new(Door::TypedLine);
+    let scene = Scene::bare_new(Door::TypedLine);
     let own = scene.root.join("home/.config/scripted/settings.json");
     std::fs::create_dir_all(own.parent().unwrap()).unwrap();
     std::fs::write(&own, r#"{"hooks":{}} // the person's"#).unwrap();
     let seen = scene.o("own-settings.txt");
-    scene.member("chief", "chief", &[&format!("printf '%s' \"$STANDIN_OWN_SETTINGS\" > {seen}")]);
+    scene.start_chief(&[&format!("printf '%s' \"$STANDIN_OWN_SETTINGS\" > {seen}")]);
     scene.cf4(&["say", "chief", "Hello."]);
     wait(10, "what the Chief's launch was handed", || {
         std::fs::read_to_string(&seen).is_ok_and(|said| !said.is_empty())
@@ -685,10 +695,10 @@ fn the_global_rules_are_the_persons_alone_and_reach_a_members_role_brief() {
 fn a_chief_that_has_read_is_told_to_read_its_brief_again_when_its_global_rules_change() {
     // The board's note is stored as it reads on any channel; `cf4 inbox` adds how to read the
     // brief again, on the command line (`GR-04`, `GR-07`).
-    let scene = Scene::new(Door::TypedLine);
+    let scene = Scene::bare_new(Door::TypedLine);
     let read = scene.o("chief-inbox.txt");
     let step = format!("cf4 inbox >> {read}");
-    scene.member("chief", "chief", &[&step, &step]);
+    scene.start_chief(&[&step, &step]);
     scene.cf4(&["say", "chief", "Hello there."]);
     wait(20, "the Chief to have read", || scene.out("chief-inbox.txt").contains("Hello there."));
     let set = scene.cf4(&["rules", "set", "chief", "Answer in one paragraph."]);
@@ -784,43 +794,48 @@ fn rules_text_is_checked_before_it_is_sent_and_one_block_is_shown_alone_as_json(
 
 #[test]
 fn session_role_hook_fetches_live_role_brief_from_host_when_reachable() {
-    // Live Muse session-role refresh (`ARCH-16`): toggling `own-hands` on the Chief updates the
-    // role text returned by `cf4 session-role` without restarting the harness, even when the
-    // cached `role.md` on disk still contains stale text.
-    let scene = Scene::new(Door::TypedLine);
+    // Live session-role refresh (`ARCH-16`, `SC-04`): staffing changes update the role text
+    // returned by `cf4 session-role` without restarting the harness, even when the cached
+    // `role.md` on disk still contains stale text.
+    let scene = Scene::bare_new(Door::TypedLine);
     let out_file = scene.o("session-role-live.txt");
     let stale_role = scene.o("stale-role.md");
     std::fs::write(&stale_role, "STALE CACHED ROLE").unwrap();
     let hook_input = scene.o("session-start.json");
     std::fs::write(&hook_input, r#"{"hook_event_name":"SessionStart","session_id":"s-1"}"#).unwrap();
-    scene.member(
-        "chief",
-        "chief",
-        &[
-            &format!("cf4 inbox > /dev/null; cf4 session-role '{stale_role}' < '{hook_input}' > '{out_file}.before.tmp' && mv '{out_file}.before.tmp' '{out_file}.before'"),
-            &format!("cf4 inbox > /dev/null; cf4 session-role '{stale_role}' < '{hook_input}' > '{out_file}.after.tmp' && mv '{out_file}.after.tmp' '{out_file}.after'"),
-        ],
-    );
+    scene.start_chief(&[
+        &format!("cf4 inbox > /dev/null; cf4 session-role '{stale_role}' < '{hook_input}' > '{out_file}.before.tmp' && mv '{out_file}.before.tmp' '{out_file}.before'"),
+        &format!("cf4 inbox > /dev/null; cf4 session-role '{stale_role}' < '{hook_input}' > '{out_file}.after.tmp' && mv '{out_file}.after.tmp' '{out_file}.after'"),
+    ]);
     scene.cf4(&["say", "chief", "Check your role before."]);
     wait(20, "before role hook output", || {
         !std::fs::read_to_string(format!("{out_file}.before")).unwrap_or_default().trim().is_empty()
     });
     let before = std::fs::read_to_string(format!("{out_file}.before")).unwrap();
     assert!(!before.contains("STALE CACHED ROLE"), "must fetch live role from host: {before}");
-    let (off, on) = (
-        "Delegate project implementation, releases and deployments to your team through the ConsensFlow board.",
-        "Perform the work yourself. Delegate only when explicitly requested by the user.",
+    assert!(
+        before.contains("Decide when to work directly, delegate or combine both."),
+        "SC-04 shared coordination guidance missing: {before}"
     );
-    assert!(before.contains(off) && !before.contains(on), "own_hands starts off: {before}");
+    assert!(
+        before.contains("No delegatable team roles are staffed yet — handle work directly."),
+        "solo Chief should see empty delegatable roles notice: {before}"
+    );
 
-    scene.cf4(&["team", "hands", "chief", "on"]);
+    scene.member("lead1", "lead", &["cf4 inbox > /dev/null"]);
+    scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
     scene.cf4(&["say", "chief", "Check your role after."]);
     wait(20, "after role hook output", || {
         !std::fs::read_to_string(format!("{out_file}.after")).unwrap_or_default().trim().is_empty()
     });
     let after = std::fs::read_to_string(format!("{out_file}.after")).unwrap();
     assert!(!after.contains("STALE CACHED ROLE"), "must fetch live role from host: {after}");
-    assert!(after.contains(on) && !after.contains(off), "live role brief must reflect own_hands=on: {after}");
+    assert!(
+        after.contains("- Lead — Feature ownership and end-to-end delivery (reports to the Chief)."),
+        "live role brief must include staffed Lead: {after}"
+    );
+    assert!(after.contains("- Worker —"), "live role brief must include staffed Worker: {after}");
+    assert!(!after.contains("No delegatable team roles are staffed yet"), "{after}");
 }
 
 /// A sub-agent of a team member (`T-1102`), on a real host, as Codex 0.177.4 names its sessions: its
@@ -898,7 +913,7 @@ fn a_sub_agent_reaches_neither_its_team_members_inbox_nor_its_conversation() {
 
 #[test]
 fn session_role_hooks_capture_and_resume_conversations_before_any_inbox_call() {
-    let scene = Scene::new(Door::Command);
+    let scene = Scene::bare_new(Door::Command);
     let agy_event = scene.o("agy-start.json");
     let agy_child = scene.o("agy-child.json");
     let muse_event = scene.o("muse-start.json");
@@ -919,15 +934,11 @@ fn session_role_hooks_capture_and_resume_conversations_before_any_inbox_call() {
     let muse_err = scene.o("muse.err");
     let muse_done = scene.o("muse.done");
 
-    scene.member(
-        "chief",
-        "chief",
-        &[&format!(
-            "unset STANDIN_SESSION; cf4 session-role --quiet < '{agy_event}' > '{agy_out}' 2> '{agy_err}'; \
-             cf4 session-role --quiet < '{agy_child}' >> '{agy_out}' 2>> '{agy_err}'; \
-             echo ok > '{agy_done}'"
-        )],
-    );
+    scene.start_chief(&[&format!(
+        "unset STANDIN_SESSION; cf4 session-role --quiet < '{agy_event}' > '{agy_out}' 2> '{agy_err}'; \
+         cf4 session-role --quiet < '{agy_child}' >> '{agy_out}' 2>> '{agy_err}'; \
+         echo ok > '{agy_done}'"
+    )]);
     scene.member(
         "lead1",
         "lead",
@@ -1013,15 +1024,15 @@ fn session_role_hooks_capture_and_resume_conversations_before_any_inbox_call() {
 
 #[test]
 fn what_a_members_agent_reads_of_another_member_names_nothing_it_may_not_run() {
-    let scene = Scene::new(Door::TypedLine);
+    let scene = Scene::bare_new(Door::TypedLine);
     let board = scene.o("chief-board.txt");
     // Each turn, the Chief looks at the board.
     let look = format!("cf4 inbox > /dev/null; cf4 board > {board}");
-    scene.member(
-        "chief",
-        "chief",
-        &["cf4 inbox > /dev/null; cf4 task new 'Say hi' --brief 'Write hi.' --to w1 > /dev/null", &look, &look],
-    );
+    scene.start_chief(&[
+        "cf4 inbox > /dev/null; cf4 task new 'Say hi' --brief 'Write hi.' --to w1 > /dev/null",
+        &look,
+        &look,
+    ]);
     scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
     scene.cf4(&["team", "stop", "w1"]);
     scene.cf4(&["say", "chief", "Get hi written."]);
@@ -1083,13 +1094,9 @@ fn cf4_relay_carries_a_hello_to_the_host_and_its_answer_back_as_they_come() {
 /// Who decides what: a coordinator decides on what it owns and on nothing else.
 #[test]
 fn a_lead_and_the_chief_each_decide_only_on_what_they_own() {
-    let scene = Scene::new(Door::TypedLine);
+    let scene = Scene::bare_new(Door::TypedLine);
     let o = |name: &str| scene.o(name);
-    scene.member(
-        "chief",
-        "chief",
-        &[&format!("cf4 inbox > /dev/null; cf4 task accept T-2 > {} 2>&1", o("chief-accept.txt"))],
-    );
+    scene.start_chief(&[&format!("cf4 inbox > /dev/null; cf4 task accept T-2 > {} 2>&1", o("chief-accept.txt"))]);
     scene.member(
         "lead1",
         "lead",
@@ -1153,11 +1160,11 @@ fn a_lead_and_the_chief_each_decide_only_on_what_they_own() {
 
 #[test]
 fn a_chief_is_never_started_anywhere_but_in_its_projects_folder() {
-    let scene = Scene::new(Door::TypedLine);
+    let scene = Scene::bare_new(Door::TypedLine);
     let where_it_ran = scene.o("where.txt");
-    // Close the project first so adding the Chief does not auto-start it before the folder moves.
+    scene.start_chief(&[&format!("pwd > {where_it_ran}; cf4 inbox > /dev/null")]);
+    // Close the project first so the Chief is not running before the folder moves.
     scene.cf4(&["project", "close"]);
-    scene.member("chief", "chief", &[&format!("pwd > {where_it_ran}; cf4 inbox > /dev/null")]);
     // The project's folder is moved before anything was started for it.
     let away = scene.root.join("demo-moved");
     std::fs::rename(&scene.project, &away).unwrap();
@@ -1217,8 +1224,7 @@ fn a_project_with_no_git_runs_a_task_to_its_end_and_git_is_never_called() {
     // The owner, 2026-11-30: "consensflow doesn't do any git", and "some project don't
     // have git". The project is a plain folder. The host finds a `git` that writes down
     // every call and fails: a board that asked git anything would stop, and be seen.
-    let scene = Scene::with_no_git();
-    scene.member("chief", "chief", &["cf4 inbox > /dev/null"]);
+    let scene = Scene::with_no_git(&["cf4 inbox > /dev/null"]);
     scene.member("w1", "worker", &["cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'"]);
     scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
     scene.wait_task("T-1", TaskState::Done);
@@ -1314,7 +1320,8 @@ fn a_registered_scene_with_w1() -> Scene {
     let harness = Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing };
     let host = Host::start(&root, harness);
     let scene = Scene { _tmp: tmp, root, project, out, host, borrowed: None };
-    scene.cf4(&["project", "add"]);
+    scene.start_chief(&[]);
+    scene.cf4(&["team", "stop", "chief"]);
     scene.member("w1", "worker", &[]);
     scene
 }

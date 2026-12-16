@@ -60,11 +60,9 @@ fn a_read_whose_answer_was_lost_is_answered_again_with_the_same_message() {
     // The board marks a message read when it hands it over. If the answer never arrives
     // (the command was cut off, a tool call's reply was dropped), the agent asks again in
     // the same turn. Told "nothing more", it had a message marked read that nobody saw.
-    let scene = Scene::new(Door::TypedLine);
+    let scene = Scene::bare_new(Door::TypedLine);
     let read = scene.o("chief-read.txt");
-    scene.member(
-        "chief",
-        "chief",
+    scene.start_chief(
         // The first read's answer is thrown away, as a lost one is; then it reads again,
         // twice more.
         &[&format!("cf4 inbox > /dev/null; cf4 inbox > {read}; echo '-- once more' >> {read}; cf4 inbox >> {read}")],
@@ -83,9 +81,10 @@ fn a_read_whose_answer_was_lost_is_answered_again_with_the_same_message() {
 
     // What came with the lost answer comes again too: a member that reads its place on the
     // board with its first read has it once for its terminal, and that once was lost.
-    let unbriefed =
-        Scene::with(Scripted { door: Door::TypedLine, start: Start::Normal, briefed: false, says: Says::Nothing });
-    unbriefed.member("chief", "chief", &[]);
+    let unbriefed = Scene::with_chief(
+        Scripted { door: Door::TypedLine, start: Start::Normal, briefed: false, says: Says::Nothing },
+        &[],
+    );
     unbriefed.member(
         "w1",
         "worker",
@@ -102,11 +101,14 @@ fn a_read_whose_answer_was_lost_is_answered_again_with_the_same_message() {
 /// them keeps neither, and the lead's finish made again brings the Chief one result.
 #[test]
 fn a_leads_finish_and_its_result_are_kept_whole_or_not_at_all() {
-    let mut scene = Scene::apart_crashing_at("a task reported, its result not yet queued");
+    let harness = Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing };
+    let mut scene = Scene::on_chief(
+        |root| Host::apart_crashing_at(root, &harness.words(), "a task reported, its result not yet queued"),
+        &[],
+    );
     let (first, again) = (scene.o("finish-1.txt"), scene.o("finish-2.txt"));
-    // Keep the Chief's stand-in silent (no `cf4 inbox`) so `team start chief` below cannot
+    // The Chief's stand-in is silent (no `cf4 inbox`) so `team start chief` below cannot
     // race ahead of `team stop chief` and mark `Result(T-1)` read before `waiting_for`.
-    scene.member("chief", "chief", &[]);
     scene.member(
         "lead1",
         "lead",

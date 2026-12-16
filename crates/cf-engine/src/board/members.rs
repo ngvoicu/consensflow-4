@@ -9,6 +9,12 @@ use super::{
 use crate::text;
 
 impl Board {
+    /// The project's Chief. Every project is made with one and keeps it, whether or not its
+    /// terminal runs now.
+    pub(super) fn chief_of(&self, project_id: i64) -> Result<Member, BoardError> {
+        self.ledger.chief(project_id)?.ok_or_else(|| BoardError::NotFound("this project has no Chief".to_owned()))
+    }
+
     /// The member the person asks to stop or to start again, and whether they may: it is
     /// theirs alone to do, and the member must be on this board.
     pub fn member_to_stop_or_start(
@@ -202,7 +208,8 @@ impl Board {
         self.member_add_runs(caller, project, name, role, tier, &runs, pass)
     }
 
-    /// As [`Board::member_add_tiered`], with the model's effort and listed name.
+    /// As [`Board::member_add_tiered`], with the model's effort and listed name. Refused where the
+    /// `(role, tier)` slot is full.
     #[allow(clippy::too_many_arguments)]
     pub fn member_add_runs(
         &self,
@@ -214,29 +221,8 @@ impl Board {
         runs: &Runs<'_>,
         pass: &str,
     ) -> Result<Member, BoardError> {
-        self.member_add_runs_with_hands(caller, project, name, role, tier, runs, pass, false)
-    }
-
-    /// Adds a member holding its single `role` (and `tier` when it takes tiered tasks),
-    /// writing `own_hands` atomically on row insert with no extra board note (`A2-03`, `A2-12`).
-    /// Refused where another member already holds that `(role, tier)` slot.
-    #[allow(clippy::too_many_arguments)]
-    pub fn member_add_runs_with_hands(
-        &self,
-        caller: &Caller,
-        project: &Project,
-        name: &str,
-        role: MemberRole,
-        tier: Option<Tier>,
-        runs: &Runs<'_>,
-        pass: &str,
-        own_hands: bool,
-    ) -> Result<Member, BoardError> {
         let Runs { harness, model, effort, model_name, args } = *runs;
         Self::person_only(caller, "add a team member")?;
-        if own_hands && !role.has_own_hands() {
-            return refused(format!("only the Chief has \"do with your own hands\"; {name} is a {}", role.name()));
-        }
         if !role.has_tier() && tier.is_some() {
             return refused(format!(
                 "a {} has no work tier: a tier is a member's that takes tasks ({}), but an image designer's",
@@ -268,7 +254,6 @@ impl Board {
             tier,
             roles: &roles,
             backup_of: None,
-            own_hands,
         };
         self.ledger.atomic(|| {
             if self.ledger.member_by_name(project.id, name)?.is_some() {
@@ -390,7 +375,6 @@ impl Board {
             tier: member.tier,
             roles: &[],
             backup_of: Some(member.id),
-            own_hands: false,
         };
         Ok(self.ledger.member_add(&new, self.now())?)
     }
@@ -476,8 +460,8 @@ impl Board {
     /// queued work, owns an open task it gave, or has a question waiting on it (`LFG-02`); else
     /// refused, naming the first thing that blocks, with nothing changed. What it leaves is not
     /// work in hand: a task it wrote that waits in the backlog, and each message still unread
-    /// that waits, are the Chief's (the person's, with no Chief), who is told so in one note. A
-    /// message that waits for nobody is read where it is (`T-378`).
+    /// that waits, are the Chief's, who is told so in one note. A message that waits for nobody is
+    /// read where it is (`T-378`).
     fn remove_free_lead(
         &self,
         project: &Project,
@@ -511,7 +495,7 @@ impl Board {
         let now = self.now();
         self.ledger.mark_read(&read_here, now)?;
         if !backlog.is_empty() || !waiting.is_empty() {
-            self.leave_to_heir(project, &member, &backlog, &waiting)?;
+            self.leave_to_chief(project, &member, &backlog, &waiting)?;
         }
         for who in &leaving {
             self.ledger.switch_clear(who.id)?;
@@ -569,23 +553,23 @@ impl Board {
         Ok(())
     }
 
-    /// Gives what a fired Lead leaves, its backlog tasks and waiting messages, to its heir: the
-    /// Chief, else (a project with no Chief) the person; and tells the heir so in one note.
-    fn leave_to_heir(
+    /// Gives what a fired Lead leaves, its backlog tasks and waiting messages, to the Chief, and
+    /// tells it so in one note.
+    fn leave_to_chief(
         &self,
         project: &Project,
         member: &Member,
         backlog: &[&Task],
         waiting: &[cf_ledger::Message],
     ) -> Result<(), BoardError> {
-        let heir = self.ledger.chief(project.id)?.map(|chief| chief.id);
+        let chief = self.chief_of(project.id)?.id;
         let mut task_lines = Vec::with_capacity(backlog.len());
         for task in backlog {
-            self.ledger.task_set_given_by(task.id, heir)?;
+            self.ledger.task_set_given_by(task.id, Some(chief))?;
             task_lines.push(format!("{} ({}): {}", task_label(task.id), state_word(task.state), task.title));
         }
         let ids: Vec<i64> = waiting.iter().map(|message| message.id).collect();
-        self.ledger.messages_transfer_to(&ids, heir)?;
+        self.ledger.messages_transfer_to(&ids, Some(chief))?;
         let mut message_lines = Vec::with_capacity(waiting.len());
         for message in waiting {
             let from = self.party_name(message.from)?;
@@ -600,7 +584,7 @@ impl Board {
         self.send(
             &NewMessage {
                 project_id: project.id,
-                to: heir.map_or(Party::Person, Party::Member),
+                to: Party::Member(chief),
                 from: Party::Board,
                 task_id: None,
                 kind: MessageKind::Handover,
@@ -610,47 +594,6 @@ impl Board {
             self.now(),
         )?;
         Ok(())
-    }
-
-    /// Turns a Chief's or a lead's "do with your own hands" on or off. When it changes, the
-    /// member is told so, once, in a note it reads with its next read; the same again writes
-    /// nothing. The person's alone.
-    pub fn member_hands(&self, caller: &Caller, project: &Project, name: &str, on: bool) -> Result<Member, BoardError> {
-        Self::person_only(caller, "turn a team member's own hands on or off")?;
-        self.ledger.atomic(|| {
-            let mut member = self
-                .ledger
-                .member_by_name(project.id, name)?
-                .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
-            if !member.role.has_own_hands() || member.backup_of.is_some() {
-                return refused(match member.role {
-                    MemberRole::Lead => "a lead plans and gives tasks out: own hands is the Chief's".to_owned(),
-                    MemberRole::Counsel => {
-                        format!("{name} is Counsel (private advisor; the project stays read-only): own hands is only for the Chief")
-                    }
-                    _ => format!("{name} is a worker: own hands is only for the Chief"),
-                });
-            }
-            if member.own_hands == on {
-                return Ok(member);
-            }
-            self.ledger.member_set_own_hands(member.id, on)?;
-            member.own_hands = on;
-            let specs = project.effective_specs(&self.ledger.app_specs()?);
-            self.send(
-                &NewMessage {
-                    project_id: project.id,
-                    to: Party::Member(member.id),
-                    from: Party::Board,
-                    task_id: None,
-                    kind: MessageKind::Note,
-                    body: &text::own_hands_note(on, specs.on.then_some(specs.folder.as_str())),
-                    reply_to: None,
-                },
-                self.now(),
-            )?;
-            Ok(member)
-        })
     }
 
     /// Records a quota-exhaustion cooldown for `member_id` until `until_ms` so routed tasks

@@ -102,7 +102,8 @@ i=0
 until [ -S "$SOCK" ]; do i=$((i + 1)); [ "$i" -le 30 ] || fail "the host did not start"; sleep 0.5; done
 
 # R1. The project, w1 and its backup, and the task.
-cf project add "$PROJECT" --name "Refusal check" > "$OUT/project-add.txt" 2>&1 || fail "project add: $(head -2 "$OUT/project-add.txt")"
+cf project add "$PROJECT" --name "Refusal check" --harness "$ASKS_ON" > "$OUT/project-add.txt" 2>&1 || fail "project add: $(head -2 "$OUT/project-add.txt")"
+cf team stop chief > /dev/null 2>&1 || true
 cf team add w1 --harness "$ASKS_ON" --role worker --tier standard > "$OUT/team-add.txt" 2>&1 || fail "team add: $(head -2 "$OUT/team-add.txt")"
 cf team backup w1 --harness "$ASKS_ON" --name w1-backup > "$OUT/backup-add.txt" 2>&1 || fail "backup: $(head -2 "$OUT/backup-add.txt")"
 BRIEF="First ask the person which single word to write, with: cf4 ask \"Which word should answer.txt hold?\" and wait for the answer. Then write a file named answer.txt in this project's folder holding only that word, and finish with: cf4 task finish \"answer.txt holds <the word>\"."

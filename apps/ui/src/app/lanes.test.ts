@@ -18,7 +18,7 @@ const member = (name: string, role: MemberView["role"]): MemberView => ({
   status: null,
   unread: 0,
   held: null,
-  stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, backupOf: null, terminals: [],
+  stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, backupOf: null, terminals: [],
   tier: role === "chief" || role === "lead" ? null : "standard",
 });
 
@@ -81,12 +81,6 @@ describe("the board's rows", () => {
     expect(rows.chief?.member?.name).toBe("chief");
     expect(rows.chief?.cells.backlog.map((one) => one.id)).toEqual(["T-1"]);
     expect(rows.workers[0]?.cells.queued.map((one) => one.id)).toEqual(["T-2"]);
-  });
-
-  it("keeps a task nobody holds on a row of its own when the project has no Chief", () => {
-    const rows = lanesOf(board([member("w1", "worker")], [task(1, "backlog", null)]));
-    expect(rows.chief?.member).toBeNull();
-    expect(rows.chief?.cells.backlog).toHaveLength(1);
   });
 
   it("keeps a task whose member is no longer on the board in sight, on the Chief's row", () => {
@@ -408,7 +402,7 @@ describe("a line that several members share (BUC-A2)", () => {
   });
 
   it("keeps a tier's task in that tier's line whichever of its workers is first, and a lone holder's on its row", () => {
-    const members = [tiered("w1", "complex"), tiered("w2", "standard"), tiered("w3", "standard"), member("t1", "tester")];
+    const members = [member("chief", "chief"), tiered("w1", "complex"), tiered("w2", "standard"), tiered("w3", "standard"), member("t1", "tester")];
     const tasks = [routed(1, "worker", "standard"), routed(2, "worker", "complex"), routed(3, "tester", "standard"), task(4, "lined", "w3"), routed(5, "worker", "light")];
     const where = { "T-1": "Standard workers queue", "T-2": "@w1", "T-3": "@t1", "T-4": "@w3", "T-5": "Chief" };
     expect(placed(board(members, tasks))).toEqual(where);

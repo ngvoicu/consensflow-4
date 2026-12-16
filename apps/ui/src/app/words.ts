@@ -11,6 +11,7 @@ import type { MemberView } from "../bindings/MemberView";
 import type { MoveView } from "../bindings/MoveView";
 import type { NextTry } from "../bindings/NextTry";
 import type { Off } from "../bindings/Off";
+import type { SwitchStart } from "../bindings/SwitchStart";
 import type { TaskOutcome } from "../bindings/TaskOutcome";
 import type { TaskState } from "../bindings/TaskState";
 import type { TaskView } from "../bindings/TaskView";
@@ -570,6 +571,80 @@ export function seatSwitchWords(member: MemberView): MoveWords {
     : { tone: "pending", text: `${who} is set to its backup's ${memberLine(member)}.` };
 }
 
+/** Consequences shown before cutting an active turn with an immediate Switch (`SW-02`). */
+export const SWITCH_NOW_CONSEQUENCES =
+  "Cutting now stops the current terminal mid-turn. Any message read in that turn comes back where rules apply, and half-done work will need checking.";
+
+/** Waiting line for a pending Switch, showing why the terminal is not yet at rest when known (`SW-02`). */
+export function pendingSwitchWords(member: Pick<MemberView, "pendingSwitch" | "switchingTo">): string | null {
+  const to = member.pendingSwitch?.to || member.switchingTo;
+  if (!to) return null;
+  const waitingOn = member.pendingSwitch?.waitingOn;
+  return waitingOn ? `Switching to ${to} after this turn — ${waitingOn}` : `Switching to ${to} after this turn`;
+}
+
+/**
+ * Honest progress and error wording for a standing seat's Switch (`memberSwitch` /
+ * `memberSwitchNow`), driven by the host's `SwitchStart` when present (`SW-04`).
+ */
+export function switchOutcomeWords(
+  member: MemberView,
+  start: SwitchStart | undefined,
+  { same = false, skipHistory = false }: { same?: boolean; skipHistory?: boolean } = {},
+): MoveWords {
+  const who = `@${member.name}`;
+  const runs = [harnessName(member.harness), member.modelName ?? member.model, member.effort].filter(Boolean).join(" · ");
+  const handed = skipHistory ? ", with no handover" : "";
+  if (start?.kind === "deferred" || (start === undefined && Boolean(member.pendingSwitch || member.switchingTo))) {
+    const to = member.pendingSwitch?.to || member.switchingTo || runs;
+    const why = member.pendingSwitch?.waitingOn ? ` — ${member.pendingSwitch.waitingOn}` : "";
+    return {
+      tone: "pending",
+      text: same
+        ? `Starting a new session for ${who} after the current turn ends${handed}${why}.`
+        : `Switching ${who} to ${to} after the current turn ends${handed}${why}.`,
+    };
+  }
+  switch (start?.kind) {
+    case "handoverQueued":
+      return {
+        tone: "pending",
+        text: same
+          ? `New session for ${who} on ${runs}; handover queued, starting terminal.`
+          : `Switched ${who} to ${runs}; handover queued, starting terminal.`,
+      };
+    case "spawned":
+      return {
+        tone: "ok",
+        text: same
+          ? `Started a new session for ${who} on ${runs}${handed}.`
+          : `Switched ${who} to ${runs}; new terminal started${handed}.`,
+      };
+    case "notStarted":
+      return {
+        tone: "pending",
+        text: same
+          ? `New session for ${who} on ${runs}${handed}; terminal not started (${start.why}).`
+          : `Switched ${who} to ${runs}${handed}; terminal not started (${start.why}).`,
+      };
+    case "startFailed":
+      return {
+        tone: "bad",
+        text: same
+          ? `New session for ${who} on ${runs}${handed}, but its terminal failed to start: ${start.why}`
+          : `Switched ${who} to ${runs}${handed}, but its terminal failed to start: ${start.why}`,
+      };
+    default:
+      // Older host / mock reply without `start`.
+      return {
+        tone: member.running ? "ok" : "pending",
+        text: same
+          ? `Started a new session for ${who} on ${runs}${handed}.`
+          : `Switched ${who} to ${runs} on a fresh session${handed}.`,
+      };
+  }
+}
+
 /** Only the slot wait names the resting primaries. A routed task can be in a different member's row. */
 export function restingNames(task: TaskView, nowMs: number): string[] {
   const wait = task.slotWait;
@@ -809,6 +884,8 @@ function memberActivity(member: MemberView, nowMs: number): { text: string; lamp
         return { text: stopStatus(member), lamp: "stopped" };
       case "paused":
         return { text: "Paused", lamp: "paused" };
+      case "starting":
+        return { text: "Starting…", lamp: "unknown" };
       case "ready":
         // The board's own pause sends new work past it, so it does not look ready. A usage,
         // credit or rate limit pauses nothing: its next task tries it.
@@ -869,6 +946,9 @@ export function notRunningWords(member: MemberView, paused = false, whole = memb
   if (kept?.state === "held" || kept?.state === "blocked") {
     // Its terminal was ended at the hold. No message, timer or pass starts it again.
     return ["On hold.", `${coverageWords(kept, member.limit?.task ?? null)}. Nothing retries it by itself.`];
+  }
+  if (member.off === "starting") {
+    return ["Starting…", member.held ?? "Waiting for terminal to start."];
   }
   if (member.off === "ready") {
     if (member.role === "lead") {

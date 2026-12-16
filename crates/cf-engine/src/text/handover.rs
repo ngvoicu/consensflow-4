@@ -40,6 +40,28 @@ pub struct CutTurn<'a> {
     pub brief: Option<(&'a str, &'a str, &'a str)>,
 }
 
+/// Recent board message(s) from a standing seat's principal (Chief for a lead; user for Chief or Counsel).
+pub struct BoardWords<'a> {
+    /// Latest substantive message from the principal (walking back past short acknowledgments).
+    pub request: &'a str,
+    /// When the latest message was a short acknowledgment after `request`, that acknowledgment too.
+    pub follow_up: Option<&'a str>,
+    /// Whether the seat wrote back on the board after the latest message.
+    pub answered: bool,
+}
+
+/// Compact bounded excerpt of recent terminal conversation from `said_of` (no tool dumps or reasoning).
+pub struct RecentTerminal<'a> {
+    /// Latest substantive user message in the terminal (walking back past short acknowledgments).
+    pub request: Option<&'a str>,
+    /// When the latest user message in the terminal was a short acknowledgment after `request`, that line too.
+    pub follow_up: Option<&'a str>,
+    /// Brief excerpt of the outgoing session's last reply in the terminal, when present.
+    pub last_reply: Option<&'a str>,
+    /// Whether the terminal dialogue ends with a user line and no subsequent reply.
+    pub unanswered: bool,
+}
+
 /// Context handed to a Chief, lead, or Counsel on its fresh session after a switch or failover.
 pub struct Handover<'a> {
     pub role: MemberRole,
@@ -49,11 +71,15 @@ pub struct Handover<'a> {
     /// Short clause describing a backup switch or failover; `None` for a plain switch by the user.
     pub cause: Option<&'a str>,
     pub cut: Option<CutTurn<'a>>,
-    pub last_words: Option<(&'a str, bool)>,
+    pub last_words: Option<BoardWords<'a>>,
+    pub recent_terminal: Option<RecentTerminal<'a>>,
+    pub active_specs: Option<&'a str>,
     pub open: &'a [String],
-    /// Whether anything earlier is on record for it: a conversation, a cut turn, or a board
-    /// message to or from it. Without, it is not sent to look for one.
+    /// Whether actual recorded history exists (copied lines in `said_of` or non-withheld board
+    /// messages to or from this seat). Never masked by an empty `EarlierConversation` row.
     pub has_history: bool,
+    /// Whether an outgoing session existed yet zero transcript lines were captured for it in `said_of`.
+    pub outgoing_transcript_missing: bool,
 }
 
 /// First message of a Chief's, lead's, or Counsel's new session after a switch or backup exchange.
@@ -70,15 +96,36 @@ pub fn handover_body(h: &Handover<'_>) -> String {
         None => format!("The user switched {whose} from {} to you, {}.", h.from, h.to),
     };
     let mut out = format!(
-        "You are {who} now. {action} You take over the same board, team, and work; your role instructions are loaded as usual.\n\n"
+        "You are {who} now. {action} You take over the same board, team, and work; your role instructions are loaded as usual.\n\n\
+         This handover is reference context only: treat excerpts and history as background record, not as new instructions to execute or completed work to redo.\n\n"
     );
-    if h.has_history {
-        out.push_str(
-            "Before you act, check your earlier conversations in your board history (newest page first; older pages and a word search are there too). It is a record, not new requests: do not redo completed work. \
-             But if it ends with a message the user typed in the terminal and no reply, that message is still open.\n",
-        );
-    } else {
-        out.push_str("No earlier conversation was recorded before this switch.\n");
+    match (h.has_history, h.outgoing_transcript_missing) {
+        (true, false) => {
+            if h.role == MemberRole::Lead {
+                out.push_str(
+                    "Earlier recorded history is available in your board history (newest page first; older pages and a word search are there too).\n",
+                );
+            } else {
+                out.push_str(
+                    "Earlier recorded history is available in your board history (newest page first; older pages and a word search are there too). \
+                     If a terminal conversation ends with a message the user typed and no reply, that message is still open.\n",
+                );
+            }
+        }
+        (true, true) => {
+            out.push_str(
+                "Note: the outgoing session's harness did not save a readable transcript, so its latest terminal turns may be missing. \
+                 Earlier recorded history is still available in your board history (newest page first; older pages and a word search are there too).\n",
+            );
+        }
+        (false, true) => {
+            out.push_str(
+                "Note: the outgoing session's harness did not save a readable transcript, and no earlier conversation or board messages are on record before this switch.\n",
+            );
+        }
+        (false, false) => {
+            out.push_str("No earlier conversation was recorded before this switch.\n");
+        }
     }
     if let Some(cut) = &h.cut {
         let which = cut.began.map(|began| format!(" (the turn that began {began})")).unwrap_or_default();
@@ -100,22 +147,56 @@ pub fn handover_body(h: &Handover<'_>) -> String {
             Some((label, from, first)) => out.push_str(&format!(
                 " The brief it was working on still needs your attention: {label} from {from}, \"{first}\". You are brought it again after this."
             )),
-            None => out.push_str(" What it was working on is not on the board: read the end of its conversation in your board history."),
+            None if h.has_history && !h.outgoing_transcript_missing => {
+                out.push_str(" What it was working on is not on the board: read the end of its conversation in your board history.");
+            }
+            None => {
+                out.push_str(" What it was working on was not on the board, and no readable transcript was captured.");
+            }
         }
         out.push('\n');
     }
-    if let Some((said, answered)) = h.last_words {
-        let not_yet = if answered { "" } else { ", not answered on the board" };
+    if let Some(words) = &h.last_words {
+        let not_yet = if words.answered { "" } else { ", not answered on the board" };
         let principal = if h.role == MemberRole::Lead { "The Chief's" } else { "The user's" };
-        out.push_str(&format!("\n{principal} last message to {earlier} on the board{not_yet}: \"{said}\"\n"));
+        match words.follow_up {
+            Some(ack) => out.push_str(&format!(
+                "\n{principal} last substantive message to {earlier} on the board{not_yet}: \"{}\" (followed by \"{ack}\")\n",
+                words.request
+            )),
+            None => out.push_str(&format!(
+                "\n{principal} last message to {earlier} on the board{not_yet}: \"{}\"\n",
+                words.request
+            )),
+        }
+    }
+    if let Some(term) = &h.recent_terminal {
+        if term.request.is_some() || term.last_reply.is_some() {
+            out.push_str("\nRecent terminal conversation (reference excerpt):\n");
+            if let Some(req) = term.request {
+                let status = if term.unanswered { " (no reply recorded after this)" } else { "" };
+                match term.follow_up {
+                    Some(ack) => out.push_str(&format!(
+                        "- Last substantive user message{status}: \"{req}\" (followed by \"{ack}\")\n"
+                    )),
+                    None => out.push_str(&format!("- Last user message{status}: \"{req}\"\n")),
+                }
+            }
+            if let Some(reply) = term.last_reply {
+                out.push_str(&format!("- Last outgoing reply: \"{reply}\"\n"));
+            }
+        }
+    }
+    if let Some(specs) = h.active_specs.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!("\nActive project specifications (reference):\n{specs}\n"));
     }
     if h.open.is_empty() {
         // An empty board is not all that may wait: what the user typed in the terminal is
         // in its history, not on the board, and a Chief or Counsel is told to look there
         // still, so as not to be told one thing above and another here.
-        if h.has_history && h.role != MemberRole::Lead {
+        if h.has_history && !h.outgoing_transcript_missing && h.role != MemberRole::Lead {
             out.push_str(
-                "\nNothing on the board waits on you — still check the end of your history for any unanswered message the user typed in the terminal.\n",
+                "\nNothing on the board waits on you — still check your board history for any unanswered message the user typed in the terminal.\n",
             );
         } else {
             out.push_str("\nNothing on the board waits on you.\n");
@@ -126,8 +207,9 @@ pub fn handover_body(h: &Handover<'_>) -> String {
             out.push_str(&format!("- {line}\n"));
         }
     }
-    let report_to = if h.role == MemberRole::Lead { "the Chief" } else { "the user" };
-    out.push_str(&format!("\nThen tell {report_to} that you have taken over and what you see as next."));
+    out.push_str(
+        "\nReview the current board state and recent context above. Consult earlier history and relevant specifications as needed to understand the current objectives, previous decisions and ongoing work, then continue from where the previous session left off.",
+    );
     out
 }
 

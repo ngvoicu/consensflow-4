@@ -6,39 +6,8 @@ use super::*;
 async fn a2_16_worker_history_reads_archived_and_active_tasks_with_cursor_pagination() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
-    let project_dir = tmp.path().join("hist-proj");
-    std::fs::create_dir_all(&project_dir).unwrap();
-    rt.handle(
-        None,
-        None,
-        None,
-        None,
-        BoardCall::ProjectAdd {
-            dir: project_dir.to_string_lossy().into_owned(),
-            name: Some("p".into()),
-            new_project: false,
-        },
-    )
-    .unwrap();
-    rt.handle(
-        None,
-        Some("p"),
-        None,
-        None,
-        BoardCall::MemberAdd {
-            name: "w1".into(),
-            role: MemberRole::Worker,
-            tier: Some(Tier::Standard),
-            harness: "mock".into(),
-            model: None,
-            effort: None,
-            read: None,
-            args: Vec::new(),
-            own_hands: None,
-        },
-    )
-    .unwrap();
-    let w1 = rt.board.ledger().member_by_name(1, "w1").unwrap().unwrap();
+    let p = project_with_chief(&rt, tmp.path(), "p");
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
     rt.handle(
         None,
         Some("p"),
@@ -153,39 +122,8 @@ async fn a2_worker_history_continued_tasks_via_after_never_duplicate_replies() {
     let tmp = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::at(1_700_000_001_000));
     let rt = make_runtime(tmp.path(), Arc::clone(&clock));
-    let project_dir = tmp.path().join("after-hist-proj");
-    std::fs::create_dir_all(&project_dir).unwrap();
-    rt.handle(
-        None,
-        None,
-        None,
-        None,
-        BoardCall::ProjectAdd {
-            dir: project_dir.to_string_lossy().into_owned(),
-            name: Some("p".into()),
-            new_project: false,
-        },
-    )
-    .unwrap();
-    rt.handle(
-        None,
-        Some("p"),
-        None,
-        None,
-        BoardCall::MemberAdd {
-            name: "w1".into(),
-            role: MemberRole::Worker,
-            tier: Some(Tier::Standard),
-            harness: "mock".into(),
-            model: None,
-            effort: None,
-            read: None,
-            args: Vec::new(),
-            own_hands: None,
-        },
-    )
-    .unwrap();
-    let w1 = rt.board.ledger().member_by_name(1, "w1").unwrap().unwrap();
+    let p = project_with_chief(&rt, tmp.path(), "p");
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
 
     // T-1 runs from 1_700_000_001_000 to 1_700_000_002_800 on `sess-shared`.
     rt.handle(
@@ -376,7 +314,7 @@ async fn a2_worker_history_continued_tasks_via_after_never_duplicate_replies() {
 async fn history_find_skips_compactions_in_text_and_items() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
-    let p = project_of(&rt, tmp.path(), "p");
+    let p = project_with_chief(&rt, tmp.path(), "p");
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
     let task = rt.board.ledger().task_add(p.id, "Fix", "Fix the parser.", 1).unwrap();
     rt.board.ledger().task_set_assignee(task.id, Some(w1.id), 1).unwrap();
@@ -562,7 +500,7 @@ async fn history_by_id_keeps_unread_private_withheld_and_sibling_messages_hidden
 async fn history_by_message_excludes_search_tools_and_paging() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
-    project_of(&rt, tmp.path(), "p");
+    project_with_chief(&rt, tmp.path(), "p");
     for i in 0..5 {
         let call = BoardCall::History {
             message_id: Some("m-1".into()),

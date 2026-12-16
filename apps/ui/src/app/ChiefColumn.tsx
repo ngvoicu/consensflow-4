@@ -26,7 +26,6 @@ export function ChiefColumn({
   onToggle,
   onFocusColumn,
   onLit,
-  onOpenSettings,
   onChanged,
 }: {
   bridge: Bridge;
@@ -46,7 +45,6 @@ export function ChiefColumn({
   onToggle: () => void;
   onFocusColumn: () => void;
   onLit: () => void;
-  onOpenSettings?: (() => void) | undefined;
   onChanged: () => void;
 }) {
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -96,17 +94,7 @@ export function ChiefColumn({
             }}
             onChanged={onChanged}
           />
-        ) : (
-          <div className="terminal-card terminal-off">
-            <div className="terminal-off-what">No Chief of Staff yet.</div>
-            <div className="terminal-off-why">Every project needs a Chief before it can resume.</div>
-            {onOpenSettings ? (
-              <button type="button" className="primary-button" onClick={onOpenSettings}>
-                Hire Chief in Project settings
-              </button>
-            ) : null}
-          </div>
-        )}
+        ) : null}
       </div>
     </section>
   );

@@ -366,16 +366,9 @@ fn a_task_given_by_name_or_whose_member_has_no_backup_free_is_not_moved() {
 fn a_new_projects_team_names_a_backup_after_its_member() {
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
     let spec = |name: &str, role: MemberRole, tier: Option<Tier>, backup_of: Option<&str>| MemberSpec {
-        name: name.to_owned(),
-        role,
-        harness: "pi".to_owned(),
-        model: None,
-        effort: None,
-        read: None,
-        args: Vec::new(),
-        own_hands: false,
         tier,
         backup_of: backup_of.map(str::to_owned),
+        ..spec(name, role)
     };
     let passes = ["p1", "p2", "p3"].map(str::to_owned);
     // Named before its member: refused whole.
@@ -463,8 +456,8 @@ fn lead_backup_exchange_preserves_member_id_given_by_and_enforces_cooldown_and_a
     let clock = Arc::new(ManualClock::at(10_000));
     let board = Board::new(Ledger::in_memory().unwrap(), clock.clone());
     let you = Caller::Person;
-    let project = board.project_add(&you, "/work/swap", None).unwrap();
-    let chief_m = board.member_add(&you, &project, "chief", MemberRole::Chief, "claude", None, &[], "p-chief").unwrap();
+    let project = started(&board, "/work/swap", None, "p-chief");
+    let chief_m = board.ledger().chief(project.id).unwrap().unwrap();
     let lead_args = vec!["--flag-a".to_owned()];
     let lead_runs = Runs {
         harness: "claude",
@@ -548,6 +541,8 @@ fn lead_backup_exchange_preserves_member_id_given_by_and_enforces_cooldown_and_a
                 },
                 exchange_with: Some(live_b.id),
                 skip_history: false,
+                active_specs: None,
+                had_outgoing_session: false,
             },
         )
         .unwrap();
@@ -601,9 +596,8 @@ fn a11_06_a_resting_runner_takes_no_routed_task_and_its_slot_shows_busy_until_th
     let clock = Arc::new(ManualClock::at(10_000));
     let board = Board::new(Ledger::in_memory().unwrap(), clock.clone());
     let you = Caller::Person;
-    let project = board.project_add(&you, "/work/rest", None).unwrap();
+    let project = started(&board, "/work/rest", None, "p-chief");
     for (name, role, tier) in [
-        ("chief", MemberRole::Chief, None),
         ("lead1", MemberRole::Lead, None),
         ("lead2", MemberRole::Lead, None),
         ("w1", MemberRole::Worker, Some(Tier::Standard)),
@@ -656,12 +650,8 @@ fn a_resting_backup_takes_no_routed_task_while_its_primary_rests() {
     let clock = Arc::new(ManualClock::at(10_000));
     let board = Board::new(Ledger::in_memory().unwrap(), clock.clone());
     let you = Caller::Person;
-    let project = board.project_add(&you, "/work/resting-backup", None).unwrap();
-    for (name, role, tier) in [
-        ("chief", MemberRole::Chief, None),
-        ("lead1", MemberRole::Lead, None),
-        ("w1", MemberRole::Worker, Some(Tier::Standard)),
-    ] {
+    let project = started(&board, "/work/resting-backup", None, "p-chief");
+    for (name, role, tier) in [("lead1", MemberRole::Lead, None), ("w1", MemberRole::Worker, Some(Tier::Standard))] {
         board.member_add_tiered(&you, &project, name, role, tier, "pi", None, &[], &format!("p-{name}")).unwrap();
     }
     let who = |name: &str| board.caller(Some(&format!("p-{name}"))).unwrap();
@@ -702,8 +692,8 @@ fn a11_06_a_switch_to_another_model_ends_the_rest_and_gives_what_waited() {
     let clock = Arc::new(ManualClock::at(10_000));
     let board = Board::new(Ledger::in_memory().unwrap(), clock);
     let you = Caller::Person;
-    let project = board.project_add(&you, "/work/switch", None).unwrap();
-    let chief = board.member_add(&you, &project, "chief", MemberRole::Chief, "pi", None, &[], "p-chief").unwrap();
+    let project = started(&board, "/work/switch", None, "p-chief");
+    let chief = board.ledger().chief(project.id).unwrap().unwrap();
     let lead = board.member_add(&you, &project, "lead1", MemberRole::Lead, "pi", None, &[], "p-l1").unwrap();
     board.record_cooldown(lead.id, 99_000, "quota").unwrap();
     let f1 = board
@@ -727,6 +717,8 @@ fn a11_06_a_switch_to_another_model_ends_the_rest_and_gives_what_waited() {
                     cause: &super::SwitchCause::Person,
                     exchange_with: None,
                     skip_history: false,
+                    active_specs: None,
+                    had_outgoing_session: false,
                 },
             )
             .unwrap()

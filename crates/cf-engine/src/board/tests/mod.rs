@@ -34,11 +34,31 @@ fn member_of(caller: &Caller) -> &Member {
     }
 }
 
+/// A member of a new project's team, on Pi.
+fn spec(name: &str, role: MemberRole) -> MemberSpec {
+    MemberSpec {
+        name: name.to_owned(),
+        role,
+        harness: "pi".to_owned(),
+        model: None,
+        effort: None,
+        read: None,
+        args: Vec::new(),
+        tier: None,
+        backup_of: None,
+    }
+}
+
+/// A new project in the folder `dir`, its whole team its Chief, named `chief`.
+fn started(board: &Board, dir: &str, name: Option<&str>, chief_pass: &str) -> Project {
+    let team = [spec("chief", MemberRole::Chief)];
+    board.project_start(&Caller::Person, dir, name, &team, &[chief_pass.to_owned()]).unwrap().0
+}
+
 fn demo() -> Demo {
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
     let you = Caller::Person;
-    let project = board.project_add(&you, "/work/demo", None).unwrap();
-    board.member_add(&you, &project, "chief", MemberRole::Chief, "pi", None, &[], "pass-chief").unwrap();
+    let project = started(&board, "/work/demo", None, "pass-chief");
     board.member_add(&you, &project, "w1", MemberRole::Worker, "pi", None, &[], "pass-w1").unwrap();
     let chief = board.caller(Some("pass-chief")).unwrap();
     let worker = board.caller(Some("pass-w1")).unwrap();
@@ -52,41 +72,30 @@ fn given(demo: &Demo) -> Task {
     demo.board.assigned(&demo.chief, &task, &member).unwrap()
 }
 
-/// A project with a lead and two workers, and a Chief when `with_chief`.
+/// A project with a Chief, a lead and two workers.
 struct Leads {
     board: Board,
     project: Project,
-    chief: Option<Caller>,
+    chief: Caller,
     lead: Caller,
     w1: Caller,
     w2: Caller,
 }
 
-fn leads(with_chief: bool) -> Leads {
+fn leads() -> Leads {
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
     let you = Caller::Person;
-    let project = board.project_add(&you, "/work/demo", None).unwrap();
+    let project = started(&board, "/work/demo", None, "pass-chief");
     // Two workers, each in a slot of its own: a role and tier holds one member.
-    let mut staff = vec![
+    for (name, role, tier) in [
         ("lead1", MemberRole::Lead, None),
         ("w1", MemberRole::Worker, Some(Tier::Standard)),
         ("w2", MemberRole::Worker, Some(Tier::Complex)),
-    ];
-    if with_chief {
-        staff.insert(0, ("chief", MemberRole::Chief, None));
-    }
-    for (name, role, tier) in staff {
+    ] {
         board.member_add_tiered(&you, &project, name, role, tier, "pi", None, &[], &format!("pass-{name}")).unwrap();
     }
     let caller = |name: &str| board.caller(Some(&format!("pass-{name}"))).unwrap();
-    Leads {
-        chief: with_chief.then(|| caller("chief")),
-        lead: caller("lead1"),
-        w1: caller("w1"),
-        w2: caller("w2"),
-        board,
-        project,
-    }
+    Leads { chief: caller("chief"), lead: caller("lead1"), w1: caller("w1"), w2: caller("w2"), board, project }
 }
 
 /// Helper replacing removed `feature_open`: assigns a feature to `lead` and reads its brief
@@ -98,18 +107,10 @@ fn give_feature(board: &Board, giver: &Caller, project: &Project, lead: &Caller,
 }
 
 impl Leads {
-    fn chief(&self) -> &Caller {
-        self.chief.as_ref().unwrap()
-    }
-
-    fn giver(&self) -> &Caller {
-        self.chief.as_ref().unwrap_or(&Caller::Person)
-    }
-
     /// Gives a feature to the lead, which gives its one task to `worker`, which does it and reports;
     /// the lead reads the report and accepts it. The feature is still the lead's, at work.
     fn feature_built_by(&self, title: &str, worker: &Caller) -> Task {
-        let feature = give_feature(&self.board, self.giver(), &self.project, &self.lead, title, "As briefed.");
+        let feature = give_feature(&self.board, &self.chief, &self.project, &self.lead, title, "As briefed.");
         let task = self
             .board
             .task_new_given(
@@ -151,9 +152,8 @@ impl Leads {
 fn two_leads_three_workers() -> (Board, Project, [Caller; 5]) {
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
     let you = Caller::Person;
-    let project = board.project_add(&you, "/work/q", None).unwrap();
+    let project = started(&board, "/work/q", None, "p-chief");
     for (name, role, tier) in [
-        ("chief", MemberRole::Chief, None),
         ("lead1", MemberRole::Lead, None),
         ("lead2", MemberRole::Lead, None),
         ("w1", MemberRole::Worker, Some(Tier::Standard)),
@@ -190,6 +190,8 @@ fn handover_after_a_switch(board: &Board, who: &Caller, cut: Option<i64>) -> Str
                 cause: &SwitchCause::Person,
                 exchange_with: None,
                 skip_history: false,
+                active_specs: None,
+                had_outgoing_session: false,
             },
         )
         .unwrap();
@@ -206,8 +208,7 @@ fn listed(question: &Message) -> String {
 fn tiered(staff: &[(&str, MemberRole, Tier, &str)]) -> (Board, Project, Caller) {
     let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
     let you = Caller::Person;
-    let project = board.project_add(&you, "/work/tiers", None).unwrap();
-    board.member_add(&you, &project, "chief", MemberRole::Chief, "pi", None, &[], "p-chief").unwrap();
+    let project = started(&board, "/work/tiers", None, "p-chief");
     board.member_add(&you, &project, "lead1", MemberRole::Lead, "pi", None, &[], "p-lead1").unwrap();
     for (name, role, tier, harness) in staff {
         board

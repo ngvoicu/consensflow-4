@@ -1,6 +1,6 @@
 """The whole-team scenario's checks over the board (scripts/live/app-run-team.sh): what reached whom.
 
-    python3 scripts/live/team-checks.py <messages.json> <board.json> <lead> [<lead> ...] [--own-hands <lead>] [--shared]
+    python3 scripts/live/team-checks.py <messages.json> <board.json> <lead> [<lead> ...] [--direct <lead>] [--shared]
     python3 scripts/live/team-checks.py --self-test
 
 Reads `cf4 --json messages --all` and `cf4 --json board`, and prints a PASS line for each
@@ -11,8 +11,8 @@ invariant that holds, or the first that does not, with a FAIL line and exit 1:
     it holds none);
   - a question at each hop: the Chief to you, each lead to the Chief, a team member to each lead
     that gives out work;
-  - every task a lead gave was given by role and tier (the board routed it); a lead with its own
-    hands on (--own-hands) gave out none;
+  - every task a lead gave was given by role and tier (the board routed it); a lead asked to work
+    directly (--direct) gave out none;
   - with --shared, a team member took tasks from more than one lead;
   - each lead's feature has its one result to the Chief, and the Chief's check;
   - nothing written twice: no two tasks, questions, answers or results with the same sender,
@@ -38,9 +38,9 @@ def givers(messages):
     return given
 
 
-def check(messages, board, leads, own_hands=(), shared=False):
+def check(messages, board, leads, direct=(), shared=False):
     said = []
-    giving = [lead for lead in leads if lead not in own_hands]
+    giving = [lead for lead in leads if lead not in direct]
     given = givers(messages)
     tasks = {t["id"]: t for t in board["tasks"]}
     by_id = {m["id"]: m for m in messages}
@@ -87,10 +87,10 @@ def check(messages, board, leads, own_hands=(), shared=False):
     lead_tasks = [m for m in messages if m["kind"] == "task" and m["from"] in leads]
     for lead in leads:
         out = [m["taskId"] for m in lead_tasks if m["from"] == lead]
-        if lead in own_hands and out:
-            raise Failed(f"{lead} works with its own hands, yet gave out {', '.join(out)}")
-        if lead in own_hands:
-            said.append(f"{lead} gave out no task: it works with its own hands")
+        if lead in direct and out:
+            raise Failed(f"{lead} was asked to work directly, yet gave out {', '.join(out)}")
+        if lead in direct:
+            said.append(f"{lead} gave out no task: it delivered directly")
         elif not out:
             raise Failed(f"{lead} gave out no task")
     for m in lead_tasks:
@@ -148,13 +148,13 @@ def check(messages, board, leads, own_hands=(), shared=False):
     return said
 
 
-def run(messages_path, board_path, leads, own_hands=(), shared=False):
+def run(messages_path, board_path, leads, direct=(), shared=False):
     with open(messages_path) as f:
         messages = json.load(f)["messages"]
     with open(board_path) as f:
         board = json.load(f)["board"]
     try:
-        for line in check(messages, board, leads, own_hands, shared):
+        for line in check(messages, board, leads, direct, shared):
             print(line if line.startswith("NOTE") else f"PASS  {line}")
     except Failed as why:
         print(f"FAIL  {why}")
@@ -169,7 +169,7 @@ def self_test():
     def m(frm, to, kind, task=None, body="x", reply=None):
         return {"id": f"m-{next(n)}", "from": frm, "to": to, "kind": kind, "taskId": task, "body": body, "replyTo": reply}
 
-    def good(own=False):
+    def good(direct_lead=False):
         nonlocal n
         n = iter(range(1, 1000))
         ms = [m("you", "chief", "note", body="brief")]
@@ -187,8 +187,8 @@ def self_test():
             ms.append(m("w1", lead, "note", work, body=f"w1 tells {lead}"))
             ms.append(m("w1", lead, "result", work, body=f"{work} done"))
             ms.append(m(lead, "chief", "result", feature, body=f"{feature} done"))
-        if own:
-            # lead3, with its own hands on: its feature, its question to the Chief, its result.
+        if direct_lead:
+            # lead3, working directly: its feature, its question to the Chief, its result.
             ms.append(m("chief", "lead3", "task", "T-5", body="T-5 brief"))
             q = m("lead3", "chief", "question", "T-5", body="lead3 asks")
             ms.append(q)
@@ -201,7 +201,7 @@ def self_test():
                 {"id": "T-3", "assignee": "w1", "routed": {"role": "worker"}, "checked": None},
                 {"id": "T-4", "assignee": "w1", "routed": {"role": "worker"}, "checked": None},
             ]
-            + ([{"id": "T-5", "assignee": "lead3", "routed": None, "checked": {"what": "ran"}}] if own else [])
+            + ([{"id": "T-5", "assignee": "lead3", "routed": None, "checked": {"what": "ran"}}] if direct_lead else [])
         }
         for at, one in enumerate(ms):
             one["createdAtMs"] = 1000 * (at + 1)
@@ -243,32 +243,32 @@ def self_test():
     # A message written twice.
     fails(lambda ms, b: ms.append(dict(find(ms, "chief", "lead1", "task"), id="m-99")), "was written twice")
 
-    # Three leads, one with its own hands on, and a team member shared by the other two.
-    def fails_own(change, words):
-        ms, board = good(own=True)
+    # Three leads, one delivering directly, and a team member shared by the other two.
+    def fails_direct(change, words):
+        ms, board = good(direct_lead=True)
         change(ms, board)
         try:
-            check(ms, board, ["lead1", "lead2", "lead3"], own_hands=["lead3"], shared=True)
+            check(ms, board, ["lead1", "lead2", "lead3"], direct=["lead3"], shared=True)
         except Failed as why:
             assert words in str(why), f"{words!r} not in {why}"
             return
         raise AssertionError(f"passed, though it should fail with {words!r}")
 
-    ms, board = good(own=True)
-    said = check(ms, board, ["lead1", "lead2", "lead3"], own_hands=["lead3"], shared=True)
-    assert any("lead3 gave out no task: it works with its own hands" in line for line in said), said
+    ms, board = good(direct_lead=True)
+    said = check(ms, board, ["lead1", "lead2", "lead3"], direct=["lead3"], shared=True)
+    assert any("lead3 gave out no task: it delivered directly" in line for line in said), said
     assert any("w1 took tasks from lead1 and lead2" in line for line in said), said
-    # Without its own hands, lead3 gives out no task and no team member asks it anything.
+    # Without --direct, lead3 gives out no task and no team member asks it anything.
     try:
         check(ms, board, ["lead1", "lead2", "lead3"])
-        raise AssertionError("lead3 passed without its own hands")
+        raise AssertionError("lead3 passed without --direct")
     except Failed as why:
         assert "no team member asked lead3 anything" in str(why), why
-    # A lead with its own hands on that gave out a task.
-    fails_own(
+    # A lead asked to work directly that gave out a task.
+    fails_direct(
         lambda ms, b: ms.append(m("lead3", "w1", "task", "T-6", body="T-6 brief"))
         or b["tasks"].append({"id": "T-6", "assignee": "w1", "routed": {"role": "worker"}, "checked": None}),
-        "lead3 works with its own hands, yet gave out T-6",
+        "lead3 was asked to work directly, yet gave out T-6",
     )
     # No team member shared: lead2's work went to w2.
     def to_w2(ms, b):
@@ -276,18 +276,18 @@ def self_test():
             if "lead2" in (x["from"], x["to"]) and "w1" in (x["from"], x["to"]):
                 x.update({"from": "w2"} if x["from"] == "w1" else {"to": "w2"})
         b["tasks"][3].update(assignee="w2")
-    fails_own(to_w2, "no team member took tasks from more than one lead")
+    fails_direct(to_w2, "no team member took tasks from more than one lead")
     # Its feature never checked.
-    fails_own(lambda ms, b: b["tasks"][4].update(checked=None), "lead3's feature T-5 was not checked by the Chief")
+    fails_direct(lambda ms, b: b["tasks"][4].update(checked=None), "lead3's feature T-5 was not checked by the Chief")
     # A result to the Chief that came before the Chief wrote anything after the one before it:
     # it waited behind that one, and that is noted (a NOTE, not a failure).
     assert [line for line in said if line.startswith("NOTE")] == ["NOTE  no result to the Chief came while another waited for it"], said
-    ms, board = good(own=True)
+    ms, board = good(direct_lead=True)
     at = {x["taskId"]: x["createdAtMs"] for x in ms if x["kind"] == "result" and x["to"] == "chief"}
     for x in ms:
         if x["from"] == "chief" and at["T-2"] < x["createdAtMs"] < at["T-5"]:
             x["createdAtMs"] = at["T-5"] + 1
-    said = check(ms, board, ["lead1", "lead2", "lead3"], own_hands=["lead3"], shared=True)
+    said = check(ms, board, ["lead1", "lead2", "lead3"], direct=["lead3"], shared=True)
     assert "NOTE  lead3's result on T-5 came before the Chief wrote anything after lead2's on T-2: it waited behind it" in said, said
     print("self-test: the checks pass a good board and fail each of 11 wrong ones")
 
@@ -297,9 +297,9 @@ if __name__ == "__main__":
         self_test()
         sys.exit(0)
     args = sys.argv[1:]
-    own_hands = [args[at + 1] for at, arg in enumerate(args[:-1]) if arg == "--own-hands"]
+    direct = [args[at + 1] for at, arg in enumerate(args[:-1]) if arg == "--direct"]
     shared = "--shared" in args
-    rest = [arg for at, arg in enumerate(args) if arg not in ("--own-hands", "--shared") and (at == 0 or args[at - 1] != "--own-hands")]
+    rest = [arg for at, arg in enumerate(args) if arg not in ("--direct", "--shared") and (at == 0 or args[at - 1] != "--direct")]
     if len(rest) < 3:
         sys.exit(__doc__)
-    sys.exit(run(rest[0], rest[1], rest[2:], own_hands, shared))
+    sys.exit(run(rest[0], rest[1], rest[2:], direct, shared))

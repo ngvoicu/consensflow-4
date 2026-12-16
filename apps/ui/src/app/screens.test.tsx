@@ -34,7 +34,7 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   status: null,
   unread: 0,
   held: null,
-  stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, backupOf: null, terminals: [],
+  stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, backupOf: null, terminals: [],
   tier: over.role === "chief" || over.role === "lead" ? null : "standard",
   ...over,
 });
@@ -338,12 +338,6 @@ describe("the board", () => {
     expect(page.querySelector(".fold-group")?.getAttribute("aria-expanded")).toBe("false");
     expect(texts(page, ".group-mark")).toEqual(["1 waiting", "1 done"]);
   });
-
-  it("says how to add a member while the project has none", () => {
-    const page = drawn(<BoardPage bridge={bridge} board={board([])} actions={actions()} />);
-    expect(text(page.querySelector(".board-empty"))).toBe("No team yet. Add team members in Project settings.");
-    expect(page.querySelector(".kanban")).toBeNull();
-  });
 });
 
 describe("what waits for the person, over the board", () => {
@@ -372,22 +366,18 @@ describe("what waits for the person, over the board", () => {
 describe("a terminal's card", () => {
   const card = (one: MemberView) => drawn(<TerminalCard bridge={bridge} project="p" member={one} since={1} lit={false} onKeys={nothing} onHide={nothing} onChanged={nothing} />);
 
-  it("is the Chief's to type in, with its own hands switch and no way to hide it", () => {
+  it("is the Chief's to type in, with no switch on it and no way to hide it", () => {
     const page = card(chief());
     expect(text(page.querySelector(".terminal-name"))).toBe("Chief of Staff");
-    // No typing switch: its only switch is its own hands.
-    expect(page.querySelector(".typing-switch")).toBeNull();
-    const hands = page.querySelector(".hands-switch");
-    expect([text(hands), hands?.getAttribute("aria-checked")]).toEqual(["Own hands: off", "false"]);
+    expect(page.querySelector("[role='switch']")).toBeNull();
     expect(page.querySelector(".terminal-head .icon-button")).toBeNull();
     expect(text(page.querySelector(".terminal-meta"))).toBe("Claude Code · opus");
   });
 
-  it("gives a lead direct input with no Own hands switch and a Hide button when revealed", () => {
-    const page = card(member("lead1", { role: "lead", ownHands: false }));
+  it("gives a lead direct input with no switch on it and a Hide button when revealed", () => {
+    const page = card(member("lead1", { role: "lead" }));
     expect(text(page.querySelector(".terminal-name"))).toBe("@lead1");
-    expect(page.querySelector(".typing-switch")).toBeNull();
-    expect(page.querySelector(".hands-switch")).toBeNull();
+    expect(page.querySelector("[role='switch']")).toBeNull();
     expect(page.querySelector(".terminal-head .icon-button")?.getAttribute("aria-label")).toBe("Hide @lead1's terminal");
     expect(page.querySelector(".terminal-card")?.getAttribute("data-role")).toBe("lead");
   });
@@ -426,10 +416,6 @@ describe("a terminal's card", () => {
     expect(text(page.querySelector(".col-title"))).toBe("Terminals (1)");
     expect(page.querySelector(".terminal-card[data-member='lead1']")?.hasAttribute("hidden")).toBe(false);
     expect(page.querySelector(".terminal-card[data-member='lead2']")?.hasAttribute("hidden")).toBe(true);
-  });
-
-  it("has no own hands switch for a worker: it does the tasks it is given", () => {
-    expect(card(member("w1")).querySelector(".hands-switch")).toBeNull();
   });
 
   it("takes direct input immediately for a worker without a read-only switch, and can be hidden", () => {
@@ -693,9 +679,6 @@ describe("a project's menu and its dialogs", () => {
     expect(page.querySelector("button[aria-label='Edit w1']")).not.toBeNull();
     expect(texts(page, ".leader-empty button")).toEqual(["Hire Counsel"]);
     expect([...page.querySelectorAll("button")].some((one) => one.textContent === "Add a worker" || one.textContent === "Suggest a team")).toBe(false);
-    // Legacy Chief-less paused project gets a Hire Chief well.
-    const none = drawn(<ProjectSettingsDialog bridge={bridge} board={board([member("w1")])} onChanged={nothing} onClose={nothing} />);
-    expect(texts(none, ".leader-empty button")).toEqual(["Hire Chief", "Hire Counsel"]);
     // Up to 2 Counsels are allowed; with 2 hired the Counsel empty well hides.
     const twoCounsels = drawn(
       <ProjectSettingsDialog
@@ -716,9 +699,8 @@ describe("a project's menu and its dialogs", () => {
     expect(folder?.hasAttribute("required")).toBe(true);
     expect(page.querySelector(".folder-pick button")).toBeNull();
     expect(texts(page, "legend")).toEqual(["Leadership", "Team slots", "Specs (Specmint)"]);
-    // Mandatory Chief cannot be removed; own hands starts off; Counsel empty well offers Hire Counsel (0/2).
+    // Mandatory Chief cannot be removed; Counsel empty well offers Hire Counsel (0/2).
     expect(page.querySelector(".leader-card[data-role='chief'] .slot-fire")).toBeNull();
-    expect(page.querySelector("input[aria-label='Do with its own hands: the Chief']")?.hasAttribute("checked")).toBe(false);
     expect(texts(page, ".leader-empty button")).toEqual(["Hire Counsel"]);
     // Team slots open in the same three parts as Project settings: Leads, the tier table from Worker down, image designer.
     expect(page.querySelector("td[aria-label='the lead slot'], table.slots [data-role='lead'], table.slots [data-role='designer'], table.slots [colspan='4']")).toBeNull();
@@ -736,7 +718,7 @@ describe("a project's menu and its dialogs", () => {
   });
 
   it("asks each worker for its role and its tier, the tier unchosen until the person chooses it", () => {
-    const page = drawn(<RoleAndTier draft={{ name: "w1", harness: "pi", model: "", effort: "", read: null, args: [], ownHands: false, role: "worker", tier: "" }} onChange={nothing} about="worker 1" />);
+    const page = drawn(<RoleAndTier draft={{ name: "w1", harness: "pi", model: "", effort: "", read: null, args: [], role: "worker", tier: "" }} onChange={nothing} about="worker 1" />);
     expect(texts(page, "select[aria-label='Role of worker 1'] option")).toEqual([
       "worker: edits project files, integrates work, and runs checks",
       "frontend designer: designs and builds UI layout, styles, and motion",
@@ -751,7 +733,7 @@ describe("a project's menu and its dialogs", () => {
     expect(tier?.value).toBe("");
     expect(texts(page, "select[aria-label='Tier of worker 1'] option")).toEqual(["choose one", "critical", "complex", "standard", "light"]);
     // One chosen is shown chosen, with no empty choice left.
-    const chosen = drawn(<RoleAndTier draft={{ name: "r1", harness: "pi", model: "", effort: "", read: null, args: [], ownHands: false, role: "reviewer", tier: "complex" }} onChange={nothing} about="worker 2" />);
+    const chosen = drawn(<RoleAndTier draft={{ name: "r1", harness: "pi", model: "", effort: "", read: null, args: [], role: "reviewer", tier: "complex" }} onChange={nothing} about="worker 2" />);
     expect(texts(chosen, "select[aria-label='Tier of worker 2'] option")).toEqual(["critical", "complex", "standard", "light"]);
     expect(chosen.querySelector("select[aria-label='Role of worker 2'] option[selected]")?.textContent).toBe("reviewer: reviews finished work and reports numbered findings");
     expect(chosen.querySelector("select[aria-label='Tier of worker 2'] option[selected]")?.textContent).toBe("complex");
@@ -762,7 +744,7 @@ describe("a project's menu and its dialogs", () => {
       { id: "claude", displayName: "Claude Code", installed: true, canGenerateImages: false, supportsMcp: true },
       { id: "devin", displayName: "Devin", installed: false, canGenerateImages: false, supportsMcp: false },
     ];
-    const page = drawn(<MemberFields draft={{ name: "w1", harness: "gone", model: "", effort: "", read: null, args: [], ownHands: false, role: "worker", tier: "" }} harnesses={harnesses} models={{ reads: {}, refresh: nothing }} onChange={nothing} about="w1" />);
+    const page = drawn(<MemberFields draft={{ name: "w1", harness: "gone", model: "", effort: "", read: null, args: [], role: "worker", tier: "" }} harnesses={harnesses} models={{ reads: {}, refresh: nothing }} onChange={nothing} about="w1" />);
     expect(texts(page, "select[aria-label='Harness for w1'] option")).toEqual(["Claude Code", "Devin (not found on this computer)", "gone (not found on this computer)"]);
     // No field for the harness's own arguments.
     expect(page.querySelector("textarea")).toBeNull();

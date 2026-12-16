@@ -142,9 +142,28 @@ impl BoardRuntime {
         };
         let restarts_at_rest =
             self.slots().get(&PaneKey::own(member.id)).is_some_and(|slot| slot.change_at_rest && slot.live.is_some());
-        let switching_to = self.board.ledger().switch_of(member.id)?.map(|switch| {
-            RunsOn { model: switch.model, model_name: switch.model_name, effort: switch.effort, args: Vec::new() }
-                .words(&switch.harness)
+        let uptime = self.uptime_ms();
+        let own_key = PaneKey::own(member.id);
+        let rest_blocker = self.slot_rest_blocker_for(first, uptime, viewer.for_the_person());
+        let at_rest = rest_blocker.is_none();
+        let saved_switch = self.board.ledger().switch_of(member.id)?;
+        let switching_to = saved_switch.as_ref().map(|switch| {
+            RunsOn {
+                model: switch.model.clone(),
+                model_name: switch.model_name.clone(),
+                effort: switch.effort.clone(),
+                args: Vec::new(),
+            }
+            .words(&switch.harness)
+        });
+        let pending_switch = saved_switch.map(|switch| {
+            let to = switching_to.clone().unwrap_or_default();
+            let waiting_on = if first == own_key {
+                rest_blocker.clone()
+            } else {
+                self.slot_rest_blocker_for(own_key, uptime, viewer.for_the_person())
+            };
+            cf_proto::PendingSwitchView { to, skip_history: switch.skip_history, swap: switch.swap, waiting_on }
         });
         // Said only of a terminal that runs on something else than the member does now.
         let started_on = self
@@ -232,13 +251,15 @@ impl BoardRuntime {
             Some(cf_proto::Off::Stopped)
         } else if self.is_paused(member.project_id) && starts_on_resume {
             Some(cf_proto::Off::Paused)
+        } else if waiting_first_start {
+            Some(cf_proto::Off::Starting)
         } else if !has_place
-            || waiting_first_start
             || (member.standing()
                 && member.role == MemberRole::Lead
                 && !has_start_error
                 && !ran
-                && !self.starts_unasked(member))
+                && !self.starts_unasked(member)
+                && unread_count == 0)
         {
             Some(cf_proto::Off::Ready)
         } else {
@@ -249,7 +270,6 @@ impl BoardRuntime {
         Ok(MemberView {
             name: member.name.clone(),
             role: member.role,
-            own_hands: member.own_hands,
             tier: member.tier,
             backup_of,
             harness: member.harness.clone(),
@@ -266,6 +286,8 @@ impl BoardRuntime {
             started_on: started_on.filter(|_| running),
             restarts_at_rest: restarts_at_rest && running,
             switching_to,
+            at_rest,
+            pending_switch,
             note: (!note.is_empty()).then(|| note.join("; ")),
             terminals,
             off,
@@ -1162,5 +1184,156 @@ mod tests {
         assert_eq!(team.view(&w2, Viewer::Person).limit, None);
         ledger.pending_handoff_clear(t2.task.unwrap()).unwrap();
         assert!(team.view(&w2, Viewer::Person).terminals.iter().all(|terminal| terminal.moving_to.is_none()));
+    }
+
+    /// Protocol 22 readiness & rest semantics (`SW-02`, `SW-04`):
+    /// - `waiting_first_start` reports `Off::Starting` (NEVER `Off::Ready`);
+    /// - unstarted on-demand Leads (with `unread == 0`), idle taking members (`!has_place`),
+    ///   and backup rows stay `Off::Ready`;
+    /// - `at_rest` mirrors `slot_rest_blocker` across `telling`, `command_running`, `early_read`,
+    ///   and `stop_guard`;
+    /// - `pending_switch` populates `{ to, skip_history, swap, waiting_on }` alongside `switching_to`.
+    #[tokio::test]
+    async fn switch_readiness_maps_waiting_first_start_to_starting_and_populates_at_rest_and_pending_switch() {
+        let team = Team::new();
+        let ledger = team.rt.board.ledger();
+        let chief = team.member("chief", MemberRole::Chief);
+        let lead = team.member("lead1", MemberRole::Lead);
+        let lead_b = member_on(&team.rt, &team.project, "lead1-b", MemberRole::Lead, "mock", None, Some(lead.id));
+        let worker = team.member("w1", MemberRole::Worker);
+        let worker_b = member_on(&team.rt, &team.project, "w1-b", MemberRole::Worker, "mock", None, Some(worker.id));
+
+        // Unstarted on-demand Lead (`unread == 0`), idle worker (`!has_place`), and backup rows are `Off::Ready`.
+        assert_eq!(team.view(&lead, Viewer::Person).off, Some(cf_proto::Off::Ready));
+        assert_eq!(team.view(&lead_b, Viewer::Person).off, Some(cf_proto::Off::Ready));
+        assert_eq!(team.view(&worker, Viewer::Person).off, Some(cf_proto::Off::Ready));
+        assert_eq!(team.view(&worker_b, Viewer::Person).off, Some(cf_proto::Off::Ready));
+
+        // Queuing work/messages before first start puts Chief and on-demand Lead into `Off::Starting`, NEVER `Off::Ready`.
+        let chief_key = PaneKey::own(chief.id);
+        let lead_key = PaneKey::own(lead.id);
+        team.queue(chief_key);
+        team.queue(lead_key);
+        let chief_view = team.view(&chief, Viewer::Person);
+        let lead_view = team.view(&lead, Viewer::Person);
+        assert_eq!(chief_view.off, Some(cf_proto::Off::Starting), "{chief_view:?}");
+        assert_eq!(lead_view.off, Some(cf_proto::Off::Starting), "{lead_view:?}");
+        // Idle worker that gets a task with an unread message before spawn is also `Off::Starting`.
+        let task_key = team.task(&worker);
+        team.queue(task_key);
+        assert_eq!(team.view(&worker, Viewer::Person).off, Some(cf_proto::Off::Starting));
+
+        // Running Chief pane: `at_rest` and `pending_switch.waiting_on` mirror `slot_rest_blocker`.
+        let pane = team.pane("chief running");
+        let mut telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
+        telling.status(0, Some(ProgramState::Idle));
+        telling.status(0, Some(ProgramState::Working));
+        let live = dummy_live_pane(pane.pane_id(), "rg-chief", telling);
+        team.rt.slots().insert(chief_key, TerminalSlot { live: Some(live), ..Default::default() });
+        ledger
+            .switch_set(
+                chief.id,
+                &cf_ledger::Switch {
+                    harness: "pi".to_owned(),
+                    model: Some("openai/gpt-5.6-luna".to_owned()),
+                    effort: Some("low".to_owned()),
+                    model_name: None,
+                    asked_at_ms: AT,
+                    swap: false,
+                    why: None,
+                    skip_history: true,
+                },
+            )
+            .unwrap();
+
+        let busy = team.view(&chief, Viewer::Person);
+        assert_eq!(busy.off, None);
+        assert!(!busy.at_rest);
+        assert_eq!(busy.switching_to.as_deref(), Some("pi (openai/gpt-5.6-luna · low)"));
+        assert_eq!(
+            busy.pending_switch,
+            Some(cf_proto::PendingSwitchView {
+                to: "pi (openai/gpt-5.6-luna · low)".to_owned(),
+                skip_history: true,
+                swap: false,
+                waiting_on: Some(Hold::Working.reason().to_owned()),
+            })
+        );
+
+        // Once the turn ends and settles, `at_rest` becomes true and `waiting_on` clears to None.
+        {
+            let mut slots = team.rt.slots();
+            let live = slots.get_mut(&chief_key).unwrap().live.as_mut().unwrap();
+            live.telling.status(0, Some(ProgramState::Done));
+        }
+        let rested = team.view(&chief, Viewer::Person);
+        assert!(rested.at_rest);
+        assert_eq!(
+            rested.pending_switch,
+            Some(cf_proto::PendingSwitchView {
+                to: "pi (openai/gpt-5.6-luna · low)".to_owned(),
+                skip_history: true,
+                swap: false,
+                waiting_on: None,
+            })
+        );
+
+        // `command_running` and future `early_read` both make `at_rest == false` and populate `waiting_on`.
+        {
+            let mut slots = team.rt.slots();
+            let live = slots.get_mut(&chief_key).unwrap().live.as_mut().unwrap();
+            live.set_command_running(true);
+        }
+        let cmd_busy = team.view(&chief, Viewer::Person);
+        assert!(!cmd_busy.at_rest);
+        assert_eq!(
+            cmd_busy.pending_switch.as_ref().and_then(|s| s.waiting_on.as_deref()),
+            Some("a harness delivery command is running")
+        );
+        {
+            let mut slots = team.rt.slots();
+            let live = slots.get_mut(&chief_key).unwrap().live.as_mut().unwrap();
+            live.set_command_running(false);
+            live.early_read = Some(EarlyRead {
+                message_id: 1,
+                began: EpochMs::from_raw(AT),
+                deliver_at: team.rt.uptime_ms().saturating_add_ms(60_000),
+                next_line: false,
+            });
+        }
+        let early_busy = team.view(&chief, Viewer::Person);
+        assert!(!early_busy.at_rest);
+        assert_eq!(
+            early_busy.pending_switch.as_ref().and_then(|s| s.waiting_on.as_deref()),
+            Some("waiting for a read message's turn to start")
+        );
+
+        // A `StopGuard` also blocks rest and populates `waiting_on` for a swap pending switch.
+        ledger
+            .switch_set(
+                lead.id,
+                &cf_ledger::Switch {
+                    harness: "mock".to_owned(),
+                    model: None,
+                    effort: None,
+                    model_name: None,
+                    asked_at_ms: AT,
+                    swap: true,
+                    why: None,
+                    skip_history: false,
+                },
+            )
+            .unwrap();
+        team.rt.slots().insert(
+            lead_key,
+            TerminalSlot {
+                stop_guard: Some(StopGuard { pane_id: "old".to_owned(), run_gen: 1, state: StopState::Ending }),
+                ..Default::default()
+            },
+        );
+        let guarded = team.view(&lead, Viewer::Person);
+        assert!(!guarded.at_rest);
+        assert_eq!(guarded.pending_switch.as_ref().map(|s| (s.swap, s.skip_history)), Some((true, false)));
+        assert!(guarded.pending_switch.as_ref().and_then(|s| s.waiting_on.as_deref()).is_some());
     }
 }

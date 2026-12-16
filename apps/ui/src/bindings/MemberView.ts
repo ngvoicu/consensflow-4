@@ -4,14 +4,11 @@ import type { LimitView } from "./LimitView";
 import type { MemberRole } from "./MemberRole";
 import type { Off } from "./Off";
 import type { Osc7501Record } from "./Osc7501Record";
+import type { PendingSwitchView } from "./PendingSwitchView";
 import type { TerminalView } from "./TerminalView";
 import type { Tier } from "./Tier";
 
 export type MemberView = { name: string, role: MemberRole, 
-/**
- * A Chief's or a lead's "do with your own hands": on, it does the work itself.
- */
-ownHands: boolean, 
 /**
  * A member that takes tasks: its work tier. A Chief and a lead have none.
  */
@@ -75,6 +72,16 @@ restartsAtRest: boolean,
  * ("pi (openai/gpt-5.6-luna · low)").
  */
 switchingTo: string | null, 
+/**
+ * Whether this member's terminal is currently at rest (between turns, settled, no command or
+ * early read in flight, no unsent input or recent typing, and no stop guard blocking it).
+ */
+atRest: boolean, 
+/**
+ * A Switch asked for after the member's turn and not yet executed, with its mode and what it
+ * is waiting on (`SW-02`). Left off the wire when none is pending.
+ */
+pendingSwitch?: PendingSwitchView, 
 /**
  * Something its reader should know of the terminal that runs now, and that holds
  * nothing back: its conversation could not be taken up, and it was started on a new

@@ -12,6 +12,7 @@ use std::time::Duration;
 #[cfg(unix)]
 use base64::Engine as _;
 use cf_base::env::Env;
+use cf_harness::{DeliveryDoor, Flag, Harness, LaunchSpec, MemberLaunch, Named, StatusSource};
 use cf_host::board::{BoardConfig, Leftovers};
 use cf_host::proxy::LocalCliProxy;
 use cf_host::relay::splice;
@@ -24,8 +25,9 @@ use cf_host::service::stage_activate;
 use cf_host::session::{ConnectionHealth, HelloOptions, HostSession, SessionError};
 use cf_host::ssh::{SshConfig, SshError};
 use cf_host::wire::{self, LineRead};
+use cf_proto::board::MemberSpec;
 use cf_proto::{
-    BoardCall, BoardReply, HostErrorCode, HostRequest, HostResponse, SessionMode, MIN_PROTOCOL_VERSION,
+    BoardCall, BoardReply, HostErrorCode, HostRequest, HostResponse, MemberRole, SessionMode, MIN_PROTOCOL_VERSION,
     PROTOCOL_VERSION,
 };
 #[cfg(unix)]
@@ -62,6 +64,40 @@ impl RunningHost {
     }
 }
 
+/// A harness whose terminal ends as it starts, so that no test runs one installed here.
+struct NoopHarness;
+
+impl Harness for NoopHarness {
+    fn id(&self) -> &'static str {
+        "noop"
+    }
+
+    fn flags(&self) -> &'static [Flag] {
+        &[]
+    }
+
+    fn launch(&self, _member: &MemberLaunch<'_>) -> LaunchSpec {
+        let (program, args) = if cfg!(windows) {
+            (
+                Env::from_process().text("COMSPEC").unwrap_or(r"C:\Windows\System32\cmd.exe").to_owned(),
+                vec!["/C".to_owned(), "exit".to_owned(), "0".to_owned()],
+            )
+        } else {
+            ("/usr/bin/true".to_owned(), Vec::new())
+        };
+        LaunchSpec {
+            program,
+            args,
+            env: Vec::new(),
+            files: Vec::new(),
+            door: DeliveryDoor::TypedLine { enter_after_ms: 250 },
+            status: StatusSource { settle_ms: 400, first_turn_within_ms: 0 },
+            briefed: true,
+            conversation: Named::NotKept,
+        }
+    }
+}
+
 fn test_board_config(home: &Path) -> BoardConfig {
     let mut env = Env::from_process();
     env.set("HOME", home.to_string_lossy().into_owned());
@@ -71,7 +107,7 @@ fn test_board_config(home: &Path) -> BoardConfig {
         launches_root: home.join("launches"),
         cf4: PathBuf::from("/bin/true"),
         env,
-        harnesses: cf_harness::all(),
+        harnesses: vec![Arc::new(NoopHarness)],
         leftovers: Leftovers::ListOnly,
         #[cfg(feature = "fault-inject")]
         crash_at: None,
@@ -144,8 +180,7 @@ async fn rm15_mandatory_hello_gate_protocol_negotiation_and_persisted_host_id() 
     };
     let (s1, info1) = HostSession::connect_local(&sock, overlap.clone()).await.unwrap();
     assert_eq!(info1.protocol_version, PROTOCOL_VERSION);
-    // Dismissal and draft revisions are additive under protocol 21. Older hosts lack the capabilities.
-    assert_eq!((info1.min_protocol, info1.protocol_version, info1.max_protocol), (21, 21, 21));
+    assert_eq!((info1.min_protocol, info1.protocol_version, info1.max_protocol), (22, 22, 22));
     for capability in [
         "range-negotiation",
         "chunked-replay",
@@ -157,7 +192,6 @@ async fn rm15_mandatory_hello_gate_protocol_negotiation_and_persisted_host_id() 
         "global-rules",
         "question-dismiss",
         "message-revise",
-        "project-add-new",
         "task-outcomes",
     ] {
         assert!(info1.capabilities.iter().any(|c| c == capability), "missing {capability} in {:?}", info1.capabilities);
@@ -312,7 +346,7 @@ async fn rm15_durable_op_id_deduplicates_across_abrupt_transport_disconnect() {
 
     let host = RunningHost::start(sock.clone(), Some(test_board_config(&home))).await;
 
-    // Session 1 connects through relay splice, issues durable ProjectAdd with explicit op_id,
+    // Session 1 connects through relay splice, issues durable ProjectStart with explicit op_id,
     // and drops transport immediately after.
     let (client1_end, relay1_end) = tokio::io::duplex(64 * 1024);
     let host_stream1 = wire::connect(&sock).await.unwrap();
@@ -324,10 +358,21 @@ async fn rm15_durable_op_id_deduplicates_across_abrupt_transport_disconnect() {
     let add_req = HostRequest::Board {
         member: None,
         project: None,
-        call: BoardCall::ProjectAdd {
+        call: BoardCall::ProjectStart {
             dir: proj_dir.to_string_lossy().into_owned(),
             name: Some("Remote Demo".into()),
-            new_project: false,
+            members: vec![MemberSpec {
+                name: "chief".into(),
+                role: MemberRole::Chief,
+                harness: "noop".into(),
+                model: None,
+                effort: None,
+                read: None,
+                args: Vec::new(),
+                tier: None,
+                backup_of: None,
+            }],
+            specs: None,
         },
         session: None,
         op_id: Some("op-rm15-dedup-1".into()),

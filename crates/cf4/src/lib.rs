@@ -274,9 +274,7 @@ struct Need {
 
 /// What a call needs a host to advertise beyond its protocol. A Counsel's draft revised, or
 /// approved as of the revision reviewed, goes only to a host with `message-revise` (`T-606`): one
-/// of before would drop `reviewed`, and could send what the person did not review. A new project
-/// in a folder already in use (`project add --new`) goes only to a host with `project-add-new`:
-/// one of before would read a plain add, and answer with the project already there. A partial or
+/// of before would drop `reviewed`, and could send what the person did not review. A partial or
 /// blocked task outcome goes only to a host with `task-outcomes`: one of before would drop
 /// `outcome` and record a success.
 fn needs_of(call: &BoardCall) -> Option<Need> {
@@ -287,15 +285,6 @@ fn needs_of(call: &BoardCall) -> Option<Need> {
                 "this host does not take revised drafts (it is of a ConsensFlow from before them): nothing was sent",
             refused_again: "it was reached again, but no longer takes revised drafts: nothing was sent again, and \
                             whether the first try was done is not known (see cf4 board)",
-        }),
-        BoardCall::ProjectAdd { new_project: true, .. } => Some(Need {
-            capability: "project-add-new",
-            refused: "this host does not make a new project in a folder already in use (it is of a ConsensFlow \
-                      from before project add --new): nothing was sent. Update ConsensFlow and restart its host, \
-                      then add it again",
-            refused_again: "it was reached again, but no longer makes a new project in a folder already in use: \
-                            nothing was sent again, and whether the first try was done is not known (see cf4 \
-                            project list). Update ConsensFlow and restart its host before adding it again",
         }),
         BoardCall::TaskFinish { outcome: Some(TaskOutcome::Partial | TaskOutcome::Blocked), .. }
         | BoardCall::TaskAccept { outcome: Some(TaskOutcome::Partial | TaskOutcome::Blocked), .. }
@@ -596,6 +585,81 @@ pub fn read_whole_log(mut page: impl FnMut(BoardCall) -> Result<BoardReply, Stri
         before = Some((oldest, number));
     }
     Ok(BoardReply::LogPage { messages: pages.into_iter().rev().flatten().collect(), has_more: false })
+}
+
+struct ProjectAddArgs {
+    dir: String,
+    name: Option<String>,
+    new_project: bool,
+    harness: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    chief_name: Option<String>,
+    chief_args: Vec<String>,
+}
+
+/// Runs `cf4 project add` against `ask`, implementing the locked SC-05 contract:
+/// - Existing-folder lookup (no `--new`, no Chief creation options): read-only `ProjectLookup`.
+/// - Chief creation options without `--new` on a folder that already has a project: refused before
+///   any DB write (`project already exists in <dir>; ...`).
+/// - Ambiguous folder (no `--new`, >1 projects): refused by `ProjectLookup` listing slugs.
+/// - Empty folder (without `--new`) or `--new` on any folder: requires `--harness` before any DB
+///   write, then calls atomic `BoardCall::ProjectStart` with the 1 Chief `MemberSpec`.
+fn run_project_add(
+    req: ProjectAddArgs,
+    mut ask: impl FnMut(BoardCall) -> Result<BoardReply, CallError>,
+) -> Result<(BoardCall, BoardReply), CallError> {
+    let ProjectAddArgs { dir, name, new_project, harness, model, effort, chief_name, chief_args } = req;
+    let has_chief_flags =
+        harness.is_some() || model.is_some() || effort.is_some() || chief_name.is_some() || !chief_args.is_empty();
+    let start_call = |harness: String| BoardCall::ProjectStart {
+        dir: dir.clone(),
+        name,
+        members: vec![cf_proto::board::MemberSpec {
+            name: chief_name.unwrap_or_else(|| "chief".to_owned()),
+            role: cf_proto::MemberRole::Chief,
+            tier: None,
+            harness,
+            model,
+            effort,
+            read: None,
+            args: chief_args,
+            backup_of: None,
+        }],
+        specs: None,
+    };
+    if new_project {
+        let Some(harness) = harness else {
+            return Err(CallError::local(
+                catalog::CatalogError::BOARD_REFUSED,
+                "a new project requires a Chief: pass --harness <harness>",
+            ));
+        };
+        let call = start_call(harness);
+        let reply = ask(call.clone())?;
+        return Ok((call, reply));
+    }
+    let lookup = BoardCall::ProjectLookup { dir: dir.clone() };
+    match ask(lookup.clone()) {
+        Ok(BoardReply::Project { project }) if has_chief_flags => Err(CallError::local(
+            catalog::CatalogError::BOARD_REFUSED,
+            format!(
+                "project already exists in {}; pass --new to create another project here, or omit Chief options to \
+                 look it up",
+                project.dir
+            ),
+        )),
+        Ok(reply) => Ok((lookup, reply)),
+        Err(why) if why.host_code() == Some("not-found") => {
+            let Some(harness) = harness else {
+                return Err(why);
+            };
+            let call = start_call(harness);
+            let reply = ask(call.clone())?;
+            Ok((call, reply))
+        }
+        Err(why) => Err(why),
+    }
 }
 
 /// Whether a reply says the board did not do what was asked: a member whose terminal could
@@ -1046,7 +1110,7 @@ pub fn run(
     // A folder written from the person's home is under the local home only for local hosts;
     // remote `--machine` calls send raw `~` and paths untouched to the remote host (`RM-05`).
     if remote_machine.is_none() {
-        if let Command::Call(BoardCall::ProjectAdd { dir, .. }) = &mut invocation.command {
+        if let Command::ProjectAdd { dir, .. } = &mut invocation.command {
             if let Some(path) = cf_base::paths::from_home(dir, env.user_home().as_deref()) {
                 *dir = path.to_string_lossy().into_owned();
             }
@@ -1308,6 +1372,23 @@ pub fn run(
                 }
             }
         }
+        Command::ProjectAdd { dir, name, new_project, harness, model, effort, chief_name, chief_args } => {
+            let req = ProjectAddArgs { dir, name, new_project, harness, model, effort, chief_name, chief_args };
+            match run_project_add(req, |call| ask(call, None)) {
+                Ok((call, reply)) if not_done(&reply) => {
+                    let _ = write!(err, "{}", show(&call, &reply));
+                    1
+                }
+                Ok((call, reply)) => {
+                    let _ = write!(out, "{}", show(&call, &reply));
+                    0
+                }
+                Err(why) => {
+                    let _ = write!(err, "{}", failed(&why));
+                    1
+                }
+            }
+        }
         Command::Call(ref call) => match ask(call.clone(), None) {
             Ok(reply) if not_done(&reply) => {
                 let _ = write!(err, "{}", show(call, &reply));
@@ -1540,7 +1621,6 @@ mod tests {
                 read: None,
                 args: Vec::new(),
             },
-            BoardCall::MemberHands { name: name(), own_hands: true },
             BoardCall::TaskDelete { task_id: "T-1".to_owned() },
             BoardCall::TasksDeleteFinished,
             BoardCall::Inbox,
@@ -1863,76 +1943,6 @@ mod tests {
         );
     }
 
-    fn add(new_project: bool) -> BoardCall {
-        BoardCall::ProjectAdd { dir: "/work/demo".to_owned(), name: None, new_project }
-    }
-
-    /// `m-3505`: a new project in a folder already in use (`project add --new`) goes only to a
-    /// host that advertises `project-add-new`. One from before (`alpha.30`) would read a plain add
-    /// and answer with the project already there, so nothing is sent to it, and the person is told
-    /// to update and restart it. A plain add goes to any host.
-    #[tokio::test]
-    async fn a_new_project_in_a_used_folder_goes_only_to_a_host_that_makes_one() {
-        let (mut line, _, mut heard) =
-            line_advertising((Does::Answers, &["message-revise"]), (Does::Answers, &[])).await;
-        line.member = None;
-        let refused = within(&line, add(true)).await.unwrap_err();
-        assert!(
-            refused.contains("does not make a new project in a folder already in use")
-                && refused.contains("nothing was sent")
-                && refused.contains("Update ConsensFlow and restart its host"),
-            "{refused}"
-        );
-        assert!(all(&mut heard).is_empty());
-        assert_eq!(within(&line, add(false)).await, Ok(BoardReply::Heard));
-        assert!(
-            matches!(&all(&mut heard)[..], [HostRequest::Board { call, op_id: Some(_), .. }] if *call == add(false))
-        );
-
-        let (mut line, _, mut heard) =
-            line_advertising((Does::Answers, &["project-add-new"]), (Does::Answers, &[])).await;
-        line.member = None;
-        assert_eq!(within(&line, add(true)).await, Ok(BoardReply::Heard));
-        assert!(
-            matches!(&all(&mut heard)[..], [HostRequest::Board { call, op_id: Some(_), .. }] if *call == add(true))
-        );
-    }
-
-    /// Closed under, a new project is sent once more, as it was, only to a host that still makes
-    /// one: rebooted with it, it goes; reached again on a host from before, it does not, and
-    /// whether the first try was done is said to be not known. A plain add still goes there.
-    #[tokio::test]
-    async fn a_new_project_after_a_lost_reply_goes_again_only_to_a_host_that_makes_one() {
-        let (mut line, made, mut heard) = line_between(
-            (Does::Drops, "h1", "b1", &["project-add-new"]),
-            (Does::Answers, "h1", "b2", &["project-add-new"]),
-        )
-        .await;
-        line.member = None;
-        assert_eq!(within(&line, add(true)).await, Ok(BoardReply::Heard));
-        assert_eq!(made.get(), 1);
-        let asked = all(&mut heard);
-        assert!(matches!(&asked[..], [HostRequest::Board { op_id: Some(_), .. }, _]), "{asked:?}");
-        assert_eq!(asked[0], asked[1]);
-
-        let (mut line, made, mut heard) =
-            line_between((Does::Drops, "h1", "b1", &["project-add-new"]), (Does::Answers, "h1", "b2", &[])).await;
-        line.member = None;
-        let failed = within(&line, add(true)).await.unwrap_err();
-        assert!(
-            failed.contains("no longer makes a new project")
-                && failed.contains("is not known (see cf4 project list)")
-                && failed.contains("Update ConsensFlow and restart its host"),
-            "{failed}"
-        );
-        assert_eq!(made.get(), 1);
-        assert_eq!(all(&mut heard).len(), 1);
-        assert!(within(&line, add(true)).await.unwrap_err().contains("nothing was sent"));
-        assert!(all(&mut heard).is_empty());
-        assert_eq!(within(&line, add(false)).await, Ok(BoardReply::Heard));
-        assert!(matches!(&all(&mut heard)[..], [HostRequest::Board { call, .. }] if *call == add(false)));
-    }
-
     fn finish(outcome: Option<TaskOutcome>) -> BoardCall {
         BoardCall::TaskFinish { task_id: Some("T-1".to_owned()), result: "Summary.".to_owned(), outcome }
     }
@@ -1951,8 +1961,7 @@ mod tests {
     /// older hosts.
     #[tokio::test]
     async fn a_non_success_task_outcome_goes_only_to_a_host_that_records_them() {
-        let (line, _, mut heard) =
-            line_advertising((Does::Answers, &["message-revise", "project-add-new"]), (Does::Answers, &[])).await;
+        let (line, _, mut heard) = line_advertising((Does::Answers, &["message-revise"]), (Does::Answers, &[])).await;
         for call in [
             finish(Some(TaskOutcome::Partial)),
             finish(Some(TaskOutcome::Blocked)),
@@ -2100,7 +2109,7 @@ mod tests {
     #[tokio::test]
     async fn a_durable_call_closed_under_twice_is_not_sent_a_third_time() {
         let (line, made, mut heard) = line_on(Does::Drops, Does::Drops).await;
-        let failed = within(&line, BoardCall::MemberHands { name: "w1".to_owned(), own_hands: true }).await;
+        let failed = within(&line, BoardCall::MemberTier { name: "w1".to_owned(), tier: Tier::Complex }).await;
         assert!(failed.unwrap_err().contains("host connection closed"));
         assert_eq!(made.get(), 1);
         let asked = all(&mut heard);
@@ -2871,5 +2880,150 @@ mod tests {
             assert_no_secret(said);
         }
         host.serving.join().unwrap();
+    }
+
+    #[test]
+    fn project_add_matrix_routes_lookup_refusals_and_atomic_start_without_writes() {
+        let project = |slug: &str| ProjectView {
+            slug: slug.to_owned(),
+            name: slug.to_owned(),
+            dir: "/work/demo".to_owned(),
+            description: None,
+            paused: false,
+            specs: None,
+            inbox_for_you: None,
+        };
+        let req = || ProjectAddArgs {
+            dir: "/work/demo".to_owned(),
+            name: None,
+            new_project: false,
+            harness: None,
+            model: None,
+            effort: None,
+            chief_name: None,
+            chief_args: Vec::new(),
+        };
+
+        // 1. Existing-folder lookup: read-only ProjectLookup, zero writes.
+        let mut seen = Vec::new();
+        let (call, reply) = run_project_add(req(), |call| {
+            seen.push(call);
+            Ok(BoardReply::Project { project: project("demo") })
+        })
+        .unwrap();
+        assert_eq!(seen, [BoardCall::ProjectLookup { dir: "/work/demo".to_owned() }]);
+        assert_eq!(call, BoardCall::ProjectLookup { dir: "/work/demo".to_owned() });
+        assert!(matches!(reply, BoardReply::Project { .. }));
+
+        // 2. Chief creation flags without --new on an existing folder: refused before any write.
+        for bad in [
+            ProjectAddArgs { harness: Some("pi".to_owned()), ..req() },
+            ProjectAddArgs { model: Some("m".to_owned()), ..req() },
+            ProjectAddArgs { effort: Some("low".to_owned()), ..req() },
+            ProjectAddArgs { chief_name: Some("boss".to_owned()), ..req() },
+            ProjectAddArgs { chief_args: vec!["--flag".to_owned()], ..req() },
+        ] {
+            let mut calls = Vec::new();
+            let err = run_project_add(bad, |call| {
+                calls.push(call);
+                Ok(BoardReply::Project { project: project("demo") })
+            })
+            .unwrap_err();
+            assert_eq!(calls, [BoardCall::ProjectLookup { dir: "/work/demo".to_owned() }]);
+            assert_eq!(
+                err.message(),
+                "project already exists in /work/demo; pass --new to create another project here, or omit Chief \
+                 options to look it up"
+            );
+        }
+
+        // 3. Ambiguous folder (>1 projects): lookup refusal passes straight through, zero writes.
+        let mut calls = Vec::new();
+        let err = run_project_add(ProjectAddArgs { harness: Some("pi".to_owned()), ..req() }, |call| {
+            calls.push(call);
+            Err(CallError::from_host(
+                "refused",
+                "multiple projects already share /work/demo: a, b — pass --new --harness <harness> to create another \
+                 project here, or use --project <slug>"
+                    .to_owned(),
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(calls.len(), 1);
+        assert!(err.message().contains("multiple projects already share /work/demo: a, b"), "{err}");
+
+        // 4. Empty folder without --harness: refused before any ProjectStart.
+        let mut calls = Vec::new();
+        let err = run_project_add(ProjectAddArgs { model: Some("m".to_owned()), ..req() }, |call| {
+            calls.push(call);
+            Err(CallError::from_host(
+                "not-found",
+                "no project is in /work/demo; a new project requires a Chief: pass --harness <harness>".to_owned(),
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(calls.len(), 1);
+        assert!(err.message().contains("a new project requires a Chief: pass --harness <harness>"), "{err}");
+
+        // 5. Empty folder with --harness: Lookup -> not-found -> atomic ProjectStart with Chief.
+        let mut calls = Vec::new();
+        let (call, reply) = run_project_add(
+            ProjectAddArgs {
+                name: Some("App".to_owned()),
+                harness: Some("codex".to_owned()),
+                model: Some("gpt-6".to_owned()),
+                effort: Some("high".to_owned()),
+                chief_name: Some("boss".to_owned()),
+                chief_args: vec!["--flag".to_owned()],
+                ..req()
+            },
+            |call| {
+                calls.push(call.clone());
+                match call {
+                    BoardCall::ProjectLookup { .. } => Err(CallError::from_host("not-found", "none".to_owned())),
+                    BoardCall::ProjectStart { .. } => Ok(BoardReply::ProjectStarted {
+                        project: project("app"),
+                        chief_failed: Some("not installed".to_owned()),
+                        not_started: Vec::new(),
+                    }),
+                    other => panic!("unexpected call: {other:?}"),
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(matches!(
+            call,
+            BoardCall::ProjectStart {
+                ref dir,
+                ref name,
+                ref members,
+                specs: None,
+            } if dir == "/work/demo"
+                && name.as_deref() == Some("App")
+                && members.len() == 1
+                && members[0].name == "boss"
+                && members[0].role == MemberRole::Chief
+                && members[0].harness == "codex"
+                && members[0].model.as_deref() == Some("gpt-6")
+                && members[0].effort.as_deref() == Some("high")
+                && members[0].args == ["--flag"]
+        ));
+        assert!(matches!(reply, BoardReply::ProjectStarted { chief_failed: Some(_), .. }));
+
+        // 6. --new skips lookup and sends ProjectStart directly (defaulting chief name to "chief").
+        let mut calls = Vec::new();
+        let (call, _) =
+            run_project_add(ProjectAddArgs { new_project: true, harness: Some("pi".to_owned()), ..req() }, |call| {
+                calls.push(call);
+                Ok(BoardReply::ProjectStarted {
+                    project: project("demo-2"),
+                    chief_failed: None,
+                    not_started: Vec::new(),
+                })
+            })
+            .unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(matches!(call, BoardCall::ProjectStart { ref members, .. } if members[0].name == "chief"));
     }
 }

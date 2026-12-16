@@ -25,7 +25,7 @@ export interface Lane {
 }
 
 export interface ChiefLane {
-  member: MemberView | null;
+  member: MemberView;
   cells: Cells;
 }
 
@@ -186,18 +186,16 @@ export function lanesOf(board: BoardView): Lanes {
     return queue.cells;
   };
   const others = empty();
-  let any = false;
   for (const task of board.tasks) {
     const cells = task.assignee !== null ? byName.get(task.assignee)?.cells : task.routed !== null ? routedTo(task.routed) : undefined;
     if (cells) {
       cells[columnOf(task.state)].push(task);
     } else {
       others[columnOf(task.state)].push(task);
-      any = true;
     }
   }
   const chief = board.members.find((member) => member.role === "chief") ?? null;
-  return { chief: chief !== null || any ? { member: chief, cells: others } : null, workers, queues: [...queues.values()] };
+  return { chief: chief && { member: chief, cells: others }, workers, queues: [...queues.values()] };
 }
 
 /** Max individual cards rendered in a cell before collapsing into a stack tile. */
