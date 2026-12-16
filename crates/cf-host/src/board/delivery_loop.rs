@@ -441,7 +441,7 @@ impl BoardRuntime {
             let slot = slots.get_mut(&key).filter(|slot| due(slot))?;
             let live = slot.live.take();
             Self::stop_guard_begin(slot, pane_id, run_gen);
-            slot.guarded_tree = Some(Arc::new(GuardedTree { pane, result: Mutex::new(None) }));
+            slot.guarded_tree = Some(Arc::new(GuardedTree::new(pane)));
             slot.link_stop_since = Some(since);
             if let Some(incident) = &mut slot.link_incident {
                 incident.relaunched = true;

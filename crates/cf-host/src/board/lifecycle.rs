@@ -414,7 +414,7 @@ impl BoardRuntime {
             let mut slots = self.slots();
             let slot = slots.get_mut(&key).ok_or(StaleHandoff)?;
             Self::stop_guard_begin(slot, pane_id, grant.run_gen);
-            slot.guarded_tree = Some(Arc::new(GuardedTree { pane, result: Mutex::new(None) }));
+            slot.guarded_tree = Some(Arc::new(GuardedTree::new(pane)));
             slot.protected_run = Some(run.clone());
         }
         let prepared = ledger.atomic(|| -> Result<T, BoardError> {
@@ -478,8 +478,12 @@ impl BoardRuntime {
             .filter_map(|(&key, slot)| Some((key, slot.protected_run.clone()?, slot.guarded_tree.clone()?)))
             .collect();
         for (key, run, tree) in stops {
-            let result = *tree.result.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let gone = result.unwrap_or_else(|| self.finish_tree(&tree, true));
+            let gone = if tree.is_proven() {
+                true
+            } else {
+                let result = *tree.result.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                result.unwrap_or_else(|| self.finish_tree(&tree, true))
+            };
             let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             self.stop_guard_end(key, &run.pane_id, run.run_gen, gone);
         }
@@ -505,9 +509,7 @@ impl BoardRuntime {
             }
             (run.clone(), slot.guarded_tree.clone())
         };
-        if !tree.is_some_and(|tree| {
-            tree.pane.pane_id() == pane_id && tree.result.try_lock().is_ok_and(|result| *result == Some(true))
-        }) {
+        if !tree.is_some_and(|tree| tree.pane.pane_id() == pane_id && tree.is_proven()) {
             return false;
         }
         let ledger = self.board.ledger();
@@ -561,7 +563,7 @@ impl BoardRuntime {
     /// terminals was waiting for that end waits no more.
     pub(super) fn seen_ended(&self, pane_id: &str) {
         let Some(end) = self.awaited_end(pane_id) else { return };
-        if end.tree.is_some_and(|tree| tree.result.try_lock().is_ok_and(|result| *result == Some(true))) {
+        if end.tree.is_some_and(|tree| tree.is_proven()) {
             self.stop_guard_end(end.key, pane_id, end.run_gen, true);
         }
     }
@@ -962,7 +964,7 @@ impl BoardRuntime {
             if let Some(slot) = self.slots().get_mut(&key).filter(|slot| {
                 slot.guarded_tree.is_none() && slot.stop_guard.as_ref().is_some_and(|g| g.pane_id == live.pane_id)
             }) {
-                slot.guarded_tree = pane.map(|pane| Arc::new(GuardedTree { pane, result: Mutex::new(None) }));
+                slot.guarded_tree = pane.map(|pane| Arc::new(GuardedTree::new(pane)));
             }
             warn_err("revoke_live_grant", self.board.ledger().run_grant_revoke_token(&live.grant, now));
         }
@@ -1027,12 +1029,15 @@ impl BoardRuntime {
         let end = self.awaited_end(pane_id)?;
         // A member-wide sweep cannot take over an off-turn protected wait.
         if !off_turn && self.slots().get(&end.key).is_some_and(|slot| slot.protected_run.is_some()) {
-            return Some(end.tree.is_some_and(|tree| tree.result.try_lock().is_ok_and(|r| *r == Some(true))));
+            return Some(end.tree.is_some_and(|tree| tree.is_proven()));
         }
         Some(end.tree.is_some_and(|tree| self.finish_tree(&tree, off_turn)))
     }
 
     fn finish_tree(&self, tree: &GuardedTree, off_turn: bool) -> bool {
+        if tree.is_proven() {
+            return true;
+        }
         let held = if off_turn { tree.result.lock().ok() } else { tree.result.try_lock().ok() };
         let Some(mut result) = held else { return false };
         if *result == Some(true) {
@@ -1051,6 +1056,9 @@ impl BoardRuntime {
         #[cfg(all(test, unix))]
         let ended = self.stop_result(&tree.pane, ended);
         *result = Some(ended);
+        if ended {
+            tree.mark_proven();
+        }
         ended
     }
 

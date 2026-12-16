@@ -1355,4 +1355,71 @@ mod sw01_person_switch {
         assert_eq!(ledger.switch_of(e.seat).unwrap().as_ref(), Some(&pending));
         assert_eq!(e.member().model, None);
     }
+
+    /// Regression proof for macOS CI `sw_a7_9` failure: once `end_person_switch` has proved the
+    /// outgoing process tree gone (`Some(true)`), a concurrent off-turn waiter (`watch` ->
+    /// `end_leftovers` -> `finish_tree`) momentarily holding `GuardedTree::result` must NEVER
+    /// cause `persist_proof` (`try_lock`) to return `false` and demote the proven stop to
+    /// `EndUnconfirmed` / `"its terminal did not confirm its stop"`.
+    #[tokio::test]
+    async fn sw01_person_switch_proven_stop_not_demoted_when_watcher_holds_tree_lock_observed() {
+        let e = chief_scene();
+        let ledger = e.rt.board.ledger();
+        let (pane, child) = e.tree(e.key).await;
+        let request = cf_ledger::Switch {
+            harness: "stand".into(),
+            model: Some("m-next".into()),
+            effort: None,
+            model_name: None,
+            asked_at_ms: NOW,
+            swap: false,
+            why: None,
+            skip_history: false,
+        };
+        let member = e.member();
+        let taken = {
+            let _turn = e.rt.turn.lock().unwrap();
+            match e.rt.take_person_switch(&member, request, true, lifecycle::ConvCheck::Unchecked, false).unwrap() {
+                lifecycle::TakePersonSwitch::Taken(taken) => taken,
+                lifecycle::TakePersonSwitch::Contended => panic!("unexpected contention"),
+            }
+        };
+
+        // Run the real off-turn process-tree teardown to completion (`*tree.result = Some(true)`).
+        let outcome = e.rt.end_person_switch(&taken);
+        assert!(outcome.gone, "real child teardown must succeed");
+        pane.assert_ended();
+        assert!(matches!(tree::end(&child), Ending::Nothing));
+
+        let tree = e.slot(e.key, |s| s.guarded_tree.clone()).expect("guarded tree retained before stop_guard_end");
+
+        // Simulate `watch -> end_leftovers -> finish_tree` holding `tree.result` at the exact
+        // instant `finish_person_switch` calls `stop_guard_end -> persist_proof` under `self.turn`.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let reply = std::thread::scope(|scope| {
+            let watcher = scope.spawn(move || {
+                let guard = tree.result.lock().unwrap();
+                assert_eq!(*guard, Some(true));
+                locked_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(PATIENCE);
+                drop(guard);
+            });
+            locked_rx.recv_timeout(PATIENCE).unwrap();
+            let res = {
+                let _turn = e.rt.turn.lock().unwrap();
+                e.rt.finish_person_switch(*taken, outcome)
+            };
+            let _ = release_tx.send(());
+            watcher.join().unwrap();
+            res
+        });
+
+        let start = reply.expect("proven stop must never be demoted to EndUnconfirmed by watcher mutex contention");
+        assert_eq!(start, Some(cf_proto::SwitchStart::HandoverQueued));
+        assert!(ledger.switch_of(e.seat).unwrap().is_none());
+        assert_eq!(e.member().model.as_deref(), Some("m-next"));
+        assert!(e.rt.start_blocked(e.key).is_none());
+        assert_eq!(handover_count(&e), 1);
+    }
 }

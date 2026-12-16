@@ -981,6 +981,25 @@ struct GuardedTree {
     /// Held across the tree wait and its result. A concurrent Stop must neither
     /// wait for that work under the turn nor substitute a fresh process scan.
     result: Mutex<Option<bool>>,
+    /// Published once the wait proves the whole tree is gone (`Some(true)`).
+    /// Read lock-free under `self.turn` (`persist_proof`, `seen_ended`, under-turn
+    /// `end_guarded_tree`) so a concurrent off-turn watcher (`end_leftovers`) joining
+    /// `finish_tree` cannot make `try_lock` fail and demote a proven stop to `EndUnconfirmed`.
+    proven: std::sync::atomic::AtomicBool,
+}
+
+impl GuardedTree {
+    fn new(pane: Arc<PaneHandle>) -> Self {
+        Self { pane, result: Mutex::new(None), proven: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    fn is_proven(&self) -> bool {
+        self.proven.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn mark_proven(&self) {
+        self.proven.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Authority captured while the reporting worker was still running. The

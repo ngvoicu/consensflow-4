@@ -743,7 +743,7 @@ impl BoardRuntime {
             if slot.stop_guard.is_none() {
                 Self::stop_guard_begin(slot, pane_id, run.run_gen);
             }
-            slot.guarded_tree.get_or_insert_with(|| Arc::new(GuardedTree { pane, result: Mutex::new(None) }));
+            slot.guarded_tree.get_or_insert_with(|| Arc::new(GuardedTree::new(pane)));
             slot.protected_run.get_or_insert_with(|| run.clone());
             slot.move_to_backup_at_rest = None;
         }

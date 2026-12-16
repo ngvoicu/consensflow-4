@@ -392,14 +392,16 @@ fn sw_a7_4_cross_harness_chief_switch_preserves_history_substantive_request_spec
         &scene,
         "chief",
         &[
-            // Turn 1: reads substantive board request, writes terminal dialogue ending with "OK".
+            // Turn 1: reads w1's T-1 completion notice (leaving T-1 `Done`, awaiting decision).
+            "cf4 inbox > /dev/null",
+            // Turn 2: reads substantive board request, writes terminal dialogue ending with "OK".
             "cf4 inbox > /dev/null \
              && printf 'person\\t1001\\tDesign the OAuth token refresh flow with sliding expiration.\\n' >> \"$STANDIN_RECORD\" \
              && printf 'agent\\t1002\\tDrafted token refresh plan with 15m access tokens. Ready to proceed?\\n' >> \"$STANDIN_RECORD\" \
              && printf 'person\\t1003\\tOK\\n' >> \"$STANDIN_RECORD\"",
-            // Turn 2: reads trailing board "OK" acknowledgment.
+            // Turn 3: reads trailing board "OK" acknowledgment.
             "cf4 inbox > /dev/null",
-            // Turn 3 (after switch to `other`): reads handover and checks `cf4 history`.
+            // Turn 4 (after switch to `other`): reads handover and checks `cf4 history`.
             &format!("cf4 inbox > {} && cf4 history > {}", scene.o("handover.txt"), scene.o("chief-history.txt")),
         ],
     );
@@ -423,16 +425,20 @@ fn sw_a7_4_cross_harness_chief_switch_preserves_history_substantive_request_spec
     scene.member("w1", "worker", &["cf4 inbox > /dev/null && cf4 task finish Implemented refresh endpoint"]);
     scene.cf4_as_chief(&["task", "new", "Implement refresh endpoint", "--brief", "Add sliding refresh.", "--to", "w1"]);
     scene.wait_task("T-1", TaskState::Done);
-
-    // Send substantive board request followed by trailing "OK" acknowledgment.
-    scene.cf4(&["say", "chief", "Coordinate the OAuth token refresh rollout with telemetry."]);
-    wait(20, "chief turn 1 done", || {
+    wait(20, "chief turn 1 done (w1 result read)", || {
         std::fs::read_to_string(format!("{chief_steps}.turn")).is_ok_and(|t| t.trim() == "1")
             && member_shown(&scene, "chief").status.is_some_and(|s| s.state == ProgramState::Done)
     });
-    scene.cf4(&["say", "chief", "OK"]);
+
+    // Send substantive board request followed by trailing "OK" acknowledgment.
+    scene.cf4(&["say", "chief", "Coordinate the OAuth token refresh rollout with telemetry."]);
     wait(20, "chief turn 2 done", || {
         std::fs::read_to_string(format!("{chief_steps}.turn")).is_ok_and(|t| t.trim() == "2")
+            && member_shown(&scene, "chief").status.is_some_and(|s| s.state == ProgramState::Done)
+    });
+    scene.cf4(&["say", "chief", "OK"]);
+    wait(20, "chief turn 3 done", || {
+        std::fs::read_to_string(format!("{chief_steps}.turn")).is_ok_and(|t| t.trim() == "3")
             && member_shown(&scene, "chief").status.is_some_and(|s| s.state == ProgramState::Done)
     });
 
@@ -786,6 +792,8 @@ fn sw_a7_8_scoped_access_counsel_and_lead_handovers_never_leak_private_material(
         "counsel1",
         &[
             "cf4 inbox > /dev/null && printf 'person\\t1001\\tCOUNSEL1_TERMINAL_NOTE\\n' >> \"$STANDIN_RECORD\"",
+            // Turn 2: reads the board's decline notice so no unread board note races the switch.
+            "cf4 inbox > /dev/null",
             &format!("cf4 inbox > {}", scene.o("counsel1-handover.txt")),
         ],
     );
@@ -843,6 +851,10 @@ fn sw_a7_8_scoped_access_counsel_and_lead_handovers_never_leak_private_material(
         panic!("expected Message reply: {declined_json}");
     };
     scene.cf4(&["message", "decline", &to_decline.id, "keep private"]);
+    wait(20, "counsel1 reads decline notice", || {
+        std::fs::read_to_string(format!("{c1_steps}.turn")).is_ok_and(|t| t.trim() == "2")
+            && member_shown(&scene, "counsel1").status.is_some_and(|s| s.state == ProgramState::Done)
+    });
     let (ok, _, err) = scene.cf4_as_raw("counsel2", &["say", "chief", "COUNSEL2_DRAFT_SECRET"]);
     assert!(ok, "counsel2 draft failed: {err}");
 

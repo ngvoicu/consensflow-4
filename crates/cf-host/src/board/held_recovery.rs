@@ -236,7 +236,7 @@ impl BoardRuntime {
                 let live = slot.live.take();
                 let run_gen = live.as_ref().and_then(|live| live.run_gen()).unwrap_or_default();
                 Self::stop_guard_begin(slot, &pane_id, run_gen);
-                slot.guarded_tree = pane.map(|pane| Arc::new(GuardedTree { pane, result: Mutex::new(None) }));
+                slot.guarded_tree = pane.map(|pane| Arc::new(GuardedTree::new(pane)));
                 live
             };
             self.detach_pane(key, live);

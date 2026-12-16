@@ -867,11 +867,18 @@ pub struct Scene {
 
 impl Drop for Scene {
     fn drop(&mut self) {
+        // Release any held launch before stopping the host so `Host::stop()` never blocks on
+        // `Scripted::launch`'s wait loop, and always stop the host BEFORE `_tmp` deletes
+        // `self.root` (and its SQLite store, socket, and `release-launch` sentinel).
+        if self.root.join("hold-launch").exists() || self.root.join("launch-under-way").exists() {
+            let _ = std::fs::remove_file(self.root.join("hold-launch"));
+            let _ = std::fs::write(self.root.join("release-launch"), "");
+        }
+        self.host.stop();
         let Some((repo, branch)) = self.borrowed.take() else {
             return;
         };
         // Everything the scene put into the repository it borrowed is taken out again.
-        self.host.stop();
         let quiet = |args: &[&str]| {
             let _ = Program::new("git").args(args.iter().copied()).cwd(&repo).output();
         };
