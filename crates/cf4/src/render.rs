@@ -850,7 +850,14 @@ fn board_as(view: &BoardView, reader: Reader, now_ms: u64) -> String {
 /// empty-filter messaging (`ITCS-02`).
 fn board_filtered(view: &BoardView, reader: Reader, now_ms: u64, task_filter: Option<BoardTaskFilter>) -> String {
     let mut out = format!("{} ({})\n", view.project.name, view.project.dir);
-    if view.project.paused {
+    if view.project.archived {
+        // Archived, it is restored before it is resumed.
+        out.push_str(if reader.person {
+            "Archived: its team members are not started until it is restored. Restore it with: cf4 project restore\n"
+        } else {
+            "Archived: its team members are not started until the user restores it.\n"
+        });
+    } else if view.project.paused {
         // Said first: nothing below is started by the board until it is resumed.
         out.push_str(if reader.person {
             "Paused: its team members are not started until it is resumed. Resume it with: cf4 project resume\n"
@@ -1563,6 +1570,9 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
                 if let Some(description) = &p.description {
                     let _ = write!(out, "  {description}");
                 }
+                if p.archived {
+                    out.push_str("  [archived]");
+                }
                 out.push('\n');
                 out
             });
@@ -1629,9 +1639,24 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             if !all_ended {
                 out.push_str(" Something one of them started may still be running.");
             }
-            out.push_str(" Resume it with: cf4 project resume\n");
+            out.push_str(if project.archived {
+                " It is archived: restore it with: cf4 project restore\n"
+            } else {
+                " Resume it with: cf4 project resume\n"
+            });
             out
         }
+        BoardReply::ProjectArchived { project } => format!(
+            "{} is archived: kept whole, and none of its terminals is started until it is restored. Restore it \
+             with: cf4 project restore\n",
+            project.name
+        ),
+        BoardReply::ProjectRestored { project } if project.paused => format!(
+            "{} is restored, and stays closed: none of its terminals was started. Resume it with: cf4 project \
+             resume\n",
+            project.name
+        ),
+        BoardReply::ProjectRestored { project } => format!("{} is not archived.\n", project.name),
         BoardReply::Harnesses { harnesses } => harnesses.iter().fold(String::new(), |mut out, h| {
             let _ = writeln!(out, "{}  {}", h.id, if h.installed { "installed" } else { "not found" });
             out
@@ -1971,6 +1996,7 @@ mod tests {
             paused: false,
             specs: None,
             inbox_for_you: None,
+            archived: false,
         };
         let apart = reply(&BoardReply::Projects {
             projects: vec![project("alpha", "/work/a", Some("first")), project("beta", "/work/b", None)],
@@ -1988,6 +2014,57 @@ mod tests {
             "alpha  ALPHA  /work/a\nbeta  BETA  /work/a\ngamma  GAMMA  /work/a/sub\n\
              Projects that share a folder are told apart by short name: pass --project <slug>.\n"
         );
+    }
+
+    /// `m-4335`: an archived project is said to be so in the list, and nothing more is said of one
+    /// that is not; archived, closed again, restored or found not archived, each says what the
+    /// person does next; its board says it is restored before it is resumed.
+    #[test]
+    fn an_archived_project_says_it_is_restored_before_it_is_resumed() {
+        let project = |archived: bool, paused: bool| ProjectView { archived, paused, ..a_board().project };
+        let old = ProjectView {
+            slug: "old".to_owned(),
+            name: "Old".to_owned(),
+            dir: "/work/old".to_owned(),
+            ..project(true, true)
+        };
+        let listed = reply(&BoardReply::Projects { projects: vec![project(false, true), old] });
+        assert_eq!(listed, "demo  Demo  /work/demo\nold  Old  /work/old  [archived]\n");
+        assert_eq!(
+            reply(&BoardReply::ProjectArchived { project: project(true, true) }),
+            "Demo is archived: kept whole, and none of its terminals is started until it is restored. Restore it \
+             with: cf4 project restore\n"
+        );
+        assert_eq!(
+            reply(&BoardReply::ProjectRestored { project: project(false, true) }),
+            "Demo is restored, and stays closed: none of its terminals was started. Resume it with: cf4 project \
+             resume\n"
+        );
+        assert_eq!(reply(&BoardReply::ProjectRestored { project: project(false, false) }), "Demo is not archived.\n");
+        let closed = |archived| BoardReply::ProjectClosed {
+            project: project(archived, true),
+            ended: Vec::new(),
+            all_ended: true,
+        };
+        assert_eq!(
+            reply(&closed(true)),
+            "Demo is closed. No terminal was running. It is archived: restore it with: cf4 project restore\n"
+        );
+        assert_eq!(
+            reply(&closed(false)),
+            "Demo is closed. No terminal was running. Resume it with: cf4 project resume\n"
+        );
+
+        let board = BoardView { project: project(true, true), ..a_board() };
+        let to_the_person = board_as(&board, Reader::PERSON, NOW);
+        assert!(to_the_person.contains(
+            "Archived: its team members are not started until it is restored. Restore it with: cf4 project restore\n"
+        ));
+        let to_the_chief = board_as(&board, Reader::of(Some(MemberRole::Chief), Channel::Cli), NOW);
+        assert!(to_the_chief.contains("Archived: its team members are not started until the user restores it.\n"));
+        for text in [&to_the_person, &to_the_chief] {
+            assert!(!text.contains("Paused:"), "{text}");
+        }
     }
 
     /// `T-606`: a Counsel's draft, first written or written again, says its id, that it still
@@ -2051,6 +2128,7 @@ mod tests {
                 paused: false,
                 specs: None,
                 inbox_for_you: None,
+                archived: false,
             },
             members: Vec::new(),
             tasks: Vec::new(),
@@ -2366,6 +2444,7 @@ mod tests {
                 paused: false,
                 specs: None,
                 inbox_for_you: None,
+                archived: false,
             },
             members: vec![
                 member("chief", MemberRole::Chief, None),
@@ -2426,6 +2505,7 @@ mod tests {
                 paused: false,
                 specs: None,
                 inbox_for_you: None,
+                archived: false,
             },
             members: vec![free_w, paused_w, cool_w],
             tasks: Vec::new(),
@@ -2484,6 +2564,7 @@ mod tests {
                 paused: false,
                 specs: None,
                 inbox_for_you: None,
+                archived: false,
             },
             members: vec![w1],
             tasks: vec![task("T-1", TaskState::Working), task("T-2", TaskState::Done)],
@@ -2754,6 +2835,7 @@ mod tests {
                 paused: true,
                 specs: None,
                 inbox_for_you: None,
+                archived: false,
             },
             members: vec![a_member("chief", MemberRole::Chief), a_member("w1", MemberRole::Worker)],
             tasks: vec![a_task()],
@@ -3148,7 +3230,15 @@ mod tests {
     }
 
     fn osc(state: ProgramState, msg: Option<&str>) -> cf_proto::Osc7501Record {
-        cf_proto::Osc7501Record { state, kind: None, app: None, id: None, progress: None, msg: msg.map(str::to_owned) }
+        cf_proto::Osc7501Record {
+            state,
+            kind: None,
+            app: None,
+            id: None,
+            progress: None,
+            msg: msg.map(str::to_owned),
+            blocked_seq: None,
+        }
     }
 
     fn worker_member() -> MemberView {

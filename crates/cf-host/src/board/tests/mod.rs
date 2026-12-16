@@ -112,6 +112,11 @@ pub(super) fn make_runtime_with(
 
 /// A runtime whose board store is a file, for a second connection to it to make a write fail.
 fn file_runtime(tmp: &Path) -> (Arc<BoardRuntime>, PathBuf) {
+    file_runtime_at(tmp, Arc::new(ManualClock::at(10_000)))
+}
+
+/// As [`file_runtime`], on the board's clock `clock`.
+fn file_runtime_at(tmp: &Path, clock: Arc<ManualClock>) -> (Arc<BoardRuntime>, PathBuf) {
     let db = tmp.join("board.sqlite3");
     let cfg = BoardConfig {
         ledger_path: db.clone(),
@@ -125,7 +130,7 @@ fn file_runtime(tmp: &Path) -> (Arc<BoardRuntime>, PathBuf) {
     };
     let rt = BoardRuntime::open_with(
         Ledger::open(&db).unwrap(),
-        Arc::new(ManualClock::at(10_000)),
+        clock,
         cfg,
         &tmp.join("host.sock"),
         Arc::new(PaneRegistry::new()),

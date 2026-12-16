@@ -65,10 +65,18 @@ use crate::osc7501::Osc7501Record;
 // `"project-add-new"`; `BoardCall::ProjectStart` alone makes a project, and the new
 // `BoardCall::ProjectLookup` only finds the one in a folder. Removed `BoardCall::MemberHands` /
 // `BoardReply::MemberHands`, and `own_hands` of `MemberAdd`, `MemberSpec` and `MemberView`.
+// Later, additive under 22 (no bump, so an older 22 host stays usable): a project archived by the
+// person, `ProjectView::archived` (left out of the wire when not), and `BoardCall::ProjectArchive`
+// / `ProjectRestore` with `BoardReply::ProjectArchived` / `ProjectRestored`, served by a host that
+// advertises `"project-archive"`. And `Osc7501Record::blocked_seq`, which tells one wait for the
+// person in a terminal from the next, left out of the wire while the terminal does not wait.
 pub const PROTOCOL_VERSION: u32 = 22;
 pub const MIN_PROTOCOL_VERSION: u32 = 22;
 /// Only send `MemberMcpBind` and `MemberMcpReady` to a host advertising this capability.
 pub const MEMBER_MCP_CAPABILITY: &str = "member-mcp";
+/// Only send `BoardCall::ProjectArchive` and `BoardCall::ProjectRestore` to a host advertising
+/// this capability: one from before does not know them.
+pub const PROJECT_ARCHIVE_CAPABILITY: &str = "project-archive";
 /// Hard ceiling on a single client request or chunked replay wire frame (1 MiB, `RM-01`/`RM-02`).
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Maximum raw byte payload inside a single `PaneAttached` / `PaneReplayChunk` replay frame (256 KiB).

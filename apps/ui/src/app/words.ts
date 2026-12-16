@@ -815,9 +815,12 @@ function withoutLinkFallback({ name, paneId, terminals, boardLinks, held, off }:
       if (held === prefix) return null;
       if (held.startsWith(`${prefix}; `)) {
         const own = held.slice(prefix.length + 2);
-        // Only this key's generic Resume advice conflicts with its typed hold.
+        // Only this key's generic Resume advice conflicts with its typed hold; an archived
+        // project's is to restore it first.
         const genericResume = own === "project is paused; resume with: cf4 project resume" ||
-          own === "project is paused; only the user can resume it";
+          own === "project is paused; only the user can resume it" ||
+          own === "project is archived; restore with: cf4 project restore" ||
+          own === "project is archived; only the user can restore it";
         if (off === "paused" && genericResume && (heldOnResume(link) || restartPendingFor(link))) return null;
         return own;
       }
@@ -913,12 +916,19 @@ function memberActivity(member: MemberView, nowMs: number): { text: string; lamp
   }
 }
 
-/** Heading and helper line shown inside a terminal card when the terminal is not running. */
-export function notRunningWords(member: MemberView, paused = false, whole = member): [string, string] {
+/**
+ * Heading and helper line shown inside a terminal card when the terminal is not running. An
+ * `archived` project is paused as well, and is restored before anything of it is resumed: every
+ * card of it says so, whatever else holds its member.
+ */
+export function notRunningWords(member: MemberView, paused = false, whole = member, archived = false): [string, string] {
   if (restartPending(whole)) {
     // Every card already shows this key's status in its header.
-    const why = heldBesideLink(member, whole, true) ?? (paused || member.off === "paused" ? "Project paused." : "");
+    const why = heldBesideLink(member, whole, true) ?? (archived ? "Project archived." : paused || member.off === "paused" ? "Project paused." : "");
     return ["No terminal to show.", why];
+  }
+  if (archived) {
+    return ["Project archived.", "Restore this project to Closed before resuming."];
   }
   if (paused || member.off === "paused") {
     if (member.stopped || member.off === "stopped") {

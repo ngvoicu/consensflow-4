@@ -327,6 +327,7 @@ mod tests {
                 paused: false,
                 specs: None,
                 inbox_for_you: None,
+                archived: false,
             },
             members: vec![member("boss", MemberRole::Chief), member("w1", MemberRole::Worker)],
             tasks: vec![TaskView {

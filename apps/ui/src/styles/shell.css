@@ -271,16 +271,57 @@ button:disabled { opacity: .45; cursor: default; }
   text-transform: uppercase;
   color: var(--muted);
 }
-/* 1D vertical stack so project cards keep their natural CF3 height instead of stretching. */
+/* The projects in their groups: Active, Closed, then Archived under its count. 1D vertical
+   stacks, so groups and cards keep their natural height instead of stretching. */
 .projects {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.project-group { flex: none; display: flex; flex-direction: column; gap: 8px; }
+/* A group's name, quieter than the panel's own, ruled off to the panel's edge. */
+.project-group-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 2px 0 6px;
+  font: 600 10px/1 var(--mono);
+  letter-spacing: .12em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.project-group-name::after { content: ""; flex: 1; height: 1px; background: var(--line-soft); }
+.project-group-list {
   list-style: none;
   margin: 0;
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
-/* A project is a card: its name on top, and what the person wrote of it under. */
+/* Archived's name is its fold: the arrow turns down as its cards are shown. */
+.projects-archive-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: -4px 0 -4px -6px;
+  padding: 4px 6px 4px 3px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  cursor: pointer;
+}
+.projects-archive-toggle:hover { background: var(--panel); color: var(--text); }
+.projects-archive-toggle .icon { width: 12px; height: 12px; transition: transform .15s; }
+.projects-archive-toggle[aria-expanded="true"] .icon { transform: rotate(90deg); }
+/* Folded over the project shown. */
+.projects-archive-toggle[data-current="true"] { color: var(--violet); }
+/* A project is a card: its name on top, and what the person wrote of it under. Nothing of it
+   is clipped: its name and slug cut themselves short, and its tools' tips show over its edge. */
 .project {
   flex: none;
   display: flex;
@@ -288,9 +329,12 @@ button:disabled { opacity: .45; cursor: default; }
   border: 1px solid var(--line-soft);
   border-radius: 9px;
   background: rgba(255, 255, 255, .02);
-  overflow: clip;
 }
 .project:hover { background: var(--panel); }
+/* The card in use is over its neighbours, and so is the tip of one of its tools. */
+.project:hover, .project:focus-within { position: relative; z-index: 2; }
+/* Archived cards are put away: quieter until they are the one shown or under the pointer. */
+.project-group[data-group="archived"] .project:not([data-current="true"], :hover, :focus-within) .project-name { color: var(--muted); }
 /* The project shown: lit from its left edge. */
 .project[data-current="true"] {
   border-color: rgba(167, 139, 250, .45);
@@ -326,7 +370,21 @@ button:disabled { opacity: .45; cursor: default; }
    and where the bar is narrow the folder is cut short before it. */
 .session-id .project-shared { color: var(--text); }
 .session-id .project-shared + .project-directory { flex-shrink: 999; }
-/* CF3-style card action footer: Close on active projects, Delete + Resume on paused ones. */
+/* Over the board, of a project shown while it is archived. */
+.project-state {
+  flex: none;
+  align-self: center;
+  padding: 1px 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font: 600 10px/1.5 var(--mono);
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+/* A card's foot: what is done with its project, each act an icon with its name in a tip. Close
+   on an active one; on a closed one Delete apart on the left, Archive and Resume together on the
+   right; Restore on an archived one. */
 .project-tools {
   display: flex;
   align-items: center;
@@ -335,7 +393,21 @@ button:disabled { opacity: .45; cursor: default; }
   padding: 6px 8px;
   border-top: 1px solid var(--line-soft);
 }
-.project-tools .quiet-button { padding: 3px 9px; font-size: 12px; }
+.project-tools .icon-button { width: 26px; height: 24px; border-radius: 6px; }
+.project-tools .icon { width: 14px; height: 14px; }
+.project-tools .icon-button:hover:not(:disabled) { background: var(--panel-raised); }
+.project-action-delete { margin-right: auto; }
+.project-tools .project-action-delete:hover:not(:disabled) {
+  color: var(--danger);
+  border-color: rgba(248, 113, 113, .45);
+  background: rgba(248, 113, 113, .08);
+}
+/* Tips stay inside the list, whose edges would cut them. Sideways, they open from the right edge
+   of the tools on the right and from the left edge of Delete, never past the panel's edge. They
+   open over the card, and under it where the list's top is too near above (`tipSide`). */
+.project-tools .icon-button[data-tip]:is(:hover, :focus-visible)::after { top: auto; bottom: calc(100% + 6px); left: auto; right: 0; z-index: 10; }
+.project-tools[data-tip-side="below"] .icon-button[data-tip]:is(:hover, :focus-visible)::after { top: calc(100% + 6px); bottom: auto; }
+.project-tools .project-action-delete[data-tip]:is(:hover, :focus-visible)::after { left: 0; right: auto; }
 /* A project's menu, opened where it was asked for and over whatever the page draws: it sits
    outside the list, which would clip it. */
 .project-menu {
@@ -364,7 +436,7 @@ button:disabled { opacity: .45; cursor: default; }
 .project-menu button:focus-visible { outline-offset: -2px; }
 .project-menu-danger { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--line); }
 .project-menu-danger button { color: var(--danger); }
-.projects-empty { color: var(--muted); padding: 6px 9px; overflow-wrap: anywhere; }
+.projects-empty { margin: 0; color: var(--muted); padding: 6px 9px; overflow-wrap: anywhere; }
 .projects-empty code, .board-empty code { font: 12px var(--mono); color: var(--text); }
 
 /* Adaptive 2/3/4-column resizable and collapsible workspace (`A2-14`, `A2-15`).

@@ -1,4 +1,4 @@
-import { Fragment, useId, useMemo, useState, useSyncExternalStore } from "react";
+import { Fragment, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { BoardView } from "../bindings/BoardView";
 import type { KeptTask } from "../bindings/KeptTask";
 import type { MemberView } from "../bindings/MemberView";
@@ -8,15 +8,17 @@ import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import type { Link, LinkState } from "../host/link";
 import { Cooldowns, LimitLines, TryAgain, Words } from "./Cooldowns";
+import { useHiddenNotices } from "./hiddenNotices";
 import { useCardsNow, useStopStart } from "./hooks";
 import {
-  attentionWords, type Cells, type ChiefLane, cellOf, gaveUpOn, type GroupRole, groupMarks, type Lane, laneGroupsOf, lanesOf, queueLabel,
+  attentionWords, type Cells, type ChiefLane, cellOf, gaveUpOn, type GroupRole, groupMarks, type InTerminal, type Lane, laneGroupsOf, lanesOf, queueLabel,
   type SharedQueue, waitingForYou,
 } from "./lanes";
 import { keep, kept } from "./layout";
 import { LinkifiedText } from "./markdown";
 import { MemberNote } from "./MemberNote";
 import { Dialog, Icon, ICONS, IconButton, Lamp, OutcomeBadge, Problem } from "./parts";
+import { PROJECT_ACTS, type ProjectAct, type ProjectActs, useProjectActs } from "./projectActs";
 import { outlivesTasks } from "./roles";
 import {
   asTerminal, boardLinkLabels, cardNeeds, columnOf, COLUMNS, heldBesideLink, heldOnResume, inHand, limitPlain, limitWords, linkNeedsAttention,
@@ -38,6 +40,8 @@ export interface BoardActions {
   onChanged: () => void;
   onSaid?: ((words: string) => void) | undefined;
   approvals?: ApprovalReviews | undefined;
+  /** The acts on projects that the window runs, shared with the cards on its left. The board's own where it is drawn alone. */
+  projectActs?: ProjectActs | undefined;
 }
 
 const taskNumber = (id: string) => Number(id.replace(/^T-/i, "")) || 0;
@@ -89,12 +93,15 @@ function partitionFinishedTasks(tasks: readonly TaskView[]): { finished: TaskVie
   return { finished, deletable, kept: keptList };
 }
 
-/** The board: what waits for the person, then every task, a row for each member. */
-export function BoardPage({ bridge, board, actions }: { bridge: Bridge; board: BoardView; actions: BoardActions }) {
+/**
+ * The board: what waits for the person, then every task, a row for each member. `sessionScope`
+ * is the host connected to, for what the window keeps of one host's terminals only.
+ */
+export function BoardPage({ bridge, board, actions, sessionScope }: { bridge: Bridge; board: BoardView; actions: BoardActions; sessionScope?: string | undefined }) {
   return (
     <>
-      {board.project.paused ? <Paused bridge={bridge} board={board} onChanged={actions.onChanged} /> : null}
-      <ForYou bridge={bridge} board={board} actions={actions} />
+      {board.project.paused ? <Paused bridge={bridge} board={board} acts={actions.projectActs} onChanged={actions.onChanged} /> : null}
+      <ForYou bridge={bridge} board={board} actions={actions} sessionScope={sessionScope} />
       <Kanban bridge={bridge} board={board} actions={actions} />
     </>
   );
@@ -104,41 +111,80 @@ export function BoardPage({ bridge, board, actions }: { bridge: Bridge; board: B
  * A paused project: the host opens every project paused, and a closed one is paused, so
  * that no member is started until the person says so. Resume leaves stopped members and
  * terminals held for inspection alone. Say here which members could not start.
+ *
+ * An archived project is paused too, and is restored before it is resumed: its one act here is
+ * Restore, which returns it to closed and starts no terminal. The host refuses its Resume. Where
+ * the window knows of no host that archives (an older one, or none connected), Restore is not offered.
+ *
+ * `acts` are the window's, shared with the project's card: an act under way from either is under
+ * way here, and is not asked for twice. Drawn alone, the board has its own, of the one host it knows.
  */
-export function Paused({ bridge, board, onChanged }: { bridge: Bridge; board: BoardView; onChanged: () => void }) {
-  const [busy, setBusy] = useState(false);
+export function Paused({ bridge, board, acts, onChanged }: { bridge: Bridge; board: BoardView; acts?: ProjectActs | undefined; onChanged: () => void }) {
   const [problem, setProblem] = useState<string | null>(null);
+  const own = useProjectActs(bridge, "");
+  const { canArchive, pending, run } = acts ?? own;
+  const { slug } = board.project;
+  const archived = Boolean(board.project.archived);
+  const mine: ProjectAct = archived ? "restore" : "resume";
+  const underWay = pending.get(slug) ?? null;
   const hasHold = board.members.some((member) => restartPending(member) || member.boardLinks?.some(heldOnResume));
-  const resume = async () => {
-    setBusy(true);
-    setProblem(null);
-    const answer = await ask(bridge, board.project.slug, { call: "projectResume" });
-    setBusy(false);
-    if (!answer.ok) {
-      setProblem(answer.why);
-    } else if (answer.reply.reply === "projectResumed" && answer.reply.not_started.length > 0) {
-      setProblem(`Not started: ${answer.reply.not_started.map((one) => `@${one.member} (${one.why})`).join("; ")}`);
+  const section = useRef<HTMLElement>(null);
+  // Restore takes its own button away: the keyboard stays here, on the line that now offers Resume.
+  const restoredHere = useRef(false);
+  useEffect(() => {
+    if (!archived && restoredHere.current) {
+      restoredHere.current = false;
+      const focused = document.activeElement;
+      if (focused === null || focused === document.body) section.current?.focus();
     }
+  }, [archived]);
+  const act = async () => {
+    const asked = run(slug, mine);
+    if (!asked) {
+      return;
+    }
+    setProblem(null);
+    // Said before the answer: the board may show it restored first.
+    restoredHere.current = archived;
+    const result = await asked;
+    if (!result?.ok) {
+      restoredHere.current = false;
+    }
+    // Answered for a host the window has left: nothing here is that answer's to say.
+    if (!result) {
+      return;
+    }
+    setProblem(result.words);
     onChanged();
   };
+  const name = archived ? "Archived" : "Paused";
   return (
-    <section className="paused" aria-label="Paused">
+    <section className="paused" ref={section} tabIndex={-1} data-archived={archived ? "true" : undefined} aria-label={name}>
       <div className="paused-line">
-        <h2 className="paused-name">Paused</h2>
+        <h2 className="paused-name">{name}</h2>
         <span className="paused-words">
-          {hasHold
-            ? "No terminals run while paused. Resume skips stopped members and terminals held for a board link check."
-            : "No terminals run while paused. Resume restarts active seats; stopped members stay stopped."}
+          {archived
+            ? canArchive
+              ? "Kept whole, and no terminals run. Restore returns it to Closed without starting any; resume it from there."
+              : "Kept whole, and no terminals run. Restore is not available on this host now."
+            : hasHold
+              ? "No terminals run while paused. Resume skips stopped members and terminals held for a board link check."
+              : "No terminals run while paused. Resume restarts active seats; stopped members stay stopped."}
         </span>
-        <button
-          type="button"
-          className="primary-button"
-          disabled={busy}
-          title="Resume this project"
-          onClick={resume}
-        >
-          {busy ? "Resuming…" : "Resume"}
-        </button>
+        {/* Its own button for each act: a second press meant for Restore never lands on Resume. */}
+        {!archived || canArchive ? (
+          <button
+            key={mine}
+            type="button"
+            className="primary-button"
+            disabled={underWay !== null}
+            aria-busy={underWay === mine || undefined}
+            title={`${PROJECT_ACTS[mine].name} this project`}
+            onClick={act}
+          >
+            {underWay === mine ? PROJECT_ACTS[mine].doing : PROJECT_ACTS[mine].name}
+          </button>
+        ) : null}
       </div>
       {problem ? <Problem>{problem}</Problem> : null}
     </section>
@@ -375,24 +421,61 @@ export function PendingApprovalStrip({
   );
 }
 
-/** What waits for the person: pending Counsel drafts, what was written to them, and blocked terminals. */
+/** Which terminal a notice is of: its member's, and its task's where the member has one for each. */
+const terminalOf = ({ member, task }: InTerminal) => `${member.name} ${task ?? ""}`;
+
+/**
+ * What waits for the person: pending Counsel drafts, what was written to them, and blocked
+ * terminals. A blocked terminal's notice can be hidden here, for that wait of that terminal and in
+ * this window only (`hiddenNotices`): the head counts the hidden and shows them again.
+ */
 export function ForYou({
   bridge,
   board,
   actions,
+  sessionScope = "default",
 }: {
   bridge?: Bridge | undefined;
   board: BoardView;
   actions: Pick<BoardActions, "onShowTerminal" | "onInbox"> & Partial<Pick<BoardActions, "onChanged" | "onSaid" | "approvals">>;
+  /** The host connected to; one scope where the window knows of one host only. */
+  sessionScope?: string | undefined;
 }) {
-  const waits = waitingForYou(board);
+  const waits = useMemo(() => waitingForYou(board), [board]);
+  const notices = useHiddenNotices(sessionScope, board.project.slug, waits.inTerminal);
+  const visibleCount = waits.inboxCount + notices.visible.length;
+  const hiddenCount = notices.hidden.length;
+  const section = useRef<HTMLElement>(null);
+  // A press that takes its own button away says where the keyboard goes next: to the button that
+  // undoes a hiding, or to the first of the notices it shows again.
+  const focusNext = useRef<string | null>(null);
+  useEffect(() => {
+    if (focusNext.current !== null) {
+      section.current?.querySelector<HTMLElement>(focusNext.current)?.focus();
+      focusNext.current = null;
+    }
+  });
   return (
-    <section className="foryou" data-empty={waits.count === 0 ? "true" : undefined} aria-label="For you">
+    <section className="foryou" ref={section} data-empty={visibleCount === 0 ? "true" : undefined} aria-label="For you">
       <div className="foryou-head">
         <h2 className="foryou-name">For you</h2>
-        <span className="foryou-status">{waits.count === 0 ? "Nothing waiting" : `${waits.count} waiting`}</span>
+        <span className="foryou-status">{visibleCount === 0 ? "Nothing waiting" : `${visibleCount} waiting`}</span>
+        {hiddenCount > 0 ? (
+          <button
+            type="button"
+            className="foryou-unhide"
+            aria-label={`Show ${hiddenCount} hidden terminal ${hiddenCount === 1 ? "notice" : "notices"}`}
+            onClick={() => {
+              const [first] = notices.hidden;
+              if (first) focusNext.current = `.strip[data-terminal="${CSS.escape(terminalOf(first))}"] button`;
+              notices.showHidden();
+            }}
+          >
+            Show {hiddenCount} hidden
+          </button>
+        ) : null}
       </div>
-      {waits.count > 0 ? (
+      {visibleCount > 0 ? (
         <ul className="strips">
           {waits.pendingApprovals.map((pending) => (
             <PendingApprovalStrip
@@ -405,22 +488,37 @@ export function ForYou({
               onSaid={actions.onSaid}
             />
           ))}
-          {waits.inTerminal.map(({ member, task }) => (
-            <li key={`${member.name} ${task ?? ""}`} className="strip" data-kind="terminal">
-              <div className="strip-line">
-                <span className="strip-number">{member.role === "chief" ? "Chief" : (task ?? board.tasks.find((one) => one.assignee === member.name && inHand(one))?.id ?? "Team member")}</span>
-                <span className="strip-title">
-                  {member.role === "chief" ? "The Chief of Staff" : task !== null ? terminalTitle(member, task) : `@${member.name}`} waits for you in its terminal{member.status?.msg ? `: ${member.status.msg}` : "."}
-                </span>
-                <span className="strip-route">answer it there</span>
-              </div>
-              <div className="strip-actions">
-                <button type="button" className="quiet-button" onClick={() => actions.onShowTerminal(member.name, task)}>
-                  Show terminal
-                </button>
-              </div>
-            </li>
-          ))}
+          {notices.visible.map((waiting) => {
+            const { member, task } = waiting;
+            return (
+              <li key={terminalOf(waiting)} className="strip" data-kind="terminal" data-terminal={terminalOf(waiting)}>
+                <div className="strip-line">
+                  <span className="strip-number">{member.role === "chief" ? "Chief" : (task ?? board.tasks.find((one) => one.assignee === member.name && inHand(one))?.id ?? "Team member")}</span>
+                  <span className="strip-title">
+                    {member.role === "chief" ? "The Chief of Staff" : task !== null ? terminalTitle(member, task) : `@${member.name}`} waits for you in its terminal{member.status?.msg ? `: ${member.status.msg}` : "."}
+                  </span>
+                  <span className="strip-route">answer it there</span>
+                </div>
+                <div className="strip-actions">
+                  <button type="button" className="quiet-button" onClick={() => actions.onShowTerminal(member.name, task)}>
+                    Show terminal
+                  </button>
+                  <button
+                    type="button"
+                    className="note-dismiss strip-hide"
+                    aria-label="Hide this notice"
+                    title="Hide this notice"
+                    onClick={() => {
+                      focusNext.current = ".foryou-unhide";
+                      notices.hide(waiting);
+                    }}
+                  >
+                    ×
+                  </button>
+                </div>
+              </li>
+            );
+          })}
           {waits.unread > 0 ? (
             <li className="strip" data-kind="question">
               <div className="strip-line">

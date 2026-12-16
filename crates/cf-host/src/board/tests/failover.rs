@@ -244,6 +244,35 @@ mod qm04 {
         member_on(&e.rt, &e.project, "reserve", MemberRole::Lead, "stand", Some("reserve-model"), Some(e.seat))
     }
 
+    /// `m-4326`: a Lead's own terminal taken for the board's exchange onto its backup is said to
+    /// be gone at once, while its end is still awaited, not only once the backup runs.
+    #[tokio::test]
+    async fn a_lead_taken_for_its_exchange_is_announced_before_its_end_observed() {
+        let e = Ends::new(MemberRole::Lead);
+        let backup = reserve(&e);
+        let pane = e.pane(e.key);
+        let mut announced = e.rt.subscribe();
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let outcome = std::thread::scope(|scope| {
+            let moved = scope.spawn(|| {
+                let mut outcome = None;
+                teardown::with_delayed_result(ready, resume, || {
+                    outcome = Some(e.rt.moved_to_backup_for(e.key, "signed out", Some(&pane.id), None));
+                });
+                outcome
+            });
+            waiting.recv_timeout(teardown::PATIENCE).unwrap();
+            assert!(e.slot(e.key, |slot| slot.live.is_none()));
+            assert!(announced.try_recv().is_ok(), "its terminal taken is announced while its end is awaited");
+            release.send(()).unwrap();
+            moved.join().unwrap()
+        });
+        assert_eq!(outcome, Some(FailoverOutcome::Moved));
+        pane.assert_ended();
+        assert_eq!(e.member().model, backup.model);
+    }
+
     fn queued(e: &Ends) -> Vec<i64> {
         e.rt.board
             .ledger()
@@ -2707,12 +2736,15 @@ mod qm05 {
             assert!(reviewed, "{case}");
             pane.handle.write_input(b"\x04").unwrap();
             pane.wait_reaped();
-            // The watcher takes its exit: held for the review, its grant revoked.
+            // The watcher takes its exit: held for the review, its grant revoked, and its board
+            // told at once that its terminal ended (`m-4326`).
+            let mut announced = e.rt.subscribe();
             e.rt.pane_ended(e.key, &pane.id);
             e.slot(e.key, |slot| {
                 assert_eq!(slot.pending_exit.as_deref(), Some(pane.id.as_str()), "{case}");
                 assert!(slot.live.is_some() && slot.stop_guard.is_none(), "{case}");
             });
+            assert!(announced.try_recv().is_ok(), "{case}: its end is announced while held for the review");
             assert!(ledger.run_grant_lookup(&pane.pass).unwrap().unwrap().revoked_at_ms.is_some());
             let settle = |end: &mut Option<_>| {
                 if error {

@@ -1439,7 +1439,7 @@ fn hook_heard(rt: &Arc<BoardRuntime>, session: &str) {
 }
 
 /// `f` on `key`'s live pane.
-fn live_mut<T>(rt: &BoardRuntime, key: PaneKey, f: impl FnOnce(&mut LivePane) -> T) -> T {
+pub(super) fn live_mut<T>(rt: &BoardRuntime, key: PaneKey, f: impl FnOnce(&mut LivePane) -> T) -> T {
     f(rt.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()).expect("a live pane"))
 }
 
@@ -2000,7 +2000,7 @@ async fn a_failed_resume_cannot_retire_a_newer_conversation_or_launch() {
     }
 }
 
-mod standing_resume {
+pub(super) mod standing_resume {
     use super::*;
     use cf_harness::record::{Entry, RecordAt, RecordPlace, Who};
     use std::sync::{mpsc, Mutex};
@@ -2062,7 +2062,11 @@ mod standing_resume {
         }
     }
 
-    fn standing(tmp: &Path, words: &[&str], pause: Option<ReadSignal>) -> (Arc<BoardRuntime>, PaneKey, PathBuf) {
+    pub(in crate::board::tests) fn standing(
+        tmp: &Path,
+        words: &[&str],
+        pause: Option<ReadSignal>,
+    ) -> (Arc<BoardRuntime>, PaneKey, PathBuf) {
         standing_at(tmp, words, pause, Arc::new(ManualClock::at(10_000)))
     }
 
@@ -2100,7 +2104,7 @@ mod standing_resume {
         (rt, PaneKey::own(chief.id), record)
     }
 
-    fn start(rt: &Arc<BoardRuntime>) {
+    pub(in crate::board::tests) fn start(rt: &Arc<BoardRuntime>) {
         rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: "chief".into() }).unwrap();
     }
 

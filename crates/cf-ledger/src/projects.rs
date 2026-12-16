@@ -19,12 +19,19 @@ impl Ledger {
             specs_on: None,
             specs_folder: None,
             specs_variant: None,
+            archived: false,
         })
     }
 
     /// Gives a project another name to be shown by. Its short name and its folder stay.
     pub fn project_rename(&self, id: i64, name: &str) -> Result<(), LedgerError> {
         self.exec("UPDATE projects SET name = ?2 WHERE id = ?1", params![id, name])
+    }
+
+    /// Archives a project as of `archived_at_ms`, or restores it with none. Nothing else of it
+    /// changes: its team, tasks, messages and history stay as they are.
+    pub fn project_set_archived(&self, id: i64, archived_at_ms: Option<u64>) -> Result<(), LedgerError> {
+        self.exec("UPDATE projects SET archived_at_ms = ?2 WHERE id = ?1", params![id, archived_at_ms.map(ms)])
     }
 
     /// Writes down what the person says of a project, or takes it away.

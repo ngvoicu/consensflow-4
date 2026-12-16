@@ -434,6 +434,11 @@ pub struct ProjectView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub inbox_for_you: Option<u32>,
+    /// The person archived it: it is kept whole and closed, and none of its terminals is started
+    /// until the person restores it (to closed). Left out of the wire when it is not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub archived: bool,
 }
 
 /// A member to be added: who it is and what it runs on.
@@ -1136,6 +1141,13 @@ pub enum BoardCall {
     /// Ends every terminal of the project, and pauses it. No member is marked as stopped: one
     /// Resume brings them back. The person's alone.
     ProjectClose,
+    /// Archives a closed project: it is kept whole (team, tasks, messages, history, files) and no
+    /// terminal of it is started until it is restored. Refused while any of it runs. The person's
+    /// alone, served by a host that advertises `"project-archive"`.
+    ProjectArchive,
+    /// Restores an archived project to closed: it starts no terminal, and Resume stays the
+    /// person's to give. The person's alone, served by a host that advertises `"project-archive"`.
+    ProjectRestore,
     /// A project with its staff, all of it or nothing: the folder is added as a project and
     /// each member is added to it, one Chief among them, and then its Chief's terminal is
     /// started. The one way a project is made. The person's alone.
@@ -1600,6 +1612,8 @@ impl BoardCall {
             Self::ProjectStart { .. }
             | Self::ProjectClose
             | Self::ProjectResume
+            | Self::ProjectArchive
+            | Self::ProjectRestore
             | Self::ProjectRename { .. }
             | Self::ProjectDescribe { .. }
             | Self::ProjectRemove
@@ -1687,6 +1701,8 @@ impl BoardCall {
             Self::ProjectStart { .. }
             | Self::ProjectClose
             | Self::ProjectResume
+            | Self::ProjectArchive
+            | Self::ProjectRestore
             | Self::ProjectRename { .. }
             | Self::ProjectDescribe { .. }
             | Self::ProjectRemove
@@ -1818,6 +1834,14 @@ pub enum BoardReply {
         project: ProjectView,
         ended: Vec<String>,
         all_ended: bool,
+    },
+    /// A project is archived (or already was): closed, kept whole, and started by nothing.
+    ProjectArchived {
+        project: ProjectView,
+    },
+    /// A project is restored (or was not archived): closed, with none of its terminals started.
+    ProjectRestored {
+        project: ProjectView,
     },
     Harnesses {
         harnesses: Vec<HarnessView>,
@@ -2059,6 +2083,8 @@ mod tests {
             BoardCall::ProjectList,
             BoardCall::ProjectResume,
             BoardCall::ProjectClose,
+            BoardCall::ProjectArchive,
+            BoardCall::ProjectRestore,
             BoardCall::ProjectStart { dir: s(), name: None, members: Vec::new(), specs: None },
             BoardCall::ProjectRename { name: s() },
             BoardCall::ProjectDescribe { description: s() },
@@ -2346,6 +2372,48 @@ mod tests {
         assert!(!back.unreached);
         assert_eq!(back.withheld, None);
         assert_eq!(back.revision, None);
+    }
+
+    /// A project's being archived is additive under protocol 22: left off the wire when it is not,
+    /// so a project not archived reads byte for byte as before, and one from an older host reads
+    /// as not archived. Archiving and restoring change the board, with an `op_id`, and only look
+    /// never.
+    #[test]
+    fn a_project_archived_is_additive_and_its_calls_change_the_board() {
+        let project = ProjectView {
+            slug: "alpha".to_owned(),
+            name: "Alpha".to_owned(),
+            dir: "/work/alpha".to_owned(),
+            description: None,
+            paused: true,
+            specs: None,
+            inbox_for_you: None,
+            archived: false,
+        };
+        let value = serde_json::to_value(&project).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"slug": "alpha", "name": "Alpha", "dir": "/work/alpha", "description": null, "paused": true})
+        );
+        assert_eq!(serde_json::from_value::<ProjectView>(value).unwrap(), project, "one from an older host");
+
+        let archived = ProjectView { archived: true, ..project };
+        let value = serde_json::to_value(&archived).unwrap();
+        assert_eq!(value["archived"], serde_json::json!(true));
+        assert_eq!(serde_json::from_value::<ProjectView>(value).unwrap(), archived);
+
+        for (call, tag) in
+            [(BoardCall::ProjectArchive, "projectArchive"), (BoardCall::ProjectRestore, "projectRestore")]
+        {
+            assert_eq!(serde_json::to_value(&call).unwrap(), serde_json::json!({ "call": tag }));
+            assert!(call.is_durable_mutation() && !call.is_read_only(), "{call:?}");
+        }
+        let reply = BoardReply::ProjectArchived { project: archived.clone() };
+        let value = serde_json::to_value(&reply).unwrap();
+        assert_eq!(value["reply"], serde_json::json!("projectArchived"));
+        assert_eq!(serde_json::from_value::<BoardReply>(value).unwrap(), reply);
+        let value = serde_json::to_value(BoardReply::ProjectRestored { project: archived }).unwrap();
+        assert_eq!(value["reply"], serde_json::json!("projectRestored"));
     }
 
     /// `T-606`: a draft's revision, the revision an approval reviewed, and a Counsel's revise are

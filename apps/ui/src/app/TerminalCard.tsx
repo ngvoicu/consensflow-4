@@ -62,6 +62,7 @@ export function TerminalCard({
   bridge,
   project,
   paused = false,
+  archived = false,
   member: whole,
   counsels,
   terminal = null,
@@ -80,6 +81,8 @@ export function TerminalCard({
   bridge: Bridge;
   project: string;
   paused?: boolean | undefined;
+  /** Archived, and so paused: restored (to closed) before it is resumed. */
+  archived?: boolean | undefined;
   member: MemberView;
   /** Active Counsel seats on the board; enables explicit copy-to-Counsel from History (`ITCS-03`). */
   counsels?: MemberView[] | undefined;
@@ -132,7 +135,7 @@ export function TerminalCard({
     </span>
   ));
   // A card shows one task, but Start acts on all of the member's tasks.
-  const [what, why] = notRunningWords(member, paused, whole);
+  const [what, why] = notRunningWords(member, paused, whole, archived);
   const canStart =
     !paused &&
     !member.running &&

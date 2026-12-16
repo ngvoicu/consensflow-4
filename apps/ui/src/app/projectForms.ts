@@ -118,6 +118,44 @@ export function projectsInFolder(projects: readonly ProjectView[], dir: string, 
   return projects.filter((one) => one.slug !== except && sameProjectDir(one.dir, dir));
 }
 
+/** A project as it is said where one is acted on: by its name, and its slug too where it shares its folder. */
+export function projectSaid(projects: readonly ProjectView[], one: ProjectView): string {
+  return projectsInFolder(projects, one.dir, one.slug).length > 0 ? `${one.name} (${one.slug})` : one.name;
+}
+
+/** The list on the left in its three groups, each in the order the host lists its projects. */
+export interface ProjectGroups {
+  /** At work: neither closed nor archived. */
+  active: ProjectView[];
+  /** Closed, to be resumed. */
+  closed: ProjectView[];
+  /** Put away by the person: restored to closed before it is resumed. */
+  archived: ProjectView[];
+}
+
+/** The group a project is listed in. Archived is told apart from closed: the host opens every project closed, and archives none. */
+export function projectGroup(one: ProjectView): keyof ProjectGroups {
+  return one.archived ? "archived" : one.paused ? "closed" : "active";
+}
+
+export function groupProjects(projects: readonly ProjectView[]): ProjectGroups {
+  const groups: ProjectGroups = { active: [], closed: [], archived: [] };
+  for (const one of projects) {
+    groups[projectGroup(one)].push(one);
+  }
+  return groups;
+}
+
+/**
+ * The project to show once `slug` is archived: the first still active, else the first closed.
+ * With every other project archived too it stays on `slug`, which says how to restore it. `slug`
+ * is left out by name: the list may not have heard of its archiving yet.
+ */
+export function nextProjectAfterArchive(projects: readonly ProjectView[], slug: string): string {
+  const { active, closed } = groupProjects(projects.filter((one) => one.slug !== slug));
+  return (active[0] ?? closed[0])?.slug ?? slug;
+}
+
 /** "Alpha (alpha)", "Alpha (alpha) and Beta (beta)": projects by name, told apart by their slugs. */
 export function projectsNamed(projects: readonly ProjectView[]): string {
   const said = projects.map((one) => `${one.name} (${one.slug})`);
@@ -363,17 +401,19 @@ export function roleWords(member: { role: MemberRole; tier: Tier | null; backupO
 
 /**
  * The project to show when the list of projects changes: the one shown, while it is in the
- * list; the one just started, until the list has heard of it; otherwise the first. `null`
- * keeps what is shown.
+ * list, archived or not; the one just started, until the list has heard of it; otherwise the
+ * first as the list on the left has them, an active one before a closed one before an archived
+ * one. `null` keeps what is shown.
  */
-export function projectToShow(listed: string[] | null, shown: string | null, justStarted: string | null): string | null {
-  if (!listed || listed.length === 0 || (shown !== null && listed.includes(shown))) {
+export function projectToShow(projects: readonly ProjectView[] | null, shown: string | null, justStarted: string | null): string | null {
+  if (!projects || projects.length === 0 || (shown !== null && projects.some((one) => one.slug === shown))) {
     return null;
   }
   if (shown !== null && shown === justStarted) {
     return null;
   }
-  return listed[0] ?? null;
+  const { active, closed, archived } = groupProjects(projects);
+  return (active[0] ?? closed[0] ?? archived[0])?.slug ?? null;
 }
 
 /** Maximum parallel primary instances allowed inside one multi-instance slot. */

@@ -214,6 +214,8 @@ impl BoardRuntime {
             let Ok(run) = self.take_exchange(&member, backup, switch, &pane, None, until) else {
                 return FailoverOutcome::Stale;
             };
+            // Its terminal is no longer the seat's: shown now, not once the backup runs.
+            self.announce_ended(key.member);
             drop(held);
             drop(_turn);
             return self.wait_exchange(&run);

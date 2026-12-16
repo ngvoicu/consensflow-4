@@ -6,7 +6,9 @@ import type { BoardView } from "../bindings/BoardView";
 import type { HostEvent } from "../bindings/HostEvent";
 import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
+import type { MemberView } from "../bindings/MemberView";
 import type { MessageView } from "../bindings/MessageView";
+import type { ProjectView } from "../bindings/ProjectView";
 import claudeUrl from "../terminal/replays/claude.bin?url";
 import codexUrl from "../terminal/replays/codex.bin?url";
 import piUrl from "../terminal/replays/pi.bin?url";
@@ -82,13 +84,69 @@ export function fixtureLogPage(call: { task_id?: string; before_id?: string; lim
   return { messages: candidates.slice(Math.max(0, candidates.length - want)), has_more: candidates.length > want };
 }
 
-/** Whether the made-up project is paused: Close in the preview pauses it, Resume opens it. */
-let paused = false;
+/**
+ * The made-up projects, as the list on the left groups them: the board's own and one more at
+ * work, one closed, one archived. Close, Resume, Archive and Restore in the preview move them
+ * between the groups as the host does, and change nothing else.
+ */
+const PROJECTS: ProjectView[] = [
+  BOARD.project,
+  { slug: "ledger", name: "ledger", dir: "/Users/demo/projects/ledger", description: null, paused: false },
+  { slug: "cellar", name: "cellar", dir: "/Users/demo/projects/cellar", description: "what is kept downstairs", paused: true },
+  { slug: "attic", name: "attic", dir: "/Users/demo/projects/attic", description: null, paused: true, archived: true },
+];
+
+/** A member of a project that is not at work: no terminal, for the reason the host gives. */
+const atRest = (member: MemberView, project: ProjectView): MemberView => ({
+  ...member,
+  paneId: null,
+  running: false,
+  status: null,
+  unread: 0,
+  terminals: [],
+  off: project.paused ? "paused" : "ready",
+  held: project.archived ? "project is archived; restore with: cf4 project restore" : project.paused ? "project is paused; resume with: cf4 project resume" : null,
+});
+
+const NO_PROJECT: HostResponse = { kind: "error", code: "refused", message: "no such project" };
 
 class FixtureLink implements Link {
   private listeners = new Set<(event: HostEvent) => void>();
-  private readonly connected: LinkState = { kind: "connected", hostVersion: "made up", since: 1 };
+  private readonly connected: LinkState = {
+    kind: "connected",
+    hostVersion: "made up",
+    since: 1,
+    host: { hostId: "made-up", bootId: "made-up", os: "macos", arch: "aarch64", hostname: "demo", homeDir: "/Users/demo", pathSep: "/", capabilities: ["project-archive"] },
+  };
   private nextMessageSeq = LOG.length;
+  private projects = PROJECTS.map((one) => ({ ...one }));
+  private change = BOARD.change;
+
+  /** The board of a made-up project: the recorded one while it is at work, and its team at rest otherwise. */
+  private boardOf(project: ProjectView): BoardView {
+    const atWork = project.slug === BOARD.project.slug && !project.paused;
+    return atWork
+      ? { ...BOARD, project, change: this.change }
+      : { ...BOARD, project, change: this.change, unreadForYou: 0, tasks: project.slug === BOARD.project.slug ? BOARD.tasks : [], members: BOARD.members.map((member) => atRest(member, project)) };
+  }
+
+  /** Changes a made-up project and says so, as the host does: the list and its board are asked for again. */
+  private become(slug: string | null, group: "active" | "closed" | "archived"): ProjectView | null {
+    const at = this.projects.findIndex((one) => one.slug === slug);
+    const was = this.projects[at];
+    if (!was) {
+      return null;
+    }
+    const { archived: _, ...rest } = was;
+    const now: ProjectView = { ...rest, paused: group !== "active", ...(group === "archived" ? { archived: true } : {}) };
+    this.projects[at] = now;
+    this.change += 1;
+    const event: HostEvent = { event: "boardChanged", project: now.slug, change: this.change, listed: true };
+    queueMicrotask(() => {
+      for (const listener of this.listeners) listener(event);
+    });
+    return now;
+  }
   state(): LinkState {
     return this.connected;
   }
@@ -117,16 +175,48 @@ class FixtureLink implements Link {
       case "board":
         switch (request.call.call) {
           case "projectList":
-            return { kind: "board", reply: { reply: "projects", projects: [{ ...BOARD.project, paused }, { slug: "ledger", name: "ledger", dir: "/Users/demo/projects/ledger", description: null, paused: false }] } };
-          case "show":
-            return { kind: "board", reply: { reply: "board", board: { ...BOARD, project: { ...BOARD.project, paused } } } };
-          // Close pauses the made-up project and Resume opens it again, as the host does.
-          case "projectClose":
-            paused = true;
-            return { kind: "board", reply: { reply: "projectClosed", project: { ...BOARD.project, paused }, ended: BOARD.members.map((member) => member.name), all_ended: true } };
-          case "projectResume":
-            paused = false;
-            return { kind: "board", reply: { reply: "projectResumed", project: { ...BOARD.project, paused }, started: BOARD.members.map((member) => member.name), not_started: [] } };
+            // A list of its own each time, as the host's is: the window tells a new list by that.
+            return { kind: "board", reply: { reply: "projects", projects: [...this.projects] } };
+          case "show": {
+            const project = this.projects.find((one) => one.slug === request.project);
+            return project
+              ? { kind: "board", reply: { reply: "board", board: this.boardOf(project) } }
+              : { kind: "error", code: "refused", message: `no project ${request.project ?? ""}` };
+          }
+          // Close pauses a made-up project and Resume opens it again; Archive puts a closed one
+          // away and Restore returns it to closed. Each is refused as the host refuses it.
+          case "projectClose": {
+            // An archived project is closed already, and stays archived.
+            const archived = this.projects.some((one) => one.slug === request.project && one.archived);
+            const project = this.become(request.project, archived ? "archived" : "closed");
+            return project
+              ? { kind: "board", reply: { reply: "projectClosed", project, ended: BOARD.members.map((member) => member.name), all_ended: true } }
+              : NO_PROJECT;
+          }
+          case "projectResume": {
+            const was = this.projects.find((one) => one.slug === request.project);
+            if (was?.archived) {
+              return { kind: "error", code: "refused", message: `${was.name} is archived; restore it first before resuming (cf4 project restore)` };
+            }
+            const project = this.become(request.project, "active");
+            return project
+              ? { kind: "board", reply: { reply: "projectResumed", project, started: BOARD.members.map((member) => member.name), not_started: [] } }
+              : NO_PROJECT;
+          }
+          case "projectArchive": {
+            const was = this.projects.find((one) => one.slug === request.project);
+            if (was && !was.paused) {
+              return { kind: "error", code: "refused", message: `${was.name} is active; close it first before archiving (cf4 project close)` };
+            }
+            const project = this.become(request.project, "archived");
+            return project ? { kind: "board", reply: { reply: "projectArchived", project } } : NO_PROJECT;
+          }
+          case "projectRestore": {
+            // Restore only takes a project out of Archived: one in use stays in use.
+            const active = this.projects.some((one) => one.slug === request.project && !one.paused);
+            const project = this.become(request.project, active ? "active" : "closed");
+            return project ? { kind: "board", reply: { reply: "projectRestored", project } } : NO_PROJECT;
+          }
           case "inbox":
             return {
               kind: "board",

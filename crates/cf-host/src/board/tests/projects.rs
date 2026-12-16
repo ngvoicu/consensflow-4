@@ -1406,3 +1406,360 @@ async fn a_terminal_set_to_take_up_the_latest_is_not_started_once_another_board_
     assert!(why.contains("another board works in that folder too (beta)") && why.contains("--resume <id>"), "{why}");
     assert_eq!(started("lead4"), (true, None));
 }
+
+/// What `member` of `p`'s terminal is held for, as `caller` is shown it.
+fn held_of(rt: &BoardRuntime, p: &cf_ledger::Project, caller: &Caller, member: &str) -> Option<String> {
+    let p = rt.board.ledger().project(p.id).unwrap().unwrap();
+    let board = rt.view(&p, caller).unwrap();
+    board.members.into_iter().find(|shown| shown.name == member).and_then(|shown| shown.held)
+}
+
+/// `m-4335`: a project is archived only once closed, none of its terminals running. Archived, it
+/// is kept whole and closed over a restart of the host (its team, tasks, history, launch folder
+/// and files); nothing resumes it or starts a member of it, what waits unread included, and
+/// closing it again keeps it archived. Restored, it is closed with none of its terminals started,
+/// and the person's Resume starts it. Each is done once for its `op_id`, and archived again it
+/// keeps when it was first archived.
+#[tokio::test]
+async fn a_closed_project_archived_is_kept_whole_over_a_restart_and_restored_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::at(NOW));
+    let (rt, db) = file_runtime_at(tmp.path(), clock.clone());
+    let p = project_with_chief(&rt, tmp.path(), "p");
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let chief = rt.board.ledger().chief(p.id).unwrap().unwrap();
+    rt.handle(None, Some("p"), None, None, task_for_w1("Kept")).unwrap();
+    said_in(rt.board.ledger(), &chief, None, "sess-chief", "Chief said this.");
+    let launched = tmp.path().join("launches").join("p").join("chief").join("role.md");
+    std::fs::create_dir_all(launched.parent().unwrap()).unwrap();
+    std::fs::write(&launched, "brief").unwrap();
+    let kept = Path::new(&p.dir).join("keep.txt");
+    std::fs::write(&kept, "work").unwrap();
+    let archive = |rt: &Arc<BoardRuntime>, op| rt.handle(None, Some("p"), None, op, BoardCall::ProjectArchive);
+    let restore = |rt: &Arc<BoardRuntime>, op| rt.handle(None, Some("p"), None, op, BoardCall::ProjectRestore);
+    let archived_at = || -> Option<i64> {
+        let sql = rusqlite::Connection::open(&db).unwrap();
+        sql.query_row("SELECT archived_at_ms FROM projects WHERE slug = 'p'", [], |row| row.get(0)).unwrap()
+    };
+    let nothing_runs = |rt: &BoardRuntime| rt.slots().values().all(|slot| slot.live.is_none());
+
+    // Active: refused. Closed, but with a terminal of it still running: refused as well.
+    let active = archive(&rt, None).unwrap_err().to_string();
+    assert!(active.contains("p is active; close it first before archiving (cf4 project close)"), "{active}");
+    rt.handle(None, Some("p"), None, None, BoardCall::ProjectClose).unwrap();
+    calls_from(&rt, PaneKey { member: w1.id, task: Some(1) }, "rg-w1");
+    let running = archive(&rt, None).unwrap_err().to_string();
+    assert!(running.contains("p is active; close it first"), "{running}");
+    rt.slots().clear();
+    assert_eq!(archived_at(), None);
+
+    let BoardReply::ProjectArchived { project } = archive(&rt, Some("op-archive")).unwrap() else { panic!() };
+    assert!(project.archived && project.paused, "{project:?}");
+    assert_eq!(archived_at(), Some(i64::try_from(NOW).unwrap()));
+    clock.advance(5_000);
+    assert!(matches!(archive(&rt, None).unwrap(), BoardReply::ProjectArchived { project } if project.archived));
+    assert_eq!(archived_at(), Some(i64::try_from(NOW).unwrap()), "archived again, as of when it first was");
+
+    // Nothing starts it.
+    let resume = rt.handle(None, Some("p"), None, None, BoardCall::ProjectResume).unwrap_err().to_string();
+    assert!(resume.contains("p is archived; restore it first before resuming (cf4 project restore)"), "{resume}");
+    for name in ["chief", "w1"] {
+        let start = rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: name.into() });
+        let why = start.unwrap_err().to_string();
+        assert!(why.contains(&format!("p is archived; restore it first before starting {name}")), "{why}");
+    }
+    rt.deliver();
+    assert!(nothing_runs(&rt) && rt.is_paused(p.id));
+    let closed = rt.handle(None, Some("p"), None, None, BoardCall::ProjectClose).unwrap();
+    assert!(
+        matches!(&closed, BoardReply::ProjectClosed { project, ended, all_ended: true }
+        if project.archived && project.paused && ended.is_empty()),
+        "{closed:?}"
+    );
+    assert_eq!(
+        held_of(&rt, &p, &Caller::Person, "chief").as_deref(),
+        Some("project is archived; restore with: cf4 project restore")
+    );
+    let team: Vec<i64> = rt.board.ledger().members(p.id).unwrap().into_iter().map(|m| m.id).collect();
+    drop(rt);
+
+    // A restart of the host: archived, closed, and whole.
+    let (rt, _) = file_runtime_at(tmp.path(), clock.clone());
+    let ledger = rt.board.ledger();
+    assert!(ledger.project(p.id).unwrap().unwrap().archived && rt.is_paused(p.id));
+    let BoardReply::Projects { projects } = rt.handle(None, None, None, None, BoardCall::ProjectList).unwrap() else {
+        panic!()
+    };
+    assert!(projects[0].archived && projects[0].paused, "{projects:?}");
+    assert_eq!(ledger.members(p.id).unwrap().into_iter().map(|m| m.id).collect::<Vec<_>>(), team);
+    assert_eq!(ledger.tasks(p.id).unwrap().into_iter().map(|task| task.title).collect::<Vec<_>>(), ["Kept"]);
+    assert!(history_of(&rt, "p", "chief").contains("Chief said this."));
+    assert!(launched.is_file());
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "work");
+    rt.deliver();
+    assert!(nothing_runs(&rt));
+
+    // Restored: closed, with nothing started. The first archive's op_id has its first reply, and
+    // archives nothing again.
+    let BoardReply::ProjectRestored { project } = restore(&rt, Some("op-restore")).unwrap() else { panic!() };
+    assert!(!project.archived && project.paused, "{project:?}");
+    assert_eq!(archived_at(), None);
+    assert!(nothing_runs(&rt) && rt.is_paused(p.id));
+    assert!(
+        matches!(archive(&rt, Some("op-archive")).unwrap(), BoardReply::ProjectArchived { project } if project.archived)
+    );
+    assert_eq!(archived_at(), None);
+    assert!(matches!(restore(&rt, None).unwrap(), BoardReply::ProjectRestored { project } if project.paused));
+    assert_eq!(
+        held_of(&rt, &p, &Caller::Person, "chief").as_deref(),
+        Some("project is paused; resume with: cf4 project resume")
+    );
+
+    // The person resumes it; restoring a project that is not archived leaves it running.
+    let resumed = rt.handle(None, Some("p"), None, None, BoardCall::ProjectResume).unwrap();
+    assert!(matches!(&resumed, BoardReply::ProjectResumed { started, .. } if started.contains(&"chief".to_owned())));
+    assert!(!rt.is_paused(p.id));
+    let again = restore(&rt, None).unwrap();
+    assert!(matches!(&again, BoardReply::ProjectRestored { project } if !project.archived && !project.paused));
+    assert!(!rt.is_paused(p.id));
+}
+
+/// `m-4335`: archiving and restoring are the person's alone; no member of an archived project is
+/// started, whatever its role, a worker with a task in hand included, and its members are told
+/// only the user restores it.
+#[tokio::test]
+async fn only_the_person_archives_or_restores_and_no_member_of_an_archived_project_starts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_with_chief(&rt, tmp.path(), "p");
+    for (name, role) in [("lead1", MemberRole::Lead), ("counsel", MemberRole::Counsel), ("w1", MemberRole::Worker)] {
+        member_on(&rt, &p, name, role, "mock", None, None);
+    }
+    rt.handle(None, Some("p"), None, None, task_for_w1("In hand")).unwrap();
+    let chief = rt.board.ledger().chief(p.id).unwrap().unwrap();
+    rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, NOW).unwrap();
+    calls_from(&rt, PaneKey::own(chief.id), "rg-chief");
+    for call in [BoardCall::ProjectArchive, BoardCall::ProjectRestore] {
+        let refused = rt.handle(Some("rg-chief"), Some("p"), None, Some("op-member"), call.clone()).unwrap_err();
+        assert!(matches!(refused, BoardError::NotAllowed(_)), "{call:?}: {refused}");
+    }
+    rt.slots().clear();
+    rt.handle(None, Some("p"), None, None, BoardCall::ProjectClose).unwrap();
+    rt.handle(None, Some("p"), None, None, BoardCall::ProjectArchive).unwrap();
+    for name in ["chief", "lead1", "counsel", "w1"] {
+        let start = rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: name.into() });
+        let why = start.unwrap_err().to_string();
+        assert!(
+            why.contains(&format!("p is archived; restore it first before starting {name} (cf4 project restore)")),
+            "{name}: {why}"
+        );
+    }
+    assert!(rt.slots().values().all(|slot| slot.live.is_none()));
+    assert!(rt.board.ledger().project(p.id).unwrap().unwrap().archived);
+    assert_eq!(
+        held_of(&rt, &p, &Caller::Member(chief), "chief").as_deref(),
+        Some("project is archived; only the user can restore it")
+    );
+}
+
+/// `m-4335`, `MPSF`: archiving a board leaves another in its folder as it was, its terminal
+/// running; and the archived one is still a board of that folder: the latest conversation there is
+/// still refused to the other's members, and a lookup of the folder names both. Restored, it
+/// leaves the other as it was again.
+#[tokio::test]
+async fn a_board_archived_leaves_the_other_in_its_folder_running_and_still_shares_the_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = runtime_of_named_harnesses(tmp.path());
+    let dir = cf_base::paths::canonical(tmp.path()).unwrap().join("shared");
+    std::fs::create_dir_all(&dir).unwrap();
+    let board_in = |slug: &str| {
+        let p = rt.board.ledger().project_add(slug, slug, &dir.to_string_lossy(), 1).unwrap();
+        let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+        (p, chief)
+    };
+    let ((alpha, _), (beta, beta_chief)) = (board_in("alpha"), board_in("beta"));
+    rt.board.ledger().run_grant_issue("rg-beta-chief", beta_chief.id, None, 1, NOW).unwrap();
+    calls_from(&rt, PaneKey::own(beta_chief.id), "rg-beta-chief");
+    let beta_runs = || {
+        let slots = rt.slots();
+        let live = slots.get(&PaneKey::own(beta_chief.id)).and_then(|slot| slot.live.as_ref());
+        live.map(|live| live.pane_id.clone())
+    };
+    let listed = |grant: Option<&str>| match rt.handle(grant, None, None, None, BoardCall::ProjectList).unwrap() {
+        BoardReply::Projects { projects } => projects.into_iter().map(|p| (p.slug, p.archived)).collect::<Vec<_>>(),
+        other => panic!("{other:?}"),
+    };
+
+    rt.handle(None, Some("alpha"), None, None, BoardCall::ProjectClose).unwrap();
+    rt.handle(None, Some("alpha"), None, None, BoardCall::ProjectArchive).unwrap();
+    assert_eq!(beta_runs().as_deref(), Some("rg-beta-chief"));
+    assert!(rt.is_paused(alpha.id) && !rt.is_paused(beta.id));
+    assert!(!rt.board.ledger().project(beta.id).unwrap().unwrap().archived);
+    assert_eq!(listed(None), [("alpha".to_owned(), true), ("beta".to_owned(), false)]);
+    assert_eq!(listed(Some("rg-beta-chief")), [("beta".to_owned(), false)]);
+    // Still a board of the folder: beta is told so, and a lookup of the folder names both.
+    let latest = rt.check_latest_in_shared_folder(&beta.dir, Some(beta.id), "claude", &args_of(&["--continue"]));
+    assert!(latest.is_err_and(|why| why.contains("(alpha)")));
+    let lookup = BoardCall::ProjectLookup { dir: dir.to_string_lossy().into_owned() };
+    let why = rt.handle(None, None, None, None, lookup).unwrap_err().to_string();
+    assert!(why.contains("multiple projects already share") && why.contains("alpha, beta"), "{why}");
+    // Beta's Chief goes on working.
+    assert!(matches!(
+        rt.handle(Some("rg-beta-chief"), None, None, None, BoardCall::Inbox),
+        Ok(BoardReply::Inbox { .. })
+    ));
+
+    rt.handle(None, Some("alpha"), None, None, BoardCall::ProjectRestore).unwrap();
+    assert_eq!(beta_runs().as_deref(), Some("rg-beta-chief"));
+    assert!(rt.is_paused(alpha.id) && !rt.is_paused(beta.id));
+    assert_eq!(listed(None), [("alpha".to_owned(), false), ("beta".to_owned(), false)]);
+}
+
+/// How many run grants the board has issued: one for each terminal it has launched.
+fn grants_issued(db: &Path) -> i64 {
+    let sql = rusqlite::Connection::open(db).unwrap();
+    sql.query_row("SELECT COUNT(*) FROM run_grants", [], |row| row.get(0)).unwrap()
+}
+
+/// `T-1397` #1: a start on a new conversation still owed to a closed project's terminal is not
+/// made once the project is archived, nor once it is restored: nothing of it starts until the
+/// person resumes it. One owed in a closed project that is not archived is still made.
+#[tokio::test]
+async fn a_start_on_a_new_conversation_owed_to_an_archived_project_is_never_made() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (rt, db) = file_runtime(tmp.path());
+    let p = project_with_chief(&rt, tmp.path(), "p");
+    let chief = PaneKey::own(rt.board.ledger().chief(p.id).unwrap().unwrap().id);
+    let owe_a_new_start = |key: PaneKey| {
+        let mut slots = rt.slots();
+        let slot = slots.entry(key).or_default();
+        slot.start_as_new = true;
+        slot.note = Some(NEW_CONVERSATION.to_owned());
+    };
+    let in_p = |call| rt.handle(None, Some("p"), None, None, call);
+
+    owe_a_new_start(chief);
+    in_p(BoardCall::ProjectClose).unwrap();
+    assert!(rt.slots()[&chief].start_as_new, "closing keeps it");
+    in_p(BoardCall::ProjectArchive).unwrap();
+    assert!(!rt.slots()[&chief].start_as_new && rt.slots()[&chief].note.is_none());
+    rt.deliver();
+    assert_eq!(grants_issued(&db), 0);
+    // Owed again however late (a retry published after the archive is not, `watchers`): still
+    // not made, by the retry or by any start.
+    owe_a_new_start(chief);
+    rt.deliver();
+    assert!(rt.slots()[&chief].start_as_new, "the board's retry leaves an archived project's alone");
+    rt.start_as_new(chief);
+    let member = rt.board.ledger().member(chief.member).unwrap().unwrap();
+    rt.start_pane(&member, chief);
+    assert_eq!(grants_issued(&db), 0);
+    assert!(rt.slots().values().all(|slot| slot.live.is_none()));
+    rt.slots().get_mut(&chief).unwrap().start_as_new = false;
+
+    in_p(BoardCall::ProjectRestore).unwrap();
+    rt.deliver();
+    assert_eq!(grants_issued(&db), 0, "restored, it is closed still");
+    assert!(rt.slots().values().all(|slot| slot.live.is_none()));
+    let resumed = in_p(BoardCall::ProjectResume).unwrap();
+    assert!(matches!(&resumed, BoardReply::ProjectResumed { started, .. } if started == &["chief".to_owned()]));
+    assert_eq!(grants_issued(&db), 1);
+
+    // In a closed project that is not archived, the start owed to a worker's task is made.
+    let q = project_with_chief(&rt, tmp.path(), "q");
+    let w1 = member_on(&rt, &q, "w1", MemberRole::Worker, "mock", None, None);
+    rt.handle(None, Some("q"), None, None, task_for_w1("Owed")).unwrap();
+    let task = rt.board.ledger().open_task_of(w1.id).unwrap().unwrap();
+    let w1_task = PaneKey { member: w1.id, task: Some(task.id) };
+    rt.handle(None, Some("q"), None, None, BoardCall::ProjectClose).unwrap();
+    let before = grants_issued(&db);
+    owe_a_new_start(w1_task);
+    rt.deliver();
+    assert!(rt.slots()[&w1_task].live.is_some() && !rt.slots()[&w1_task].start_as_new);
+    assert_eq!(grants_issued(&db), before + 1);
+}
+
+/// `T-1397` #2: archiving an active project, refused, and restoring one that is not archived
+/// change nothing: a terminal that failed to start as many times as it is tried is not tried
+/// again, though something waits for it to read.
+#[tokio::test]
+async fn archiving_refused_or_restoring_nothing_tries_no_failed_start_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (rt, db) = file_runtime(tmp.path());
+    let p = project_with_chief(&rt, tmp.path(), "p");
+    let chief = PaneKey::own(rt.board.ledger().chief(p.id).unwrap().unwrap().id);
+    rt.board.say_about(&Caller::Person, &p, "chief", "Waiting for you.", None).unwrap();
+    rt.slots().entry(chief).or_default().failed_starts = START_TRIES;
+
+    let refused = rt.handle(None, Some("p"), None, None, BoardCall::ProjectArchive).unwrap_err();
+    assert!(refused.to_string().contains("p is active"), "{refused}");
+    assert!(matches!(
+        rt.handle(None, Some("p"), None, None, BoardCall::ProjectRestore).unwrap(),
+        BoardReply::ProjectRestored { project } if !project.archived && !project.paused
+    ));
+    assert_eq!(rt.slots()[&chief].failed_starts, START_TRIES);
+    rt.deliver();
+    assert_eq!(grants_issued(&db), 0);
+    assert!(rt.slots()[&chief].live.is_none());
+}
+
+/// `T-1407`: a terminal that took its conversation up and ended before idle owes a start on a new
+/// one. Whatever the person does as that conversation is retired (here an Archive, then a
+/// Restore) comes after the start is owed, never between: so the Archive lets it go, and nothing
+/// of the project starts once it is archived, nor once it is restored, until the person resumes
+/// it.
+#[tokio::test]
+async fn a_start_owed_by_an_exit_before_idle_is_let_go_by_an_archive_made_as_it_ends() {
+    use super::sessions::{live_mut, standing_resume};
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
+    const PATIENCE: Duration = Duration::from_secs(90);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (rt, key, _) = standing_resume::standing(tmp.path(), &[], None);
+    let in_p = |call| rt.handle(None, Some("p"), None, None, call);
+    standing_resume::start(&rt);
+    let pane = live_mut(&rt, key, |live| {
+        assert!(live.took_up.is_some() && !live.telling.idle_seen());
+        live.pane_id.clone()
+    });
+    let grants = || rt.run_gen.load(Ordering::SeqCst);
+    let started = grants();
+
+    // It ends before idle; as its conversation is retired, the person closes and archives the
+    // project from elsewhere.
+    let (paused, at_the_pause) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let (archived, archive_done) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let held = move || {
+                paused.send(()).unwrap();
+                let _ = released.recv_timeout(PATIENCE);
+            };
+            super::watchers::retired_before_owed::pausing(held, || rt.pane_ended(key, &pane));
+        });
+        at_the_pause.recv_timeout(PATIENCE).unwrap();
+        scope.spawn(|| {
+            in_p(BoardCall::ProjectClose).unwrap();
+            archived.send(in_p(BoardCall::ProjectArchive)).unwrap();
+        });
+        // Held off by the board's turn until the start is owed.
+        assert!(rt.turn.try_lock().is_err());
+        assert!(archive_done.recv_timeout(Duration::from_millis(300)).is_err());
+        release.send(()).unwrap();
+        let archived = archive_done.recv_timeout(PATIENCE).unwrap();
+        assert!(matches!(archived, Ok(BoardReply::ProjectArchived { project }) if project.archived));
+    });
+    let slot = |of: fn(&TerminalSlot) -> bool| of(&rt.slots()[&key]);
+    assert!(slot(|slot| !slot.start_as_new && slot.ended_pane.is_none() && slot.note.is_none()));
+    rt.deliver();
+    assert_eq!(grants(), started);
+    in_p(BoardCall::ProjectRestore).unwrap();
+    rt.deliver();
+    assert_eq!(grants(), started, "restored, it is closed still");
+    assert!(slot(|slot| slot.live.is_none()));
+    let resumed = in_p(BoardCall::ProjectResume).unwrap();
+    assert!(matches!(&resumed, BoardReply::ProjectResumed { started, .. } if started == &["chief".to_owned()]));
+    assert_eq!(grants(), started + 1);
+}

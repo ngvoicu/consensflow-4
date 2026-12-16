@@ -521,6 +521,60 @@ describe("a board change cut off by a dropped connection", () => {
     link.dispose();
   });
 
+  // A project archived or restored goes only to a host that advertises project-archive: an older
+  // one does not know either call.
+  it.each([{ call: "projectArchive" }, { call: "projectRestore" }] as const)("never sends $call to a host without project-archive", async (call) => {
+    const fake = machine(["mac-a"]);
+    fake.advertise("question-dismiss", "message-revise");
+    const link = new ShellLink(fake.calls, 5);
+    await settle();
+    await expect(link.request(board(call))).rejects.toThrow(/does not support archiving projects\. Nothing was sent/);
+    expect(fake.sent).toEqual([]);
+    link.dispose();
+  });
+
+  it.each([{ call: "projectArchive" }, { call: "projectRestore" }] as const)(
+    "sends $call with an op_id to a host with project-archive, and once more, same op_id, when it comes back with it",
+    async (call) => {
+      const fake = machine(["mac-a"]);
+      fake.advertise("project-archive");
+      const link = new ShellLink(fake.calls, 5);
+      await settle();
+      fake.answer(
+        () => {
+          fake.say({ kind: "gone" });
+          return Promise.reject(new Error("host connection closed"));
+        },
+        () => Promise.resolve({ kind: "ok" }),
+      );
+      expect(await link.request(board(call))).toEqual({ kind: "ok" });
+      expect(fake.sent).toHaveLength(2);
+      expect(fake.sent[1]).toMatchObject({ call });
+      expect(opIdOf(fake.sent[0])).toMatch(/.+/);
+      expect(opIdOf(fake.sent[1])).toBe(opIdOf(fake.sent[0]));
+      link.dispose();
+    },
+  );
+
+  it.each([
+    { call: { call: "projectArchive" }, done: "archived" },
+    { call: { call: "projectRestore" }, done: "restored" },
+  ] as const)("does not resend $call.call when the same host reconnects without project-archive", async ({ call, done }) => {
+    const fake = machine(["mac-a"]);
+    fake.advertise("project-archive");
+    const link = new ShellLink(fake.calls, 5);
+    await settle();
+    fake.answer(() => {
+      fake.advertise("question-dismiss");
+      fake.say({ kind: "gone" });
+      return Promise.reject(new Error("host connection closed"));
+    });
+    const request = board(call);
+    await expect(link.request(request)).rejects.toThrow(new RegExp(`could not confirm whether the project was ${done}`, "i"));
+    expect(fake.sent).toEqual([{ ...request, op_id: expect.any(String) }]);
+    link.dispose();
+  });
+
   it("is not sent again when the host answered, even with an error", async () => {
     const fake = machine(["mac-a"]);
     const link = new ShellLink(fake.calls, 5);

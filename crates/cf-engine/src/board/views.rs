@@ -404,6 +404,7 @@ impl Board {
             },
             // What waits for the person is the host's to count (`BoardRuntime::project_shown`).
             inbox_for_you: None,
+            archived: project.archived,
         }
     }
 

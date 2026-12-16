@@ -103,6 +103,9 @@ describe("board link words", () => {
   it.each([
     ["project is paused; resume with: cf4 project resume", "check"],
     ["project is paused; only the user can resume it", "only the user can check"],
+    // An archived project is paused too: its advice is to restore it first (`m-4335`).
+    ["project is archived; restore with: cf4 project restore", "check"],
+    ["project is archived; only the user can restore it", "only the user can check"],
   ] as const)("omits only the paused key's exact generic advice (%s)", (pause, check) => {
     const prefix = `board link lost; no screen is available; ${check} this member's status and holds on the Board`;
     const held = `${prefix}; ${pause}`;

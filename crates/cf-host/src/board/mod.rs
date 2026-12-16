@@ -1526,6 +1526,12 @@ impl BoardRuntime {
         self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&project_id)
     }
 
+    /// Whether a project is archived: none of its terminals is started, by any path, until the
+    /// person restores it and then resumes it.
+    fn is_archived(&self, project_id: i64) -> bool {
+        matches!(self.board.ledger().project(project_id), Ok(Some(project)) if project.archived)
+    }
+
     fn set_paused(&self, project_id: i64, paused: bool) {
         let mut all = self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if paused {
@@ -1717,9 +1723,14 @@ impl BoardRuntime {
     }
 
     fn announce_change(&self, project: &Project, listed: bool) {
+        self.tell_watchers(project, listed);
+        self.wake.notify_one();
+    }
+
+    /// A change of a board said to its watchers alone: no delivery pass is woken by it.
+    fn tell_watchers(&self, project: &Project, listed: bool) {
         let number = self.changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let _ = self.changed.send((project.slug.clone(), number, listed));
-        self.wake.notify_one();
     }
 
     /// A Chief or a lead about to take its own conversation up, whose harness's record says the
@@ -2602,11 +2613,26 @@ impl BoardRuntime {
     }
 
     fn announce(&self, member_id: i64) {
-        if let Ok(Some(member)) = self.board.ledger().member(member_id) {
-            if let Ok(Some(project)) = self.board.ledger().project(member.project_id) {
-                self.touched(&project);
-            }
+        if let Some(project) = self.project_of_member(member_id) {
+            self.touched(&project);
         }
+    }
+
+    /// A terminal of `member_id` seen ended while the board still settles what it ended on (its
+    /// exit held for a review, or a Lead's run taken for its exchange): shown to the board's
+    /// watchers at once, as [`Self::announce`] would, but waking no delivery pass, which must not
+    /// act on that end before it is settled.
+    fn announce_ended(&self, member_id: i64) {
+        if let Some(project) = self.project_of_member(member_id) {
+            let inbox_changed = self.record_inbox_for_you(project.id);
+            self.tell_watchers(&project, inbox_changed);
+        }
+    }
+
+    fn project_of_member(&self, member_id: i64) -> Option<Project> {
+        let ledger = self.board.ledger();
+        let member = ledger.member(member_id).ok().flatten()?;
+        ledger.project(member.project_id).ok().flatten()
     }
 
     /// The live terminal of `key` left the session written down for it for `session`, another

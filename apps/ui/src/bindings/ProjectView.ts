@@ -29,4 +29,9 @@ specs?: SpecsOverride,
  * Count of unread messages for the user plus pending Counsel draft approvals in this
  * project. Populated for the person only, and omitted when zero.
  */
-inboxForYou?: number, };
+inboxForYou?: number, 
+/**
+ * The person archived it: it is kept whole and closed, and none of its terminals is started
+ * until the person restores it (to closed). Left out of the wire when it is not.
+ */
+archived?: boolean, };

@@ -126,6 +126,8 @@ pub struct Project {
     pub specs_on: Option<bool>,
     pub specs_folder: Option<String>,
     pub specs_variant: Option<cf_proto::SpecVariant>,
+    /// Archived by the person: kept whole and out of the way, and never started, until restored.
+    pub archived: bool,
 }
 
 impl Project {

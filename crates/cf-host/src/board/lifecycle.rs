@@ -2572,6 +2572,7 @@ impl BoardRuntime {
         };
         if self.start_blocked(key).is_some()
             || awaits
+            || self.is_archived(member.project_id)
             || (key.task.is_none() && !matches!(self.board.ledger().switch_of(key.member), Ok(None)))
             || self.slots().get(&key).is_some_and(|slot| {
                 slot.link_restart.is_some()

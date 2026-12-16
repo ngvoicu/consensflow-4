@@ -128,6 +128,10 @@ You only, from a terminal of your own
   cf4 project resume                  bring a paused project's team back, each in its own
                                       conversation; a team member you stopped stays stopped
   cf4 project close                   end the project's terminals and pause it
+  cf4 project archive                 archive a closed project: kept whole, and nothing of it
+                                      is started until it is restored
+  cf4 project restore                 bring an archived project back, closed; resume it to
+                                      start its team
   cf4 project rename \"<name>\"         another name to show it by; its short name stays
   cf4 project describe \"<text>\"       one line of your own about it; empty takes it away
   cf4 project remove                  remove the project from ConsensFlow (keeps folder on disk)
@@ -1019,6 +1023,14 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             no_more(&all, 2, &written)?;
             Command::Call(BoardCall::ProjectClose)
         }
+        ["project", "archive"] => {
+            no_more(&all, 2, &written)?;
+            Command::Call(BoardCall::ProjectArchive)
+        }
+        ["project", "restore"] => {
+            no_more(&all, 2, &written)?;
+            Command::Call(BoardCall::ProjectRestore)
+        }
         ["project", "remove"] => {
             no_more(&all, 2, &written)?;
             Command::Call(BoardCall::ProjectRemove)
@@ -1596,6 +1608,21 @@ mod tests {
         assert_eq!(hook(&["session-role", "--guard"]), (None, SessionRoleMode::Guard, None));
         assert_eq!(hook(&["session-role", "--stop"]), (None, SessionRoleMode::Stop, None));
         assert_eq!(hook(&["session-role", "--notify", "{}"]), (None, SessionRoleMode::Notify, Some("{}".to_owned())));
+    }
+
+    /// `m-4335`: a project is archived and restored by name of the project alone.
+    #[test]
+    fn a_project_is_archived_and_restored_with_nothing_more() {
+        assert_eq!(call(&["project", "archive"]), BoardCall::ProjectArchive);
+        assert_eq!(call(&["project", "restore"]), BoardCall::ProjectRestore);
+        let named = parsed(&["project", "archive", "--project", "alpha"]).unwrap();
+        assert_eq!(
+            (named.project.as_deref(), named.command),
+            (Some("alpha"), Command::Call(BoardCall::ProjectArchive))
+        );
+        for line in [&["project", "archive", "now"][..], &["project", "restore", "--", "x"]] {
+            assert!(parsed(line).unwrap_err().contains("takes nothing more"), "{line:?}");
+        }
     }
 
     #[test]

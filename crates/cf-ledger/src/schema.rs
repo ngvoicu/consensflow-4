@@ -6,7 +6,7 @@ use rusqlite::Row;
 use crate::{Check, LedgerError, Member, Message, Party, Project, Route, Task};
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-pub const SCHEMA_VERSION: i64 = 43;
+pub const SCHEMA_VERSION: i64 = 44;
 
 /// The first layout a store is brought up from (the owner, 2026-12-01: "preserve the previous
 /// board layout before asking me to put a real project on it"). A store of it or of a later
@@ -39,22 +39,25 @@ pub(crate) const UPGRADES: &[&str] = &[
     include_str!("../upgrades/41.sql"),
     include_str!("../upgrades/42.sql"),
     include_str!("../upgrades/43.sql"),
+    include_str!("../upgrades/44.sql"),
 ];
 
 pub(crate) const SCHEMA: &str = "
 -- A project: a folder the person added. Its short name names it to cf4 and never changes;
 -- its name and description are the person's own, to show it by. Projects may share a folder:
--- each is a board of its own, found there by its short name.
+-- each is a board of its own, found there by its short name. archived_at_ms: when the person
+-- archived it, kept whole and out of the way until restored; none while it is not.
 CREATE TABLE projects (
-    id            INTEGER PRIMARY KEY,
-    slug          TEXT NOT NULL UNIQUE,
-    name          TEXT NOT NULL,
-    dir           TEXT NOT NULL,
-    created_at_ms INTEGER NOT NULL,
-    description   TEXT,
-    specs_on      INTEGER CHECK (specs_on IS NULL OR specs_on IN (0, 1)),
-    specs_folder  TEXT,
-    specs_variant TEXT CHECK (specs_variant IS NULL OR specs_variant IN ('core', 'core-html', 'tdd', 'tdd-html'))
+    id             INTEGER PRIMARY KEY,
+    slug           TEXT NOT NULL UNIQUE,
+    name           TEXT NOT NULL,
+    dir            TEXT NOT NULL,
+    created_at_ms  INTEGER NOT NULL,
+    description    TEXT,
+    specs_on       INTEGER CHECK (specs_on IS NULL OR specs_on IN (0, 1)),
+    specs_folder   TEXT,
+    specs_variant  TEXT CHECK (specs_variant IS NULL OR specs_variant IN ('core', 'core-html', 'tdd', 'tdd-html')),
+    archived_at_ms INTEGER
 );
 CREATE INDEX projects_dir ON projects (dir);
 -- A team member: its role, the harness it runs on, and the pass its terminal is handed.
@@ -418,7 +421,8 @@ pub(crate) const NO_TASK: i64 = 0;
 /// In `tasks.given_by`: the person, who is not a member. Members are numbered from 1.
 pub(crate) const THE_PERSON: i64 = 0;
 
-pub(crate) const PROJECT_COLS: &str = "id, slug, name, dir, description, specs_on, specs_folder, specs_variant";
+pub(crate) const PROJECT_COLS: &str =
+    "id, slug, name, dir, description, specs_on, specs_folder, specs_variant, archived_at_ms";
 pub(crate) const MEMBER_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped, tier, effort, \
      model_name, roles, backup_of, left_at_ms";
 pub(crate) const TASK_COLS: &str =
@@ -562,6 +566,7 @@ pub(crate) fn project_row(row: &Row<'_>) -> rusqlite::Result<Project> {
         specs_on,
         specs_folder,
         specs_variant,
+        archived: row.get::<_, Option<i64>>(8)?.is_some(),
     })
 }
 

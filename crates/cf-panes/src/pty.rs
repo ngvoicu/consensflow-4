@@ -1094,6 +1094,7 @@ esac
             id: None,
             progress: None,
             msg: None,
+            blocked_seq: None,
         };
         assert!(pane.inject_fallback_status(idle.clone()));
         assert_eq!(pane.snapshot().root_status, Some(idle.clone()));
@@ -1118,9 +1119,82 @@ esac
             id: None,
             progress: None,
             msg: None,
+            blocked_seq: None,
         };
         assert!(!pane.inject_fallback_status(done));
         assert_eq!(pane.snapshot().root_status.map(|r| r.state), Some(ProgramState::Working));
+        pane.kill();
+    }
+
+    /// The next status a terminal reports, within two seconds.
+    #[allow(clippy::unwrap_used, reason = "a test's helper: a failure here is the test's answer")]
+    async fn next_root(lifecycle: &mut tokio::sync::broadcast::Receiver<PaneLifecycleEvent>) -> Option<Osc7501Record> {
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(2), lifecycle.recv()).await.unwrap().unwrap();
+            if let PaneLifecycleEvent::StatusChanged { root, .. } = event {
+                return root;
+            }
+        }
+    }
+
+    /// `m-4326`: what a terminal reports of itself says which wait for the person it is, in its
+    /// status change and in its snapshot: the same prompt, shown again after work, is the next.
+    #[tokio::test]
+    async fn a_terminal_says_which_wait_for_the_person_it_reports() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = sh_cfg(tmp.path().to_string_lossy().to_string());
+        // "Approve plan", as the harness encodes it.
+        let blocked = "\\033]7501;state=blocked:kind=question:msg=QXBwcm92ZSBwbGFu\\033\\\\";
+        cfg.args = vec![
+            "-c".to_owned(),
+            format!(
+                "read -r _line; printf '{blocked}'; read -r _line; printf '\\033]7501;state=working\\033\\\\{blocked}'; sleep 5"
+            ),
+        ];
+        let pane = PaneHandle::spawn(cfg).unwrap();
+        let mut lifecycle = pane.subscribe_lifecycle();
+        let wait = |root: Option<Osc7501Record>| root.map(|root| (root.state, root.msg, root.blocked_seq));
+        let waits = |seq| Some((ProgramState::Blocked, Some("Approve plan".to_owned()), Some(seq)));
+
+        pane.write_input(b"go\n").unwrap();
+        assert_eq!(wait(next_root(&mut lifecycle).await), waits(1));
+        assert_eq!(wait(pane.snapshot().root_status), waits(1));
+        pane.write_input(b"go\n").unwrap();
+        assert_eq!(wait(next_root(&mut lifecycle).await), Some((ProgramState::Working, None, None)));
+        assert_eq!(wait(next_root(&mut lifecycle).await), waits(2));
+        assert_eq!(wait(pane.snapshot().root_status), waits(2));
+        pane.kill();
+    }
+
+    /// A status the host reports for a terminal (`inject_fallback_status`) says which wait it is
+    /// as one the terminal reports does: whatever it was handed, and with no change for the same.
+    #[tokio::test]
+    async fn a_fallback_status_says_which_wait_as_a_reported_one_does() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = sh_cfg(tmp.path().to_string_lossy().to_string());
+        cfg.args = vec!["-c".to_owned(), "sleep 5".to_owned()];
+        let pane = PaneHandle::spawn(cfg).unwrap();
+        let mut lifecycle = pane.subscribe_lifecycle();
+        let report = |state, msg: Option<&str>| Osc7501Record {
+            state,
+            kind: None,
+            app: Some("muse".to_owned()),
+            id: None,
+            progress: None,
+            msg: msg.map(str::to_owned),
+            blocked_seq: Some(42),
+        };
+        let seq = |root: Option<Osc7501Record>| root.and_then(|root| root.blocked_seq);
+
+        assert!(pane.inject_fallback_status(report(ProgramState::Blocked, Some("Approve plan"))));
+        assert_eq!(seq(next_root(&mut lifecycle).await), Some(1));
+        assert!(pane.inject_fallback_status(report(ProgramState::Blocked, Some("Approve plan"))));
+        assert!(lifecycle.try_recv().is_err(), "the same wait is no change");
+        assert!(pane.inject_fallback_status(report(ProgramState::Working, None)));
+        assert_eq!(seq(next_root(&mut lifecycle).await), None);
+        assert!(pane.inject_fallback_status(report(ProgramState::Blocked, Some("Approve plan"))));
+        assert_eq!(seq(next_root(&mut lifecycle).await), Some(2));
+        assert_eq!(seq(pane.snapshot().root_status), Some(2));
         pane.kill();
     }
 }

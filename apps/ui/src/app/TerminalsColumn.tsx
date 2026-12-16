@@ -107,6 +107,7 @@ export function TerminalsColumn({
             bridge={bridge}
             project={board.project.slug}
             paused={board.project.paused}
+            archived={Boolean(board.project.archived)}
             member={lead}
             counsels={counsels}
             hidden={!shownSet.has(lead.name)}
@@ -129,6 +130,7 @@ export function TerminalsColumn({
             bridge={bridge}
             project={board.project.slug}
             paused={board.project.paused}
+            archived={Boolean(board.project.archived)}
             member={member}
             counsels={counsels}
             terminal={terminal}

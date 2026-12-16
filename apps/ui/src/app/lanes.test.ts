@@ -232,6 +232,36 @@ describe("what a folded group says beside its name", () => {
     ]);
   });
 
+  it("counts a member by every task terminal it runs, not by its oldest task's alone (m-4326)", () => {
+    const terminal = (n: number, state: "working" | "blocked" | "error" | "idle"): TerminalView =>
+      ({ task: `T-${n}`, paneId: `p${n}`, running: true, status: { state, ...(state === "blocked" ? { blockedSeq: 1 } : {}) }, held: null });
+    // The member's own summary is its oldest task's terminal, as the host fills it.
+    const of = (name: string, ...terminals: TerminalView[]): MemberView =>
+      ({ ...member(name, "worker"), running: true, paneId: terminals[0]!.paneId, status: terminals[0]!.status, terminals });
+    const tasks = [task(1, "working", "w1"), task(2, "working", "w1")];
+    const one = (mark: string, text: string) => ({ mark, text });
+    // Its second task's terminal waits for the person while the first works: both are said.
+    const waits = board([of("w1", terminal(1, "working"), terminal(2, "blocked"))], tasks);
+    expect(marks(waits)).toEqual([one("working", "1 working"), one("waiting", "1 waiting")]);
+    expect(waitingForYou(waits).inTerminal.map(({ task }) => task)).toEqual(["T-2"]);
+    // Its second works while the first is idle, or fails while the first works.
+    expect(marks(board([of("w1", terminal(1, "idle"), terminal(2, "working"))], tasks))).toEqual([one("working", "1 working")]);
+    expect(marks(board([of("w1", terminal(1, "working"), terminal(2, "error"))], tasks))).toEqual([
+      one("working", "1 working"),
+      one("attention", "1 needs attention"),
+    ]);
+    // Two of its terminals at the same thing are one member at it.
+    expect(marks(board([of("w1", terminal(1, "blocked"), terminal(2, "blocked"))], tasks))).toEqual([one("waiting", "1 waiting")]);
+    expect(marks(board([of("w1", terminal(1, "working"), terminal(2, "working"))], tasks))).toEqual([one("working", "1 working")]);
+    expect(marks(board([of("w1", terminal(1, "error"), terminal(2, "error"))], tasks))).toEqual([one("attention", "1 needs attention")]);
+    // A terminal that ended says nothing, whatever it last reported.
+    const ended = { ...terminal(2, "blocked"), running: false };
+    expect(marks(board([of("w1", terminal(1, "working"), ended)], tasks))).toEqual([one("working", "1 working")]);
+    // Members are still counted apart.
+    const two = board([of("w1", terminal(1, "working"), terminal(2, "blocked")), { ...of("w2", terminal(3, "blocked")), name: "w2" }], tasks);
+    expect(marks(two)).toEqual([one("working", "1 working"), one("waiting", "2 waiting")]);
+  });
+
   it("omits Counsel from Kanban lanes and matches a backup's shade to its primary", () => {
     const view = board(
       [

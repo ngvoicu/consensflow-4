@@ -68,6 +68,8 @@ const DURABLE_BOARD_MUTATIONS = new Set([
   "projectStart",
   "projectClose",
   "projectResume",
+  "projectArchive",
+  "projectRestore",
   "projectRename",
   "projectDescribe",
   "projectRemove",
@@ -102,9 +104,52 @@ const DURABLE_BOARD_MUTATIONS = new Set([
   "counselCopy",
 ]);
 
-/** A call bound to a draft's revision (`T-606`): sent only to a host that advertises "message-revise". */
-function isRevisionBound(call: BoardCall): boolean {
-  return call.call === "messageRevise" || (call.call === "messageApprove" && call.reviewed !== undefined);
+/**
+ * What a board change needs its host to advertise beyond its protocol, as cf4's `needs_of` says:
+ * what the person is told when the host does not (`refused`, nothing sent), and when the same host
+ * reconnected without it after the change may have reached it (`refusedAgain`).
+ */
+interface Need {
+  capability: string;
+  refused: string;
+  refusedAgain: string;
+}
+
+const DISMISSING_QUESTIONS: Need = {
+  capability: "question-dismiss",
+  refused: "This host does not support dismissing questions.",
+  refusedAgain: "The reconnected host does not support dismissing questions. We could not confirm whether the question was dismissed.",
+};
+
+// A Counsel's draft revised, or approved as of the revision reviewed (`T-606`): a host without
+// "message-revise" would drop `reviewed` and could send what was not reviewed.
+const REVISED_DRAFTS: Need = {
+  capability: "message-revise",
+  refused: "This host does not support revised drafts. Nothing was sent.",
+  refusedAgain: "The reconnected host does not support revised drafts. It was not sent again; we could not confirm whether the draft was approved.",
+};
+
+const archivingProjects = (done: "archived" | "restored"): Need => ({
+  capability: "project-archive",
+  refused: "This host does not support archiving projects. Nothing was sent.",
+  refusedAgain: `The reconnected host does not support archiving projects. It was not sent again; we could not confirm whether the project was ${done}.`,
+});
+
+function needOf(call: BoardCall): Need | null {
+  switch (call.call) {
+    case "questionDismiss":
+      return DISMISSING_QUESTIONS;
+    case "messageRevise":
+      return REVISED_DRAFTS;
+    case "messageApprove":
+      return call.reviewed === undefined ? null : REVISED_DRAFTS;
+    case "projectArchive":
+      return archivingProjects("archived");
+    case "projectRestore":
+      return archivingProjects("restored");
+    default:
+      return null;
+  }
 }
 
 function classifyTerminalError(why: string): TerminalLinkCode | null {
@@ -202,10 +247,6 @@ export class ShellLink implements Link {
     return this.requestKeyed(outgoing);
   }
 
-  private canDismissQuestion(): boolean {
-    return this.hostCan("question-dismiss");
-  }
-
   private hostCan(capability: string): boolean {
     return !this.disposed && this.current.kind === "connected" && this.current.host?.capabilities?.includes(capability) === true;
   }
@@ -217,15 +258,9 @@ export class ShellLink implements Link {
    * even with an error, is never sent again.
    */
   private async requestKeyed(outgoing: HostRequest): Promise<HostResponse> {
-    const dismissing = outgoing.op === "board" && outgoing.call.call === "questionDismiss";
-    if (dismissing && !this.canDismissQuestion()) {
-      throw new Error("This host does not support dismissing questions.");
-    }
-    // A Counsel's draft revised, or approved as of the revision reviewed (`T-606`): a host without
-    // "message-revise" would drop `reviewed` and could send what was not reviewed.
-    const revisionBound = outgoing.op === "board" && isRevisionBound(outgoing.call);
-    if (revisionBound && !this.hostCan("message-revise")) {
-      throw new Error("This host does not support revised drafts. Nothing was sent.");
+    const need = outgoing.op === "board" ? needOf(outgoing.call) : null;
+    if (need && !this.hostCan(need.capability)) {
+      throw new Error(need.refused);
     }
     const connectionBefore = this.connections;
     const hostIdBefore = this.hostId;
@@ -237,13 +272,8 @@ export class ShellLink implements Link {
       }
       await this.connectedAgain(connectionBefore, hostIdBefore, error);
       // The same machine can reconnect on an older build. The first request may have reached it.
-      if (dismissing && !this.canDismissQuestion()) {
-        throw new Error("The reconnected host does not support dismissing questions. We could not confirm whether the question was dismissed.");
-      }
-      if (revisionBound && !this.hostCan("message-revise")) {
-        throw new Error(
-          "The reconnected host does not support revised drafts. It was not sent again; we could not confirm whether the draft was approved.",
-        );
+      if (need && !this.hostCan(need.capability)) {
+        throw new Error(need.refusedAgain);
       }
       return this.shell.request(outgoing);
     }

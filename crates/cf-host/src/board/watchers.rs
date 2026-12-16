@@ -1494,6 +1494,9 @@ impl BoardRuntime {
                     }
                 }
                 warn_err("revoke_grant_during_review", revoked);
+                // Its terminal has ended: shown now, not once what it ended on is looked at.
+                drop(turn);
+                self.announce_ended(member_id);
                 return;
             }
             suppressed = !failed_restart && slot.dismissed.as_ref().is_some_and(|d| d.matches(current));
@@ -1583,17 +1586,21 @@ impl BoardRuntime {
         if !self.closing.load(std::sync::atomic::Ordering::SeqCst) {
             warn_err("turn_ended_on_pane_end", self.update_turn(key, |ledger| ledger.turn_ended(member_id)));
         }
-        drop(turn);
         if let Some((old, harness, old_ended)) = restart_as_new {
-            // Publish the fresh start only after retiring this pane's conversation, and only
-            // if another pane hasn't taken its place in the meantime.
+            // Its conversation is retired and the fresh start it owes published with the board's
+            // turn held from its end on: no act of the person's (a Close, an Archive, a Restore)
+            // comes between that end and the start it owes. Only if no other pane has taken its
+            // place.
             let retired = old.retire(self, key, &harness, Some(&revoked_grant));
+            #[cfg(test)]
+            retired_before_owed::pause();
             if matches!(retired, Ok(true)) {
                 if let Some(slot) = self.slots().get_mut(&key).filter(|s| s.ended_pane.as_deref() == Some(pane_id)) {
                     slot.start_as_new = true;
                     slot.note = Some(NEW_CONVERSATION.to_owned());
                 }
             }
+            drop(turn);
             warn_err("conversation_retire_restart", retired);
             warn_err(
                 "revoke_grant_restart",
@@ -1605,6 +1612,7 @@ impl BoardRuntime {
             self.announce(member_id);
             return;
         }
+        drop(turn);
         warn_err(
             "revoke_grant_on_pane_end",
             self.board.ledger().run_grant_revoke_token(&revoked_grant, self.board.now()),
@@ -1768,6 +1776,7 @@ impl BoardRuntime {
                     id: None,
                     progress: None,
                     msg,
+                    blocked_seq: None,
                 };
                 if !pane.inject_fallback_status(report) {
                     return;
@@ -1926,5 +1935,29 @@ mod record_tailer_tests {
             ]
         );
         assert_eq!(tailer.poll(&path, muse), Vec::new());
+    }
+}
+
+/// Pause one exit before idle on this thread, between the retirement of the conversation it took
+/// up and the start on a new one it owes: the board's turn is held across the pause.
+#[cfg(test)]
+pub(super) mod retired_before_owed {
+    use std::cell::Cell;
+
+    type Pause = Box<dyn FnOnce()>;
+    thread_local! {
+        static PAUSE: Cell<Option<Pause>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn pause() {
+        if let Some(pause) = PAUSE.take() {
+            pause();
+        }
+    }
+
+    pub(in crate::board) fn pausing(pause: impl FnOnce() + 'static, end: impl FnOnce()) {
+        PAUSE.set(Some(Box::new(pause)));
+        end();
+        assert!(PAUSE.take().is_none(), "the exit never retired its conversation");
     }
 }

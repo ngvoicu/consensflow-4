@@ -24,9 +24,15 @@ pub enum Osc7501State {
 pub struct ProgramStatusTable {
     root: Option<Osc7501Record>,
     subs: BTreeMap<String, Osc7501Record>,
+    /// The last wait for the person its root reported (`Osc7501Record::blocked_seq`). Never set
+    /// back, by a clear either: a wait after it is always told from it.
+    blocked_seq: u64,
 }
 
 impl ProgramStatusTable {
+    /// Takes a report in, and says whether what the terminal reports changed. A root report that
+    /// waits for the person is said to be of the wait it shows still (the same prompt, its
+    /// progress aside), or of the next.
     pub fn apply(&mut self, update: Osc7501State) -> bool {
         match update {
             Osc7501State::Clear { id: None } => {
@@ -36,19 +42,38 @@ impl ProgramStatusTable {
                 changed
             }
             Osc7501State::Clear { id: Some(id) } => self.subs.remove(&id).is_some(),
-            Osc7501State::Record(rec) => match rec.id.clone() {
+            Osc7501State::Record(mut rec) => match rec.id.clone() {
                 None => {
-                    let changed = self.root.as_ref() != Some(&rec);
+                    rec.blocked_seq = self.wait_of(&rec);
+                    let changed = self.root.as_ref().is_none_or(|root| !root.same_report(&rec));
                     self.root = Some(rec);
                     changed
                 }
                 Some(id) => {
+                    rec.blocked_seq = None;
                     let changed = self.subs.get(&id) != Some(&rec);
                     self.subs.insert(id, rec);
                     changed
                 }
             },
         }
+    }
+
+    /// Which wait a root report is of: none when it does not wait; the root's own when that waits
+    /// on the same prompt; else the next.
+    fn wait_of(&mut self, rec: &Osc7501Record) -> Option<u64> {
+        if rec.state != ProgramState::Blocked {
+            return None;
+        }
+        let same_prompt = self
+            .root
+            .as_ref()
+            .filter(|root| root.state == ProgramState::Blocked && (root.kind, &root.msg) == (rec.kind, &rec.msg));
+        if let Some(seq) = same_prompt.and_then(|root| root.blocked_seq) {
+            return Some(seq);
+        }
+        self.blocked_seq += 1;
+        Some(self.blocked_seq)
     }
 
     pub fn root(&self) -> Option<Osc7501Record> {
@@ -347,7 +372,7 @@ fn parse_osc7501(body: &str, cut: bool) -> Option<Osc7501State> {
                 "error" => ProgramState::Error,
                 _ => return None,
             };
-            Some(Osc7501State::Record(Osc7501Record { state, kind, app, id, progress, msg }))
+            Some(Osc7501State::Record(Osc7501Record { state, kind, app, id, progress, msg, blocked_seq: None }))
         }
     }
 }
@@ -499,6 +524,94 @@ mod tests {
         }
         assert!(table.subs().is_empty());
         assert!(table.root().is_some());
+    }
+
+    /// Feeds `table` one root report, `state[,kind][:msg]` (or `clear`), and says whether what it
+    /// reports changed.
+    fn fed(table: &mut ProgramStatusTable, report: &str) -> bool {
+        let (head, msg) = report.split_once(':').map_or((report, None), |(head, msg)| (head, Some(msg)));
+        if head == "clear" {
+            return table.apply(Osc7501State::Clear { id: None });
+        }
+        let (state, kind) = head.split_once(',').map_or((head, None), |(state, kind)| (state, Some(kind)));
+        let state = match state {
+            "blocked" => ProgramState::Blocked,
+            "working" => ProgramState::Working,
+            _ => ProgramState::Idle,
+        };
+        let kind = kind.map(|kind| if kind == "permission" { BlockedKind::Permission } else { BlockedKind::Question });
+        table.apply(Osc7501State::Record(Osc7501Record {
+            state,
+            kind,
+            app: Some("agy".to_owned()),
+            id: None,
+            progress: None,
+            msg: msg.map(str::to_owned),
+            blocked_seq: None,
+        }))
+    }
+
+    fn wait_of(table: &ProgramStatusTable) -> Option<u64> {
+        table.root().and_then(|root| root.blocked_seq)
+    }
+
+    /// `m-4326`: each wait for the person is told from the one before, though its prompt says
+    /// the same; the same prompt shown again is the same wait, and changes nothing.
+    #[test]
+    fn each_wait_for_the_person_is_told_from_the_one_before() {
+        let mut table = ProgramStatusTable::default();
+        assert!(fed(&mut table, "idle"));
+        assert_eq!(wait_of(&table), None);
+        assert!(fed(&mut table, "blocked,question:Approve plan"));
+        assert_eq!(wait_of(&table), Some(1));
+        // Shown again: the same wait, and nothing changed.
+        assert!(!fed(&mut table, "blocked,question:Approve plan"));
+        assert_eq!(wait_of(&table), Some(1));
+        // At work, and then the same prompt once more: the next wait.
+        assert!(fed(&mut table, "working"));
+        assert_eq!(wait_of(&table), None);
+        assert!(fed(&mut table, "blocked,question:Approve plan"));
+        assert_eq!(wait_of(&table), Some(2));
+        // Cleared, and the same prompt again: the next still, as a clear sets nothing back.
+        assert!(fed(&mut table, "clear"));
+        assert!(table.root().is_none());
+        assert!(fed(&mut table, "blocked,question:Approve plan"));
+        assert_eq!(wait_of(&table), Some(3));
+        // Another prompt while it waits: another wait; another kind, too.
+        assert!(fed(&mut table, "blocked,question:Allow bash?"));
+        assert_eq!(wait_of(&table), Some(4));
+        assert!(fed(&mut table, "blocked,permission:Allow bash?"));
+        assert_eq!(wait_of(&table), Some(5));
+    }
+
+    /// The same prompt with its progress moved on is the same wait, though the report changed.
+    #[test]
+    fn a_wait_whose_progress_moves_is_the_same_wait() {
+        let mut table = ProgramStatusTable::default();
+        assert!(fed(&mut table, "blocked,question:Approve plan"));
+        let moved = Osc7501Record { progress: Some(30), ..table.root().unwrap() };
+        assert!(table.apply(Osc7501State::Record(Osc7501Record { blocked_seq: Some(99), ..moved })));
+        assert_eq!((table.root().unwrap().progress, wait_of(&table)), (Some(30), Some(1)));
+    }
+
+    /// Only the root says which wait: a sub-status never does, whatever it was handed.
+    #[test]
+    fn a_sub_status_says_no_wait() {
+        let mut table = ProgramStatusTable::default();
+        let sub = Osc7501Record {
+            state: ProgramState::Blocked,
+            kind: Some(BlockedKind::Permission),
+            app: None,
+            id: Some("sub-1".to_owned()),
+            progress: None,
+            msg: Some("Allow?".to_owned()),
+            blocked_seq: Some(7),
+        };
+        assert!(table.apply(Osc7501State::Record(sub.clone())));
+        assert!(!table.apply(Osc7501State::Record(sub)));
+        assert_eq!(table.subs()[0].blocked_seq, None);
+        assert!(fed(&mut table, "blocked,question:Approve plan"));
+        assert_eq!(wait_of(&table), Some(1), "a sub-status took no wait of the root's");
     }
 
     #[test]

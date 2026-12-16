@@ -276,9 +276,18 @@ struct Need {
 /// approved as of the revision reviewed, goes only to a host with `message-revise` (`T-606`): one
 /// of before would drop `reviewed`, and could send what the person did not review. A partial or
 /// blocked task outcome goes only to a host with `task-outcomes`: one of before would drop
-/// `outcome` and record a success.
+/// `outcome` and record a success. A project is archived or restored only by a host with
+/// `project-archive`: one of before does not know either call.
 fn needs_of(call: &BoardCall) -> Option<Need> {
     match call {
+        BoardCall::ProjectArchive | BoardCall::ProjectRestore => Some(Need {
+            capability: cf_proto::host::PROJECT_ARCHIVE_CAPABILITY,
+            refused: "this host does not archive projects (it is of a ConsensFlow from before archiving): nothing \
+                      was sent. Update ConsensFlow and restart its host, then try again",
+            refused_again: "it was reached again, but no longer archives projects: nothing was sent again, and \
+                            whether the first try was done is not known (see cf4 project list). Update \
+                            ConsensFlow and restart its host before trying again",
+        }),
         BoardCall::MessageRevise { .. } | BoardCall::MessageApprove { reviewed: Some(_), .. } => Some(Need {
             capability: "message-revise",
             refused:
@@ -2068,6 +2077,56 @@ mod tests {
         );
     }
 
+    /// `m-4335`: a project is archived or restored only by a host advertising `project-archive`:
+    /// one from before is sent nothing; and, closed under, the call goes again, with its `op_id`,
+    /// only to a host that still advertises it, else the caller is told the first try's end is not
+    /// known.
+    #[tokio::test]
+    async fn a_project_is_archived_or_restored_only_by_a_host_that_archives() {
+        let archiving = [BoardCall::ProjectArchive, BoardCall::ProjectRestore];
+        let (line, _, mut heard) = line_advertising((Does::Answers, &["task-outcomes"]), (Does::Answers, &[])).await;
+        for call in archiving.clone() {
+            let failed = within_typed(&line, call.clone()).await.unwrap_err();
+            assert_eq!(failed.code(), "HOST_UNSUPPORTED", "{call:?}");
+            let msg = failed.message();
+            assert!(msg.contains("does not archive projects") && msg.contains("nothing was sent"), "{call:?}: {msg}");
+        }
+        assert!(all(&mut heard).is_empty(), "an older host is sent nothing");
+
+        let (line, _, mut heard) = line_advertising((Does::Answers, &["project-archive"]), (Does::Answers, &[])).await;
+        for call in archiving.clone() {
+            assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
+            assert!(
+                matches!(&all(&mut heard)[..], [HostRequest::Board { call: sent, op_id: Some(_), .. }] if *sent == call)
+            );
+        }
+
+        for call in archiving {
+            let (line, made, mut heard) = line_between(
+                (Does::Drops, "h1", "b1", &["project-archive"]),
+                (Does::Answers, "h1", "b2", &["project-archive"]),
+            )
+            .await;
+            assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
+            assert_eq!(made.get(), 1);
+            let asked = all(&mut heard);
+            assert!(matches!(&asked[..], [HostRequest::Board { op_id: Some(_), .. }, _]), "{asked:?}");
+            assert_eq!(asked[0], asked[1], "the same call, the same op_id");
+
+            let (line, made, mut heard) =
+                line_between((Does::Drops, "h1", "b1", &["project-archive"]), (Does::Answers, "h1", "b2", &[])).await;
+            let failed = within_typed(&line, call.clone()).await.unwrap_err();
+            assert_eq!(failed.code(), "HOST_UNSUPPORTED", "{call:?}");
+            let msg = failed.message();
+            assert!(
+                msg.contains("no longer archives projects") && msg.contains("is not known (see cf4 project list)"),
+                "{call:?}: {msg}"
+            );
+            assert_eq!(made.get(), 1);
+            assert_eq!(all(&mut heard).len(), 1, "{call:?}: not sent again");
+        }
+    }
+
     /// One call on `line`, failing the test rather than hanging it; a failure as its words.
     async fn within(line: &Line, call: BoardCall) -> Result<BoardReply, String> {
         within_typed(line, call).await.map_err(|why| why.message().to_owned())
@@ -2343,6 +2402,7 @@ mod tests {
                     paused: false,
                     specs: None,
                     inbox_for_you: None,
+                    archived: false,
                 },
                 members: Vec::new(),
                 tasks: vec![task.clone()],
@@ -2913,6 +2973,7 @@ mod tests {
             paused: false,
             specs: None,
             inbox_for_you: None,
+            archived: false,
         };
         let req = || ProjectAddArgs {
             dir: "/work/demo".to_owned(),

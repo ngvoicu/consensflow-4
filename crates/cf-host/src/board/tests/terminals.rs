@@ -71,6 +71,7 @@ async fn claude_folder_trust_osc_notifies_person_once_without_screen_scraping() 
         id: None,
         progress: None,
         msg: Some("Do you trust the files in this folder?".to_owned()),
+        blocked_seq: None,
     };
     assert!(BoardRuntime::is_folder_trust_block(&perm_block, rt.folder_trust_eligible(key, "p-claude")));
     // A harness that does not ask, and auth blocks, are never misclassified as folder trust.
@@ -82,6 +83,7 @@ async fn claude_folder_trust_osc_notifies_person_once_without_screen_scraping() 
         id: None,
         progress: None,
         msg: None,
+        blocked_seq: None,
     };
     assert!(!BoardRuntime::is_folder_trust_block(&auth_block, (true, true, false)));
 

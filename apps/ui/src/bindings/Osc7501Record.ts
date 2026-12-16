@@ -2,4 +2,11 @@
 import type { BlockedKind } from "./BlockedKind";
 import type { ProgramState } from "./ProgramState";
 
-export type Osc7501Record = { state: ProgramState, kind?: BlockedKind | null, app?: string | null, id?: string | null, progress?: number | null, msg?: string | null, };
+export type Osc7501Record = { state: ProgramState, kind?: BlockedKind | null, app?: string | null, id?: string | null, progress?: number | null, msg?: string | null, 
+/**
+ * Of a terminal that waits for the person (a root `Blocked`), which wait it is: one more
+ * than the terminal's last each time it starts to wait or its prompt changes, and the same
+ * while it shows the same prompt again. So a second prompt of the same words is told from
+ * the first. None while it does not wait, and of a sub-status; left out of the wire then.
+ */
+blockedSeq?: number, };

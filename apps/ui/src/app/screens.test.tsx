@@ -359,7 +359,9 @@ describe("what waits for the person, over the board", () => {
       "2 unread messages in your board inbox.",
     ]);
     expect(texts(page, ".strip .strip-number")).toEqual(["Chief", "T-4", "2"]);
-    expect(texts(page, ".strip-actions button")).toEqual(["Show terminal", "Show terminal", "Read them"]);
+    // Each terminal's notice can be hidden (`m-4326`); the inbox's cannot.
+    expect(texts(page, ".strip-actions button")).toEqual(["Show terminal", "×", "Show terminal", "×", "Read them"]);
+    expect(texts(page, ".foryou-head button")).toEqual([]);
   });
 });
 

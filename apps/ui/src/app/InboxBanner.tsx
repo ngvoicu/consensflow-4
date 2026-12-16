@@ -15,7 +15,7 @@ export interface InboxItem {
 }
 
 /**
- * The active (not paused) projects whose inbox waits for the person, in the order listed. The
+ * The active (neither paused nor archived) projects whose inbox waits for the person, in the order listed. The
  * project whose board is loaded is counted from that board, as the top bar's Inbox is, so
  * reading, approving, pausing or resuming shows here at once; the others from the list. None
  * while the host is not connected: the list kept through a drop is no longer the host's.
@@ -26,9 +26,10 @@ export function activeInboxItems(projects: readonly ProjectView[] | null, board:
   }
   return projects.flatMap((one): InboxItem[] => {
     const live = board !== null && board.project.slug === one.slug ? board : null;
-    const paused = live ? live.project.paused : one.paused;
+    // An archived project is paused by the host; said here as well, so it is never asked about.
+    const { paused, archived } = live ? live.project : one;
     const count = live ? live.unreadForYou + (live.pendingApprovals ?? []).length : (one.inboxForYou ?? 0);
-    return !paused && count > 0 ? [{ slug: one.slug, name: live ? live.project.name : one.name, count }] : [];
+    return !paused && !archived && count > 0 ? [{ slug: one.slug, name: live ? live.project.name : one.name, count }] : [];
   });
 }
 

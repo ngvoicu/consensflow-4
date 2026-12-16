@@ -25,6 +25,11 @@ export const ICONS = {
   stack: ["M4 11h16a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1Z", "M5 7.5h14", "M7 4h10"],
   fold: ["M9 6l6 6-6 6"],
   remove: ["M4 7h16", "M9 7V4h6v3", "M6 7l1 13h10l1-13", "M10 11v6", "M14 11v6"],
+  // What is done with a project from its card: a stop square, a play triangle, a box, a box given back.
+  close: ["M6 6h12a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1Z"],
+  resume: ["M7 5l12 7-12 7V5Z"],
+  archive: ["M3 4h18v4H3Z", "M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8", "M10 12h4"],
+  restore: ["M3 4h18v4H3Z", "M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8", "M12 17v-6", "M9.5 13.5 12 11l2.5 2.5"],
   info: ["M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0Z", "M12 16v-4", "M12 8h.01"],
   gear: [
     "M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2Z",
@@ -43,13 +48,17 @@ export function Icon({ paths }: { paths: readonly string[] }) {
   );
 }
 
-/** A button drawn as an icon: `tip` shows beside it on hover and keyboard focus. */
+/**
+ * A button drawn as an icon: `tip` shows beside it on hover and keyboard focus. `busy` says its
+ * own act is under way: it cannot be pressed again, and is announced as busy.
+ */
 export function IconButton({
   paths,
   tip,
   label,
   onClick,
   disabled = false,
+  busy = false,
   className,
 }: {
   paths: readonly string[];
@@ -57,6 +66,7 @@ export function IconButton({
   label: string;
   onClick: () => void;
   disabled?: boolean;
+  busy?: boolean;
   className?: string;
 }) {
   return (
@@ -65,7 +75,8 @@ export function IconButton({
       className={className ? `icon-button ${className}` : "icon-button"}
       data-tip={tip}
       aria-label={label}
-      disabled={disabled}
+      aria-busy={busy || undefined}
+      disabled={disabled || busy}
       onClick={onClick}
     >
       <Icon paths={paths} />

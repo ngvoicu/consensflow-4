@@ -240,20 +240,25 @@ export function groupMarks(board: BoardView, lanes: Lane[]): Array<{ mark: Mark;
   let attention = 0;
   let done = 0;
   for (const { member, cells } of lanes) {
-    const state = member.running ? member.status?.state : undefined;
-    if (state === "working") {
+    // What each of its running terminals reports: a second task's terminal waits, works or
+    // fails as the first does, and the member's own summary is only its oldest task's.
+    const states = new Set(terminalsOf(member).map((one) => (one.member.running ? one.member.status?.state : undefined)));
+    // The band counts members: once among those at work and once among those that wait, however
+    // many of its terminals do either.
+    if (states.has("working")) {
       working += 1;
-    } else if (state === "blocked") {
+    }
+    if (states.has("blocked")) {
       waiting += 1;
     }
-    // The band counts members. A sibling's link must survive a working first pane,
+    // A sibling's link must survive a working first pane,
     // but two bad links or a simultaneous harness error still count only once. So does a
     // delivery the board gave up on: its terminal runs on, idle or at other work, and no
     // other hold on a live terminal is counted, since each of those ends by itself.
     const withoutPane = !member.paneId && member.boardLinks?.length;
     if (
       member.boardLinks?.some(linkNeedsAttention) ||
-      state === "error" ||
+      states.has("error") ||
       gaveUpWhy(member) !== null ||
       (!member.running && ((!withoutPane && member.off === "ended") ||
         (!member.off && !member.stopped && heldBesideLink(member) !== null && holdsTask(board, member))))
@@ -283,6 +288,12 @@ export interface InTerminal {
   task: string | null;
 }
 
+/** A member as each of its task terminals, or as itself where it has none: what the board counts and shows of it. */
+function terminalsOf(member: MemberView): InTerminal[] {
+  const terminals = taskTerminals(member);
+  return terminals.length === 0 ? [{ member, task: null }] : terminals.map((terminal) => ({ member: asTerminal(member, terminal), task: terminal.task }));
+}
+
 /** Items awaiting user action: blocked terminal prompts, unread inbox messages, and Counsel drafts. */
 export function waitingForYou(board: BoardView): {
   inTerminal: InTerminal[];
@@ -291,15 +302,7 @@ export function waitingForYou(board: BoardView): {
   inboxCount: number;
   count: number;
 } {
-  const inTerminal = board.members
-    .flatMap((member): InTerminal[] => {
-      const terminals = taskTerminals(member);
-      if (terminals.length === 0) {
-        return [{ member, task: null }];
-      }
-      return terminals.map((terminal) => ({ member: asTerminal(member, terminal), task: terminal.task }));
-    })
-    .filter(({ member }) => member.running && member.status?.state === "blocked");
+  const inTerminal = board.members.flatMap(terminalsOf).filter(({ member }) => member.running && member.status?.state === "blocked");
   const pendingApprovals = board.pendingApprovals ?? [];
   const inboxCount = board.unreadForYou + pendingApprovals.length;
   return {

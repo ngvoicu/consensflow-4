@@ -1017,7 +1017,7 @@ impl BoardRuntime {
         self.end_what_is_held_no_more();
         // A terminal that could not take its conversation up is started once more, on a new
         // one: whether or not anything waits for it, and in a paused project too, for it is
-        // the same start the person asked for.
+        // the same start the person asked for. Not in an archived one.
         let again: Vec<PaneKey> = self
             .slots()
             .iter()
@@ -1025,7 +1025,9 @@ impl BoardRuntime {
             .map(|(key, _)| *key)
             .collect();
         for key in again {
-            self.start_as_new(key);
+            if !self.project_of_member(key.member).is_some_and(|project| project.archived) {
+                self.start_as_new(key);
+            }
         }
         // A Switch that waits for its Chief's or lead's turn to end.
         for (member_id, _) in self.board.ledger().switches().unwrap_or_default() {

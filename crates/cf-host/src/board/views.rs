@@ -409,11 +409,17 @@ impl BoardRuntime {
         let waits_for_resume =
             !running && !held_on_close && !member.stopped && self.is_paused(member.project_id) && starts_on_resume;
         let held = if waits_for_resume {
-            Some(if for_the_person {
-                "project is paused; resume with: cf4 project resume".to_owned()
-            } else {
-                "project is paused; only the user can resume it".to_owned()
-            })
+            // Archived, it is restored before it is resumed.
+            let archived = self.board.ledger().project(member.project_id)?.is_some_and(|project| project.archived);
+            Some(
+                match (archived, for_the_person) {
+                    (true, true) => "project is archived; restore with: cf4 project restore",
+                    (true, false) => "project is archived; only the user can restore it",
+                    (false, true) => "project is paused; resume with: cf4 project resume",
+                    (false, false) => "project is paused; only the user can resume it",
+                }
+                .to_owned(),
+            )
         } else if unread == 0 {
             if running || member.stopped || !has_place {
                 None

@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { MemberView } from "../bindings/MemberView";
-import { COUNSEL_CAP, designerHarness, draftOf, hireCountFor, imageHarnesses, isMenuKey, menuItemAfter, nameFromFolder, nextCounselName, placedWithin, specOf, projectToShow } from "./projectForms";
+import type { ProjectView } from "../bindings/ProjectView";
+import {
+  COUNSEL_CAP, designerHarness, draftOf, groupProjects, hireCountFor, imageHarnesses, isMenuKey, menuItemAfter, nameFromFolder, nextCounselName,
+  nextProjectAfterArchive, placedWithin, projectSaid, projectToShow, specOf,
+} from "./projectForms";
 
 describe("a member in a dialog", () => {
   const member: MemberView = { name: "w1", role: "worker", harness: "codex", model: null, effort: null, modelName: null, args: ["-a", "never"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, backupOf: null, terminals: [], tier: "complex" };
@@ -71,16 +75,85 @@ describe("the harnesses an image designer may run on", () => {
   });
 });
 
+/** A project as the host lists it: active, `closed` (paused), or `archived` (and so paused). */
+const listed = (slug: string, state: "active" | "closed" | "archived" = "active", dir = `/${slug}`): ProjectView => ({
+  slug,
+  name: slug,
+  dir,
+  description: null,
+  paused: state !== "active",
+  ...(state === "archived" ? { archived: true } : {}),
+});
+const slugs = (projects: readonly ProjectView[]) => projects.map((one) => one.slug);
+
 describe("the project shown", () => {
   it("is the one just started, before the list of projects has heard of it", () => {
     // Started, and not in the list yet: kept. (It went back to the first, and a brief typed
     // next went to the other project's lead.)
-    expect(projectToShow(["solo"], "solo2", "solo2")).toBeNull();
-    expect(projectToShow(["solo", "solo2"], "solo2", "solo2")).toBeNull();
+    expect(projectToShow([listed("solo")], "solo2", "solo2")).toBeNull();
+    expect(projectToShow([listed("solo"), listed("solo2")], "solo2", "solo2")).toBeNull();
     // One that is gone from the list: the first.
-    expect(projectToShow(["solo"], "gone", null)).toBe("solo");
-    expect(projectToShow(["solo"], null, null)).toBe("solo");
+    expect(projectToShow([listed("solo")], "gone", null)).toBe("solo");
+    expect(projectToShow([listed("solo")], null, null)).toBe("solo");
     expect(projectToShow([], null, null)).toBeNull();
+    expect(projectToShow(null, null, null)).toBeNull();
+  });
+
+  it("is an active one before a closed one before an archived one, whatever the host lists first", () => {
+    const all = [listed("old", "archived"), listed("shut", "closed"), listed("live"), listed("live2")];
+    expect(projectToShow(all, null, null)).toBe("live");
+    expect(projectToShow(all, "gone", null)).toBe("live");
+    // None active: the first closed, never the archived one the host lists first.
+    expect(projectToShow([listed("old", "archived"), listed("shut", "closed"), listed("shut2", "closed")], null, null)).toBe("shut");
+    // Only archived ones are left: the first of them, so the window is not blank.
+    expect(projectToShow([listed("old", "archived"), listed("older", "archived")], null, null)).toBe("old");
+  });
+
+  it("stays the one the person chose, archived or not", () => {
+    const all = [listed("live"), listed("old", "archived")];
+    expect(projectToShow(all, "old", null)).toBeNull();
+    expect(projectToShow(all, "live", null)).toBeNull();
+  });
+});
+
+describe("the list of projects in its groups", () => {
+  it("puts each project in one group and keeps the host's order within it", () => {
+    const all = [listed("c", "closed"), listed("a"), listed("z", "archived"), listed("b"), listed("d", "closed"), listed("y", "archived")];
+    const groups = groupProjects(all);
+    expect(slugs(groups.active)).toEqual(["a", "b"]);
+    expect(slugs(groups.closed)).toEqual(["c", "d"]);
+    expect(slugs(groups.archived)).toEqual(["z", "y"]);
+    expect(groupProjects([])).toEqual({ active: [], closed: [], archived: [] });
+  });
+
+  it("takes a closed project for closed, never for archived: only the person archives", () => {
+    // The host opens every project paused: none of them becomes archived by that.
+    const groups = groupProjects([listed("a", "closed"), { ...listed("b", "closed"), archived: false }]);
+    expect(slugs(groups.closed)).toEqual(["a", "b"]);
+    expect(groups.archived).toEqual([]);
+  });
+
+  it("goes, when the project shown is archived, to the first still active, else the first closed", () => {
+    const all = [listed("shut", "closed"), listed("mine", "closed"), listed("live"), listed("old", "archived")];
+    expect(nextProjectAfterArchive(all, "mine")).toBe("live");
+    expect(nextProjectAfterArchive([listed("mine", "closed"), listed("shut", "closed"), listed("old", "archived")], "mine")).toBe("shut");
+    // The list has heard of the archiving already: the same.
+    expect(nextProjectAfterArchive([listed("mine", "archived"), listed("shut", "closed")], "mine")).toBe("shut");
+  });
+
+  it("stays on the archived project when every other one is archived too", () => {
+    expect(nextProjectAfterArchive([listed("mine", "closed"), listed("old", "archived")], "mine")).toBe("mine");
+    expect(nextProjectAfterArchive([listed("mine", "closed")], "mine")).toBe("mine");
+  });
+
+  it("says a project by its name, and its slug too where it shares its folder, archived peers counted", () => {
+    const alpha = { ...listed("alpha", "active", "/shared"), name: "Alpha" };
+    const beta = { ...listed("beta", "archived", "/shared/"), name: "Beta" };
+    const solo = { ...listed("solo"), name: "Solo" };
+    const all = [alpha, beta, solo];
+    expect(projectSaid(all, alpha)).toBe("Alpha (alpha)");
+    expect(projectSaid(all, beta)).toBe("Beta (beta)");
+    expect(projectSaid(all, solo)).toBe("Solo");
   });
 });
 

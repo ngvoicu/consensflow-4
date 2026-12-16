@@ -2,7 +2,6 @@ import { type CSSProperties, Fragment, useCallback, useEffect, useMemo, useRef, 
 import type { MemberView } from "../bindings/MemberView";
 import type { ProjectView } from "../bindings/ProjectView";
 import type { TaskView } from "../bindings/TaskView";
-import { ask } from "../host/board";
 import type { Link } from "../host/link";
 import type { MachinesApi, MachinesState } from "../host/machines";
 import { PROTOCOL_VERSION } from "../host/protocol";
@@ -30,8 +29,10 @@ import { CounselColumn } from "./CounselColumn";
 import { MachineSwitcher } from "./MachineSwitcher";
 import { FoldButton, Icon, ICONS, Problem } from "./parts";
 import { AppSettingsDialog, DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RemoveProjectDialog, RenameDialog, type SettingsSection, SpecsDialog, TeamInboxDialog } from "./ProjectDialogs";
-import { isMenuKey, projectsInFolder, projectsNamed, projectToShow, takesTasks } from "./projectForms";
+import { PROJECT_ACTS, type ProjectAct, useProjectActs } from "./projectActs";
+import { nextProjectAfterArchive, type ProjectGroups, projectGroup, projectSaid, projectsInFolder, projectsNamed, projectToShow, takesTasks } from "./projectForms";
 import { type Back, type ProjectAction, ProjectMenu } from "./ProjectMenu";
+import { ProjectsSidebar } from "./ProjectsSidebar";
 import { TaskDrawer } from "./TaskDrawer";
 import { cardAsked, cardsOf } from "./TerminalCard";
 import { TerminalsColumn } from "./TerminalsColumn";
@@ -218,7 +219,11 @@ export function App({
   const showBanners = Boolean(updates && updateSnapshot && showsUpdatesBanners(updateSnapshot, dismissedUpdate));
   const hostLine = state.kind === "noHost" || state.kind === "connecting" || Boolean(state.health && state.health.status !== "connected");
   const inboxItems = activeInboxItems(projects, board, state.kind === "connected");
-  const [sidebarBusy, setSidebarBusy] = useState<string | null>(null);
+  // Archived projects stay folded under their count until asked for, anew on each host.
+  const [archivedOpen, setArchivedOpen] = useState(false);
+  // An act on a project moves its card to another group. Where the keyboard was on that card:
+  // the group it follows the card to, once the list shows the move.
+  const focusAfterMove = useRef<{ slug: string; to: keyof ProjectGroups } | null>(null);
 
   const [inboxShown, setInboxShown] = useState<InboxShown>(null);
   const refreshNow = useRef(refresh);
@@ -239,11 +244,12 @@ export function App({
       inboxRead.current?.open(board.project.slug);
     }
   };
-  // The host can change after the Inbox is drawn. Check the live link again at the press.
-  const canDismissQuestion = () => {
+  // The host can change after the Inbox, or a project's card, is drawn. Check the live link again at the press.
+  const hostCanNow = (capability: string) => {
     const current = link.state();
-    return current.kind === "connected" && current.host?.capabilities?.includes("question-dismiss") === true;
+    return current.kind === "connected" && current.host?.capabilities?.includes(capability) === true;
   };
+  const canDismissQuestion = () => hostCanNow("question-dismiss");
   /**
    * From the inbox line: that project's Inbox, over that project. A read of another project's
    * still under way (its dialog shut meanwhile) is shown instead, as `InboxRead` does, and the
@@ -283,6 +289,9 @@ export function App({
     setDialog(null);
     setMenu(null);
     setSaid(null);
+    setArchivedOpen(false);
+    focusAfterMove.current = null;
+    projectActs.leave();
     inboxRead.current?.shut();
     setInboxShown(null);
   };
@@ -320,7 +329,7 @@ export function App({
     if (listed !== null) {
       setMenu((was) => (was !== null && !listed.includes(was.slug) && was.slug !== justStarted.current ? null : was));
     }
-    const next = projectToShow(listed, project, justStarted.current);
+    const next = projectToShow(projects, project, justStarted.current);
     if (next !== null) {
       setProject(next);
     } else if (gone !== null) {
@@ -375,14 +384,32 @@ export function App({
 
   const current = projects?.find((one) => one.slug === project);
   // Projects in one folder may go by one name: where a folder is shared, the slug is said too.
-  const folderPeers = (one: ProjectView) => projectsInFolder(projects ?? [], one.dir, one.slug);
-  const sharesFolder = (one: ProjectView) => folderPeers(one).length > 0;
-  const saidOf = (one: ProjectView) => (sharesFolder(one) ? `${one.name} (${one.slug})` : one.name);
-  const currentPeers = current ? folderPeers(current) : [];
-  const focusProject = (slug: string) =>
-    document.querySelector<HTMLElement>(
-      folds.projects && !projectsPeek.open ? ".sidebar .fold-icon" : `.project[data-slug="${CSS.escape(slug)}"] .project-select`,
-    )?.focus();
+  const saidOf = (one: ProjectView) => projectSaid(projects ?? [], one);
+  const currentPeers = current ? projectsInFolder(projects ?? [], current.dir, current.slug) : [];
+  const canArchive = state.kind === "connected" && state.host?.capabilities?.includes("project-archive") === true;
+  // One act at a time on each project of this host, from its card here or from the line over its board.
+  const projectActs = useProjectActs(link, sessionScope, canArchive, () => hostCanNow("project-archive"));
+  const cardOf = (slug: string) => `.project[data-slug="${CSS.escape(slug)}"]`;
+  /** The keyboard, to `selector` in the list of projects: to the rail's arrow while the list is folded away. */
+  const focusInProjects = (selector: string) =>
+    document.querySelector<HTMLElement>(folds.projects && !projectsPeek.open ? ".sidebar .fold-icon" : selector)?.focus();
+  const focusProject = (slug: string) => focusInProjects(`${cardOf(slug)} .project-select`);
+  // Once the list shows a card moved to its new group, the keyboard that was on it follows: to
+  // the card, or to the fold it went under. Not when it was put somewhere else meanwhile.
+  useEffect(() => {
+    const moved = focusAfterMove.current;
+    const one = moved && projects?.find((each) => each.slug === moved.slug);
+    if (!moved || !one || projectGroup(one) !== moved.to) {
+      return;
+    }
+    focusAfterMove.current = null;
+    const focused = document.activeElement;
+    if (focused === null || focused === document.body) {
+      focusInProjects(moved.to === "archived" && !archivedOpen ? ".projects-archive-toggle" : `${cardOf(moved.slug)} .project-select`);
+    }
+    // Only a change of the list moves a card.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projects]);
   const closeMenu = (back: Back) => {
     const slug = menu?.slug;
     setMenu(null);
@@ -456,29 +483,43 @@ export function App({
     }
   };
 
-  const closeProjectFor = async (slug: string) => {
-    setSidebarBusy(slug);
-    const answer = await ask(link, slug, { call: "projectClose" });
-    setSidebarBusy(null);
-    if (!answer.ok) {
-      setSaid(answer.why);
-    } else if (answer.reply.reply === "projectClosed") {
-      setSaid(
-        answer.reply.all_ended
-          ? null
-          : "Closed, and something a terminal started could not be ended: look at that team member's line.",
-      );
+  // The project shown when an answer comes back: another may have been chosen while it was waited for.
+  const shownNow = useRef(project);
+  shownNow.current = project;
+  const projectsNow = useRef(projects);
+  projectsNow.current = projects;
+  /**
+   * An act from a project's card. Each moves the card to another group: Close to Closed, Resume to
+   * Active, Archive to Archived, and Restore back to Closed, starting nothing. Archived while it
+   * is the one shown, the window goes to the next project still in use, and what was open on the
+   * archived one is shut. An answer that comes after the window went to another host changes nothing here.
+   */
+  const actOnProject = async (slug: string, act: ProjectAct) => {
+    const follow = document.querySelector(cardOf(slug))?.contains(document.activeElement) ? { slug, to: PROJECT_ACTS[act].to } : null;
+    const asked = projectActs.run(slug, act);
+    if (!asked) {
+      return;
     }
-    refresh();
-  };
-  const resumeProjectFor = async (slug: string) => {
-    setSidebarBusy(slug);
-    const answer = await ask(link, slug, { call: "projectResume" });
-    setSidebarBusy(null);
-    if (!answer.ok) {
-      setSaid(answer.why);
-    } else if (answer.reply.reply === "projectResumed" && answer.reply.not_started.length > 0) {
-      setSaid(`Not started: ${answer.reply.not_started.map((one) => `@${one.member} (${one.why})`).join("; ")}`);
+    if (follow) {
+      focusAfterMove.current = follow;
+    }
+    const result = await asked;
+    // This card stays where it is, or its answer is of a host the window has left. Another's move,
+    // asked for since, is still followed.
+    if (!result?.ok && focusAfterMove.current === follow) {
+      focusAfterMove.current = null;
+    }
+    if (!result) {
+      return;
+    }
+    if (result.words !== null) {
+      setSaid(result.words);
+    }
+    if (result.ok && act === "archive" && shownNow.current === slug) {
+      setProject(nextProjectAfterArchive(projectsNow.current ?? [], slug));
+      setOpenTask(null);
+      setDialog((was) => (was && dialogOfProject(was, slug) ? null : was));
+      setMenu((was) => (was?.slug === slug ? null : was));
     }
     refresh();
   };
@@ -536,6 +577,7 @@ export function App({
         ) : null}
         <div className="session-id">
           <h1>{current ? current.name : "No project"}</h1>
+          {current?.archived ? <span className="project-state">archived</span> : null}
           {current && currentPeers.length > 0 ? (
             <span className="project-shared" title={`Shares this folder with ${projectsNamed(currentPeers)}: files and Git are shared, each board is its own`}>
               {current.slug} · shared folder
@@ -632,104 +674,28 @@ export function App({
         </div>
       ) : null}
 
-      <nav className="sidebar" aria-label="Projects" {...projectsPeek.rail}>
-        <div className="panel-head">
-          <h2 className="sidebar-title">Projects</h2>
-          <FoldButton pressed={!folds.projects} what="Projects" to="left" onClick={() => foldPanel("projects")} />
-        </div>
-        {folds.projects ? (
-          <button
-            type="button"
-            className="col-rail-label"
-            onClick={() => foldPanel("projects")}
-            title="Expand Projects"
-          >
-            Projects
-          </button>
-        ) : null}
-        <ul className="projects" hidden={folds.projects && !projectsPeek.open && !menu}>
-          {projects?.map((one) => (
-            <li
-              key={one.slug}
-              className="project"
-              data-slug={one.slug}
-              data-current={one.slug === project ? "true" : undefined}
-              onContextMenu={(event) => {
-                event.preventDefault();
-                setMenu({ slug: one.slug, x: event.clientX, y: event.clientY });
-              }}
-            >
-              <button
-                type="button"
-                className="project-select"
-                title={sharesFolder(one) ? `${one.slug} · ${one.dir}` : one.dir}
-                aria-current={one.slug === project ? "true" : undefined}
-                aria-haspopup="menu"
-                onClick={() => {
-                  if (folds.projects) projectsPeek.dismiss();
-                  setProject(one.slug);
-                  setOpenTask(null);
-                  setDialog(null);
-                }}
-                onKeyDown={(event) => {
-                  if (isMenuKey(event)) {
-                    event.preventDefault();
-                    const box = event.currentTarget.getBoundingClientRect();
-                    setMenu({ slug: one.slug, x: box.left, y: box.bottom });
-                  }
-                }}
-              >
-                <span className="project-name">{one.name}</span>
-                {one.description ? <span className="project-description">{one.description}</span> : null}
-                {sharesFolder(one) ? <span className="project-shared">{one.slug} · shared folder</span> : null}
-              </button>
-              <div className="project-tools">
-                {one.paused ? (
-                  <>
-                    <button
-                      type="button"
-                      className="quiet-button"
-                      aria-label={`Delete ${saidOf(one)}`}
-                      disabled={sidebarBusy === one.slug}
-                      onClick={() => setDialog({ kind: "remove", slug: one.slug, fromMenu: false })}
-                    >
-                      Delete
-                    </button>
-                    <button
-                      type="button"
-                      className="quiet-button"
-                      aria-label={`Resume ${saidOf(one)}`}
-                      disabled={sidebarBusy === one.slug}
-                      onClick={() => void resumeProjectFor(one.slug)}
-                    >
-                      {sidebarBusy === one.slug ? "Resuming…" : "Resume"}
-                    </button>
-                  </>
-                ) : (
-                  <button
-                    type="button"
-                    className="quiet-button"
-                    aria-label={`Close ${saidOf(one)}`}
-                    title="End this project's terminals and pause it. Resume brings its team back."
-                    disabled={sidebarBusy === one.slug}
-                    onClick={() => void closeProjectFor(one.slug)}
-                  >
-                    {sidebarBusy === one.slug ? "Closing…" : "Close"}
-                  </button>
-                )}
-              </div>
-            </li>
-          ))}
-          {projects?.length === 0 ? (
-            <li className="projects-empty">None yet. Start one with New project.</li>
-          ) : null}
-          {projectsProblem ? (
-            <li>
-              <Problem>{projectsProblem}</Problem>
-            </li>
-          ) : null}
-        </ul>
-      </nav>
+      <ProjectsSidebar
+        projects={projects}
+        problem={projectsProblem}
+        shown={project}
+        folded={folds.projects}
+        listHidden={folds.projects && !projectsPeek.open && !menu}
+        rail={projectsPeek.rail}
+        pending={projectActs.pending}
+        canArchive={canArchive}
+        archivedOpen={archivedOpen}
+        onArchivedOpen={setArchivedOpen}
+        onFold={() => foldPanel("projects")}
+        onSelect={(slug) => {
+          if (folds.projects) projectsPeek.dismiss();
+          setProject(slug);
+          setOpenTask(null);
+          setDialog(null);
+        }}
+        onMenu={(slug, x, y) => setMenu({ slug, x, y })}
+        onAct={(slug, act) => void actOnProject(slug, act)}
+        onRemove={(slug) => setDialog({ kind: "remove", slug, fromMenu: false })}
+      />
 
       <main
         className="main"
@@ -765,6 +731,7 @@ export function App({
                   bridge={link}
                   project={board.project.slug}
                   paused={board.project.paused}
+                  archived={Boolean(board.project.archived)}
                   counsels={counsels}
                   since={latched.since}
                   hostId={latched.hostId}
@@ -785,6 +752,7 @@ export function App({
                   bridge={link}
                   project={board.project.slug}
                   paused={board.project.paused}
+                  archived={Boolean(board.project.archived)}
                   chief={chief}
                   counsels={counsels}
                   since={latched.since}
@@ -839,6 +807,7 @@ export function App({
                       <BoardPage
                         bridge={link}
                         board={board}
+                        sessionScope={sessionScope}
                         actions={{
                           shown,
                           onShowTerminal: showTerminal,
@@ -849,6 +818,7 @@ export function App({
                           onChanged: refresh,
                           onSaid: setSaid,
                           approvals,
+                          projectActs,
                         }}
                       />
                     ) : (

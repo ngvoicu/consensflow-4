@@ -383,11 +383,12 @@ fn blocked(kind: impl Into<Option<cf_proto::BlockedKind>>, msg: &str) -> cf_prot
         id: None,
         progress: None,
         msg: Some(msg.to_owned()),
+        blocked_seq: None,
     }
 }
 
 fn reporting(state: ProgramState) -> cf_proto::Osc7501Record {
-    cf_proto::Osc7501Record { state, kind: None, app: None, id: None, progress: None, msg: None }
+    cf_proto::Osc7501Record { state, kind: None, app: None, id: None, progress: None, msg: None, blocked_seq: None }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -15,6 +15,8 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
         call,
         BoardCall::ProjectRename { .. }
             | BoardCall::ProjectDescribe { .. }
+            | BoardCall::ProjectArchive
+            | BoardCall::ProjectRestore
             | BoardCall::SpecsSet { .. }
             | BoardCall::ProjectSpecsSet { .. }
             | BoardCall::GlobalRulesSet { .. }
@@ -969,8 +971,10 @@ impl BoardRuntime {
                             | BoardCall::MemberSwitchNow { .. }
                             | BoardCall::MemberToBackup { .. }
                     );
+                    // Archiving or restoring starts nothing: neither lets a failed start be tried again.
+                    let archiving = matches!(other, BoardCall::ProjectArchive | BoardCall::ProjectRestore);
                     // Reading what waits for the person is no act on the team either.
-                    if caller == Caller::Person && !looks && !dismissing && !starting && !inbox {
+                    if caller == Caller::Person && !looks && !dismissing && !starting && !inbox && !archiving {
                         // Reset failed_starts ONLY for this project's members (`ARCH-09`).
                         let member_ids: HashSet<i64> =
                             self.board.ledger().members(project.id)?.into_iter().map(|member| member.id).collect();
@@ -988,6 +992,8 @@ impl BoardRuntime {
                             | BoardCall::ProjectRemove
                             | BoardCall::ProjectResume
                             | BoardCall::ProjectClose
+                            | BoardCall::ProjectArchive
+                            | BoardCall::ProjectRestore
                     );
                     let added_coord = match &other {
                         BoardCall::MemberAdd { name, role, .. } if role.outlives_tasks() => Some(name.clone()),
@@ -1356,7 +1362,7 @@ impl BoardRuntime {
                 else {
                     return;
                 };
-                if self.is_paused(in_project.id) && member.standing() {
+                if in_project.archived || (self.is_paused(in_project.id) && member.standing()) {
                     return;
                 }
                 if member.standing() {
@@ -2106,6 +2112,13 @@ impl BoardRuntime {
             }
             BoardCall::ProjectResume => {
                 Board::may_resume_or_close(caller, "resume a project")?;
+                // Archived, it stays closed: only a Restore brings it back, to closed.
+                if project.archived {
+                    return Err(refused(format!(
+                        "{} is archived; restore it first before resuming (cf4 project restore)",
+                        project.name
+                    )));
+                }
                 self.set_paused(project.id, false);
                 let mut members = board.ledger().members(project.id)?;
                 members.sort_by_key(|member| member.role != MemberRole::Chief);
@@ -2177,8 +2190,49 @@ impl BoardRuntime {
                 }
                 Ok(BoardReply::ProjectClosed { project: self.project_shown(project, caller), ended, all_ended })
             }
+            // Only a closed project is archived: one whose terminals all ended. Archived, it stays
+            // closed, as nothing resumes it or starts a member of it; restored, it is closed still.
+            BoardCall::ProjectArchive => {
+                Board::may_resume_or_close(caller, "archive a project")?;
+                let team: HashSet<i64> =
+                    board.ledger().all_members_in_project(project.id)?.iter().map(|member| member.id).collect();
+                let runs = self.slots().iter().any(|(key, slot)| team.contains(&key.member) && slot.live.is_some());
+                if runs || !self.is_paused(project.id) {
+                    return Err(refused(format!(
+                        "{} is active; close it first before archiving (cf4 project close)",
+                        project.name
+                    )));
+                }
+                let archived = board.project_archive(caller, project)?;
+                // Nothing of a terminal that ended before is kept to start it again: no start on
+                // a new conversation still owed, and no ended pane an exit could still take for
+                // its own. One a stop still awaits the end of keeps it: that stop's proof is of it.
+                let mut ended = Vec::new();
+                for (_, slot) in self.slots().iter_mut().filter(|(key, _)| team.contains(&key.member)) {
+                    if std::mem::take(&mut slot.start_as_new) {
+                        slot.note = None;
+                    }
+                    if slot.stop_guard.is_none() {
+                        ended.extend(slot.ended_pane.take());
+                    }
+                }
+                for pane_id in ended {
+                    self.drop_ended_pane(Some(pane_id));
+                }
+                Ok(BoardReply::ProjectArchived { project: self.project_shown(&archived, caller) })
+            }
+            BoardCall::ProjectRestore => Ok(BoardReply::ProjectRestored {
+                project: self.project_shown(&board.project_restore(caller, project)?, caller),
+            }),
             BoardCall::MemberStart { name } => {
                 let member = board.member_to_stop_or_start(caller, project, &name, "start a team member")?;
+                // Archived, none of its terminals is started, whatever the member's role.
+                if project.archived {
+                    return Err(refused(format!(
+                        "{} is archived; restore it first before starting {} (cf4 project restore)",
+                        project.name, member.name
+                    )));
+                }
                 if self.is_paused(project.id) && member.standing() {
                     return Err(refused(format!(
                         "{} is paused; resume the project to start {} (cf4 project resume)",

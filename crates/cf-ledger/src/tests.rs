@@ -793,15 +793,16 @@ fn every_kept_layout_brought_up_is_the_layout_a_new_store_has() {
     for version in KEPT_FROM..SCHEMA_VERSION {
         let path = tmp.path().join(format!("board-{version}.sqlite3"));
         a_store_of_layout(&path, version);
-        // Beside w1, whose own hands are off, a Chief whose own hands are on (`SC-01`).
-        Connection::open(&path)
-            .unwrap()
-            .execute(
-                "INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, own_hands)
-                 VALUES (2, 1, 'chief', 'chief', 'pi', '[]', 'p-2', 2, 1)",
-                [],
-            )
-            .unwrap();
+        // Beside w1, whose own hands are off, a Chief whose own hands are on (`SC-01`), in the
+        // layouts that had them: up to 42.
+        let chief = if version < 43 {
+            "INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, own_hands)
+             VALUES (2, 1, 'chief', 'chief', 'pi', '[]', 'p-2', 2, 1)"
+        } else {
+            "INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms)
+             VALUES (2, 1, 'chief', 'chief', 'pi', '[]', 'p-2', 2)"
+        };
+        Connection::open(&path).unwrap().execute(chief, []).unwrap();
         let store = Ledger::open(&path).unwrap();
         assert_eq!(layout_of(&store.conn()), want, "layout {version} brought up");
         let team: Vec<_> = store.members(1).unwrap().into_iter().map(|m| (m.name, m.role, m.pass)).collect();
@@ -950,6 +951,15 @@ fn as_layout_43(
     rows
 }
 
+/// Rows of a store before layout 44, as that layout has them: no project archived.
+fn as_layout_44(
+    mut rows: Vec<(String, Vec<Vec<rusqlite::types::Value>>)>,
+) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
+    let (_, projects) = rows.iter_mut().find(|(table, _)| table == "projects").unwrap();
+    projects.iter_mut().for_each(|project| project.push(rusqlite::types::Value::Null));
+    rows
+}
+
 /// A store of layout 39 (alpha.30) with rows in every table, brought up: each row is there
 /// as it was, ids, keys and counters with it; every child still points at `projects`; and the
 /// folder of a project may hold another, while a short name stays its project's own (`MPSF-01`).
@@ -970,7 +980,7 @@ fn a_populated_store_of_layout_39_brought_up_keeps_every_row_and_lets_projects_s
         let conn = store.conn();
         let pragma = |name: &str| conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get::<_, i64>(0)).unwrap();
         assert_eq!((pragma("user_version"), pragma("foreign_keys")), (SCHEMA_VERSION, 1));
-        assert_eq!(SCHEMA_VERSION, 43);
+        assert_eq!(SCHEMA_VERSION, 44);
         assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
         let integrity: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0)).unwrap();
         assert_eq!(integrity, "ok");
@@ -983,7 +993,7 @@ fn a_populated_store_of_layout_39_brought_up_keeps_every_row_and_lets_projects_s
                 rows.iter_mut().for_each(|row| row.push(rusqlite::types::Value::Null));
             }
         }
-        kept = as_layout_43(as_layout_42(kept));
+        kept = as_layout_44(as_layout_43(as_layout_42(kept)));
         // `reminders` came with layout 41: no reminder stood before it.
         kept.push(("reminders".to_owned(), Vec::new()));
         kept.sort_by(|(one, _), (other, _)| one.cmp(other));
@@ -1005,11 +1015,13 @@ fn a_populated_store_of_layout_39_brought_up_keeps_every_row_and_lets_projects_s
             .query_row("SELECT COUNT(*) FROM sqlite_master WHERE sql LIKE '%projects_new%'", [], |row| row.get(0))
             .unwrap();
         assert_eq!(named, 0);
-        // The table is the one a new store makes, constraints and all.
+        // The table is the one a new store makes, constraints and all: as SQLite wrote it, but for
+        // where a column added since (`archived_at_ms`, layout 44) puts its spaces.
         let made = |conn: &Connection| -> String {
             let sql: String =
                 conn.query_row("SELECT sql FROM sqlite_master WHERE name = 'projects'", [], |row| row.get(0)).unwrap();
-            sql.replace('"', "").split_whitespace().collect::<Vec<_>>().join(" ")
+            let words = sql.replace('"', "").split_whitespace().collect::<Vec<_>>().join(" ");
+            words.replace(" ,", ",").replace("( ", "(").replace(" )", ")")
         };
         assert_eq!(made(&conn), made(&Ledger::in_memory().unwrap().conn()));
         assert!(conn.execute("UPDATE projects SET specs_variant = 'bogus' WHERE id = 4", []).is_err());
@@ -1278,10 +1290,10 @@ fn a_store_from_a_newer_consensflow_is_not_opened() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
     drop(Ledger::open(&path).unwrap());
-    for newer in [44, 99] {
+    for newer in [SCHEMA_VERSION + 1, 99] {
         Connection::open(&path).unwrap().pragma_update(None, "user_version", newer).unwrap();
         let refused = Ledger::open(&path).err().expect("a store of a newer layout was opened");
-        assert!(matches!(refused, LedgerError::Newer { found, known: 43 } if found == newer));
+        assert!(matches!(refused, LedgerError::Newer { found, known: SCHEMA_VERSION } if found == newer));
     }
 }
 
@@ -2172,11 +2184,11 @@ fn role_rules(role: MemberRole, text: &str) -> cf_proto::RoleRules {
 /// Global rules live in the `app_settings` row `'global_rules'`: no migration of their own (they
 /// came at schema 37; 38 adds only `messages.revision`, `T-606`; 40 only lets projects share a
 /// folder, `MPSF-01`; 41 only keeps reminders, `CID-05`; 43 only drops `members.own_hands`,
-/// `SC-01`), empty until written, kept across the store being opened again, empty blocks left out
-/// of the row, and read back in canonical form.
+/// `SC-01`; 44 only lets a project be archived), empty until written, kept across the store being
+/// opened again, empty blocks left out of the row, and read back in canonical form.
 #[test]
 fn global_rules_read_empty_until_written_and_back_in_role_order() {
-    assert_eq!(crate::schema::SCHEMA_VERSION, 43);
+    assert_eq!(crate::schema::SCHEMA_VERSION, 44);
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
     {
@@ -3202,7 +3214,7 @@ fn a_populated_store_of_layout_41_brought_up_keeps_every_row_and_reads_finished_
     };
 
     let store = Ledger::open(&path).unwrap();
-    assert_eq!(rows_of(&store.conn()), as_layout_43(as_layout_42(before)));
+    assert_eq!(rows_of(&store.conn()), as_layout_44(as_layout_43(as_layout_42(before))));
     assert_eq!(store.conn().query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
     for (id, satisfies) in [(11, true), (12, true), (13, false), (14, false)] {
         let task = store.task(id).unwrap().unwrap();
@@ -3316,7 +3328,7 @@ fn a_populated_store_of_layout_42_brought_up_loses_own_hands_alone() {
     let empty: Vec<&str> = before.iter().filter(|(_, rows)| rows.is_empty()).map(|(table, _)| table.as_str()).collect();
     assert!(empty.is_empty(), "every table holds a row before: {empty:?}");
 
-    let kept = as_layout_43(before);
+    let kept = as_layout_44(as_layout_43(before));
     for _ in 0..2 {
         let store = Ledger::open(&path).unwrap();
         let conn = store.conn();
@@ -3347,6 +3359,79 @@ fn a_populated_store_of_layout_42_brought_up_loses_own_hands_alone() {
     }
     let health = inspect_readonly(&path).unwrap();
     assert_eq!((health.schema_version, health.integrity_ok, health.projects_count), (SCHEMA_VERSION, true, 2));
+}
+
+/// A store of layout 43 (alpha.33) with rows in every table, brought up to 44: every row is as it
+/// was, and no project is archived; opened again, nothing more changes. Its rows are written at
+/// layout 42 and brought to 43 by that layout's own upgrade, as every store of 43 kept from before
+/// was (`every_kept_layout_brought_up_is_the_layout_a_new_store_has` shows the layout is 43's).
+#[test]
+fn a_populated_store_of_layout_43_brought_up_keeps_every_row_unarchived() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    let before = {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(concat!(include_str!("../layouts/42.sql"), "PRAGMA user_version = 42;")).unwrap();
+        conn.execute_batch(A_ROW_IN_EVERY_TABLE).unwrap();
+        conn.execute_batch(
+            "INSERT INTO reminders (member_id, task_id, head, run_gen, thread, sent_at_ms) VALUES (2, 3, 2, 3, 'thread', 88);",
+        )
+        .unwrap();
+        conn.execute_batch(concat!(include_str!("../upgrades/43.sql"), "PRAGMA user_version = 43;")).unwrap();
+        rows_of(&conn)
+    };
+    let empty: Vec<&str> = before.iter().filter(|(_, rows)| rows.is_empty()).map(|(table, _)| table.as_str()).collect();
+    assert!(empty.is_empty(), "every table holds a row before: {empty:?}");
+
+    let kept = as_layout_44(before);
+    for _ in 0..2 {
+        let store = Ledger::open(&path).unwrap();
+        let conn = store.conn();
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
+        assert_eq!(rows_of(&conn), kept, "every row, its id and its every value kept");
+        assert_eq!(layout_of(&conn), layout_of(&Ledger::in_memory().unwrap().conn()));
+        assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
+        drop(conn);
+        let projects: Vec<_> = store.projects().unwrap().into_iter().map(|p| (p.slug, p.archived)).collect();
+        assert_eq!(projects, [("alpha".to_owned(), false), ("beta".to_owned(), false)]);
+    }
+    let health = inspect_readonly(&path).unwrap();
+    assert_eq!((health.schema_version, health.integrity_ok, health.projects_count), (SCHEMA_VERSION, true, 2));
+}
+
+/// A project archived stays archived over the store being opened again, as of when it was, and
+/// restored it reads as not; nothing else of it or of the project beside it in its folder changes.
+#[test]
+fn a_project_archived_stays_archived_until_restored_over_a_reopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    let archived_at = |store: &Ledger, id: i64| -> Option<i64> {
+        store.conn().query_row("SELECT archived_at_ms FROM projects WHERE id = ?1", [id], |row| row.get(0)).unwrap()
+    };
+    let (alpha, beta) = {
+        let store = Ledger::open(&path).unwrap();
+        let alpha = store.project_add("alpha", "Alpha", "/work/shared", 1).unwrap();
+        let beta = store.project_add("beta", "Beta", "/work/shared", 2).unwrap();
+        assert!(!alpha.archived && !beta.archived);
+        store.member_add(&member(alpha.id, "chief", MemberRole::Chief, "p-chief"), 3).unwrap();
+        store.task_add(alpha.id, "Kept", "b", 4).unwrap();
+        store.project_set_archived(alpha.id, Some(1_234)).unwrap();
+        (alpha, beta)
+    };
+
+    let store = Ledger::open(&path).unwrap();
+    let read = store.project(alpha.id).unwrap().unwrap();
+    assert_eq!(read, Project { archived: true, ..alpha.clone() });
+    assert_eq!(archived_at(&store, alpha.id), Some(1_234));
+    assert_eq!(store.project_by_slug("alpha").unwrap().unwrap(), read);
+    assert_eq!(store.project(beta.id).unwrap().unwrap(), beta, "the project beside it is not archived");
+    assert_eq!((store.members(alpha.id).unwrap().len(), store.tasks(alpha.id).unwrap().len()), (1, 1));
+
+    store.project_set_archived(alpha.id, None).unwrap();
+    drop(store);
+    let store = Ledger::open(&path).unwrap();
+    assert_eq!(store.projects().unwrap(), [alpha.clone(), beta]);
+    assert_eq!(archived_at(&store, alpha.id), None);
 }
 
 /// `PPN-01`: what the member's line said was left alone is kept by its process's identity, over

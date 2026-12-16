@@ -228,6 +228,34 @@ impl Board {
         })
     }
 
+    /// Archives a project as of now: kept whole (its team, tasks, messages and history) and out
+    /// of the way, and started by nothing until it is restored. One archived already stays as of
+    /// when it was. That it is closed, with none of its terminals running, is the host's to see
+    /// to before. The person's alone.
+    pub fn project_archive(&self, caller: &Caller, project: &Project) -> Result<Project, BoardError> {
+        Self::person_only(caller, "archive a project")?;
+        if project.archived {
+            return Ok(project.clone());
+        }
+        self.ledger.atomic(|| {
+            self.ledger.project_set_archived(project.id, Some(self.now()))?;
+            self.project_again(project)
+        })
+    }
+
+    /// Restores an archived project: it is closed again, and nothing of it is started. One not
+    /// archived stays as it is. The person's alone.
+    pub fn project_restore(&self, caller: &Caller, project: &Project) -> Result<Project, BoardError> {
+        Self::person_only(caller, "restore a project")?;
+        if !project.archived {
+            return Ok(project.clone());
+        }
+        self.ledger.atomic(|| {
+            self.ledger.project_set_archived(project.id, None)?;
+            self.project_again(project)
+        })
+    }
+
     /// Removes a project from the board store. The person's alone; never touches `project.dir`.
     pub fn project_remove(&self, caller: &Caller, project: &Project) -> Result<(), BoardError> {
         Self::person_only(caller, "remove a project")?;

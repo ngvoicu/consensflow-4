@@ -321,6 +321,7 @@ async fn agys_working_line_is_its_title_and_is_not_said() {
         id: None,
         progress: None,
         msg: Some(msg.to_owned()),
+        blocked_seq: None,
     };
     let mut panes = Vec::new();
     for (name, harness) in [("w-agy", "agy"), ("w-claude", "claude")] {
