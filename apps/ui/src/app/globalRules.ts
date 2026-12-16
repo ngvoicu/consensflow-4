@@ -204,17 +204,41 @@ export const RECOMMENDED_RULES: Readonly<RulesByKey> = {
 };
 
 /**
- * What a press of "Use recommended rules" stages, and nothing else: the recommended text for
- * each block that is empty on the host and untouched here. A block the person has a draft for
- * is touched, whatever the draft holds: typed text, a block cleared and not saved yet, or one
- * typed in and emptied again. So a press replaces nothing, and a second press adds nothing.
+ * What a press of "Use recommended rules" would change now: every block whose normalized text
+ * differs from `RECOMMENDED_RULES`, split into those currently empty and those holding text
+ * that would be overwritten (saved on the host or typed as a draft).
  */
-export function recommendedDrafts(saved: RulesByKey, drafts: Partial<RulesByKey>): Partial<RulesByKey> {
-  const out: Partial<RulesByKey> = {};
+export interface RecommendedDiff {
+  drafts: Partial<RulesByKey>;
+  empty: RuleKey[];
+  replacing: RuleKey[];
+}
+
+export function recommendedDiff(saved: RulesByKey, drafts: Partial<RulesByKey>): RecommendedDiff {
+  const next: Partial<RulesByKey> = {};
+  const empty: RuleKey[] = [];
+  const replacing: RuleKey[] = [];
   for (const { key } of RULE_ENTRIES) {
-    if (saved[key] === "" && drafts[key] === undefined) {
-      out[key] = RECOMMENDED_RULES[key];
+    const draft = drafts[key];
+    const current = draft === undefined ? saved[key] : normalizeRules(draft);
+    const target = RECOMMENDED_RULES[key];
+    if (current === target) {
+      continue;
+    }
+    next[key] = target;
+    if (current === "") {
+      empty.push(key);
+    } else {
+      replacing.push(key);
     }
   }
-  return out;
+  return { drafts: next, empty, replacing };
+}
+
+/**
+ * The recommended text for every block whose normalized text currently differs from
+ * `RECOMMENDED_RULES`. Blocks that already match are omitted.
+ */
+export function recommendedDrafts(saved: RulesByKey, drafts: Partial<RulesByKey>): Partial<RulesByKey> {
+  return recommendedDiff(saved, drafts).drafts;
 }

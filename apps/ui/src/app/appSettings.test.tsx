@@ -16,7 +16,18 @@ import type { HostIdentityInfo, Link, LinkState } from "../host/link";
 import type { MachineProfile, MachinesApi, MachinesState } from "../host/machines";
 import { App } from "./App";
 import { AppSettingsDialog } from "./dialogs/AppSettingsDialog";
-import { builtInByKey, normalizeRules, noRules, RECOMMENDED_RULES, recommendedDrafts, RULE_ENTRIES, rulesByKey, rulesSetCall, utf8Bytes } from "./globalRules";
+import {
+  builtInByKey,
+  normalizeRules,
+  noRules,
+  RECOMMENDED_RULES,
+  recommendedDiff,
+  recommendedDrafts,
+  RULE_ENTRIES,
+  rulesByKey,
+  rulesSetCall,
+  utf8Bytes,
+} from "./globalRules";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
@@ -263,7 +274,7 @@ describe("global rules, as the dialog keeps them", () => {
 // Software Engineering Best Practices (BIP-03): what is read on the page, and the 11 texts the
 // owner approved, written out here a second time so a change to either is a change to both.
 const HEADING = "Software Engineering Best Practices";
-const HELP = "Fill empty fields with recommended engineering principles and role-specific guidelines. You can edit or remove them at any time.";
+const HELP = "Apply recommended engineering principles and role-specific guidelines as editable drafts. You can edit or remove them at any time.";
 const USE = "Use recommended rules";
 const APPROVED = {
   all: [
@@ -330,32 +341,42 @@ describe("the recommended rules, as approved", () => {
     }
   });
 
-  it("are staged only in blocks empty on the host and untouched here, once", () => {
-    // Nothing held, nothing typed: all 11, and the one save of them is the approved texts alone.
-    const fresh = recommendedDrafts(noRules(), {});
-    expect(fresh).toEqual(APPROVED);
-    expect(rulesSetCall(noRules(), fresh)).toEqual({ call: "globalRulesSet", all: APPROVED.all, roles: TEN_ROLES });
-    expect(recommendedDrafts(noRules(), fresh)).toEqual({});
+  it("identifies every differing block split into empty vs replacing, ignoring normalized matches", () => {
+    // Nothing held, nothing typed: all 11 are empty, none replacing.
+    const freshDiff = recommendedDiff(noRules(), {});
+    expect(freshDiff.empty).toEqual([...ELEVEN]);
+    expect(freshDiff.replacing).toEqual([]);
+    expect(freshDiff.drafts).toEqual(APPROVED);
+    expect(recommendedDrafts(noRules(), {})).toEqual(APPROVED);
+    expect(rulesSetCall(noRules(), freshDiff.drafts)).toEqual({ call: "globalRulesSet", all: APPROVED.all, roles: TEN_ROLES });
+    expect(recommendedDiff(noRules(), freshDiff.drafts)).toEqual({ drafts: {}, empty: [], replacing: [] });
 
     const saved = rulesByKey({
-      all: "A",
+      all: APPROVED.all,
       roles: [
         { role: "chief", text: "C" },
+        { role: "counsel", text: APPROVED.counsel },
         { role: "worker", text: "W" },
       ],
     });
-    // Typed, cleared and not saved yet, typed in and emptied again, only spaces: each is the person's.
-    const drafts = { lead: "L, typed", worker: "", frontend: "", tester: "  \n" };
-    const some = recommendedDrafts(saved, drafts);
-    expect(some).toEqual({
-      counsel: APPROVED.counsel,
+    // `all` has only trailing whitespace over its matching saved text; `worker` is cleared; `tester` is spaces only; `lead` is custom draft.
+    const drafts = { all: `${APPROVED.all}  \n`, lead: "L, typed", worker: "", tester: "  \n" };
+    const diff = recommendedDiff(saved, drafts);
+    expect(diff.replacing).toEqual(["chief", "lead"]);
+    expect(diff.empty).toEqual(["worker", "frontend", "architect", "advisor", "reviewer", "tester", "designer"]);
+    expect(diff.drafts).toEqual({
+      chief: APPROVED.chief,
+      lead: APPROVED.lead,
+      worker: APPROVED.worker,
+      frontend: APPROVED.frontend,
       architect: APPROVED.architect,
       advisor: APPROVED.advisor,
       reviewer: APPROVED.reviewer,
+      tester: APPROVED.tester,
       designer: APPROVED.designer,
     });
-    // A second press, with the first one's drafts in place: nothing more, nothing twice.
-    expect(recommendedDrafts(saved, { ...drafts, ...some })).toEqual({});
+    // Once all differing drafts are staged, nothing differs anymore.
+    expect(recommendedDiff(saved, { ...drafts, ...diff.drafts })).toEqual({ drafts: {}, empty: [], replacing: [] });
   });
 });
 
@@ -1176,11 +1197,12 @@ describe("the built-in instructions above the rules editor", () => {
 });
 
 const recommend = (page: ParentNode) => page.querySelector<HTMLElement>(".rules-recommend");
+const recommendConfirm = (page: ParentNode) => page.querySelector<HTMLElement>(".rules-recommend-confirm");
 const useRecommended = (page: ParentNode) => button(page, USE);
 /** What the offer says a press would do now, or has just done. */
 const recommendSays = (page: ParentNode) => page.querySelector(".rules-recommend-state")?.textContent;
 const keysWith = (page: ParentNode, flag: "dirty" | "filled") => [...page.querySelectorAll<HTMLElement>(`.rules-entry[data-${flag}="true"]`)].map((one) => one.dataset.key);
-const NOTHING_TO_FILL = "Nothing to fill: the 11 fields with a recommendation all have text or edits of yours.";
+const ALREADY_RECOMMENDED = "Already using recommended rules.";
 
 /** The text in a block's editor, by picking the block. */
 async function textIn(page: ParentNode, key: string): Promise<string | undefined> {
@@ -1250,6 +1272,7 @@ describe("Software Engineering Best Practices, above the blocks", () => {
     expect(asked).toBe(1);
 
     await press(useRecommended(page));
+    expect(recommendConfirm(page)).toBeNull();
     expect(host.calls.length).toBe(asked);
     expect(host.sets()).toEqual([]);
     expect(host.rules()).toEqual({ all: "", roles: [] });
@@ -1265,6 +1288,7 @@ describe("Software Engineering Best Practices, above the blocks", () => {
     expect(page.querySelector(".settings-foot-status")?.textContent).toContain("11 blocks edited, not saved yet.");
     expect(page.querySelector("#settings-tab-rules")?.textContent).toBe("Global rules11 unsaved");
     expect(button(page, "Save")?.disabled).toBe(false);
+    expect(useRecommended(page)?.disabled).toBe(true);
     // Said by the offer too, to be heard, and never as a success: nothing is saved.
     const said = page.querySelector('.rules-recommend-state [role="status"]');
     expect(said?.textContent).toBe("Filled 11 empty fields as drafts, not saved yet.");
@@ -1282,6 +1306,9 @@ describe("Software Engineering Best Practices, above the blocks", () => {
     await type(page, `${APPROVED.chief}\nAnd keep the board short.`);
     expect(editor(page)?.value).toBe(`${APPROVED.chief}\nAnd keep the board short.`);
     expect(sizeOf(page, "chief")).toBe("189 / 2,500");
+    // Now Chief differs from recommended: the button is active again and says what it would replace.
+    expect(useRecommended(page)?.disabled).toBe(false);
+    expect(recommendSays(page)).toBe("Replaces 1 field with different text.");
     // Looked at, picked through and typed in: the host has heard of none of it.
     expect(host.calls.length).toBe(asked);
   });
@@ -1293,9 +1320,9 @@ describe("Software Engineering Best Practices, above the blocks", () => {
     await press(button(page, "Save"));
 
     expect(host.sets()).toEqual([{ call: "globalRulesSet", all: APPROVED.all, roles: TEN_ROLES }]);
-    expect(host.rules()).toEqual({ all: APPROVED.all, roles: TEN_ROLES });
+    expect(rulesByKey(host.rules())).toEqual(APPROVED);
     const sent = JSON.stringify(host.sets());
-    for (const words of [HEADING, HELP, USE, "Fill empty fields"]) {
+    for (const words of [HEADING, HELP, USE, "Apply recommended"]) {
       expect(sent).not.toContain(words);
     }
     const texts = host.sets().flatMap((call) => (call.call === "globalRulesSet" ? [call.all ?? "", ...(call.roles ?? []).map((one) => one.text)] : []));
@@ -1304,7 +1331,7 @@ describe("Software Engineering Best Practices, above the blocks", () => {
       expect(FIELD_NAMES).not.toContain(line.trim());
     }
 
-    // Saved as any edit is: who was told, the host's text in the editor, nothing left to save or to fill.
+    // Saved as any edit is: who was told, the host's text in the editor, nothing left to save or apply.
     expect(page.querySelector(".rules-saved")?.textContent).toContain("Saved 11 blocks.");
     expect([...page.querySelectorAll(".rules-seat")].map((seat) => seat.textContent)).toEqual(["pantry/@chief"]);
     expect(keysWith(page, "dirty")).toEqual([]);
@@ -1312,111 +1339,151 @@ describe("Software Engineering Best Practices, above the blocks", () => {
     expect(editor(page)?.value).toBe(APPROVED.all);
     expect(button(page, "Save")?.disabled).toBe(true);
     expect(useRecommended(page)?.disabled).toBe(true);
-    expect(recommendSays(page)).toBe(NOTHING_TO_FILL);
+    expect(recommendSays(page)).toBe(ALREADY_RECOMMENDED);
   });
 
-  it("leaves saved text, unsaved edits and pending clears as they are, and fills only the empty, untouched blocks", async () => {
+  it("asks inline before replacing existing saved or draft text, and overwrites differing drafts only on confirmation", async () => {
     const host = rulesHost({
       all: "",
       roles: [
         { role: "chief", text: "C, saved" },
+        { role: "counsel", text: APPROVED.counsel },
         { role: "worker", text: "W, saved" },
       ],
     });
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
+    let closed = 0;
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => (closed += 1)} />);
     // An edit not saved yet.
     await press(entry(page, "lead"));
     await type(page, "L, typed and not saved");
-    // Saved text cleared, the clear not saved yet.
+    // Saved text cleared, the clear not saved yet (now empty).
     await press(entry(page, "worker"));
     await press(button(page, "Clear block"));
-    // Typed in and emptied again: empty, no different from the host's, and still the person's.
-    await press(entry(page, "frontend"));
-    await type(page, "x");
-    await type(page, "");
-    expect(entry(page, "frontend")?.dataset.dirty).toBeUndefined();
-    expect(recommendSays(page)).toBe("Fills 7 empty fields. 4 with text or edits of yours stay as they are.");
+    expect(recommendSays(page)).toBe("Fills 8 empty fields and replaces 2 fields with different text.");
 
     const asked = host.calls.length;
     await press(useRecommended(page));
     expect(host.calls.length).toBe(asked);
-    expect(recommendSays(page)).toBe("Filled 7 empty fields as drafts, not saved yet. 4 with text or edits of yours were left as they are.");
-    expect(keysWith(page, "dirty")).toEqual(["all", "counsel", "lead", "worker", "architect", "advisor", "reviewer", "tester", "designer"]);
-
+    // Nothing overwritten before confirmation.
+    expect(recommendConfirm(page)?.getAttribute("role")).toBe("alert");
+    expect(recommendConfirm(page)?.textContent).toContain(
+      "Replace existing text in 2 fields and fill 8 empty fields with recommended rules? Changes stay as drafts until you Save.",
+    );
     expect(await textIn(page, "chief")).toBe("C, saved");
     expect(await textIn(page, "lead")).toBe("L, typed and not saved");
     expect(await textIn(page, "worker")).toBe("");
-    expect(page.querySelector(".rules-editor-foot")?.textContent).toContain("saving clears this block");
-    expect(await textIn(page, "frontend")).toBe("");
-    for (const key of ["all", "counsel", "architect", "advisor", "reviewer", "tester", "designer"] as const) {
+    expect(await textIn(page, "all")).toBe("");
+
+    // Cancelling leaves everything untouched and returns focus to the button.
+    await press(button(page, "Cancel"));
+    expect(recommendConfirm(page)).toBeNull();
+    expect(document.activeElement).toBe(useRecommended(page));
+    expect(await textIn(page, "chief")).toBe("C, saved");
+    expect(await textIn(page, "lead")).toBe("L, typed and not saved");
+
+    // Pressing Escape inside the confirmation closes only the confirmation, never the dialog.
+    await press(useRecommended(page));
+    expect(recommendConfirm(page)).not.toBeNull();
+    await act(async () => {
+      recommendConfirm(page)?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(recommendConfirm(page)).toBeNull();
+    expect(closed).toBe(0);
+    expect(await textIn(page, "chief")).toBe("C, saved");
+
+    // Typing while confirmation is open dismisses it so stale counts cannot be confirmed.
+    await press(useRecommended(page));
+    expect(recommendConfirm(page)).not.toBeNull();
+    await press(entry(page, "lead"));
+    await type(page, "L, edited again");
+    expect(recommendConfirm(page)).toBeNull();
+
+    // Confirming Replace stages all differing blocks as drafts, leaving the host untouched until Save.
+    await press(useRecommended(page));
+    expect(recommendConfirm(page)).not.toBeNull();
+    await press(button(page, "Replace"));
+    expect(recommendConfirm(page)).toBeNull();
+    expect(host.calls.length).toBe(asked);
+    expect(host.sets()).toEqual([]);
+    expect(recommendSays(page)).toBe("Filled 8 empty fields and replaced 2 fields as drafts, not saved yet.");
+    expect(useRecommended(page)?.disabled).toBe(true);
+    // Counsel already matched saved on the host, so the other 10 are dirty drafts.
+    expect(keysWith(page, "dirty")).toEqual(["all", "chief", "lead", "worker", "frontend", "architect", "advisor", "reviewer", "tester", "designer"]);
+    for (const key of ELEVEN) {
       expect(await textIn(page, key)).toBe(APPROVED[key]);
     }
 
-    // The one Save sends what changed, each as it stands: the person's edit and clear among the new drafts.
+    // Reverting one block brings back its saved custom text and immediately re-enables the button.
+    await press(entry(page, "chief"));
+    await press(button(page, "Revert to saved"));
+    expect(editor(page)?.value).toBe("C, saved");
+    expect(useRecommended(page)?.disabled).toBe(false);
+    expect(recommendSays(page)).toBe("Replaces 1 field with different text.");
+
+    // Re-applying names the single block and stages it cleanly before Save.
+    await press(useRecommended(page));
+    expect(recommendConfirm(page)?.textContent).toContain("Replace existing text in Chief with recommended rules? Changes stay as drafts until you Save.");
+    await press(button(page, "Replace"));
+    expect(editor(page)?.value).toBe(APPROVED.chief);
+    expect(useRecommended(page)?.disabled).toBe(true);
+
+    // The one Save sends all 10 changed blocks; counsel was already identical on the host.
     await press(button(page, "Save"));
     expect(host.sets()).toEqual([
       {
         call: "globalRulesSet",
         all: APPROVED.all,
-        roles: [
-          ...approvedRoles("counsel"),
-          { role: "lead", text: "L, typed and not saved" },
-          { role: "worker", text: "" },
-          ...approvedRoles("architect", "advisor", "reviewer", "tester", "designer"),
-        ],
+        roles: approvedRoles("chief", "lead", "worker", "frontend", "architect", "advisor", "reviewer", "tester", "designer"),
       },
     ]);
-    const kept = new Map(host.rules().roles.map((one) => [one.role, one.text]));
-    expect(kept.get("chief")).toBe("C, saved");
-    expect(kept.has("worker")).toBe(false);
-    expect(kept.has("frontend")).toBe(false);
+    expect(rulesByKey(host.rules())).toEqual(APPROVED);
+    expect(useRecommended(page)?.disabled).toBe(true);
+    expect(recommendSays(page)).toBe(ALREADY_RECOMMENDED);
   });
 
-  it("adds nothing twice and replaces nothing at a second press", async () => {
+  it("re-enables when rules differ, refills empty blocks in one click, and restores unsaved edits over saved recommended rules", async () => {
     const host = rulesHost({ all: "", roles: [] });
     const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
     await press(useRecommended(page));
-    // All staged: nothing is left for a second press, and one that comes all the same does nothing.
     expect(useRecommended(page)?.disabled).toBe(true);
-    await act(async () => {
-      useRecommended(page)?.click();
-    });
-    expect(keysWith(page, "dirty")).toEqual([...ELEVEN]);
-    expect(editor(page)?.value).toBe(APPROVED.all);
+    await press(button(page, "Save"));
+    expect(useRecommended(page)?.disabled).toBe(true);
+    expect(recommendSays(page)).toBe(ALREADY_RECOMMENDED);
 
-    // One typed over, one cleared: both are the person's now, and neither is offered again.
+    // Trailing whitespace alone does not count as a difference.
+    await press(entry(page, "all"));
+    await type(page, `${APPROVED.all}  \n`);
+    expect(useRecommended(page)?.disabled).toBe(true);
+
+    // Real unsaved edit over saved recommended text re-enables the button and asks before replacing.
     await type(page, "Mine alone.");
+    expect(useRecommended(page)?.disabled).toBe(false);
+    expect(recommendSays(page)).toBe("Replaces 1 field with different text.");
+    await press(useRecommended(page));
+    expect(recommendConfirm(page)?.textContent).toContain("Replace existing text in All roles with recommended rules? Changes stay as drafts until you Save.");
+    await press(button(page, "Replace"));
+    // Restored to what is already saved on the host: no dirty blocks, no spurious "not saved yet".
+    expect(editor(page)?.value).toBe(APPROVED.all);
+    expect(keysWith(page, "dirty")).toEqual([]);
+    expect(button(page, "Save")?.disabled).toBe(true);
+    expect(useRecommended(page)?.disabled).toBe(true);
+    expect(recommendSays(page)).toBe("Restored 1 field to the saved recommended rules.");
+
+    // Clearing a block makes it empty: pressing refills it in one click with no confirmation.
     await press(entry(page, "chief"));
     await press(button(page, "Clear block"));
     expect(editor(page)?.value).toBe("");
-    expect(useRecommended(page)?.disabled).toBe(true);
-    expect(recommendSays(page)).toBe(NOTHING_TO_FILL);
-    // One put back as saved: empty and untouched again, so the press is there for it alone.
-    await press(entry(page, "counsel"));
-    await press(button(page, "Revert to saved"));
-    expect(editor(page)?.value).toBe("");
-    expect(entry(page, "counsel")?.dataset.dirty).toBeUndefined();
     expect(useRecommended(page)?.disabled).toBe(false);
-    expect(recommendSays(page)).toBe("Fills 1 empty field. 10 with text or edits of yours stay as they are.");
-
+    expect(recommendSays(page)).toBe("Fills 1 empty field.");
     await press(useRecommended(page));
-    expect(recommendSays(page)).toBe("Filled 1 empty field as a draft, not saved yet. 10 with text or edits of yours were left as they are.");
-    expect(editor(page)?.value).toBe(APPROVED.counsel);
-    expect(await textIn(page, "all")).toBe("Mine alone.");
-    expect(await textIn(page, "chief")).toBe("");
-    for (const key of ["lead", "worker", "frontend", "architect", "advisor", "reviewer", "tester", "designer"] as const) {
-      expect(await textIn(page, key)).toBe(APPROVED[key]);
-    }
-    expect(host.calls).toEqual([{ call: "globalRulesGet" }]);
-
-    await press(button(page, "Save"));
-    // The cleared block was empty on the host already: it is not named.
-    expect(host.sets()).toEqual([
-      { call: "globalRulesSet", all: "Mine alone.", roles: approvedRoles("counsel", "lead", "worker", "frontend", "architect", "advisor", "reviewer", "tester", "designer") },
-    ]);
+    expect(recommendConfirm(page)).toBeNull();
+    expect(editor(page)?.value).toBe(APPROVED.chief);
+    expect(keysWith(page, "dirty")).toEqual([]);
+    expect(useRecommended(page)?.disabled).toBe(true);
+    expect(recommendSays(page)).toBe("Restored 1 field to the saved recommended rules.");
   });
 
-  it("keeps an edited rule as edited and a cleared rule empty over a save and a new open: only another press refills", async () => {
+  it("keeps an edited rule as edited and a cleared rule empty over a save and reopen, and overwrites both when re-applied and confirmed", async () => {
     const host = rulesHost({ all: "", roles: [] });
     let page = await mount(<AppSettingsDialog key="local:1" bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
     await press(useRecommended(page));
@@ -1443,15 +1510,20 @@ describe("Software Engineering Best Practices, above the blocks", () => {
     expect(await textIn(page, "all")).toBe(APPROVED.all);
     expect(host.sets().length).toBe(1);
 
-    // Another press: the empty block alone, as a draft, and the host hears of it at Save.
-    expect(recommendSays(page)).toBe("Fills 1 empty field. 10 with text or edits of yours stay as they are.");
+    // Pressing again sees both differing blocks (1 empty + 1 custom), asks before replacing, then stages both.
+    expect(useRecommended(page)?.disabled).toBe(false);
+    expect(recommendSays(page)).toBe("Fills 1 empty field and replaces 1 field with different text.");
     await press(useRecommended(page));
-    expect(keysWith(page, "dirty")).toEqual(["tester"]);
+    expect(recommendConfirm(page)?.textContent).toContain(
+      "Replace existing text in Chief and fill 1 empty field with recommended rules? Changes stay as drafts until you Save.",
+    );
+    await press(button(page, "Replace"));
+    expect(keysWith(page, "dirty")).toEqual(["chief", "tester"]);
+    expect(await textIn(page, "chief")).toBe(APPROVED.chief);
     expect(await textIn(page, "tester")).toBe(APPROVED.tester);
-    expect(await textIn(page, "chief")).toBe("Chief, as I want it.");
     expect(host.sets().length).toBe(1);
     await press(button(page, "Save"));
-    expect(host.sets()[1]).toEqual({ call: "globalRulesSet", roles: approvedRoles("tester") });
+    expect(host.sets()[1]).toEqual({ call: "globalRulesSet", roles: approvedRoles("chief", "tester") });
 
     // Saved text cleared and saved: empty over a close and a fresh open, on the page and on the host.
     await press(entry(page, "all"));
@@ -1465,10 +1537,9 @@ describe("Software Engineering Best Practices, above the blocks", () => {
     expect(editor(page)?.value).toBe("");
     expect(entry(page, "all")?.dataset.filled).toBeUndefined();
     expect(keysWith(page, "dirty")).toEqual([]);
-    expect(await textIn(page, "chief")).toBe("Chief, as I want it.");
     expect(host.rules().all).toBe("");
     expect(host.sets().length).toBe(3);
-    expect(recommendSays(page)).toBe("Fills 1 empty field. 10 with text or edits of yours stay as they are.");
+    expect(recommendSays(page)).toBe("Fills 1 empty field.");
   });
 
   it("is gone with a discard or a close without Save: the host is told nothing", async () => {
@@ -1476,12 +1547,13 @@ describe("Software Engineering Best Practices, above the blocks", () => {
     let closed = 0;
     let page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => (closed += 1)} />);
     await press(useRecommended(page));
-    expect(keysWith(page, "dirty").length).toBe(10);
+    await press(button(page, "Replace"));
+    expect(keysWith(page, "dirty").length).toBe(11);
 
     // Closing asks, as for anything typed and not saved.
     await press(button(page, "Close"));
     expect(closed).toBe(0);
-    expect(page.querySelector(".settings-leave")?.textContent).toContain("10 global rules blocks are edited and not saved.");
+    expect(page.querySelector(".settings-leave")?.textContent).toContain("11 global rules blocks are edited and not saved.");
     await press(button(page, "Discard and close"));
     expect(closed).toBe(1);
     expect(host.sets()).toEqual([]);
@@ -1498,7 +1570,7 @@ describe("Software Engineering Best Practices, above the blocks", () => {
     expect(host.rules()).toEqual({ all: "", roles: [{ role: "chief", text: "C, saved" }] });
   });
 
-  it("cannot be pressed while the rules are read or saved, where they could not be read, or with nothing to fill", async () => {
+  it("cannot be pressed while the rules are read or saved, where they could not be read, or when all blocks already match", async () => {
     const host = rulesHost({ all: "", roles: [] });
     const read = host.hold("globalRulesGet");
     const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
@@ -1522,13 +1594,20 @@ describe("Software Engineering Best Practices, above the blocks", () => {
     });
     await settle();
     expect(useRecommended(page)?.disabled).toBe(false);
-    expect(recommendSays(page)).toBe("Fills 10 empty fields. 1 with text or edits of yours stays as it is.");
+    expect(recommendSays(page)).toBe("Fills 10 empty fields and replaces 1 field with different text.");
 
-    // Every block with a recommendation holds text: nothing to fill, and it says so.
-    const full = rulesHost({ all: "Mine.", roles: TEN_ROLES });
-    await show(<AppSettingsDialog key="full" bridge={full.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
+    // Every block holds text, but one differs from recommended: button stays enabled!
+    const custom = rulesHost({ all: "Mine.", roles: TEN_ROLES });
+    await show(<AppSettingsDialog key="custom" bridge={custom.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
+    expect(useRecommended(page)?.disabled).toBe(false);
+    expect(recommendSays(page)).toBe("Replaces 1 field with different text.");
+    expect(keysWith(page, "dirty")).toEqual([]);
+
+    // Every block already matches recommended: button is disabled, and it says so.
+    const matching = rulesHost({ all: APPROVED.all, roles: TEN_ROLES });
+    await show(<AppSettingsDialog key="matching" bridge={matching.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
     expect(useRecommended(page)?.disabled).toBe(true);
-    expect(recommendSays(page)).toBe(NOTHING_TO_FILL);
+    expect(recommendSays(page)).toBe(ALREADY_RECOMMENDED);
     expect(keysWith(page, "dirty")).toEqual([]);
 
     // Not read: nothing to press until it is.
@@ -1564,22 +1643,21 @@ describe("Software Engineering Best Practices, above the blocks", () => {
     expect(host.sets()).toEqual([{ call: "globalRulesSet", all: "- Favor simplicity, clarity and maintainability.", roles: TEN_ROLES }]);
   });
 
-  it("leaves the built-in instructions as they are: none for all roles while the host holds none, each role's own as before", async () => {
-    const host = rulesHost({ all: "", roles: [] }, { builtIn: { all: "", roles: BUILT_IN.roles } });
+  it("leaves the built-in instructions as they are, including builtIn.all and per-role text, even after confirmed replace", async () => {
+    const host = rulesHost({ all: "Mine.", roles: [] }, { builtIn: BUILT_IN });
     const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
-    // The built-in text for all roles is empty: no button for it, and nothing put in its place.
+    // Built-in instructions for all roles and for roles are read as before.
     expect(entry(page, "all")?.getAttribute("aria-current")).toBe("true");
-    expect(builtInToggle(page)).toBeNull();
-    expect(builtInPanel(page)).toBeNull();
-    expect(editor(page)?.value).toBe("");
-    // A role's own are read as before.
+    await press(builtInToggle(page));
+    expect(builtInText(page)?.textContent).toBe(BUILT_IN.all);
+    expect(editor(page)?.value).toBe("Mine.");
     await press(entry(page, "chief"));
     expect(builtInToggle(page)?.getAttribute("aria-label")).toBe("Built-in instructions for Chief");
-    await press(builtInToggle(page));
     expect(builtInText(page)?.textContent).toBe(BUILT_IN.roles[0]?.text);
 
-    // Staged, the recommendations are the person's rules beside them: in the editor, counted, and no part of the built-in text.
+    // Confirmed replace overwrites editable drafts only, never built-in instructions.
     await press(useRecommended(page));
+    await press(button(page, "Replace"));
     expect(builtInText(page)?.textContent).toBe(BUILT_IN.roles[0]?.text);
     expect(editor(page)?.value).toBe(APPROVED.chief);
     expect(page.querySelector(".rules-meter-count")?.textContent).toBe("163 / 2,500 B");
@@ -1587,14 +1665,13 @@ describe("Software Engineering Best Practices, above the blocks", () => {
     expect(builtInText(page)?.textContent).toBe(BUILT_IN.roles[1]?.text);
     expect(editor(page)?.value).toBe(APPROVED.worker);
     await press(entry(page, "all"));
-    expect(builtInToggle(page)).toBeNull();
-    expect(builtInPanel(page)).toBeNull();
+    expect(builtInText(page)?.textContent).toBe(BUILT_IN.all);
     expect(editor(page)?.value).toBe(APPROVED.all);
 
-    // Saved, the host still tells none for all roles, and the block is the person's text alone.
+    // Saved, the built-in text stays intact and the saved block is the person's text alone.
     await press(button(page, "Save"));
     expect(host.sets()).toEqual([{ call: "globalRulesSet", all: APPROVED.all, roles: TEN_ROLES }]);
-    expect(builtInToggle(page)).toBeNull();
+    expect(builtInText(page)?.textContent).toBe(BUILT_IN.all);
     await press(entry(page, "chief"));
     expect(builtInToggle(page)?.getAttribute("aria-expanded")).toBe("true");
     expect(builtInText(page)?.textContent).toBe(BUILT_IN.roles[0]?.text);

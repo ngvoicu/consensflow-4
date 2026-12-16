@@ -1310,6 +1310,22 @@ dialog.app-settings[open] { display: flex; flex-direction: column; }
 .rules-recommend > .quiet-button { grid-area: use; padding: 6px 13px; border-color: rgba(167, 139, 250, .5); }
 .rules-recommend > .quiet-button:hover:not(:disabled) { border-color: var(--violet); background: rgba(124, 58, 237, .14); }
 .rules-recommend > .quiet-button:disabled { border-color: var(--line); }
+/* Asked inline before replacing existing rules text with recommended drafts. */
+.rules-recommend-confirm {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 12px;
+  border: 1px solid rgba(252, 211, 77, .3);
+  border-radius: 7px;
+  background: rgba(252, 211, 77, .07);
+  font-size: 12.5px;
+  color: var(--amber);
+}
+.rules-recommend-confirm > span { flex: 1 1 240px; min-width: 0; }
 .rules-rail {
   min-height: 0;
   overflow: auto;
