@@ -770,7 +770,7 @@ mod held_restart {
         assert!(l.task(e.key.task.unwrap()).unwrap().unwrap().told);
         assert!(l.latest_stop(e.seat, e.key.task).unwrap().unwrap().proven_at_ms.is_some());
         assert_eq!(l.unread_for_member(e.owner).unwrap().len(), told + 1);
-        assert!(l.unread_for_person(e.project.id).unwrap().is_empty());
+        assert_eq!(l.unread_for_person(e.project.id).unwrap().len(), 2);
         e.passes();
         assert_eq!(e.launches().len(), 1);
         assert_eq!(unread(&e), waiting);
@@ -5173,7 +5173,12 @@ mod lost_link {
         e.passes();
         let again = e.started(e.key);
         e.connect(&again);
-        let outcome = e.rt.moved_to_backup_for(e.key, "quota", Some(&again.id), None);
+        let outcome = e.rt.moved_to_backup_for(
+            e.key,
+            &Cause::ProviderRefusal { kind: RefusalCause::Usage, detail: "quota", said: None, backup_why: None },
+            Some(&again.id),
+            None,
+        );
         assert!(matches!(outcome, FailoverOutcome::Moved), "{outcome:?}");
         again.assert_ended();
         assert!(moved(&e, spare));
@@ -6719,7 +6724,20 @@ mod cid08_reminder_lifecycle {
             .unwrap();
         let t_move = routed_task_on(&rt, &p, &w1);
         seed_reminder(ledger, w1.id, t_move.task);
-        assert!(rt.board.moved_to_backup(w1.id, t_move.task.unwrap(), "limit reached").unwrap().is_some());
+        assert!(rt
+            .board
+            .moved_to_backup(
+                w1.id,
+                t_move.task.unwrap(),
+                &Cause::ProviderRefusal {
+                    kind: RefusalCause::Usage,
+                    detail: "limit reached",
+                    said: None,
+                    backup_why: None,
+                },
+            )
+            .unwrap()
+            .is_some());
         assert_eq!(ledger.reminder_of(w1.id, t_move.task).unwrap(), None);
 
         // 5. Explicit MemberStart (via start_by_the_person after guards pass) clears reminder

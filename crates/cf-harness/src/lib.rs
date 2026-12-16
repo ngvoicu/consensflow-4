@@ -264,6 +264,10 @@ pub struct MemberLaunch<'a> {
     /// The person's own settings the launch carries along, for an adapter that names a file
     /// ([`Harness::own_settings`]).
     pub own_settings: OwnSettings<'a>,
+    /// The settings file the harness itself reads for every session of the person's, as the host
+    /// read it at this launch ([`Harness::global_settings`]): what it says the launch does not say
+    /// over. Never written.
+    pub global_settings: OwnSettings<'a>,
     /// The conversation this launch is to be in. `None` when the host adds none: the member's
     /// own arguments name one.
     pub conversation: Option<Conversation<'a>>,
@@ -376,6 +380,11 @@ pub struct StatusSource {
     /// thread is still starting, keeps the typed line meanwhile, and runs it once the thread
     /// has started, up to minutes later.
     pub first_turn_within_ms: u64,
+    /// The words of a permission block (OSC 7501 `blocked`, `permission`) that waits on nobody in
+    /// this launch: its harness reports it at its open prompt, and goes on with the next line
+    /// typed there. The host takes it for the end of the turn it ends, or for an idle prompt out
+    /// of a turn. Any other block is a block. None for all but agy under `always-proceed`.
+    pub passive_permission_block: Option<&'static str>,
 }
 
 /// What one line of a harness's record says of its status: its state, and the line of text
@@ -544,6 +553,12 @@ pub trait Harness: Send + Sync {
     fn own_settings(&self, _env: &HostEnv<'_>, _own_args: &[String]) -> Option<PathBuf> {
         None
     }
+    /// The settings file the harness reads for every session of the person's, where a launch
+    /// needs to know what it says so as not to say otherwise over it (agy's `settings.json`).
+    /// The host reads it at each launch ([`MemberLaunch::global_settings`]), never writes it.
+    fn global_settings(&self, _env: &HostEnv<'_>) -> Option<PathBuf> {
+        None
+    }
     /// Whether the person's own arguments for a member already say which conversation the
     /// harness is to be in (a session to resume, to continue, or not to keep). The host
     /// then adds none of its own.
@@ -689,6 +704,7 @@ mod tests {
             role_brief: "",
             board_only_ask,
             own_settings: OwnSettings::None,
+            global_settings: OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
             pre_turn: false,
@@ -769,6 +785,7 @@ mod tests {
                 role_brief: "You are the Chief.",
                 board_only_ask: false,
                 own_settings: crate::OwnSettings::None,
+                global_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 specmint: None,
                 pre_turn: false,
@@ -895,6 +912,7 @@ mod tests {
                     role_brief: "You are a worker.",
                     board_only_ask: true,
                     own_settings: crate::OwnSettings::None,
+                    global_settings: crate::OwnSettings::None,
                     via_batch_shim: false,
                     specmint: None,
                     pre_turn: true,
@@ -1017,6 +1035,7 @@ mod tests {
                 role_brief: "",
                 board_only_ask: false,
                 own_settings: crate::OwnSettings::None,
+                global_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 specmint: None,
                 pre_turn: false,

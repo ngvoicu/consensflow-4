@@ -20,6 +20,7 @@ mod auto_answer;
 mod bcc;
 mod counsel;
 mod delivery;
+mod diagnostics_scoping;
 mod error_streaks;
 mod failover;
 mod global_rules;
@@ -28,6 +29,8 @@ mod history;
 mod inspection;
 mod move_receipts;
 mod own_args;
+#[cfg(unix)]
+mod passive_block;
 mod projects;
 #[cfg(unix)]
 mod quota_records;
@@ -72,7 +75,7 @@ impl Harness for MockHarness {
             env: Vec::new(),
             files: Vec::new(),
             door: DeliveryDoor::TypedLine { enter_after_ms: 250 },
-            status: StatusSource { settle_ms: 400, first_turn_within_ms: 0 },
+            status: StatusSource { settle_ms: 400, first_turn_within_ms: 0, passive_permission_block: None },
             briefed: true,
             conversation: Named::NotKept,
         }
@@ -187,6 +190,8 @@ pub(super) fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> L
         told_trust: false,
         blocked_seq: 0,
         blocked_state: None,
+        passive_permission_block: None,
+        passive_taken: None,
         auto_answer_log: None,
         auto_answer_suppress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         quota_recover_now: false,

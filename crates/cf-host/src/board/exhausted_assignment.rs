@@ -255,7 +255,7 @@ impl BoardRuntime {
                 None => ExhaustedStage::None,
             };
             let moved = self.board.move_exhausted_task(caller, project, task.id, &to.name, proof, staged_for_move)?;
-            let reply = BoardReply::Task { task: self.board.task_view(&moved)? };
+            let reply = views::scope_reply(caller, BoardReply::Task { task: self.board.task_view(&moved)? });
             if let Some((scope, op_id, digest)) = &ask.receipt {
                 ledger.operation_receipt_put(scope, op_id, digest, &json(&reply)?, now_wall)?;
             }
@@ -302,7 +302,12 @@ impl BoardRuntime {
             );
             warn_err(
                 "reassignment_blocked_notice",
-                self.board.reassignment_blocked_notice(stop.key.member, stop.task_id, &stop.to_name, stop.why),
+                self.board.reassignment_blocked_notice(
+                    stop.key.member,
+                    stop.task_id,
+                    &stop.to_name,
+                    &Cause::Board(stop.why),
+                ),
             );
             if let Some(slot) = self.slots().get_mut(&stop.key) {
                 slot.told_unread = true;
@@ -360,7 +365,7 @@ impl BoardRuntime {
                 stop.proof,
                 ExhaustedStage::Live { stage_id: stop.stage, run: &stop.run },
             )?;
-            let reply = BoardReply::Task { task: self.board.task_view(&moved)? };
+            let reply = views::scope_reply(&caller, BoardReply::Task { task: self.board.task_view(&moved)? });
             if let Some((scope, op_id, digest)) = &stop.receipt {
                 ledger.operation_receipt_put(scope, op_id, digest, &json(&reply)?, now_wall)?;
             }

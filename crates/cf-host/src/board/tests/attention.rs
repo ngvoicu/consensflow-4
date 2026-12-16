@@ -135,8 +135,27 @@ async fn a_stalled_coordinator_that_later_completes_a_turn_is_told_once_on_its_n
 
             s.turn_errs(&seat, &pane, None);
             let alert = s.alert(&seat);
-            assert_eq!(alert.body, text::coordinator_turn_failed_body(seat.role, &seat.name, Some(SAID), false));
-            assert!(alert.body.contains(&format!("What its harness said:\n> {SAID}\n")), "{}", alert.body);
+            let expected_reader = if lead { text::Reader::Chief } else { text::Reader::Person };
+            let expected_cause = Cause::HarnessError { said: Some(SAID), rested_note: None };
+            assert_eq!(
+                alert.body,
+                text::coordinator_turn_failed_body(seat.role, &seat.name, &expected_cause, false, expected_reader)
+            );
+            if lead {
+                // Non-diagnostic Chief must not receive raw harness error text; Person gets the
+                // single technical diagnostic note with `SAID` (`m-4431`).
+                assert!(!alert.body.contains(SAID), "Chief must not see harness quote: {}", alert.body);
+                let person_notes: Vec<_> = ledger
+                    .unread_for_person(s.project.id)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|m| m.from == Party::Board)
+                    .collect();
+                assert_eq!(person_notes.len(), 1, "{person_notes:?}");
+                assert!(person_notes[0].body.contains(&format!("What its harness said:\n> {SAID}\n")));
+            } else {
+                assert!(alert.body.contains(&format!("What its harness said:\n> {SAID}\n")), "{}", alert.body);
+            }
             assert!(alert.body.contains("its work may be stalled"), "{}", alert.body);
             assert!(!alert.body.contains("cannot continue"), "{}", alert.body);
             if read {
@@ -206,7 +225,12 @@ async fn a_failure_that_persists_or_a_switch_adds_nothing_to_the_note() {
         let notes = s.notes(&seat);
         assert_eq!(notes.len(), 2, "{notes:?}");
         assert_eq!(notes[0], alert);
-        assert!(notes[1].body.contains("cannot continue (quota reached)"), "{}", notes[1].body);
+        if lead {
+            assert!(notes[1].body.contains("@lead1 cannot continue now."), "{}", notes[1].body);
+            assert!(!notes[1].body.contains("quota"), "{}", notes[1].body);
+        } else {
+            assert!(notes[1].body.contains("cannot continue (quota reached)"), "{}", notes[1].body);
+        }
 
         // An error, then a turn that ended failed: the note as it was, and still open.
         let tmp = tempfile::tempdir().unwrap();
@@ -232,7 +256,12 @@ async fn a_failure_that_persists_or_a_switch_adds_nothing_to_the_note() {
         let notes = s.notes(&seat);
         assert_eq!(notes.len(), 2, "{notes:?}");
         assert_eq!(notes[0], alert);
-        assert!(notes[1].body.contains("cannot continue (quota reached)"), "{}", notes[1].body);
+        if lead {
+            assert!(notes[1].body.contains("@lead1 cannot continue now."), "{}", notes[1].body);
+            assert!(!notes[1].body.contains("quota"), "{}", notes[1].body);
+        } else {
+            assert!(notes[1].body.contains("cannot continue (quota reached)"), "{}", notes[1].body);
+        }
 
         // An error, then a turn completed on another harness, or on another model.
         for runs in [("claude", None), ("mock", Some("other-model"))] {

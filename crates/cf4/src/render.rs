@@ -5,13 +5,14 @@ use std::fmt::Write as _;
 use cf_base::time::{Clock as _, SystemClock};
 use cf_engine::text::{
     and_list, board_link_action, board_link_reason, board_link_state, from_the_person, global_rules_changed_body,
-    guidance_for, older_board_link_reason, reread_role_brief, start_waits_for_an_end, Channel,
+    guidance_for, held_backup_clause, held_task_actions, older_board_link_reason, reread_role_brief,
+    start_waits_for_an_end, Channel,
 };
 use cf_proto::board::{BackupHold, HeldWhy, BOARD, PERSON};
 use cf_proto::{
     BoardCall, BoardLinkState, BoardLinkView, BoardReply, BoardTaskFilter, BoardView, Coverage, GlobalRulesView,
-    LimitKind, LimitView, MemberRole, MemberView, MessageKind, MessageView, MoveOutcome, MoveView, NextTry, Off,
-    OutcomeNeed, ProgramState, RouteView, SwitchStart, TaskOutcome, TaskRefusalView, TaskState, TaskView,
+    HeldRetry, LimitKind, LimitView, MemberRole, MemberView, MessageKind, MessageView, MoveOutcome, MoveView, NextTry,
+    Off, OutcomeNeed, ProgramState, RouteView, SwitchStart, TaskOutcome, TaskRefusalView, TaskState, TaskView,
 };
 
 use crate::args::RulesBlock;
@@ -22,19 +23,26 @@ use crate::args::RulesBlock;
 struct Reader {
     /// The person, who starts, resumes and adds team members.
     person: bool,
+    /// Whether this reader may see provider/harness diagnostics (`Person` and `Counsel`,
+    /// via `cf_engine::reads_diagnostics`).
+    diagnostics: bool,
     /// Whether this reader may be shown how to read a screen.
     screen: bool,
     /// The team member's role; none for the person.
     role: Option<MemberRole>,
+    /// Channel (`Channel::Cli` or `Channel::Mcp`) for channel-aware action hints.
+    channel: Channel,
 }
 
 impl Reader {
-    const PERSON: Self = Self { person: true, screen: true, role: None };
+    #[cfg(test)]
+    const PERSON: Self = Self { person: true, diagnostics: true, screen: true, role: None, channel: Channel::Cli };
 
-    fn of(caller_role: Option<MemberRole>, _channel: Channel) -> Self {
+    fn of(caller_role: Option<MemberRole>, channel: Channel) -> Self {
+        let diagnostics = cf_engine::reads_diagnostics(caller_role);
         match caller_role {
-            None => Self::PERSON,
-            Some(role) => Self { person: false, screen: false, role: Some(role) },
+            None => Self { person: true, diagnostics, screen: true, role: None, channel },
+            Some(role) => Self { person: false, diagnostics, screen: false, role: Some(role), channel },
         }
     }
 
@@ -332,25 +340,80 @@ fn try_again_words(limit: &LimitView, member: &str) -> Option<String> {
     })
 }
 
-/// The refused attempt a task carries, on its line (`QM-10`): on one moved away from whose it was,
-/// "from @fe2 · Fable limit reached 13:05 UTC"; on any other, its heading, when and whose it was,
-/// and what the host did with it.
-fn task_refusal_words(task: &str, refusal: &TaskRefusalView, reader: Reader, now_ms: u64) -> String {
-    let when = clock_words(refusal.at_ms, now_ms);
+/// The refused attempt a task carries, on its line (`QM-10`, `m-4431`, `T-1393 §4.3`).
+///
+/// Diagnostic readers (`Person` and `Counsel`) see the full refusal heading, clock time, and
+/// coverage. Operational team members see state, backup clause, and (for coordinators) the exact
+/// per-channel action calls without provider/quota heading or clock time.
+fn task_refusal_words(task: &TaskView, refusal: &TaskRefusalView, reader: Reader, now_ms: u64) -> String {
+    if reader.diagnostics {
+        let when = clock_words(refusal.at_ms, now_ms);
+        return match &refusal.coverage {
+            Coverage::Moved { by, .. } => {
+                let mut words = format!("from {} · {} {when}", at_member(&refusal.member), refusal.heading);
+                if let Some(by) = by {
+                    let _ = write!(words, " · moved by {}", mover_words(by, reader));
+                }
+                words
+            }
+            coverage => format!(
+                "{} · refused {when} on {} / {}",
+                refusal.heading,
+                at_member(&refusal.member),
+                coverage_words(coverage, Some(&task.id), reader)
+            ),
+        };
+    }
+    let coordinates = reader.role.is_some_and(MemberRole::coordinates);
+    let who = at_member(&refusal.member);
     match &refusal.coverage {
+        Coverage::Held { why } => {
+            let clause = held_backup_clause(why);
+            let mut words = if matches!(why, HeldWhy::MoveNotCommitted { .. }) {
+                format!("{} · on hold with {who} ({clause})", task.id)
+            } else {
+                format!("{} · on hold with {who} ({clause}) · {who} may be available again at any time", task.id)
+            };
+            if coordinates {
+                if task.caller_owns {
+                    if let Some(actions) =
+                        held_task_actions(reader.channel, &task.id, &refusal.member, &refusal.coverage)
+                    {
+                        let _ = write!(words, " · {actions}");
+                    }
+                } else {
+                    if let Some(owner) = &task.owner {
+                        let owner_label = if owner == PERSON { "the user".to_owned() } else { at_member(owner) };
+                        let _ = write!(words, " · owned by {owner_label}");
+                    }
+                    if reader.role == Some(MemberRole::Chief) {
+                        let cancel = match reader.channel {
+                            Channel::Cli => format!("Cancel: cf4 task cancel {}.", task.id),
+                            Channel::Mcp => format!("Cancel: call `task_cancel` with `task_id: \"{}\"`.", task.id),
+                        };
+                        let _ = write!(words, " · {cancel}");
+                    }
+                }
+            }
+            words
+        }
+        Coverage::Blocked { to } => {
+            let mut words =
+                format!("Move of {} to {} blocked: its terminal did not confirm its stop", task.id, at_member(to));
+            if let Some(stop) = held_task_actions(reader.channel, &task.id, &refusal.member, &refusal.coverage) {
+                let _ = write!(words, " · {stop}");
+            }
+            words
+        }
+        Coverage::Moving { to } => format!("Moving {} to {}", task.id, at_member(to)),
         Coverage::Moved { by, .. } => {
-            let mut words = format!("from {} · {} {when}", at_member(&refusal.member), refusal.heading);
+            let mut words = format!("moved from {who}");
             if let Some(by) = by {
                 let _ = write!(words, " · moved by {}", mover_words(by, reader));
             }
             words
         }
-        coverage => format!(
-            "{} · refused {when} on {} / {}",
-            refusal.heading,
-            at_member(&refusal.member),
-            coverage_words(coverage, Some(task), reader)
-        ),
+        Coverage::Swapped { .. } => format!("moved from {who}"),
     }
 }
 
@@ -666,7 +729,7 @@ fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView], reader
     }
     // The refused attempt it carries (`QM-10`), as the host recorded it.
     if let Some(refusal) = &task.refusal {
-        let _ = write!(line, "  ({})", task_refusal_words(&task.id, refusal, reader, now_ms));
+        let _ = write!(line, "  ({})", task_refusal_words(task, refusal, reader, now_ms));
     }
     line
 }
@@ -1807,19 +1870,32 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             }
             out
         }
-        BoardReply::Message { message, queued_while_working } => match message.withheld {
-            Some(cf_proto::Withheld::Pending) => {
-                format!("{} is queued for the user's approval before delivery to {}.\n", message.id, message.to)
+        BoardReply::Message { message, queued_while_working, held_retry } => {
+            let mut out = match message.withheld {
+                Some(cf_proto::Withheld::Pending) => {
+                    format!("{} is queued for the user's approval before delivery to {}.\n", message.id, message.to)
+                }
+                Some(cf_proto::Withheld::Declined) => {
+                    format!("{} to {} is declined (not delivered).\n", message.id, message.to)
+                }
+                None if *queued_while_working => format!(
+                    "{} is sent to {} (queued while working — delivered when its current turn ends or before finish).\n",
+                    message.id, message.to
+                ),
+                _ => format!("{} is sent to {}.\n", message.id, message.to),
+            };
+            if let Some(retry) = held_retry {
+                match retry {
+                    HeldRetry::Taken => {
+                        let _ = writeln!(out, "Retry taken: one retry scheduled for @{}.", message.to);
+                    }
+                    HeldRetry::NotTaken { why } => {
+                        let _ = writeln!(out, "Retry not taken: {why}.");
+                    }
+                }
             }
-            Some(cf_proto::Withheld::Declined) => {
-                format!("{} to {} is declined (not delivered).\n", message.id, message.to)
-            }
-            None if *queued_while_working => format!(
-                "{} is sent to {} (queued while working — delivered when its current turn ends or before finish).\n",
-                message.id, message.to
-            ),
-            _ => format!("{} is sent to {}.\n", message.id, message.to),
-        },
+            out
+        }
         BoardReply::Inbox { messages, brief, standing, more, again } => {
             // A member is brought one message a turn (a coordinator, a member's notes about
             // one task with that task's result, together: each with its own next step, the
@@ -2088,7 +2164,7 @@ mod tests {
             Channel::Cli,
             counsel,
             &say,
-            &BoardReply::Message { message: draft(0), queued_while_working: false },
+            &BoardReply::Message { message: draft(0), queued_while_working: false, held_retry: None },
             1,
         );
         assert_eq!(
@@ -2100,7 +2176,7 @@ mod tests {
             Channel::Mcp,
             counsel,
             &revise,
-            &BoardReply::Message { message: draft(2), queued_while_working: false },
+            &BoardReply::Message { message: draft(2), queued_while_working: false, held_retry: None },
             1,
         );
         assert_eq!(
@@ -2114,7 +2190,7 @@ mod tests {
             Channel::Cli,
             counsel,
             &say,
-            &BoardReply::Message { message: direct, queued_while_working: false },
+            &BoardReply::Message { message: direct, queued_while_working: false, held_retry: None },
             1,
         );
         assert!(!said.contains("revise"), "{said}");
@@ -2285,8 +2361,11 @@ mod tests {
 
     #[test]
     fn an_ask_says_to_end_the_turn_and_wait_by_role_and_a_say_says_no_more() {
-        let sent =
-            BoardReply::Message { message: note(MessageKind::Question, "chief", None), queued_while_working: false };
+        let sent = BoardReply::Message {
+            message: note(MessageKind::Question, "chief", None),
+            queued_while_working: false,
+            held_retry: None,
+        };
         let ask = BoardCall::Ask { question: "Which greeting?".to_owned(), task_id: None };
         for channel in [Channel::Cli, Channel::Mcp] {
             for role in MemberRole::TAKING {
@@ -2312,6 +2391,7 @@ mod tests {
                     ..note(MessageKind::Question, "chief", None)
                 },
                 queued_while_working: false,
+                held_retry: None,
             };
             assert_eq!(
                 reply_for_call(channel, Some(MemberRole::Worker), &ask, &held),
@@ -3143,7 +3223,11 @@ mod tests {
                 again: false,
             },
             BoardReply::Inbox { messages: Vec::new(), brief: None, standing: None, more: 0, again: false },
-            BoardReply::Message { message: note(MessageKind::Note, "chief", None), queued_while_working: false },
+            BoardReply::Message {
+                message: note(MessageKind::Note, "chief", None),
+                queued_while_working: false,
+                held_retry: None,
+            },
             BoardReply::RoleBrief { brief: "brief".to_owned(), revision: 1 },
         ];
         for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Worker, MemberRole::Counsel] {
@@ -5010,6 +5094,8 @@ mod tests {
             ..task("T-21", TaskState::Working, "fe2-b")
         };
         let t9 = TaskView {
+            owner: Some("chief".to_owned()),
+            caller_owns: true,
             refusal: Some(TaskRefusalView {
                 member: "w3".to_owned(),
                 heading: "Usage limit reached".to_owned(),
@@ -5109,10 +5195,20 @@ mod tests {
                     .ends_with("Rate limited by provider on T-12 / Its next new task tries @w5 first."),
                 "{agent}"
             );
-            assert_eq!(line(&agent, "  T-21  "), line(&person, "  T-21  "));
-            assert_eq!(line(&agent, "  T-9  "), line(&person, "  T-9  "));
+            assert_eq!(line(&agent, "  T-21  "), "  T-21  working  fe2-b  Do T-21  (moved from @fe2)");
+            let t9 = line(&agent, "  T-9  ");
+            assert!(
+                t9.contains("T-9 · on hold with @w3 (it has no backup)")
+                    && !t9.contains("Usage limit")
+                    && !t9.contains("UTC"),
+                "{channel:?}/{role:?}: {t9}"
+            );
+            match channel {
+                Channel::Cli => assert!(t9.contains("cf4 say w3 --task T-9") && !t9.contains("task_assign"), "{t9}"),
+                Channel::Mcp => assert!(t9.contains("`task_assign`") && !agent.contains("cf4 "), "{agent}"),
+            }
             assert!(line(&agent, "  w2  ").ends_with("  T-7 moves to @w2-b after this turn"), "{agent}");
-            assert!(!agent.contains("cf4 ") && !agent.contains("try @"), "{agent}");
+            assert!(!agent.contains("try @"), "{agent}");
         }
     }
 
@@ -5434,6 +5530,8 @@ mod tests {
         };
         let held = TaskView {
             assignee: Some("w3".to_owned()),
+            owner: Some("chief".to_owned()),
+            caller_owns: true,
             refusal: Some(refused(Coverage::Held { why: HeldWhy::BackupBusy { task: "T-11".to_owned() } })),
             ..base.clone()
         };
@@ -5446,27 +5544,38 @@ mod tests {
         };
         let chief = Some(MemberRole::Chief);
         for channel in [Channel::Cli, Channel::Mcp] {
-            assert_eq!(
-                said(&moved, channel, chief),
-                "T-9  queued  w4  Fix  (from @w3 · Usage limit reached 14:02 UTC · moved by @chief)\n"
-            );
+            assert_eq!(said(&moved, channel, chief), "T-9  queued  w4  Fix  (moved from @w3 · moved by @chief)\n");
             assert_eq!(
                 said(&lined, channel, chief),
-                "T-9  in line  w4  Fix  (waits for w4 holding T-11)  (from @w3 · Usage limit reached 14:02 UTC · moved \
-                 by @chief)\nIt waits in line for w4 holding T-11.\n"
+                "T-9  in line  w4  Fix  (waits for w4 holding T-11)  (moved from @w3 · moved by @chief)\nIt waits in \
+                 line for w4 holding T-11.\n"
             );
-            let not_moved =
-                "T-9  queued  w3  Fix  (Usage limit reached · refused 14:02 UTC on @w3 / Move of T-9 to @w4 \
-                             blocked: its terminal did not confirm its stop)\n";
+            let not_moved = "T-9  queued  w3  Fix  (Move of T-9 to @w4 blocked: its terminal did not confirm its stop \
+                             · Only the user can stop w3.)\n";
             assert_eq!(said(&blocked, channel, chief), not_moved);
-            assert_eq!(
-                said(&held, channel, chief),
-                "T-9  queued  w3  Fix  (Usage limit reached · refused 14:02 UTC on @w3 / T-9 on hold · backup busy \
-                 with T-11)\n"
+            let held_out = said(&held, channel, chief);
+            assert!(
+                held_out.starts_with(
+                    "T-9  queued  w3  Fix  (T-9 · on hold with @w3 (its backup is busy with T-11) · @w3 may be \
+                     available again at any time · "
+                ) && !held_out.contains("Usage limit")
+                    && !held_out.contains("14:02"),
+                "{channel:?}: {held_out}"
             );
+            match channel {
+                Channel::Cli => {
+                    assert!(
+                        held_out.contains("cf4 say w3 --task T-9") && !held_out.contains("task_assign"),
+                        "{held_out}"
+                    );
+                }
+                Channel::Mcp => {
+                    assert!(held_out.contains("`task_assign`") && !held_out.contains("cf4 "), "{held_out}");
+                }
+            }
             assert_eq!(
                 said(&by_person, channel, chief),
-                "T-9  queued  w4  Fix  (from @w3 · Usage limit reached 14:02 UTC · moved by the user)\n"
+                "T-9  queued  w4  Fix  (moved from @w3 · moved by the user)\n"
             );
         }
         // The person: its own move as "you", and a held or blocked task as one to give to another.
@@ -5476,7 +5585,8 @@ mod tests {
         {
             let person = said(task, Channel::Cli, None);
             assert_eq!(person.ends_with(give), offered, "{person}");
-            assert!(!said(task, Channel::Cli, chief).contains("cf4 "), "{task:?}");
+            assert!(!said(task, Channel::Cli, chief).ends_with(give), "{task:?}");
+            assert!(!said(task, Channel::Mcp, chief).contains("cf4 "), "{task:?}");
         }
         // `task show` says it too, whole.
         let shown = reply_at(
@@ -6205,13 +6315,19 @@ mod tests {
         // `BoardReply::Message` with `queued_while_working: true` vs `false` (and withheld stays pending).
         let say_call =
             BoardCall::Say { to: "w1".to_owned(), body: "Update".to_owned(), task_id: Some("T-1".to_owned()) };
-        let queued =
-            BoardReply::Message { message: note(MessageKind::Note, "w1", Some("T-1")), queued_while_working: true };
-        let idle =
-            BoardReply::Message { message: note(MessageKind::Note, "w1", Some("T-1")), queued_while_working: false };
+        let queued = BoardReply::Message {
+            message: note(MessageKind::Note, "w1", Some("T-1")),
+            queued_while_working: true,
+            held_retry: None,
+        };
+        let idle = BoardReply::Message {
+            message: note(MessageKind::Note, "w1", Some("T-1")),
+            queued_while_working: false,
+            held_retry: None,
+        };
         let mut pending = note(MessageKind::Note, "chief", None);
         pending.withheld = Some(cf_proto::Withheld::Pending);
-        let pending_reply = BoardReply::Message { message: pending, queued_while_working: true };
+        let pending_reply = BoardReply::Message { message: pending, queued_while_working: true, held_retry: None };
 
         for (channel, role) in [(Channel::Cli, Some(MemberRole::Lead)), (Channel::Mcp, Some(MemberRole::Lead))] {
             assert_eq!(
@@ -6225,6 +6341,199 @@ mod tests {
                     && !withheld_text.contains("queued while working"),
                 "{channel:?}: {withheld_text}"
             );
+        }
+    }
+
+    #[test]
+    fn held_task_lines_and_held_retry_feedback_match_channel_and_audience() {
+        use cf_proto::board::{BackupHold, Coverage, HeldRetry, HeldWhy, TaskRefusalView};
+
+        const NOW: u64 = 1_776_000_000_000;
+        let task_with = |coverage: Coverage| {
+            let mut task = a_task();
+            task.id = "T-7".to_owned();
+            task.state = TaskState::Working;
+            task.assignee = Some("w1".to_owned());
+            task.owner = Some("lead1".to_owned());
+            task.caller_owns = true;
+            task.refusal = Some(TaskRefusalView {
+                member: "w1".to_owned(),
+                heading: "Usage limit reached".to_owned(),
+                at_ms: NOW,
+                coverage,
+            });
+            task
+        };
+
+        let retryable = [
+            Coverage::Held { why: HeldWhy::NoBackup },
+            Coverage::Held { why: HeldWhy::BackupLeft },
+            Coverage::Held { why: HeldWhy::BackupStopped },
+            Coverage::Held { why: HeldWhy::BackupBusy { task: "T-9".to_owned() } },
+            Coverage::Held { why: HeldWhy::BackupHeld { hold: BackupHold::Model } },
+            Coverage::Held { why: HeldWhy::BackupHeld { hold: BackupHold::Errors } },
+            Coverage::Held { why: HeldWhy::BackupHeld { hold: BackupHold::Other } },
+            Coverage::Held { why: HeldWhy::AlreadyMoved },
+            Coverage::Held { why: HeldWhy::AlreadySwapped },
+        ];
+        for cov in &retryable {
+            let task = task_with(cov.clone());
+            let board_reply = BoardReply::Board { board: BoardView { tasks: vec![task.clone()], ..a_board() } };
+            let task_reply = BoardReply::Task { task: task.clone() };
+            for (call, reply) in [
+                (BoardCall::Show { tasks: None }, &board_reply),
+                (BoardCall::TaskShow { task_id: Some("T-7".to_owned()) }, &task_reply),
+            ] {
+                // Coordinators (Chief, Lead): no heading, no clock time, channel-appropriate actions WITH retry.
+                for role in [Some(MemberRole::Chief), Some(MemberRole::Lead)] {
+                    let cli = reply_at(Channel::Cli, role, &call, reply, NOW);
+                    assert!(cli.contains("on hold with @w1"), "{role:?} cli:\n{cli}");
+                    assert!(cli.contains("cf4 say w1 --task T-7 \"<text>\""), "{role:?} cli:\n{cli}");
+                    assert!(cli.contains("cf4 task assign T-7 <name>"), "{role:?} cli:\n{cli}");
+                    assert!(cli.contains("cf4 task cancel T-7"), "{role:?} cli:\n{cli}");
+                    assert!(!cli.contains("say T-7"), "never teach say T-n: {cli}");
+                    assert!(!cli.contains("Usage limit"), "{cli}");
+                    assert!(!cli.contains("task_assign") && !cli.contains("task_cancel"), "{cli}");
+
+                    let mcp = reply_at(Channel::Mcp, role, &call, reply, NOW);
+                    assert!(mcp.contains("on hold with @w1"), "{role:?} mcp:\n{mcp}");
+                    assert!(mcp.contains("`say` with `to: \"w1\"`, `task_id: \"T-7\"`"), "{role:?} mcp:\n{mcp}");
+                    assert!(mcp.contains("`task_assign`") && mcp.contains("`task_cancel`"), "{role:?} mcp:\n{mcp}");
+                    assert!(!mcp.contains("cf4"), "MCP must never contain cf4 syntax:\n{mcp}");
+                    assert!(!mcp.contains("Usage limit"), "{mcp}");
+                }
+
+                // Worker: state only, no heading, no coordinator actions.
+                for channel in [Channel::Cli, Channel::Mcp] {
+                    let worker = reply_at(channel, Some(MemberRole::Worker), &call, reply, NOW);
+                    assert!(worker.contains("on hold with @w1"), "{channel:?} worker:\n{worker}");
+                    assert!(!worker.contains("Usage limit"), "{worker}");
+                    assert!(!worker.contains("cf4 ") && !worker.contains("task_assign"), "{worker}");
+                }
+
+                // Person & Counsel: full diagnostic heading retained.
+                for (channel, role) in [(Channel::Cli, None), (Channel::Mcp, Some(MemberRole::Counsel))] {
+                    let diag = reply_at(channel, role, &call, reply, NOW);
+                    assert!(diag.contains("Usage limit reached"), "{role:?} diag:\n{diag}");
+                }
+            }
+        }
+
+        // MoveNotCommitted: coordinator gets reassign/cancel ONLY (no retry call!).
+        {
+            let task = task_with(Coverage::Held { why: HeldWhy::MoveNotCommitted { to: "w1-b".to_owned() } });
+            let reply = BoardReply::Task { task };
+            let call = BoardCall::TaskShow { task_id: Some("T-7".to_owned()) };
+            let cli = reply_at(Channel::Cli, Some(MemberRole::Chief), &call, &reply, NOW);
+            assert!(cli.contains("cf4 task assign T-7 <name>") && cli.contains("cf4 task cancel T-7"), "{cli}");
+            assert!(!cli.contains("cf4 say ") && !cli.contains("Usage limit"), "{cli}");
+
+            let mcp = reply_at(Channel::Mcp, Some(MemberRole::Chief), &call, &reply, NOW);
+            assert!(mcp.contains("`task_assign`") && mcp.contains("`task_cancel`"), "{mcp}");
+            assert!(!mcp.contains("`say`") && !mcp.contains("cf4") && !mcp.contains("Usage limit"), "{mcp}");
+        }
+
+        // Blocked: "Only the user can stop w1." — NO call at all (`T-1393 §4.3`).
+        {
+            let task = task_with(Coverage::Blocked { to: "w1-b".to_owned() });
+            let reply = BoardReply::Task { task };
+            let call = BoardCall::TaskShow { task_id: Some("T-7".to_owned()) };
+            for channel in [Channel::Cli, Channel::Mcp] {
+                let text = reply_at(channel, Some(MemberRole::Chief), &call, &reply, NOW);
+                assert!(text.contains("Only the user can stop w1."), "{channel:?}: {text}");
+                assert!(
+                    !text.contains("cf4 ") && !text.contains("task_assign") && !text.contains("Usage limit"),
+                    "{text}"
+                );
+            }
+        }
+
+        // Moving / Moved: no heading and no retry/reassign prompt for coordinators.
+        for cov in [Coverage::Moving { to: "w1-b".to_owned() }, Coverage::Moved { to: "w1-b".to_owned(), by: None }] {
+            let task = task_with(cov);
+            let reply = BoardReply::Task { task };
+            let call = BoardCall::TaskShow { task_id: Some("T-7".to_owned()) };
+            for channel in [Channel::Cli, Channel::Mcp] {
+                let text = reply_at(channel, Some(MemberRole::Chief), &call, &reply, NOW);
+                assert!(!text.contains("Usage limit"), "{channel:?}: {text}");
+                assert!(!text.contains("cf4 ") && !text.contains("task_assign"), "{channel:?}: {text}");
+            }
+        }
+
+        // Non-owner coordinators (`caller_owns: false`): Chief viewing a Lead-owned held task gets
+        // `owned by @lead1` and `Cancel:` ONLY (no Retry/Reassign); a sibling Lead gets `owned by
+        // @lead1` ONLY (no Retry/Reassign/Cancel).
+        {
+            let mut non_owned = task_with(Coverage::Held { why: HeldWhy::NoBackup });
+            non_owned.owner = Some("lead1".to_owned());
+            non_owned.caller_owns = false;
+            let board_reply = BoardReply::Board { board: BoardView { tasks: vec![non_owned.clone()], ..a_board() } };
+            let task_reply = BoardReply::Task { task: non_owned };
+            for (call, reply) in [
+                (BoardCall::Show { tasks: None }, &board_reply),
+                (BoardCall::TaskShow { task_id: Some("T-7".to_owned()) }, &task_reply),
+            ] {
+                let chief_cli = reply_at(Channel::Cli, Some(MemberRole::Chief), &call, reply, NOW);
+                assert!(
+                    chief_cli.contains("owned by @lead1") && chief_cli.contains("Cancel: cf4 task cancel T-7."),
+                    "{chief_cli}"
+                );
+                assert!(
+                    !chief_cli.contains("Retry:")
+                        && !chief_cli.contains("Reassign:")
+                        && !chief_cli.contains("cf4 say ")
+                        && !chief_cli.contains("cf4 task assign"),
+                    "{chief_cli}"
+                );
+
+                let chief_mcp = reply_at(Channel::Mcp, Some(MemberRole::Chief), &call, reply, NOW);
+                assert!(
+                    chief_mcp.contains("owned by @lead1") && chief_mcp.contains("Cancel: call `task_cancel`"),
+                    "{chief_mcp}"
+                );
+                assert!(
+                    !chief_mcp.contains("Retry:")
+                        && !chief_mcp.contains("Reassign:")
+                        && !chief_mcp.contains("`say`")
+                        && !chief_mcp.contains("`task_assign`")
+                        && !chief_mcp.contains("cf4"),
+                    "{chief_mcp}"
+                );
+
+                for channel in [Channel::Cli, Channel::Mcp] {
+                    let other_lead = reply_at(channel, Some(MemberRole::Lead), &call, reply, NOW);
+                    assert!(other_lead.contains("owned by @lead1"), "{channel:?}: {other_lead}");
+                    assert!(
+                        !other_lead.contains("Retry:")
+                            && !other_lead.contains("Reassign:")
+                            && !other_lead.contains("Cancel:")
+                            && !other_lead.contains("cf4 ")
+                            && !other_lead.contains("`task_"),
+                        "{channel:?}: {other_lead}"
+                    );
+                }
+            }
+        }
+
+        // Honest held-retry feedback on `BoardReply::Message` renders cleanly on CLI and MCP.
+        let say_call =
+            BoardCall::Say { to: "w1".to_owned(), body: "Try again".to_owned(), task_id: Some("T-7".to_owned()) };
+        let taken = BoardReply::Message {
+            message: note(MessageKind::Note, "w1", Some("T-7")),
+            queued_while_working: false,
+            held_retry: Some(HeldRetry::Taken),
+        };
+        let not_taken = BoardReply::Message {
+            message: note(MessageKind::Note, "w1", Some("T-7")),
+            queued_while_working: false,
+            held_retry: Some(HeldRetry::NotTaken { why: "its stop is not confirmed yet".to_owned() }),
+        };
+        for channel in [Channel::Cli, Channel::Mcp] {
+            let taken_out = reply_at(channel, Some(MemberRole::Chief), &say_call, &taken, NOW);
+            assert_eq!(taken_out, "m-4 is sent to w1.\nRetry taken: one retry scheduled for @w1.\n");
+            let not_taken_out = reply_at(channel, Some(MemberRole::Chief), &say_call, &not_taken, NOW);
+            assert_eq!(not_taken_out, "m-4 is sent to w1.\nRetry not taken: its stop is not confirmed yet.\n");
+            assert!(!taken_out.contains("cf4") && !not_taken_out.contains("cf4"));
         }
     }
 }

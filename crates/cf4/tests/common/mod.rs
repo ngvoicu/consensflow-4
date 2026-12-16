@@ -537,7 +537,7 @@ impl Harness for Scripted {
             env,
             files: vec![LaunchFile { path: program, contents: STANDIN.to_owned() }],
             door,
-            status: StatusSource { settle_ms: 100, first_turn_within_ms: 0 },
+            status: StatusSource { settle_ms: 100, first_turn_within_ms: 0, passive_permission_block: None },
             briefed: self.briefed,
         }
     }

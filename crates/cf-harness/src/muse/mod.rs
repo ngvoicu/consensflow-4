@@ -561,7 +561,7 @@ impl Harness for Muse {
             briefed,
             files,
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
-            status: StatusSource { settle_ms: 500, first_turn_within_ms: 0 },
+            status: StatusSource { settle_ms: 500, first_turn_within_ms: 0, passive_permission_block: None },
         }
     }
 }
@@ -745,6 +745,7 @@ mod tests {
             role_brief: "You are a worker.",
             board_only_ask: false,
             own_settings: crate::OwnSettings::None,
+            global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
             pre_turn: false,
@@ -844,6 +845,7 @@ mod tests {
                 role_brief: "You are a worker.",
                 board_only_ask: false,
                 own_settings: crate::OwnSettings::None,
+                global_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 specmint: None,
                 pre_turn: false,
@@ -945,6 +947,7 @@ mod tests {
                 role_brief: "You are a worker.",
                 board_only_ask: false,
                 own_settings: crate::OwnSettings::None,
+                global_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 specmint: None,
                 pre_turn: false,
@@ -994,6 +997,7 @@ mod tests {
             role_brief,
             board_only_ask: false,
             own_settings,
+            global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
             pre_turn: false,
@@ -1073,6 +1077,7 @@ mod tests {
         let launched = |own: &[String], role_brief: &str, conversation, pre_turn| {
             Muse.launch(&MemberLaunch {
                 own_settings: crate::OwnSettings::Read(&settings),
+                global_settings: crate::OwnSettings::None,
                 role_brief,
                 conversation,
                 pre_turn,
@@ -1166,6 +1171,7 @@ mod tests {
         let standing = |own, role_brief: &str, conversation| {
             Muse.launch(&MemberLaunch {
                 own_settings: own,
+                global_settings: crate::OwnSettings::None,
                 role_brief,
                 conversation,
                 pre_turn: true,

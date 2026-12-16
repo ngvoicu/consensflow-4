@@ -657,7 +657,7 @@ impl Harness for Codex {
             // 15 took 10 s or more, the longest 67 s, and one never started. So a terminal that
             // has had no turn yet is waited for up to three minutes after the board's first
             // Enter before it is taken to have not started; later turns begin within seconds.
-            status: StatusSource { settle_ms: 1500, first_turn_within_ms: 180_000 },
+            status: StatusSource { settle_ms: 1500, first_turn_within_ms: 180_000, passive_permission_block: None },
             briefed,
             // Unified last reply from Codex's rollout transcript (`ARCH-14`).
             // Role identity is injected directly via `-c developer_instructions=...` (`A2-05`);
@@ -702,6 +702,7 @@ mod tests {
             role_brief: "You are a worker.",
             board_only_ask: false,
             own_settings: crate::OwnSettings::None,
+            global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
             pre_turn: false,
@@ -770,6 +771,7 @@ mod tests {
             role_brief: "",
             board_only_ask: false,
             own_settings: crate::OwnSettings::None,
+            global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
             pre_turn: false,
@@ -876,6 +878,7 @@ mod tests {
             role_brief: "You are a worker.",
             board_only_ask: false,
             own_settings: crate::OwnSettings::None,
+            global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
             pre_turn: false,
@@ -977,6 +980,7 @@ mod tests {
             role_brief: "You are a worker with <angle> | pipe.",
             board_only_ask: false,
             own_settings: crate::OwnSettings::None,
+            global_settings: crate::OwnSettings::None,
             via_batch_shim: true,
             specmint: None,
             pre_turn: false,
@@ -999,6 +1003,7 @@ mod tests {
             role_brief,
             board_only_ask: false,
             own_settings: crate::OwnSettings::None,
+            global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
             pre_turn: false,
@@ -1094,6 +1099,7 @@ mod tests {
                     role_brief: "You are a worker.",
                     board_only_ask: false,
                     own_settings: crate::OwnSettings::None,
+                    global_settings: crate::OwnSettings::None,
                     via_batch_shim: false,
                     specmint: None,
                     pre_turn: false,
@@ -1163,6 +1169,7 @@ mod tests {
                 role_brief: "You are Counsel.",
                 board_only_ask: false,
                 own_settings: own,
+                global_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 specmint: None,
                 pre_turn: false,

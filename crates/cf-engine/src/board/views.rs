@@ -476,6 +476,65 @@ impl Board {
         })
     }
 
+    /// Single-task view with `owner` and `caller_owns` populated for `caller_party` (gracefully
+    /// leaving `owner` unset if the project has no Chief).
+    pub fn task_view_for_party(&self, task: &Task, caller_party: Party) -> Result<TaskView, BoardError> {
+        let mut view = self.task_view(task)?;
+        if let Ok(owner) = self.owner_of(task) {
+            view.owner = Some(self.party_name(owner)?);
+            view.caller_owns = owner == caller_party;
+        }
+        Ok(view)
+    }
+
+    /// Populates `owner` and `caller_owns` on batch-rendered `views` that carry a `refusal`
+    /// (matching `raw_tasks` 1:1) in a single member lookup, using the same ownership rules as
+    /// [`Board::owner_of`]. Tasks without a refusal keep `owner: None, caller_owns: false` on
+    /// `Show`, preserving the `BCC-04` invariant that `--json board` omits ownership on ordinary
+    /// tasks while held/moving/blocked tasks render accurate owner-scoped actions.
+    pub fn stamp_task_owners(
+        &self,
+        project_id: i64,
+        caller: &Caller,
+        raw_tasks: &[Task],
+        views: &mut [TaskView],
+    ) -> Result<(), BoardError> {
+        if raw_tasks.is_empty() || !views.iter().any(|v| v.refusal.is_some()) {
+            return Ok(());
+        }
+        let members: HashMap<i64, Member> =
+            self.ledger.all_members_in_project(project_id)?.into_iter().map(|m| (m.id, m)).collect();
+        let chief_id =
+            members.values().find(|m| !m.left && m.standing() && m.role == cf_proto::MemberRole::Chief).map(|m| m.id);
+        let caller_party = caller.party();
+        for (task, view) in raw_tasks.iter().zip(views.iter_mut()) {
+            if view.refusal.is_none() {
+                continue;
+            }
+            let held_by_coord =
+                task.assignee.and_then(|id| members.get(&id)).filter(|m| m.standing() && m.role.coordinates());
+            let owner = if let Some(holder) = held_by_coord {
+                if holder.role == cf_proto::MemberRole::Chief {
+                    Some(Party::Person)
+                } else {
+                    chief_id.map(Party::Member)
+                }
+            } else if let Some(giver) = task
+                .given_by
+                .filter(|id| members.get(id).is_some_and(|m| !m.left && m.standing() && m.role.coordinates()))
+            {
+                Some(Party::Member(giver))
+            } else {
+                chief_id.map(Party::Member)
+            };
+            if let Some(owner) = owner {
+                view.owner = Some(party_name_from_map(owner, &members));
+                view.caller_owns = owner == caller_party;
+            }
+        }
+        Ok(())
+    }
+
     /// Batch-renders tasks for a project using a single member lookup and a single dependency
     /// lookup, eliminating N+1 queries on board refresh (`ARCH-24`).
     pub fn task_views(&self, project_id: i64, tasks: &[Task]) -> Result<Vec<TaskView>, BoardError> {
@@ -956,7 +1015,7 @@ mod tests {
         assert_eq!((team.limit(&w5), team.next(&w5)), (None, NextTry::TriesFirst));
         team.ledger().member_set_stopped(w5.id, true).unwrap();
         assert_eq!(team.next(&w5), NextTry::NotRunning);
-        assert_eq!(team.next(&team.member("chief", MemberRole::Chief, None)), NextTry::NotRunning);
+        assert_eq!(team.next(&team.member("chief", cf_proto::MemberRole::Chief, None)), NextTry::NotRunning);
     }
 
     /// `QM-07`, `QM-A07`, `QM-A32`: the person's move of a held task onto another primary stays

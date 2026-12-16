@@ -240,61 +240,100 @@ pub fn lead_silent_escalation_body(lead: &str, features: &[String]) -> String {
 /// Durable attention alert when a standing seat is blocked and cannot go on by itself: an auth
 /// prompt, a provider's quota, credit or rate refusal, or a hold no backup took (`ARCH-21`).
 ///
-/// About a lead it goes to the Chief (agent-facing, channel-neutral); about the Chief or Counsel
-/// it goes to the user alone, who reads the `cf4` commands it names.
+/// Worded per `reader` through [`Reader::reads_diagnostics`]: non-diagnostic readers (the Chief
+/// reading about a Lead) never receive provider names, quota/credit headings, reset times,
+/// cooldown durations, or raw harness quotes (`m-4431`, `T-1393 §4.2`).
 pub fn coordinator_attention_body(
     role: MemberRole,
     name: &str,
-    why: &str,
-    said: Option<&str>,
+    cause: &crate::board::Cause<'_>,
     has_backup: bool,
+    reader: Reader<'_>,
 ) -> String {
+    use crate::board::Cause;
     let who = role_subject(role, name);
-    let head = format!("Coordinator needs attention: {who} cannot continue ({why}).");
-    let tail = if role == MemberRole::Lead {
-        if has_backup {
-            format!(
-                "Switch @{name} to its backup now, or ask the user to inspect its terminal or switch its \
-                 harness or model."
-            )
-        } else {
-            format!("Ask the user to inspect @{name}'s terminal or switch its harness or model.")
-        }
-    } else {
-        format!(
+    if reader.reads_diagnostics() {
+        let (detail, said) = cause_diagnostic(cause);
+        let head = format!("Coordinator needs attention: {who} cannot continue ({detail}).");
+        let tail = format!(
             "Inspect its terminal with: cf4 screen {name}, or switch its harness/model with: \
              cf4 team switch {name} --harness <harness> --model <model>."
-        )
-    };
-    attention_body(&head, said, &tail)
+        );
+        return attention_body(&head, said.as_deref(), &tail);
+    }
+    match cause {
+        // Fixed board reason: only the user can sign in (`T-1393 §4.2`).
+        Cause::SignIn => {
+            let head =
+                format!("Coordinator needs attention: {who} cannot continue (harness is waiting to be signed in).");
+            let tail = if has_backup {
+                format!(
+                    "Switch @{name} to its backup now, or ask the user to inspect its terminal or switch its \
+                     harness or model."
+                )
+            } else {
+                format!("Ask the user to inspect @{name}'s terminal or switch its harness or model.")
+            };
+            format!("{head} {tail}")
+        }
+        // Usage, credit, or rate refusal on a Lead: a new message retries it once (`T-1393 §4.2`).
+        Cause::ProviderRefusal { kind, .. } if kind.retries_standing_seat() => {
+            let middle = if has_backup {
+                format!("You can also switch @{name} to its backup now.")
+            } else {
+                "Otherwise tell the user what you need.".to_owned()
+            };
+            format!(
+                "Coordinator needs attention: @{name} cannot continue now. It may be available again at any time: \
+                 a new message to @{name} tries it again once. {middle} Keep assigning work by role and tier as usual."
+            )
+        }
+        // Any other cause (e.g. model unavailable): no cause, no quote, no retry sentence (`T-1393 §4.2`).
+        _ => {
+            let tail = if has_backup {
+                format!(
+                    "Switch @{name} to its backup now, or ask the user to inspect its terminal or switch its \
+                     harness or model."
+                )
+            } else {
+                format!("Ask the user to inspect @{name}'s terminal or switch its harness or model.")
+            };
+            format!("Coordinator needs attention: @{name} cannot continue now. {tail}")
+        }
+    }
 }
 
 /// Durable attention alert when a standing seat's harness error stood that is no provider's
-/// refusal (`ARCH-21`), most often one that failed its turn: what its harness said, word for
-/// word, and how to get it going again. Nothing says it cannot continue, nor that it will by
-/// itself: its work may stay stalled until somebody has it continue.
-///
-/// Sent to whoever [`coordinator_attention_body`] is sent to, in the same voice.
-pub fn coordinator_turn_failed_body(role: MemberRole, name: &str, said: Option<&str>, has_backup: bool) -> String {
+/// refusal (`ARCH-21`), most often one that failed its turn: diagnostic readers receive what its
+/// harness said; non-diagnostic readers receive state and next steps with no harness quote
+/// (`m-4431`).
+pub fn coordinator_turn_failed_body(
+    role: MemberRole,
+    name: &str,
+    cause: &crate::board::Cause<'_>,
+    has_backup: bool,
+    reader: Reader<'_>,
+) -> String {
     let who = role_subject(role, name);
     let head = format!("Coordinator needs attention: {who} hit a harness error, and its work may be stalled.");
-    let tail = if role == MemberRole::Lead {
-        let persists = if has_backup {
-            format!("switch @{name} to its backup, or ask the user to switch its harness or model")
-        } else {
-            "ask the user to switch its harness or model".to_owned()
-        };
-        format!(
-            "Write to @{name} on the board to have it continue or retry, or ask the user to inspect its \
-             terminal. If the error persists, {persists}."
-        )
-    } else {
-        format!(
+    if reader.reads_diagnostics() {
+        let (_, said) = cause_diagnostic(cause);
+        let tail = format!(
             "Open its terminal (cf4 screen {name}) and tell it to continue or retry. If the error persists, \
              switch its harness/model with: cf4 team switch {name} --harness <harness> --model <model>."
-        )
+        );
+        return attention_body(&head, said.as_deref(), &tail);
+    }
+    let persists = if has_backup {
+        format!("switch @{name} to its backup, or ask the user to switch its harness or model")
+    } else {
+        "ask the user to switch its harness or model".to_owned()
     };
-    attention_body(&head, said, &tail)
+    let tail = format!(
+        "Write to @{name} on the board to have it continue or retry, or ask the user to inspect its \
+         terminal. If the error persists, {persists}."
+    );
+    format!("{head} {tail}")
 }
 
 /// The line added to a coordinator's attention alert once the same terminal, on the same harness
@@ -521,6 +560,17 @@ impl Reader<'_> {
         self == Reader::Person
     }
 
+    /// Whether this notice reader may receive provider/harness diagnostics
+    /// ([`crate::board::reads_diagnostics`]).
+    pub fn reads_diagnostics(self) -> bool {
+        let role = match self {
+            Reader::Person => None,
+            Reader::Chief => Some(MemberRole::Chief),
+            Reader::Lead { .. } => Some(MemberRole::Lead),
+        };
+        crate::board::reads_diagnostics(role)
+    }
+
     /// Channel-neutral way for an agent reader to get what only the user can do.
     fn escalate(self, task: Option<&str>) -> String {
         match self {
@@ -533,6 +583,256 @@ impl Reader<'_> {
                 }
             }
         }
+    }
+}
+
+fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+    }
+}
+
+/// Shared coordinator routing reminder `[R]` (`T-1393 §4.2`).
+fn routing_reminder(worker: &str, task: &str) -> String {
+    format!("Keep assigning work by role and tier as usual. Work given to @{worker} by name waits behind {task}.")
+}
+
+/// Non-diagnostic backup clause `[B]` from a ledger [`cf_ledger::HeldWhy`] (`T-1393 §4.2`).
+pub fn held_backup_clause_ledger(why: cf_ledger::HeldWhy) -> String {
+    match why {
+        cf_ledger::HeldWhy::NoBackup => "it has no backup".to_owned(),
+        cf_ledger::HeldWhy::BackupLeft => "its backup left the team".to_owned(),
+        cf_ledger::HeldWhy::BackupStopped => "its backup is stopped".to_owned(),
+        cf_ledger::HeldWhy::BackupBusy(other) => {
+            format!("its backup is busy with {}", cf_proto::board::task_label(other))
+        }
+        cf_ledger::HeldWhy::BackupHeld(_) => "its backup cannot take it now".to_owned(),
+        cf_ledger::HeldWhy::AlreadyMoved | cf_ledger::HeldWhy::AlreadySwapped => {
+            "it already moved to a backup once".to_owned()
+        }
+        cf_ledger::HeldWhy::MoveNotCommitted => "its move was interrupted".to_owned(),
+    }
+}
+
+/// Full diagnostic backup reason sentence for `Party::Person`.
+fn person_held_backup_sentence(why: cf_ledger::HeldWhy) -> String {
+    match why {
+        cf_ledger::HeldWhy::NoBackup => "There is no backup.".to_owned(),
+        cf_ledger::HeldWhy::BackupLeft => "The backup left the team.".to_owned(),
+        cf_ledger::HeldWhy::BackupStopped => "The backup is stopped.".to_owned(),
+        cf_ledger::HeldWhy::BackupBusy(other) => {
+            format!("The backup is busy with {}.", cf_proto::board::task_label(other))
+        }
+        cf_ledger::HeldWhy::BackupHeld(hold) => match hold {
+            cf_ledger::BackupHold::Model => "The backup's model is unavailable.",
+            cf_ledger::BackupHold::Errors => "The backup is on hold after repeated harness errors.",
+            cf_ledger::BackupHold::Other => "The backup has an unrecognised hold.",
+        }
+        .to_owned(),
+        cf_ledger::HeldWhy::AlreadyMoved => "This task has already moved to its backup.".to_owned(),
+        cf_ledger::HeldWhy::AlreadySwapped => "This seat has already swapped with its backup.".to_owned(),
+        cf_ledger::HeldWhy::MoveNotCommitted => "Its move to the backup was not completed.".to_owned(),
+    }
+}
+
+/// Extracts `(detail, optional_quoted_text)` from a typed [`crate::board::Cause`] for diagnostic
+/// readers ONLY. Never call for `!reader.reads_diagnostics()`.
+fn cause_diagnostic(cause: &crate::board::Cause<'_>) -> (String, Option<String>) {
+    use crate::board::Cause;
+    match *cause {
+        Cause::ProviderRefusal { detail, said, backup_why, .. } => {
+            let head = match backup_why.filter(|s| !s.is_empty()) {
+                Some(backup) => format!("{detail}, {backup}"),
+                None => detail.to_owned(),
+            };
+            let quoted = said.map(str::trim).filter(|s| !s.is_empty() && *s != detail).map(str::to_owned);
+            (head, quoted)
+        }
+        Cause::HarnessError { said, rested_note } => {
+            let combined = match (
+                said.map(str::trim).filter(|s| !s.is_empty()),
+                rested_note.map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                (Some(s), Some(r)) => Some(format!("{s}\n{r}")),
+                (Some(s), None) => Some(s.to_owned()),
+                (None, Some(r)) => Some(r.to_owned()),
+                (None, None) => None,
+            };
+            ("harness reported an error".to_owned(), combined)
+        }
+        Cause::SignIn => ("harness is waiting to be signed in".to_owned(), None),
+        Cause::TerminalFailure { why } => (why.to_owned(), None),
+        Cause::Board(why) => (why.to_owned(), None),
+    }
+}
+
+/// Note body when a task is held after a provider refusal (`T-1393 §4.2` rows 1–2).
+pub fn task_held_body(
+    task: &str,
+    worker: &str,
+    why: cf_ledger::HeldWhy,
+    interrupted_to: Option<&str>,
+    cause: &crate::board::Cause<'_>,
+    reader: Reader<'_>,
+) -> String {
+    if reader.reads_diagnostics() {
+        let (detail, said) = cause_diagnostic(cause);
+        let reason = person_held_backup_sentence(why);
+        let head = format!("@{worker} holds {task} because its provider refused the turn ({detail}). {reason}");
+        let tail = format!(
+            "New tasks for this slot wait. Give {task} to another member with: cf4 task assign {task} <member>, \
+             or resume it on @{worker} with: cf4 team start {worker} (or write to it once it can run). Nothing \
+             will retry it on its own."
+        );
+        return match said {
+            Some(said) => format!("{head}\nWhat its harness said (not a report):\n{}\n{tail}", quoted(&said)),
+            None => format!("{head} {tail}"),
+        };
+    }
+    let r = routing_reminder(worker, task);
+    if why == cf_ledger::HeldWhy::MoveNotCommitted {
+        let target = interrupted_to.map(|to| format!(" to @{to}")).unwrap_or_default();
+        let ask_user = match reader {
+            Reader::Lead { chief } => {
+                let chief = chief.map_or_else(|| "the Chief".to_owned(), |name| format!("@{name}"));
+                format!("report it to {chief}")
+            }
+            Reader::Person | Reader::Chief => "tell the user".to_owned(),
+        };
+        return format!(
+            "{task} is on hold with @{worker}: its move{target} was interrupted. A note does not retry it. \
+             Reassign {task} to another worker, or {ask_user}: only the user can start it again on @{worker}. {r}"
+        );
+    }
+    let b = held_backup_clause_ledger(why);
+    format!(
+        "{task} is on hold with @{worker}: it could not run there, and {b}. @{worker} may be available again at \
+         any time, and nothing retries {task} by itself. A new note from you to @{worker} about {task}, or your \
+         answer to a question @{worker} asked on it, tries it again once; the reply says whether it was taken. \
+         You can also reassign {task} to another worker, or cancel it. {r}"
+    )
+}
+
+/// Technical diagnostic note to `Party::Person` when an automatic Lead backup exchange could not
+/// proceed because the outgoing terminal's stop was not confirmed (`m-4431`).
+pub fn blocked_exchange_body(member: &str, cause: Option<&crate::board::Cause<'_>>) -> String {
+    let Some(cause) = cause else {
+        return format!(
+            "@{member} has not switched to its backup because its terminal did not confirm its stop. \
+             Stop the member again before starting it."
+        );
+    };
+    let (detail, said) = cause_diagnostic(cause);
+    let head =
+        format!("@{member} has not switched to its backup ({detail}) because its terminal did not confirm its stop.");
+    let tail = "Stop the member again before starting it.";
+    match said {
+        Some(said) => format!("{head}\nWhat its harness said (not a report):\n{}\n{tail}", quoted(&said)),
+        None => format!("{head} {tail}"),
+    }
+}
+
+/// Note body when moving a task to its backup was blocked because its stop was not confirmed
+/// (`T-1393 §4.2` row 3).
+pub fn failover_blocked_body(
+    task: &str,
+    holder: &str,
+    backup: &str,
+    cause: &crate::board::Cause<'_>,
+    reader: Reader<'_>,
+) -> String {
+    if reader.reads_diagnostics() {
+        let (detail, said) = cause_diagnostic(cause);
+        let head = format!(
+            "{task} was NOT moved to backup @{backup} ({detail}) because @{holder}'s previous terminal could not \
+             be confirmed stopped."
+        );
+        let tail = format!(
+            "Stop its remaining processes before handing {task} over so two agents do not write in the project \
+             folder at once."
+        );
+        return match said {
+            Some(said) => format!("{head}\nWhat its harness said (not a report):\n{}\n{tail}", quoted(&said)),
+            None => format!("{head} {tail}"),
+        };
+    }
+    let escalate = capitalize(&reader.escalate(Some(task)));
+    let r = routing_reminder(holder, task);
+    format!(
+        "{task} was not moved to @{backup}: @{holder}'s terminal did not confirm its stop. Nothing can run {task} \
+         until the user stops @{holder} and the board confirms it. A note does not retry it. {escalate}. {r}"
+    )
+}
+
+/// Note body when reassigning an exhausted unread task was blocked because its stop was not
+/// confirmed (`BCC-01`).
+pub fn reassignment_blocked_body(
+    task: &str,
+    holder: &str,
+    target: &str,
+    cause: &crate::board::Cause<'_>,
+    reader: Reader<'_>,
+) -> String {
+    if reader.reads_diagnostics() {
+        let (detail, said) = cause_diagnostic(cause);
+        let head = format!(
+            "{task} was NOT reassigned to @{target} ({detail}) because @{holder}'s previous terminal could not be \
+             confirmed stopped."
+        );
+        let tail = format!(
+            "Stop its remaining processes before handing {task} over so two agents do not write in the project \
+             folder at once."
+        );
+        return match said {
+            Some(said) => format!("{head}\nWhat its harness said (not a report):\n{}\n{tail}", quoted(&said)),
+            None => format!("{head} {tail}"),
+        };
+    }
+    if let crate::board::Cause::Board(why) = cause {
+        return format!(
+            "{task} was NOT reassigned to @{target} ({why}) because @{holder}'s previous terminal could not be \
+             confirmed stopped. Stop its remaining processes before handing {task} over so two agents do not write \
+             in the project folder at once."
+        );
+    }
+    let escalate = capitalize(&reader.escalate(Some(task)));
+    let r = routing_reminder(holder, task);
+    format!(
+        "{task} was not reassigned to @{target}: @{holder}'s terminal did not confirm its stop. Nothing can run \
+         {task} until the user stops @{holder} and the board confirms it. A note does not retry it. {escalate}. {r}"
+    )
+}
+
+/// Note body when a task moved to a backup (`T-1393 §4.2` row 4).
+pub fn moved_to_backup_body(
+    task: &str,
+    holder: &str,
+    backup: &str,
+    cause: &crate::board::Cause<'_>,
+    manual: bool,
+    reader: Reader<'_>,
+) -> String {
+    if reader.reads_diagnostics() {
+        let why = cause.stored_reason();
+        return if manual {
+            format!("{task} is moved to @{backup}, {holder}'s backup ({why}). It finishes there.")
+        } else {
+            format!(
+                "{task} is moved to @{backup}, {holder}'s backup: {holder} could not run it ({why}). It finishes there."
+            )
+        };
+    }
+    format!("{task} is moved to @{backup}, @{holder}'s backup. It finishes there.")
+}
+
+/// Lead handover cause line for automatic failover (`T-1393 §4.2` row 11).
+pub fn handover_failed_cause(cause: &crate::board::Cause<'_>, reads_diagnostics: bool) -> String {
+    if reads_diagnostics {
+        format!("automatically failed over to its backup ({})", cause.stored_reason())
+    } else {
+        "automatically moved to its backup".to_owned()
     }
 }
 
@@ -644,30 +944,56 @@ pub(crate) fn trouble_body_with_hold(
             let next = what_would_help(worker, role, Some(task), &terminal, *gave_up, reader, hold);
             format!("{what} {gave_up_how} {next}")
         }
-        Trouble::HarnessError { said } => {
+        Trouble::HarnessError(cause) => {
             let head = format!(
                 "{subj}'s harness reported an error while holding {task}. This is a harness error, \
                  not a question waiting for an answer."
             );
             let (look, reported) = (look_at(worker, role, task, with), reported(with));
-            let tail = format!(
-                "{task} is still open: {reported}. {look} Once resolved, send a message to start a turn: {say_cmd}."
-            );
-            match said {
-                Some(said) if !said.trim().is_empty() => {
-                    format!("{head}\nWhat the harness said (not a report):\n{}\n{tail}", quoted(said))
+            if reader.reads_diagnostics() {
+                let (_, said) = cause_diagnostic(cause);
+                let tail = format!(
+                    "{task} is still open: {reported}. {look} Once resolved, send a message to start a turn: {say_cmd}."
+                );
+                match said {
+                    Some(said) => {
+                        format!("{head}\nWhat the harness said (not a report):\n{}\n{tail}", quoted(&said))
+                    }
+                    None => format!("{head} {tail}"),
                 }
-                _ => format!("{head} {tail}"),
+            } else {
+                // No raw harness quote, no cooldown duration, and no unverified retry promise (`T-1393 §4.2`).
+                format!("{head} {task} is still open: {reported}. {look}")
             }
         }
-        Trouble::Refused { why, said } => {
-            let (look, reported) = (look_at(worker, role, task, with), reported(with));
-            format!(
-                "{subj}'s provider refused its turn while holding {task}: {why}.\n\
-                 What its harness said (not a report):\n{}\n\
-                 {task} is still open: {reported}. {look} Once resolved, send a message to resume: {say_cmd}.",
-                quoted(said)
-            )
+        Trouble::Refused(cause) => {
+            if reader.reads_diagnostics() {
+                let (detail, said) = cause_diagnostic(cause);
+                let (look, reported) = (look_at(worker, role, task, with), reported(with));
+                let tail = format!(
+                    "{task} is still open: {reported}. {look} Once resolved, send a message to resume: {say_cmd}."
+                );
+                return match said {
+                    Some(said) => format!(
+                        "{subj}'s provider refused its turn while holding {task}: {detail}.\n\
+                         What its harness said (not a report):\n{}\n{tail}",
+                        quoted(&said)
+                    ),
+                    None => format!("{subj}'s provider refused its turn while holding {task}: {detail}. {tail}"),
+                };
+            }
+            match cause {
+                crate::board::Cause::ProviderRefusal { kind: crate::board::RefusalCause::Rate, .. } => format!(
+                    "{task} did not run on @{worker} just now. Nothing retries it by itself. A new note from you to \
+                     @{worker} about {task} tries it again once. It cannot be reassigned while it only waits like this."
+                ),
+                // Model unavailable (not moved) or any other unheld refusal: no cause, no quote, no retry sentence.
+                _ => format!(
+                    "{task} cannot run on @{worker} now. Only the user can make @{worker} run again: {}. \
+                     You can cancel {task}.",
+                    reader.escalate(None)
+                ),
+            }
         }
         Trouble::TerminalEnded => {
             let line = format!("Send a message to restart it: {say_cmd}");

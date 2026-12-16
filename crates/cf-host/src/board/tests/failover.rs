@@ -15,7 +15,7 @@ async fn stop_confirmed_failover_moves_task_to_backup_and_revokes_old_grant() {
     let pane = e.pane(e.key);
     let grant = e.live(e.key, |live| live.grant.clone());
     let (task, ledger) = (e.key.task.unwrap(), e.rt.board.ledger());
-    assert_eq!(e.rt.moved_to_backup(e.key, "signed out"), FailoverOutcome::Moved);
+    assert_eq!(e.rt.moved_to_backup(e.key, &Cause::SignIn), FailoverOutcome::Moved);
     pane.assert_ended();
     assert!(ledger.run_grant_lookup(&grant).unwrap().unwrap().revoked_at_ms.is_some());
     assert!(ledger.pending_handoff_get(task).unwrap().is_none());
@@ -117,7 +117,7 @@ async fn a_lead_exchanged_onto_its_backup_passes_on_a_longer_operative_hold_and_
         rt.board.record_cooldown(lead.id, long, existing).unwrap();
         let gone = Refused::of(&refusal(cf_harness::record::Refused::ModelUnavailable), NOW_EPOCH, QuotaScope::Member);
         let hold = gone.cooldown().unwrap();
-        let outcome = rt.moved_to_backup_for(PaneKey::own(lead.id), &gone.why(), None, Some(hold));
+        let outcome = rt.moved_to_backup_for(PaneKey::own(lead.id), &gone.as_cause(), None, Some(hold));
         assert_eq!(outcome, FailoverOutcome::Moved, "{existing}");
         // The backup row holds the unavailable runs now, and the longer operative hold with them.
         assert_eq!(rt.board.ledger().member(backup.id).unwrap().unwrap().harness, "shared");
@@ -227,7 +227,18 @@ async fn a_coordinators_immediate_use_backup_is_not_echoed_back_to_it() {
     rt.after_turn_moves();
     assert_eq!(moved_notes(&chief), [keys[2].task, keys[3].task]);
     // An automatic failover: the Chief is told.
-    assert_eq!(rt.moved_to_backup(keys[4], "quota ran out"), FailoverOutcome::Moved);
+    assert_eq!(
+        rt.moved_to_backup(
+            keys[4],
+            &Cause::ProviderRefusal {
+                kind: RefusalCause::Usage,
+                detail: "quota ran out",
+                said: None,
+                backup_why: None
+            },
+        ),
+        FailoverOutcome::Moved
+    );
     assert_eq!(moved_notes(&chief), [keys[2].task, keys[3].task, keys[4].task]);
     // The person is told of none of them.
     let person = rt.board.ledger().unread_for_person(p.id).unwrap();
@@ -258,7 +269,7 @@ mod qm04 {
             let moved = scope.spawn(|| {
                 let mut outcome = None;
                 teardown::with_delayed_result(ready, resume, || {
-                    outcome = Some(e.rt.moved_to_backup_for(e.key, "signed out", Some(&pane.id), None));
+                    outcome = Some(e.rt.moved_to_backup_for(e.key, &Cause::SignIn, Some(&pane.id), None));
                 });
                 outcome
             });
@@ -314,8 +325,17 @@ mod qm04 {
                 ledger.unread_for_person(e.project.id).unwrap()
             };
             assert_eq!(notes.len(), 1);
-            assert_eq!(notes[0].body, text::coordinator_attention_body(role, "seat", "quota reached", None, false));
-            assert_eq!(ledger.unread_for_person(e.project.id).unwrap().len(), usize::from(role != MemberRole::Lead));
+            let cause = Cause::ProviderRefusal {
+                kind: RefusalCause::Usage,
+                detail: "quota reached; resets in about 0 h 1 min",
+                said: Some("limit"),
+                backup_why: None,
+            };
+            let reader = if role == MemberRole::Lead { text::Reader::Chief } else { text::Reader::Person };
+            assert_eq!(notes[0].body, text::coordinator_attention_body(role, "seat", &cause, false, reader));
+            // Person ALWAYS gets exactly 1 diagnostic note: directly for Chief/Counsel, or as the
+            // single technical diagnostic note for Lead (`m-4431`).
+            assert_eq!(ledger.unread_for_person(e.project.id).unwrap().len(), 1);
         }
     }
 
@@ -364,9 +384,11 @@ mod qm04 {
         assert_eq!(ledger.member_cooldown_raw(e.seat).unwrap(), None);
         next.assert_runs();
         assert_eq!(ledger.unread_for_member(chief.id).unwrap().len(), 1);
+        let cause =
+            Cause::ProviderRefusal { kind: RefusalCause::Usage, detail: "quota reached", said: None, backup_why: None };
         assert_eq!(
             ledger.unread_for_member(chief.id).unwrap()[0].body,
-            text::coordinator_attention_body(MemberRole::Lead, "seat", "quota reached", None, false)
+            text::coordinator_attention_body(MemberRole::Lead, "seat", &cause, false, text::Reader::Chief)
         );
         assert_eq!(e.member().model, b.model);
         manual(&e, true).unwrap();
@@ -416,7 +438,13 @@ mod qm04 {
             assert_eq!(notes.len(), usize::from(now.is_none()));
             if now.is_none() {
                 assert!(ledger.refusal(e.seat, None).unwrap().unwrap().told);
-                assert_eq!(notes[0].body, "@seat has not switched to its backup because its terminal did not confirm its stop. Stop the member again before starting it.");
+                assert!(
+                    notes[0].body.contains("@seat has not switched to its backup (quota reached")
+                        && notes[0].body.contains("because its terminal did not confirm its stop.")
+                        && notes[0].body.contains("> limit"),
+                    "{}",
+                    notes[0].body
+                );
             }
             assert_eq!(queued(&e), before);
             assert!(e.launches().is_empty());
@@ -646,7 +674,11 @@ mod qm04 {
             }
             pane.assert_runs();
             assert_eq!(ledger.unread_for_member(chief).unwrap().len(), 1);
-            assert!(ledger.unread_for_person(e.project.id).unwrap().is_empty());
+            assert_eq!(
+                ledger.unread_for_person(e.project.id).unwrap().len(),
+                usize::from(!rate),
+                "rate sends 0 diagnostic notes to Person; held Lead sends 1"
+            );
             assert!(ledger.switch_of(e.seat).unwrap().is_none());
             assert!(rest_of(&e.rt, &e.member()).is_none());
         }
@@ -822,7 +854,14 @@ mod qm04 {
             told: false,
             stage_id: None,
         };
-        e.rt.take_exchange(&e.member(), b.clone(), request, &pane.id, Some(fact), None).unwrap()
+        e.rt.take_exchange(
+            &e.member(),
+            b.clone(),
+            request,
+            &pane.id,
+            AutoExchange { fact: Some(fact), ..Default::default() },
+        )
+        .unwrap()
     }
 
     /// `QM-04`, `QM-05` (T-987): [`taken_for_refusal`]'s exchange has let the turn go; before
@@ -959,9 +998,20 @@ mod qm04 {
             let chief = l.chief(project).unwrap().unwrap();
             let notes = l.unread_for_member(chief.id).unwrap();
             assert_eq!(notes.len(), 1);
-            assert!(notes[0].body.contains("quota reached"));
-            assert!(notes[0].body.contains("backup stopped"));
-            assert_eq!(l.unread_for_person(project).unwrap().len(), usize::from(delayed));
+            assert!(notes[0].body.contains("@seat cannot continue now"));
+            assert!(!notes[0].body.contains("quota reached") && !notes[0].body.contains("backup stopped"));
+            let person = l.unread_for_person(project).unwrap();
+            assert_eq!(person.len(), 1, "Person diagnostic note must be deduplicated across late proof: {person:?}");
+            assert!(
+                person[0].body.contains("quota reached") && person[0].body.contains("> limit"),
+                "{}",
+                person[0].body
+            );
+            if delayed {
+                assert!(person[0].body.contains("did not confirm its stop"), "{}", person[0].body);
+            } else {
+                assert!(person[0].body.contains("backup stopped"), "{}", person[0].body);
+            }
         };
         check(&e.rt);
         assert_eq!(queued(&e), before);
@@ -1008,7 +1058,7 @@ mod qm04 {
         assert!(e.launches().is_empty());
         let chief = l.chief(e.project.id).unwrap().unwrap();
         assert_eq!(l.unread_for_member(chief.id).unwrap().len(), 1);
-        assert!(l.unread_for_person(e.project.id).unwrap().is_empty());
+        assert_eq!(l.unread_for_person(e.project.id).unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -1034,11 +1084,14 @@ mod qm04 {
             let chief = l.chief(e.project.id).unwrap().unwrap();
             let notes = l.unread_for_member(chief.id).unwrap();
             assert_eq!(notes.len(), 1);
-            assert!(notes[0].body.contains(if hold == Model { "model unavailable" } else { "on hold" }));
-            assert!(!notes[0].body.contains(reason));
+            assert!(notes[0].body.contains("@seat cannot continue now"));
+            assert!(!notes[0].body.contains("model unavailable") && !notes[0].body.contains(reason));
             assert!(e.launches().is_empty());
             assert!(l.switch_of(e.seat).unwrap().is_none());
-            assert!(l.unread_for_person(e.project.id).unwrap().is_empty());
+            let person = l.unread_for_person(e.project.id).unwrap();
+            assert_eq!(person.len(), 1);
+            assert!(person[0].body.contains(if hold == Model { "model unavailable" } else { "on hold" }));
+            assert!(!person[0].body.contains(reason));
         }
     }
 
@@ -1232,7 +1285,7 @@ mod qm04 {
             (slot.failed_starts, slot.moving) = (START_TRIES, true);
             slot.start_error = Some("harness exited during startup 3 times in a row".to_owned());
         });
-        assert_eq!(e.rt.moved_to_backup(e.key, "gave up"), FailoverOutcome::Blocked);
+        assert_eq!(e.rt.moved_to_backup(e.key, &Cause::TerminalFailure { why: "gave up" }), FailoverOutcome::Blocked);
         assert_eq!(told(), before + 1);
         e.passes();
         for again in 0..2 {
@@ -1240,7 +1293,11 @@ mod qm04 {
             assert!(why.as_deref().is_some_and(|why| why.contains("task awaits recovery")), "{again}: {why:?}");
             e.queue(e.key, "more");
             e.passes();
-            assert_eq!(e.rt.moved_to_backup(e.key, "gave up"), FailoverOutcome::NotEligible, "{again}");
+            assert_eq!(
+                e.rt.moved_to_backup(e.key, &Cause::TerminalFailure { why: "gave up" }),
+                FailoverOutcome::NotEligible,
+                "{again}"
+            );
             assert!(e.launches().is_empty(), "{again}");
             assert_eq!(ledger.task(task).unwrap().unwrap().assignee, Some(e.seat), "{again}");
             assert!(ledger.open_task_of(b.id).unwrap().is_none(), "{again}");
@@ -1341,7 +1398,25 @@ mod qm04 {
             assert_eq!(ledger.refusal(e.seat, e.key.task).unwrap().unwrap().coverage, RefusalCoverage::Held(why));
             let notes = ledger.unread_for_member(e.owner).unwrap();
             assert_eq!(notes.len(), 1);
-            assert!(notes[0].body.contains(words) && !notes[0].body.contains("sensitive details"));
+            let owner_expected = match why {
+                HeldWhy::BackupHeld(_) => "its backup cannot take it now",
+                _ => words,
+            };
+            assert!(
+                notes[0].body.contains(owner_expected) && !notes[0].body.contains("sensitive details"),
+                "{}",
+                notes[0].body
+            );
+            if matches!(why, HeldWhy::BackupHeld(_)) {
+                assert!(!notes[0].body.contains("model") && !notes[0].body.contains("errors"), "{}", notes[0].body);
+            }
+            let person = ledger.unread_for_person(e.project.id).unwrap();
+            assert_eq!(person.len(), 1);
+            assert!(
+                person[0].body.contains(words) && !person[0].body.contains("sensitive details"),
+                "{}",
+                person[0].body
+            );
             if !reason.is_empty() {
                 assert_eq!(ledger.member_cooldown_active(b.id, NOW).unwrap().unwrap().reason, reason);
             }
@@ -1985,7 +2060,10 @@ mod qm04 {
         assert_eq!(facts[0].kind, cf_ledger::RefusalKind::Usage);
         assert_eq!(facts[0].coverage, RefusalCoverage::Held(HeldWhy::NoBackup));
         assert!(ledger.task(task).unwrap().unwrap().told);
-        assert!(notes[0].body.contains("quota reached"));
+        assert!(notes[0].body.contains("is on hold with @seat") && !notes[0].body.contains("quota reached"));
+        let person = ledger.unread_for_person(e.project.id).unwrap();
+        assert_eq!(person.len(), 1);
+        assert!(person[0].body.contains("quota reached"));
         assert!(ledger.message(unread).unwrap().unwrap().read_at_ms.is_none());
         let proof = ledger.latest_stop(e.seat, key.task).unwrap().unwrap();
         assert_eq!((proof.run.pane_id, proof.run.run_gen), (pane.id, pane.run_gen));
@@ -2140,7 +2218,7 @@ mod qm04 {
             assert_eq!(ledger.member_refusals(e.seat).unwrap(), std::slice::from_ref(&fact), "{case}");
             assert_eq!(ledger.task_refusal(task).unwrap(), None, "{case}");
             assert_eq!(ledger.unread_for_member(e.owner).unwrap().len(), told + 1, "{case}");
-            assert!(ledger.unread_for_person(e.project.id).unwrap().is_empty(), "{case}");
+            assert_eq!(ledger.unread_for_person(e.project.id).unwrap().len(), usize::from(backup_busy), "{case}");
             match busy {
                 Some(busy) => {
                     assert_eq!(fact.coverage, RefusalCoverage::Held(HeldWhy::BackupBusy(busy)), "{case}");
@@ -2283,10 +2361,7 @@ mod qm05 {
     /// The owner's notes that a move of its task's is held for an end not confirmed.
     fn blocked_notes(e: &Ends) -> usize {
         let unread = e.rt.board.ledger().unread_for_member(e.owner).unwrap();
-        unread
-            .iter()
-            .filter(|m| m.task_id == e.key.task && m.body.contains(" was NOT moved to backup @reserve"))
-            .count()
+        unread.iter().filter(|m| m.task_id == e.key.task && m.body.contains(" was not moved to @reserve:")).count()
     }
 
     fn moving_to(e: &Ends) -> Option<String> {

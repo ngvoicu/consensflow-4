@@ -1022,7 +1022,16 @@ fn a_harness_error_on_an_open_task_tells_the_chief_once_and_an_approval_waits_fo
     assert_eq!(member_shown(&scene, "chief").unread, 0);
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Working));
     assert_eq!(scene.task_state("T-2"), Some(TaskState::Working));
-    assert_eq!(scene.cf4(&["inbox"]), "Nothing new.\n");
+    // Person gets the single technical diagnostic note for w1/T-1's unrecovered harness error,
+    // and nothing about w2/T-2 waiting for approval (`m-4431`).
+    let person_inbox = scene.cf4(&["inbox"]);
+    assert!(
+        person_inbox.contains("Worker w1's harness reported an error while holding T-1")
+            && person_inbox.contains("cf4 screen w1 T-1"),
+        "{person_inbox}"
+    );
+    assert!(!person_inbox.contains("w2") && !person_inbox.contains("T-2"), "{person_inbox}");
+    assert_eq!(person_inbox.matches("note from board").count(), 1, "{person_inbox}");
 }
 
 #[test]
@@ -1677,9 +1686,10 @@ fn a_first_turn_refused_before_any_call_is_read_where_the_harness_started_the_bo
     let to_chief = messages_to_chief(&scene);
     assert!(
         to_chief.iter().any(|m| m.from == cf_ledger::Party::Board
-            && m.body.contains("T-1 is moved to @w1-backup, w1's backup: w1 could not run it (quota reached)")),
+            && m.body.contains("T-1 is moved to @w1-backup, @w1's backup. It finishes there.")),
         "{to_chief:?}"
     );
+    assert!(to_chief.iter().all(|m| !m.body.contains("quota")), "{to_chief:?}");
     let results: Vec<_> = to_chief.iter().filter(|m| m.kind == cf_proto::MessageKind::Result).collect();
     assert_eq!(results.len(), 1, "{to_chief:?}");
     assert!(results[0].body.contains("by the backup"), "{to_chief:?}");

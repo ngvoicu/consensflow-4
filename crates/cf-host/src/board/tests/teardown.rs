@@ -131,7 +131,7 @@ impl Harness for Stand {
         let mut spec = LaunchSpec {
             program: if missing { "cf4-test-not-installed" } else { "/bin/cat" }.to_owned(),
             args: Vec::new(),
-            status: StatusSource { settle_ms: 0, first_turn_within_ms: 0 },
+            status: StatusSource { settle_ms: 0, first_turn_within_ms: 0, passive_permission_block: None },
             conversation: Named::AsAsked,
             ..MockHarness(self.id()).launch(member)
         };

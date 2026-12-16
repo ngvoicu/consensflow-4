@@ -492,7 +492,7 @@ impl BoardRuntime {
     /// In a transaction: moves the task to the backup the request named, or writes nothing.
     fn commit_move(&self, r: &Request<'_>) -> Result<(), BoardError> {
         let Some(task) = r.key.task else { return Err(cf_ledger::LedgerError::StaleHandoff.into()) };
-        match self.board.moved_to_backup_with(r.key.member, task, r.why, true, r.quiet)? {
+        match self.board.moved_to_backup_with(r.key.member, task, &Cause::Board(r.why), true, r.quiet)? {
             Some(backup) if backup.id == r.to => Ok(()),
             _ => Err(cf_ledger::LedgerError::StaleHandoff.into()),
         }
@@ -672,7 +672,10 @@ impl BoardRuntime {
     fn tell_blocked(&self, key: PaneKey, to: i64, why: &str) {
         let Some(task) = key.task else { return };
         let backup = self.board.ledger().member(to).ok().flatten().map_or_else(String::new, |b| b.name);
-        warn_err("failover_blocked_notice", self.board.failover_blocked_notice(key.member, task, &backup, why));
+        warn_err(
+            "failover_blocked_notice",
+            self.board.failover_blocked_notice(key.member, task, &backup, &Cause::Board(why)),
+        );
         if let Some(slot) = self.slots().get_mut(&key) {
             slot.told_unread = true;
             slot.start_error =

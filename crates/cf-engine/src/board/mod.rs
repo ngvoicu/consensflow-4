@@ -2,7 +2,9 @@
 
 mod handover;
 pub mod inspection;
-pub use inspection::{compact_preview, task_matches_filter, COMPACT_PREVIEW_CHARS, COUNSEL_COPY_MAX_BYTES};
+pub use inspection::{
+    compact_preview, reads_diagnostics, task_matches_filter, COMPACT_PREVIEW_CHARS, COUNSEL_COPY_MAX_BYTES,
+};
 mod members;
 mod messages;
 mod projects;
@@ -117,6 +119,19 @@ impl Caller {
             Caller::Member(member) => Party::Member(member.id),
         }
     }
+
+    /// The caller's role (`None` for the user).
+    pub fn role(&self) -> Option<MemberRole> {
+        match self {
+            Caller::Person => None,
+            Caller::Member(member) => Some(member.role),
+        }
+    }
+
+    /// Whether this caller may read provider/harness diagnostics ([`reads_diagnostics`]).
+    pub fn reads_diagnostics(&self) -> bool {
+        reads_diagnostics(self.role())
+    }
 }
 
 pub struct Board {
@@ -130,6 +145,169 @@ pub struct Board {
 /// crash would, to show what a crash at that step leaves. A board has none outside a test.
 #[cfg(any(test, feature = "fault-inject"))]
 pub type StopAt = Arc<dyn Fn(&'static str) + Send + Sync>;
+
+/// What kind of provider refusal caused a turn or task to stop (`m-4431`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalCause {
+    /// Usage / quota limit reached.
+    Usage,
+    /// Account out of credit.
+    Credit,
+    /// Temporary rate limit (429 / too many requests).
+    Rate,
+    /// Configured model is unavailable or moved.
+    ModelUnavailable,
+}
+
+impl RefusalCause {
+    /// Converts a durable ledger refusal kind (`Usage` or `Credit`) into a [`RefusalCause`].
+    pub const fn from_ledger(kind: cf_ledger::RefusalKind) -> Self {
+        match kind {
+            cf_ledger::RefusalKind::Usage => Self::Usage,
+            cf_ledger::RefusalKind::Credit => Self::Credit,
+        }
+    }
+
+    /// Whether a fresh message retries a standing seat that hit this refusal (`T-1393 §4.2`).
+    pub const fn retries_standing_seat(self) -> bool {
+        matches!(self, Self::Usage | Self::Credit | Self::Rate)
+    }
+}
+
+/// Typed cause for provider refusals, harness errors, backup moves, blocked moves, and seat
+/// holds (`m-4431`).
+///
+/// Diagnostic text (`detail`, `said`, cooldown info) travels strictly inside these variants and
+/// is worded per [`crate::text::Reader`] in `cf-engine/src/text/bodies.rs` through
+/// [`reads_diagnostics`]. Non-diagnostic readers never receive provider names, quota/credit
+/// headings, reset times, cooldown durations, or raw harness quotes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause<'a> {
+    /// Provider refused a turn (`usage`, `credit`, `rate`, or `model unavailable`).
+    ProviderRefusal {
+        kind: RefusalCause,
+        /// Board-worded diagnostic summary for the user (e.g. `"quota reached; resets in about 1 h 5 min"`,
+        /// `"Fable limit reached"`, `"account out of credit"`, `"temporary rate limit"`,
+        /// `"model unavailable or moved"`).
+        detail: &'a str,
+        /// What the harness/provider wrote, when available.
+        said: Option<&'a str>,
+        /// For a standing seat held because its backup could not take over, the diagnostic backup
+        /// clause (e.g. `"backup stopped"`).
+        backup_why: Option<&'a str>,
+    },
+    /// Harness reported an error that is not a classified provider refusal.
+    HarnessError {
+        /// Raw words from the harness or turn error record, when any.
+        said: Option<&'a str>,
+        /// Optional cooldown note for the user (e.g. `"@w1 was placed in cooldown (15 min)..."`).
+        rested_note: Option<&'a str>,
+    },
+    /// Harness is waiting to be signed in (fixed board reason: only the user can sign in).
+    SignIn,
+    /// Terminal failed to start or exited before reading (`why` is host/OS error text).
+    TerminalFailure { why: &'a str },
+    /// Fixed board-authored operational reason (e.g. manual `use-backup`, delivery exhaustion).
+    Board(&'a str),
+}
+
+impl Cause<'_> {
+    /// Diagnostic string stored in ledger columns (`pending_handoffs.why`, `member_cooldowns.reason`,
+    /// `switches.why`) — visible only to diagnostic readers (`Person` and `Counsel`) via host-exit
+    /// projection.
+    pub fn stored_reason(&self) -> String {
+        match *self {
+            Cause::ProviderRefusal { detail, said, backup_why, .. } => {
+                let mut out = match backup_why.filter(|s| !s.is_empty()) {
+                    Some(backup) => format!("{detail}, {backup}"),
+                    None => detail.to_owned(),
+                };
+                if let Some(said) = said.map(str::trim).filter(|s| !s.is_empty() && *s != detail) {
+                    out.push_str(": ");
+                    out.push_str(said);
+                }
+                out
+            }
+            Cause::HarnessError { said, .. } => match said.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(said) => format!("harness reported an error: {said}"),
+                None => "harness reported an error".to_owned(),
+            },
+            Cause::SignIn => "harness is waiting to be signed in".to_owned(),
+            Cause::TerminalFailure { why } => why.to_owned(),
+            Cause::Board(why) => why.to_owned(),
+        }
+    }
+
+    /// Owned copy of this cause.
+    pub fn to_owned_cause(&self) -> OwnedCause {
+        match *self {
+            Cause::ProviderRefusal { kind, detail, said, backup_why } => OwnedCause::ProviderRefusal {
+                kind,
+                detail: detail.to_owned(),
+                said: said.map(str::to_owned),
+                backup_why: backup_why.map(str::to_owned),
+            },
+            Cause::HarnessError { said, rested_note } => {
+                OwnedCause::HarnessError { said: said.map(str::to_owned), rested_note: rested_note.map(str::to_owned) }
+            }
+            Cause::SignIn => OwnedCause::SignIn,
+            Cause::TerminalFailure { why } => OwnedCause::TerminalFailure { why: why.to_owned() },
+            Cause::Board(why) => OwnedCause::Board(why.to_owned()),
+        }
+    }
+}
+
+/// Owned counterpart of [`Cause`] for durable/cross-thread values such as [`SwitchCause::Failed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnedCause {
+    ProviderRefusal { kind: RefusalCause, detail: String, said: Option<String>, backup_why: Option<String> },
+    HarnessError { said: Option<String>, rested_note: Option<String> },
+    SignIn,
+    TerminalFailure { why: String },
+    Board(String),
+}
+
+impl OwnedCause {
+    /// Borrows this owned cause as a [`Cause`].
+    pub fn as_cause(&self) -> Cause<'_> {
+        match self {
+            OwnedCause::ProviderRefusal { kind, detail, said, backup_why } => {
+                Cause::ProviderRefusal { kind: *kind, detail, said: said.as_deref(), backup_why: backup_why.as_deref() }
+            }
+            OwnedCause::HarnessError { said, rested_note } => {
+                Cause::HarnessError { said: said.as_deref(), rested_note: rested_note.as_deref() }
+            }
+            OwnedCause::SignIn => Cause::SignIn,
+            OwnedCause::TerminalFailure { why } => Cause::TerminalFailure { why },
+            OwnedCause::Board(why) => Cause::Board(why),
+        }
+    }
+
+    /// Reconstructs a typed cause from the diagnostic `switches.why` string stored in SQLite
+    /// (schema 44 unchanged).
+    pub fn from_stored_switch_why(why: String) -> Self {
+        if why == "harness is waiting to be signed in" {
+            Self::SignIn
+        } else if let Some(said) = why.strip_prefix("harness reported an error: ") {
+            Self::HarnessError { said: Some(said.to_owned()), rested_note: None }
+        } else if why == "harness reported an error" {
+            Self::HarnessError { said: None, rested_note: None }
+        } else if why.starts_with("model unavailable or moved") {
+            let (detail, said) = match why.split_once(": ") {
+                Some((d, s)) => (d.to_owned(), Some(s.to_owned())),
+                None => (why, None),
+            };
+            Self::ProviderRefusal { kind: RefusalCause::ModelUnavailable, detail, said, backup_why: None }
+        } else {
+            Self::TerminalFailure { why }
+        }
+    }
+
+    /// Diagnostic reason string for ledger cooldown storage.
+    pub fn stored_reason(&self) -> String {
+        self.as_cause().stored_reason()
+    }
+}
 
 /// Why a worker is not getting on with its task, as whoever decides on the task is told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,26 +329,22 @@ pub enum Trouble<'a> {
     /// start it.
     TerminalEnded,
     /// Its harness reported an error while it held the task: not a question that waits for
-    /// the person, an error of the harness's own (its provider refused, its limit was
-    /// reached, it could not go on). What the harness said with the report, when it said
-    /// anything.
-    HarnessError { said: Option<&'a str> },
-    /// Its provider refused its turn for quota or for credit, as its harness's record says,
-    /// and the task could not go to a backup: why, in the board's words (the quota ran out,
-    /// and when it resets where that is known; the account is out of credit), and what its
-    /// harness wrote of it.
-    Refused { why: &'a str, said: &'a str },
+    /// the person, an error of the harness's own. Worded per reader from [`Cause`].
+    HarnessError(Cause<'a>),
+    /// Its provider refused its turn (quota, credit, rate, or model unavailable), worded per
+    /// reader from [`Cause`].
+    Refused(Cause<'a>),
 }
 
 /// What a standing seat's attention alert says of it (`ARCH-21`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Attention<'a> {
     /// It cannot go on by itself, and why: its provider refused it, its harness waits to be
-    /// signed in, or a hold no backup took.
-    Blocked(&'a str),
+    /// signed in, or a hold no backup took. Worded per reader from [`Cause`].
+    Blocked(Cause<'a>),
     /// A turn of its ended in a harness error that is no refusal: its work may be stalled until
-    /// somebody has it continue.
-    TurnFailed,
+    /// somebody has it continue. Worded per reader from [`Cause`].
+    TurnFailed(Cause<'a>),
 }
 
 /// The most characters in a project's name, and in what the person writes of it.
@@ -287,7 +461,7 @@ pub enum SwitchCause {
     /// Moved to its configured backup by a caller (`cf4 team use-backup`).
     ToBackup { by: Party },
     /// Automatic failover triggered by the board; rests the failed runs until `cooldown_until_ms`.
-    Failed { why: String, cooldown_until_ms: u64 },
+    Failed { cause: OwnedCause, cooldown_until_ms: u64 },
 }
 
 /// A Switch of a Chief, lead, or Counsel, as it is done: what it runs on next, and what is known

@@ -1,11 +1,14 @@
 use cf_ledger::{
-    BackupHold, EarlierConversation, HandoffOutcome, HeldWhy, Member, Message, NewMessage, Party, Project, Refusal,
+    BackupHold, EarlierConversation, HandoffOutcome, HeldWhy, Member, Message, NewMessage, Party, Project,
     RefusalCoverage, SaidConversation, Sayer, StopProtection, StopRun, Task,
 };
 use cf_proto::board::{message_label, task_label, PERSON};
 use cf_proto::{MemberRole, MessageKind, TaskState};
 
-use super::{refused, state_word, Attention, Board, BoardError, Caller, SwitchCause, Switching, Trouble};
+use super::{
+    reads_diagnostics, refused, state_word, Attention, Board, BoardError, Caller, Cause, RefusalCause, SwitchCause,
+    Switching, Trouble,
+};
 use crate::delivery::GaveUp;
 use crate::text;
 
@@ -293,8 +296,6 @@ struct HeldMove {
     from: Member,
     /// The member named.
     to: Member,
-    /// The held member's own fact on it.
-    fact: Refusal,
     /// The hold's own stop, which the stage joined.
     stop: StopProtection,
 }
@@ -372,8 +373,8 @@ impl Board {
                         fact.told = false;
                         self.ledger.refusal_record(&fact)?;
                     }
-                    SwitchCause::Failed { why, cooldown_until_ms } => {
-                        self.ledger.member_cooldown_set(backup.id, *cooldown_until_ms, why)?;
+                    SwitchCause::Failed { cause, cooldown_until_ms } => {
+                        self.ledger.member_cooldown_set(backup.id, *cooldown_until_ms, &cause.stored_reason())?;
                     }
                     SwitchCause::ToBackup { .. } | SwitchCause::Person => {
                         self.ledger.member_cooldown_clear(backup.id)?;
@@ -481,9 +482,11 @@ impl Board {
             SwitchCause::ToBackup { by } => Some(match by {
                 Party::Person => "switched to its backup by the user".to_owned(),
                 Party::Member(id) => format!("switched to its backup by @{}", self.party_name(Party::Member(*id))?),
-                Party::Board => "switched to its backup by the board".to_owned(),
+                Party::Board => "automatically moved to its backup".to_owned(),
             }),
-            SwitchCause::Failed { why, .. } => Some(format!("automatically failed over to its backup ({why})")),
+            SwitchCause::Failed { cause, .. } => {
+                Some(text::handover_failed_cause(&cause.as_cause(), reads_diagnostics(Some(member.role))))
+            }
         };
         let messages = self.ledger.messages_of(member.project_id)?;
         let said_all = self.ledger.said_of(member.id)?;
@@ -910,6 +913,17 @@ impl Board {
     /// The caller rechecks its host conditions in the same transaction. The
     /// ledger requires a proven stop of this stage before assignment or relay.
     pub fn move_refused_task(&self, task: i64, stage: i64) -> Result<Option<Member>, BoardError> {
+        self.move_refused_task_with_said(task, stage, None)
+    }
+
+    /// As [`Self::move_refused_task`], carrying the provider's raw words `said` (when available)
+    /// for the single `Party::Person` diagnostic note if the backup became ineligible mid-stop.
+    pub fn move_refused_task_with_said(
+        &self,
+        task: i64,
+        stage: i64,
+        said: Option<&str>,
+    ) -> Result<Option<Member>, BoardError> {
         self.ledger.atomic(|| {
             let Some(h) = self
                 .ledger
@@ -931,6 +945,20 @@ impl Board {
             }) else {
                 return Ok(None);
             };
+            let now = self.now();
+            let detail = match fact.provider_reset_ms.filter(|&at| at > now) {
+                Some(at) => {
+                    let minutes = at.saturating_sub(now).div_ceil(60_000);
+                    format!("{}; resets in about {} h {} min", fact.heading, minutes / 60, minutes % 60)
+                }
+                None => fact.heading.clone(),
+            };
+            let cause = Cause::ProviderRefusal {
+                kind: RefusalCause::from_ledger(fact.kind),
+                detail: &detail,
+                said,
+                backup_why: None,
+            };
             let backup = match self.refusal_backup(&member, task)? {
                 Ok(backup) if backup.id == h.to_member => backup,
                 changed => {
@@ -942,7 +970,7 @@ impl Board {
                         stage,
                         cf_ledger::HandoffOutcome::MoveNotCommitted,
                         None,
-                        self.now(),
+                        now,
                     )?;
                     self.ledger.refusal_end(member.id, Some(task))?;
                     self.ledger.refusal_record(&cf_ledger::Refusal {
@@ -950,12 +978,12 @@ impl Board {
                         stage_id: None,
                         ..fact.clone()
                     })?;
-                    self.tell_of(member.id, Some(task), &Trouble::Refused { why: &fact.heading, said: &fact.heading })?;
+                    self.tell_of(member.id, Some(task), &Trouble::Refused(cause))?;
                     return Ok(None);
                 }
             };
-            self.ledger.pending_handoff_finish(task, stage, cf_ledger::HandoffOutcome::Moved, None, self.now())?;
-            self.transfer_to_backup(member.id, task, backup, &fact.heading, Transfer::Refusal)
+            self.ledger.pending_handoff_finish(task, stage, cf_ledger::HandoffOutcome::Moved, None, now)?;
+            self.transfer_to_backup(member.id, task, backup, &cause, Transfer::Refusal)
         })
     }
 
@@ -967,14 +995,10 @@ impl Board {
         member_id: i64,
         task_id: i64,
         backup_name: &str,
-        why: &str,
+        cause: &Cause<'_>,
     ) -> Result<(), BoardError> {
-        self.send_blocked_notice(member_id, task_id, |label, holder_name| {
-            format!(
-                "{label} was NOT moved to backup @{backup_name} ({why}) because @{holder_name}'s previous terminal \
-                 could not be confirmed stopped. Stop its remaining processes before handing {label} over so two \
-                 agents do not write in the project folder at once."
-            )
+        self.send_blocked_notice(member_id, task_id, |label, holder_name, r| {
+            text::failover_blocked_body(label, holder_name, backup_name, cause, r)
         })
     }
 
@@ -986,14 +1010,10 @@ impl Board {
         member_id: i64,
         task_id: i64,
         target_name: &str,
-        why: &str,
+        cause: &Cause<'_>,
     ) -> Result<(), BoardError> {
-        self.send_blocked_notice(member_id, task_id, |label, holder_name| {
-            format!(
-                "{label} was NOT reassigned to @{target_name} ({why}) because @{holder_name}'s previous terminal \
-                 could not be confirmed stopped. Stop its remaining processes before handing {label} over so two \
-                 agents do not write in the project folder at once."
-            )
+        self.send_blocked_notice(member_id, task_id, |label, holder_name, r| {
+            text::reassignment_blocked_body(label, holder_name, target_name, cause, r)
         })
     }
 
@@ -1001,7 +1021,7 @@ impl Board {
         &self,
         member_id: i64,
         task_id: i64,
-        make_body: impl FnOnce(&str, &str) -> String,
+        make_body: impl Fn(&str, &str, text::Reader<'_>) -> String,
     ) -> Result<(), BoardError> {
         self.ledger.atomic(|| {
             let Some(task) = self.ledger.task(task_id)? else {
@@ -1012,17 +1032,32 @@ impl Board {
             };
             let label = task_label(task.id);
             let now = self.now();
-            let body = make_body(&label, &member.name);
             let owner = self.owner_of(&task)?;
-            for to in [Party::Person, owner] {
+            // Single diagnostic note to `Party::Person` (never duplicated when Person owns it).
+            let person_body = make_body(&label, &member.name, text::Reader::Person);
+            self.send(
+                &NewMessage {
+                    project_id: task.project_id,
+                    to: Party::Person,
+                    from: Party::Board,
+                    task_id: Some(task.id),
+                    kind: MessageKind::Note,
+                    body: &person_body,
+                    reply_to: None,
+                },
+                now,
+            )?;
+            if owner != Party::Person {
+                let (reader_role, chief) = self.reader_of(owner, task.project_id)?;
+                let owner_body = make_body(&label, &member.name, reader(reader_role, &chief));
                 self.send(
                     &NewMessage {
                         project_id: task.project_id,
-                        to,
+                        to: owner,
                         from: Party::Board,
                         task_id: Some(task.id),
                         kind: MessageKind::Note,
-                        body: &body,
+                        body: &owner_body,
                         reply_to: None,
                     },
                     now,
@@ -1032,15 +1067,14 @@ impl Board {
         })
     }
 
-    /// A task its member cannot run, as the host sees it (`why`: its terminal could not be
-    /// started, its harness ended as it started, an error of its own stands, or a sign-in
-    /// does), moved to the member's backup. It starts over there, given afresh in a terminal
-    /// of the backup's own, with each note that sent it back to the member, each question the
-    /// member asked of it with its answer, read or not (one that waits is answered to the backup),
-    /// and told to look for changes the member made when it had begun; and it finishes there. Whoever owns it is told, in one line. Never a task given by name,
-    /// one a backup holds, or one whose member has no backup, or one the person stopped: None.
-    pub fn moved_to_backup(&self, member_id: i64, task_id: i64, why: &str) -> Result<Option<Member>, BoardError> {
-        self.moved_to_backup_with(member_id, task_id, why, false, None)
+    /// A task its member cannot run, as the host sees it (`cause`), moved to the member's backup.
+    pub fn moved_to_backup(
+        &self,
+        member_id: i64,
+        task_id: i64,
+        cause: &Cause<'_>,
+    ) -> Result<Option<Member>, BoardError> {
+        self.moved_to_backup_with(member_id, task_id, cause, false, None)
     }
 
     /// Moves an active task of a taking member to its configured backup.
@@ -1056,7 +1090,7 @@ impl Board {
         &self,
         member_id: i64,
         task_id: i64,
-        why: &str,
+        cause: &Cause<'_>,
         allow_named: bool,
         skip_notify: Option<Party>,
     ) -> Result<Option<Member>, BoardError> {
@@ -1071,7 +1105,7 @@ impl Board {
                 member_id,
                 task_id,
                 backup,
-                why,
+                cause,
                 Transfer::Ordinary { manual: allow_named, skip_notify },
             )
         })
@@ -1082,7 +1116,7 @@ impl Board {
         member_id: i64,
         task_id: i64,
         backup: Member,
-        why: &str,
+        cause: &Cause<'_>,
         transfer: Transfer,
     ) -> Result<Option<Member>, BoardError> {
         self.ledger.atomic(|| {
@@ -1134,14 +1168,15 @@ impl Board {
             if skip_notify == Some(owner) {
                 return Ok(Some(backup));
             }
-            let notice = if manual {
-                format!("{label} is moved to @{}, {}'s backup ({why}). It finishes there.", backup.name, member.name)
-            } else {
-                format!(
-                    "{label} is moved to @{}, {}'s backup: {} could not run it ({why}). It finishes there.",
-                    backup.name, member.name, member.name
-                )
-            };
+            let (reader_role, chief) = self.reader_of(owner, task.project_id)?;
+            let notice = text::moved_to_backup_body(
+                &label,
+                &member.name,
+                &backup.name,
+                cause,
+                manual,
+                reader(reader_role, &chief),
+            );
             self.send(
                 &NewMessage {
                     project_id: task.project_id,
@@ -1467,8 +1502,7 @@ impl Board {
         reply: HeldReply<'_>,
     ) -> Result<(Task, Option<String>), BoardError> {
         self.ledger.atomic(|| {
-            let HeldMove { task, from, to, fact, stop } =
-                self.held_move_current(caller, project, run, to_member, stage)?;
+            let HeldMove { task, from, to, stop } = self.held_move_current(caller, project, run, to_member, stage)?;
             let label = task_label(task.id);
             if stop.proven_at_ms.is_none() || self.ledger.stop_unproven(from.id, Some(task.id))? {
                 return refused(format!("{label} was not moved: @{}'s terminal did not confirm its stop", from.name));
@@ -1509,12 +1543,11 @@ impl Board {
                 format!("It waits in @{}'s line, and finishes there.", to.name)
             };
             let line = format!(
-                "{label} is moved from @{} to @{}, as {} asked: @{} could not run it ({}). {there}",
+                "{label} is moved from @{} to @{}, as {} asked: it was on hold on @{}. {there}",
                 from.name,
                 to.name,
                 self.writer_name(caller.party())?,
                 from.name,
-                fact.heading
             );
             // The task's history keeps the move, whoever is told of it: the board's record, to
             // the member it was held on, about the task as that member was given it. Read as it
@@ -1662,7 +1695,7 @@ impl Board {
             .ledger
             .member(run.member_id)?
             .ok_or_else(|| BoardError::NotFound(format!("no team member {}", run.member_id)))?;
-        Ok(HeldMove { task, from, to, fact, stop })
+        Ok(HeldMove { task, from, to, stop })
     }
 
     /// Ends a held task's stage with `outcome`, finishing its reserved reply with what `reply`
@@ -1854,30 +1887,17 @@ impl Board {
         if matches!(trouble, Trouble::NotReached { .. }) {
             self.mark_what_did_not_arrive(member)?;
         }
-        if matches!(trouble, Trouble::Refused { .. }) {
+        if let Trouble::Refused(cause) = trouble {
             if let Some(fact) = self.ledger.refusal(member.id, Some(task.id))? {
                 if let RefusalCoverage::Held(why) = fact.coverage {
-                    let reason = match why {
-                        HeldWhy::NoBackup => "There is no backup.".to_owned(),
-                        HeldWhy::BackupLeft => "The backup left the team.".to_owned(),
-                        HeldWhy::BackupStopped => "The backup is stopped.".to_owned(),
-                        HeldWhy::BackupBusy(other) => format!("The backup is busy with {}.", task_label(other)),
-                        HeldWhy::BackupHeld(hold) => match hold {
-                            BackupHold::Model => "The backup's model is unavailable.",
-                            BackupHold::Errors => "The backup is on hold after repeated harness errors.",
-                            BackupHold::Other => "The backup has an unrecognised hold.",
-                        }
-                        .to_owned(),
-                        HeldWhy::AlreadyMoved => "This task has already moved to its backup.".to_owned(),
-                        HeldWhy::MoveNotCommitted | HeldWhy::AlreadySwapped => return Ok(false),
-                    };
+                    if matches!(why, HeldWhy::MoveNotCommitted | HeldWhy::AlreadySwapped) {
+                        return Ok(false);
+                    }
                     let label = task_label(task.id);
-                    let body = format!(
-                        "@{} holds {label} because its provider refused the turn ({}). {reason} \
-                         New tasks for this slot wait. Give {label} to another member with task assign {label} <member>, \
-                         or resume it on @{} by writing to it once it can run. Nothing will retry it on its own.",
-                        member.name, fact.heading, member.name
-                    );
+                    let now = self.now();
+                    let (reader_role, chief) = self.reader_of(to, member.project_id)?;
+                    let owner_body =
+                        text::task_held_body(&label, &member.name, why, None, cause, reader(reader_role, &chief));
                     self.send(
                         &NewMessage {
                             project_id: member.project_id,
@@ -1885,16 +1905,41 @@ impl Board {
                             from: Party::Board,
                             task_id: Some(task.id),
                             kind: MessageKind::Note,
-                            body: &body,
+                            body: &owner_body,
                             reply_to: None,
                         },
-                        self.now(),
+                        now,
                     )?;
+                    // Single technical diagnostic note to `Party::Person` on unrecovered task hold
+                    // when a team member owns the task (never duplicated when Person owns it).
+                    if to != Party::Person {
+                        let person_body =
+                            text::task_held_body(&label, &member.name, why, None, cause, text::Reader::Person);
+                        self.send(
+                            &NewMessage {
+                                project_id: member.project_id,
+                                to: Party::Person,
+                                from: Party::Board,
+                                task_id: Some(task.id),
+                                kind: MessageKind::Note,
+                                body: &person_body,
+                                reply_to: None,
+                            },
+                            now,
+                        )?;
+                    }
                     return Ok(true);
                 }
             }
         }
+        let label = task_label(task.id);
+        let unread = match (task.state, &task.result) {
+            (TaskState::Queued, None) => text::Unread::Given,
+            (TaskState::Queued, Some(_)) => text::Unread::SentBack,
+            _ => text::Unread::Later,
+        };
         let (reader_role, chief) = self.reader_of(to, member.project_id)?;
+        let now = self.now();
         self.send(
             &NewMessage {
                 project_id: member.project_id,
@@ -1904,16 +1949,10 @@ impl Board {
                 kind: MessageKind::Note,
                 body: &text::trouble_body_with_hold(
                     &text::TroubleWith {
-                        task: &task_label(task.id),
+                        task: &label,
                         worker: &member.name,
                         role: member.role,
-                        // Given and not yet read by its worker: the task itself did not arrive;
-                        // one that has a result was reported done and sent back.
-                        unread: match (task.state, &task.result) {
-                            (TaskState::Queued, None) => text::Unread::Given,
-                            (TaskState::Queued, Some(_)) => text::Unread::SentBack,
-                            _ => text::Unread::Later,
-                        },
+                        unread,
                         reader: reader(reader_role, &chief),
                         reported_before: task.result.is_some(),
                     },
@@ -1922,8 +1961,45 @@ impl Board {
                 ),
                 reply_to: None,
             },
-            self.now(),
+            now,
         )?;
+        // Single technical diagnostic note to `Party::Person` on unrecovered worker failure
+        // (harness error or non-rate refusal such as model unavailable) when a team member owns
+        // the task. Never sent on rate limits or duplicated when Person owns the task.
+        let unrecovered_diagnostic = matches!(
+            trouble,
+            Trouble::HarnessError(_)
+                | Trouble::Refused(Cause::ProviderRefusal {
+                    kind: RefusalCause::Usage | RefusalCause::Credit | RefusalCause::ModelUnavailable,
+                    ..
+                })
+        );
+        if to != Party::Person && unrecovered_diagnostic {
+            let person_body = text::trouble_body_with_hold(
+                &text::TroubleWith {
+                    task: &label,
+                    worker: &member.name,
+                    role: member.role,
+                    unread,
+                    reader: text::Reader::Person,
+                    reported_before: task.result.is_some(),
+                },
+                trouble,
+                hold,
+            );
+            self.send(
+                &NewMessage {
+                    project_id: member.project_id,
+                    to: Party::Person,
+                    from: Party::Board,
+                    task_id: Some(task.id),
+                    kind: MessageKind::Note,
+                    body: &person_body,
+                    reply_to: None,
+                },
+                now,
+            )?;
+        }
         Ok(true)
     }
 
@@ -2057,23 +2133,36 @@ impl Board {
 
     /// Sends a durable "coordinator needs attention" note that a standing seat cannot continue,
     /// and why ([`Attention::Blocked`]). Whether it was sent: see [`Board::alert_coordinator`].
-    pub fn tell_coordinator_attention(
+    pub fn tell_coordinator_attention(&self, member_id: i64, cause: Cause<'_>) -> Result<bool, BoardError> {
+        self.tell_coordinator_attention_with_person(member_id, cause, true)
+    }
+
+    /// Like [`Board::tell_coordinator_attention`], allowing the caller to suppress the companion
+    /// `Party::Person` diagnostic note when `Party::Person` was already notified for the same
+    /// incident (e.g. an earlier blocked-stop diagnostic note before late proof arrived).
+    pub fn tell_coordinator_attention_with_person(
         &self,
         member_id: i64,
-        why: &str,
-        said: Option<&str>,
+        cause: Cause<'_>,
+        notify_person: bool,
     ) -> Result<bool, BoardError> {
-        Ok(self.alert_coordinator(member_id, Attention::Blocked(why), said)?.is_some())
+        Ok(self.alert_coordinator_inner(member_id, Attention::Blocked(cause), notify_person)?.is_some())
     }
 
     /// Sends a durable "coordinator needs attention" note about a standing seat (`ARCH-21`): to
-    /// the Chief for a Lead, and to the person for the Chief or Counsel. The note's id, or none
+    /// the Chief for a Lead, and to the person for the Chief or Counsel. When a Lead has an
+    /// unrecovered failure (anything except a temporary rate limit), also sends ONE technical
+    /// diagnostic note to `Party::Person` (`m-4431`). Returns the primary note's id, or none
     /// where `member_id` is no standing member.
-    pub fn alert_coordinator(
+    pub fn alert_coordinator(&self, member_id: i64, attention: Attention<'_>) -> Result<Option<i64>, BoardError> {
+        self.alert_coordinator_inner(member_id, attention, true)
+    }
+
+    fn alert_coordinator_inner(
         &self,
         member_id: i64,
         attention: Attention<'_>,
-        said: Option<&str>,
+        notify_person: bool,
     ) -> Result<Option<i64>, BoardError> {
         self.ledger.atomic(|| {
             let Some(member) = self.ledger.member(member_id)? else {
@@ -2093,14 +2182,16 @@ impl Board {
                     .refusal(member.id, None)?
                     .is_some_and(|f| matches!(f.coverage, RefusalCoverage::Held(_)))
                 && self.ledger.backup_of(member.id)?.is_some_and(|b| !b.left && !b.stopped);
-            let body = match attention {
-                Attention::Blocked(why) => {
-                    text::coordinator_attention_body(member.role, &member.name, why, said, has_backup)
+            let owner_reader = if to == Party::Person { text::Reader::Person } else { text::Reader::Chief };
+            let make_body = |r: text::Reader<'_>| match &attention {
+                Attention::Blocked(cause) => {
+                    text::coordinator_attention_body(member.role, &member.name, cause, has_backup, r)
                 }
-                Attention::TurnFailed => {
-                    text::coordinator_turn_failed_body(member.role, &member.name, said, has_backup)
+                Attention::TurnFailed(cause) => {
+                    text::coordinator_turn_failed_body(member.role, &member.name, cause, has_backup, r)
                 }
             };
+            let now = self.now();
             let sent = self.send(
                 &NewMessage {
                     project_id: member.project_id,
@@ -2108,11 +2199,28 @@ impl Board {
                     from: Party::Board,
                     task_id: None,
                     kind: MessageKind::Note,
-                    body: &body,
+                    body: &make_body(owner_reader),
                     reply_to: None,
                 },
-                self.now(),
+                now,
             )?;
+            let send_person_diagnostic = notify_person
+                && to != Party::Person
+                && !matches!(attention, Attention::Blocked(Cause::ProviderRefusal { kind: RefusalCause::Rate, .. }));
+            if send_person_diagnostic {
+                self.send(
+                    &NewMessage {
+                        project_id: member.project_id,
+                        to: Party::Person,
+                        from: Party::Board,
+                        task_id: None,
+                        kind: MessageKind::Note,
+                        body: &make_body(text::Reader::Person),
+                        reply_to: None,
+                    },
+                    now,
+                )?;
+            }
             Ok(Some(sent.id))
         })
     }
@@ -2168,16 +2276,23 @@ impl Board {
         })
     }
 
-    /// Only a blocked automatic exchange needs attention from the person.
-    pub fn tell_blocked_exchange(&self, id: i64) -> Result<(), BoardError> {
-        self.ledger.atomic(|| -> Result<(), BoardError> {
+    /// Only a blocked automatic exchange needs attention from the person; includes full typed
+    /// refusal/harness diagnostics for `Party::Person` (`m-4431`). Returns whether a note was sent.
+    pub fn tell_blocked_exchange(&self, id: i64, cause: Option<&Cause<'_>>) -> Result<bool, BoardError> {
+        self.ledger.atomic(|| -> Result<bool, BoardError> {
             if self.ledger.refusal(id, None)?.is_some_and(|r| r.coverage == RefusalCoverage::Blocked)
-                && self.ledger.refusal_mark_told(id)? {
-                self.tell_person_terminal_note(id, None, |m, _, _| format!(
-                    "@{} has not switched to its backup because its terminal did not confirm its stop. Stop the member again before starting it.",m.name))?;
+                && self.ledger.refusal_mark_told(id)?
+            {
+                return self.tell_person_terminal_note(id, None, |m, _, _| text::blocked_exchange_body(&m.name, cause));
             }
-            Ok(())
+            Ok(false)
         })
+    }
+
+    /// Sends a single technical diagnostic note to `Party::Person` when a non-refusal automatic
+    /// Lead exchange (harness error, unavailable model, sign-in) is blocked on an unconfirmed stop.
+    pub fn tell_blocked_exchange_for_failure(&self, id: i64, cause: &Cause<'_>) -> Result<bool, BoardError> {
+        self.tell_person_terminal_note(id, None, |m, _, _| text::blocked_exchange_body(&m.name, Some(cause)))
     }
 
     /// Sends a one-time notice to the person when a Claude Code pane reports via OSC 7501

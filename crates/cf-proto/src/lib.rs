@@ -8,8 +8,8 @@ pub mod specs;
 
 pub use board::{
     BoardCall, BoardLinkAction, BoardLinkState, BoardLinkView, BoardReply, BoardTaskFilter, BoardView, CheckView,
-    Coverage, HarnessReadiness, HistoryItemKind, HistoryItemMeta, HistoryItemView, KeptTask, LimitKind, LimitView,
-    MemberRole, MemberView, MessageKind, MessageView, MoveOutcome, MoveView, NextTry, Off, OutcomeNeed,
+    Coverage, HarnessReadiness, HeldRetry, HistoryItemKind, HistoryItemMeta, HistoryItemView, KeptTask, LimitKind,
+    LimitView, MemberRole, MemberView, MessageKind, MessageView, MoveOutcome, MoveView, NextTry, Off, OutcomeNeed,
     PendingSwitchView, ProjectView, RouteView, SlotWait, SwitchStart, TaskOutcome, TaskRefusalView, TaskState,
     TaskView, TerminalView, Tier, Withheld,
 };

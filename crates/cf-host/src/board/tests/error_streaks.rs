@@ -54,10 +54,24 @@ fn in_error(rt: &BoardRuntime, key: PaneKey, pane_id: &str) {
     rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
 }
 
-/// The board's notes about `key`'s task, in their order.
+/// The board's notes about `key`'s task to a member (excluding Person's diagnostic copy), in order.
 fn notes_of(rt: &BoardRuntime, p: &cf_ledger::Project, key: PaneKey) -> Vec<String> {
     let all = rt.board.ledger().messages_of(p.id).unwrap();
-    all.into_iter().filter(|m| m.from == cf_ledger::Party::Board && m.task_id == key.task).map(|m| m.body).collect()
+    all.into_iter()
+        .filter(|m| {
+            m.from == cf_ledger::Party::Board && matches!(m.to, cf_ledger::Party::Member(_)) && m.task_id == key.task
+        })
+        .map(|m| m.body)
+        .collect()
+}
+
+/// The board's technical diagnostic notes about `key`'s task to `Party::Person`, in order.
+fn person_notes_of(rt: &BoardRuntime, p: &cf_ledger::Project, key: PaneKey) -> Vec<String> {
+    let all = rt.board.ledger().messages_of(p.id).unwrap();
+    all.into_iter()
+        .filter(|m| m.from == cf_ledger::Party::Board && m.to == cf_ledger::Party::Person && m.task_id == key.task)
+        .map(|m| m.body)
+        .collect()
 }
 
 fn rest_of(rt: &BoardRuntime, member_id: i64) -> Option<(u64, String)> {
@@ -90,12 +104,28 @@ async fn an_error_on_a_first_turn_is_told_with_what_the_record_found_by_its_laun
     assert_eq!(failure.0, None);
 
     rt.error_stood(key, "p1", 0, None, failure);
-    let notes = notes_of(&rt, &p, key);
-    assert_eq!(notes.len(), 1, "{notes:?}");
+    let all_notes: Vec<_> = rt
+        .board
+        .ledger()
+        .messages_of(p.id)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.from == cf_ledger::Party::Board && m.task_id == key.task)
+        .collect();
+    // Chief owns the task: Chief gets sanitized note (no harness quote), Person gets the single
+    // technical diagnostic note with the full harness quote (`m-4431`).
+    assert_eq!(all_notes.len(), 2, "{all_notes:?}");
+    let chief_note = all_notes.iter().find(|m| m.to != cf_ledger::Party::Person).unwrap();
+    let person_note = all_notes.iter().find(|m| m.to == cf_ledger::Party::Person).unwrap();
     assert!(
-        notes[0].contains("What the harness said (not a report):\n> upstream 500; password: hunter2hunter2"),
+        !chief_note.body.contains("hunter2hunter2") && !chief_note.body.contains("upstream 500"),
         "{}",
-        notes[0]
+        chief_note.body
+    );
+    assert!(
+        person_note.body.contains("What the harness said (not a report):\n> upstream 500; password: hunter2hunter2"),
+        "{}",
+        person_note.body
     );
     // One error is no rest.
     assert_eq!(rest_of(&rt, w1.id), None);
@@ -115,8 +145,16 @@ async fn a_second_error_in_a_row_on_a_new_task_rests_the_member_alone_for_fiftee
     in_error(&rt, first, "p1");
     rt.error_stood(first, "p1", 0, None, (None, None));
     assert_eq!(rest_of(&rt, w1.id), None);
-    let told = notes_of(&rt, &p, first);
-    assert!(told.len() == 1 && !told[0].contains("cooldown"), "{told:?}");
+    let told: Vec<_> = rt
+        .board
+        .ledger()
+        .messages_of(p.id)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.from == cf_ledger::Party::Board && m.task_id == first.task)
+        .collect();
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told.iter().all(|m| !m.body.contains("cooldown")), "{told:?}");
     // Its task is cancelled, and its terminal forgotten with it: the count is the member's.
     rt.board.ledger().task_set_state(first.task.unwrap(), cf_proto::TaskState::Cancelled, 4).unwrap();
     rt.forget_slot(first);
@@ -129,12 +167,32 @@ async fn a_second_error_in_a_row_on_a_new_task_rests_the_member_alone_for_fiftee
     let live = |key: PaneKey| rt.slots().get(&key).and_then(|slot| slot.live.as_ref()).map(|l| l.quota_recover_now);
     // Not started again when the rest ends: no time mends it.
     assert_eq!(live(second), Some(false));
-    let told = notes_of(&rt, &p, second);
-    assert_eq!(told.len(), 1, "{told:?}");
+    let told: Vec<_> = rt
+        .board
+        .ledger()
+        .messages_of(p.id)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.from == cf_ledger::Party::Board && m.task_id == second.task)
+        .collect();
+    // Chief gets sanitized note (no harness quote, no cooldown duration); Person gets the single
+    // technical diagnostic note with both (`m-4431`).
+    assert_eq!(told.len(), 2, "{told:?}");
+    let chief_note = told.iter().find(|m| m.to != cf_ledger::Party::Person).unwrap();
+    let person_note = told.iter().find(|m| m.to == cf_ledger::Party::Person).unwrap();
     assert!(
-        told[0].contains("> API Error: 500\n> @w1 was placed in cooldown (15 min) after 2 consecutive harness errors."),
+        !chief_note.body.contains("API Error: 500")
+            && !chief_note.body.contains("cooldown")
+            && !chief_note.body.contains("15 min"),
         "{}",
-        told[0]
+        chief_note.body
+    );
+    assert!(
+        person_note
+            .body
+            .contains("> API Error: 500\n> @w1 was placed in cooldown (15 min) after 2 consecutive harness errors."),
+        "{}",
+        person_note.body
     );
     assert_eq!(rt.error_streaks.count(w1.id), 0);
 }
@@ -204,8 +262,11 @@ async fn what_a_terminal_said_of_its_error_is_told_as_it_was_said() {
     rt.error_stood(key, "p1", 0, Some(said), (None, None));
     let notes = notes_of(&rt, &p, key);
     assert_eq!(notes.len(), 1, "{notes:?}");
-    assert!(notes[0].contains("Bad key: api_key = sk-live-51HfFzKQ2vX9wT8pL3mN"), "{}", notes[0]);
-    assert!(!notes[0].contains("[masked]"), "{}", notes[0]);
+    assert!(!notes[0].contains("sk-live-"), "Chief must not see raw harness quote: {}", notes[0]);
+    let person = person_notes_of(&rt, &p, key);
+    assert_eq!(person.len(), 1, "{person:?}");
+    assert!(person[0].contains("Bad key: api_key = sk-live-51HfFzKQ2vX9wT8pL3mN"), "{}", person[0]);
+    assert!(!person[0].contains("[masked]"), "{}", person[0]);
 }
 
 #[tokio::test]
@@ -394,16 +455,34 @@ async fn agy_quota_reached_said_only_in_its_terminal_holds_a_worker_with_no_back
         assert_eq!(rt.error_streaks.count(w1.id), 0);
         // Still the worker's: no backup took it.
         assert_eq!(rt.board.ledger().task(key.task.unwrap()).unwrap().unwrap().assignee, Some(w1.id));
-        let told = notes_of(&rt, &p, key);
-        assert_eq!(told.len(), 1, "{told:?}");
+        let told: Vec<_> = rt
+            .board
+            .ledger()
+            .messages_of(p.id)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.from == cf_ledger::Party::Board && m.task_id == key.task)
+            .collect();
+        // Chief owns the task: Chief gets T-1393 §4.2 held wording without quota/provider text;
+        // Person gets the single technical diagnostic note with quota reached + reset + raw text.
+        assert_eq!(told.len(), 2, "{told:?}");
+        let chief_note = told.iter().find(|m| m.to != cf_ledger::Party::Person).unwrap();
+        let person_note = told.iter().find(|m| m.to == cf_ledger::Party::Person).unwrap();
         assert!(
-            told[0].contains("provider refused the turn")
-                && told[0].contains("quota reached")
-                && !told[0].contains(AGY_QUOTA_SAID),
+            chief_note.body.contains("is on hold with @")
+                && !chief_note.body.contains("quota")
+                && !chief_note.body.contains(AGY_QUOTA_SAID),
             "{}",
-            told[0]
+            chief_note.body
         );
-        assert!(!told[0].contains("harness reported an error"), "{}", told[0]);
+        assert!(
+            person_note.body.contains("provider refused the turn")
+                && person_note.body.contains("quota reached")
+                && person_note.body.contains(AGY_QUOTA_SAID),
+            "{}",
+            person_note.body
+        );
+        assert!(!person_note.body.contains("harness reported an error"), "{}", person_note.body);
     }
 }
 
@@ -435,10 +514,26 @@ async fn agy_quota_reached_said_only_in_its_terminal_holds_only_the_lead() {
     assert_eq!(ledger.switch_of(lead1.id).unwrap(), None);
     assert!(!rt.slots()[&own].live.as_ref().unwrap().quota_recover_now);
     let notes = ledger.messages_of(p.id).unwrap();
-    assert_eq!(notes.len(), 1);
+    // Chief gets the sanitized Lead attention note (no quota/reset/provider detail); Person gets
+    // the single technical diagnostic note (`m-4431`).
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    let chief_note = notes.iter().find(|m| m.to != cf_ledger::Party::Person).unwrap();
+    let person_note = notes.iter().find(|m| m.to == cf_ledger::Party::Person).unwrap();
+    let expected_cause = Cause::ProviderRefusal {
+        kind: RefusalCause::Usage,
+        detail: "quota reached",
+        said: Some(AGY_QUOTA_SAID),
+        backup_why: None,
+    };
     assert_eq!(
-        notes[0].body,
-        text::coordinator_attention_body(MemberRole::Lead, "lead1", "quota reached", None, false)
+        chief_note.body,
+        text::coordinator_attention_body(MemberRole::Lead, "lead1", &expected_cause, false, text::Reader::Chief)
+    );
+    assert!(!chief_note.body.contains("quota") && !chief_note.body.contains(AGY_QUOTA_SAID), "{}", chief_note.body);
+    assert!(
+        person_note.body.contains("quota reached") && person_note.body.contains(AGY_QUOTA_SAID),
+        "{}",
+        person_note.body
     );
 }
 
@@ -571,7 +666,10 @@ async fn claude_status_only_limit_uses_the_named_family_keeps_the_provider_reset
         assert!(fact.heading.contains("Fable limit"));
         let notes = notes_of(&rt, &p, key);
         assert_eq!(notes.len(), 1);
-        assert!(notes[0].contains("Fable limit") && !notes[0].contains("private details"));
+        assert!(!notes[0].contains("Fable limit") && !notes[0].contains("private details"), "{}", notes[0]);
+        let person = person_notes_of(&rt, &p, key);
+        assert_eq!(person.len(), 1);
+        assert!(person[0].contains("Fable limit") && person[0].contains("private details"), "{}", person[0]);
     }
 }
 
@@ -602,7 +700,8 @@ async fn qm_rate_neither_moves_nor_counts_as_an_error() {
         assert_eq!(rt.error_streaks.count(w.id), 0);
         let notes = notes_of(&rt, &p, key);
         assert_eq!(notes.len(), 1);
-        assert!(notes[0].contains("temporary rate limit"));
+        assert!(notes[0].contains("did not run on @w1 just now") && !notes[0].contains("rate limit"), "{}", notes[0]);
+        assert!(person_notes_of(&rt, &p, key).is_empty(), "rate limit sends 0 diagnostic notes to Person");
         assert!(!rt.slots()[&key].live.as_ref().unwrap().quota_recover_now);
     }
 }
@@ -632,7 +731,8 @@ async fn qm_completed_turn_with_a_rate_refusal_stays_on_its_worker() {
     assert_eq!(rt.error_streaks.count(worker.id), 0);
     let notes = notes_of(&rt, &p, key);
     assert_eq!(notes.len(), 1);
-    assert!(notes[0].contains("temporary rate limit"));
+    assert!(notes[0].contains("did not run on @w1 just now") && !notes[0].contains("rate limit"), "{}", notes[0]);
+    assert!(person_notes_of(&rt, &p, key).is_empty(), "rate limit sends 0 diagnostic notes to Person");
     assert!(!rt.slots()[&key].live.as_ref().unwrap().refusal_check);
 }
 

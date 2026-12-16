@@ -1757,7 +1757,7 @@ impl BoardRuntime {
                     let cooldown_until_ms =
                         failed_cooldown_until_ms.unwrap_or_else(|| now.saturating_add_ms(DEFAULT_QUOTA_COOLDOWN_MS));
                     cf_engine::SwitchCause::Failed {
-                        why: why.to_owned(),
+                        cause: OwnedCause::from_stored_switch_why(why.to_owned()),
                         cooldown_until_ms: cooldown_until_ms.as_u64(),
                     }
                 }
@@ -1961,7 +1961,7 @@ impl BoardRuntime {
                     self.turn_contended.store(true, std::sync::atomic::Ordering::Release);
                     return;
                 };
-                if let Ok(run) = self.take_exchange(&member, backup, request, &pane, None, None) {
+                if let Ok(run) = self.take_exchange(&member, backup, request, &pane, AutoExchange::default()) {
                     drop(held);
                     drop(_turn);
                     self.wait_exchange(&run);
@@ -2744,7 +2744,7 @@ impl BoardRuntime {
                     slot.moving = key.task.is_some() || (member.standing() && member.role == MemberRole::Lead);
                     drop(slots);
                     let reason = format!("terminal failed to start: {why}");
-                    self.moved_to_backup_under_turn(key, &reason);
+                    self.moved_to_backup_under_turn(key, &Cause::TerminalFailure { why: &reason });
                 }
             }
         }
@@ -3059,13 +3059,20 @@ impl BoardRuntime {
         let runs = self.runs_on(member);
         // Its own arguments as they are kept, but for what the adapter sets itself (`m-3434`).
         let own_args = harness.drop_fixed(&runs.args);
-        // The person's own settings, for a harness whose launch carries them along: read now,
-        // never written. A file the member's own arguments name is the harness's, from `cwd`.
+        // The person's own settings, for a harness whose launch carries them along, and the
+        // file its harness reads for every session, for one whose launch does not say over what
+        // that says: read now, never written. A file the member's own arguments name is the
+        // harness's, from `cwd`.
+        let folders = crate::history::Folders::of(&self.cfg.env);
         let own = crate::launch_files::OwnRead::of(
-            crate::history::Folders::of(&self.cfg.env)
+            folders
+                .as_ref()
                 .and_then(|folders| harness.own_settings(&folders.host_env(), &own_args))
                 .map(|path| cwd.join(path))
                 .as_deref(),
+        );
+        let global = crate::launch_files::OwnRead::of(
+            folders.as_ref().and_then(|folders| harness.global_settings(&folders.host_env())).as_deref(),
         );
         // Resolve the harness executable BEFORE calling `harness.launch` so launcher wrappers
         // (such as Muse Code's `muse.cmd` -> `muse-bin-<version>.exe`) resolve to their pinned
@@ -3090,6 +3097,7 @@ impl BoardRuntime {
             role_brief: &brief,
             board_only_ask: role_in.asks_on_board_only(),
             own_settings: own.as_own(),
+            global_settings: global.as_own(),
             via_batch_shim,
             specmint: placed_specs.as_ref(),
             // A Chief's, a lead's or a Counsel's own terminal is told what changed of its team
@@ -3304,6 +3312,8 @@ impl BoardRuntime {
                 told_trust: false,
                 blocked_seq: 0,
                 blocked_state: None,
+                passive_permission_block: spec.status.passive_permission_block,
+                passive_taken: None,
                 auto_answer_log,
                 auto_answer_suppress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 quota_recover_now: false,

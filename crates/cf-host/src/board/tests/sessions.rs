@@ -231,7 +231,7 @@ async fn member_switch_now_and_switch_start_outcomes() {
                 env: Vec::new(),
                 files: Vec::new(),
                 door: DeliveryDoor::TypedLine { enter_after_ms: 250 },
-                status: StatusSource { settle_ms: 400, first_turn_within_ms: 0 },
+                status: StatusSource { settle_ms: 400, first_turn_within_ms: 0, passive_permission_block: None },
                 briefed: true,
                 conversation: Named::NotKept,
             }
@@ -497,7 +497,7 @@ async fn a2_04_after_task_launch_takes_up_archived_conversation_and_persists_it_
                 env: Vec::new(),
                 files: Vec::new(),
                 door: DeliveryDoor::TypedLine { enter_after_ms: 250 },
-                status: StatusSource { settle_ms: 400, first_turn_within_ms: 0 },
+                status: StatusSource { settle_ms: 400, first_turn_within_ms: 0, passive_permission_block: None },
                 briefed: true,
                 conversation: Named::AsAsked,
             }

@@ -198,14 +198,34 @@ fn lead_auto_failover_no_ping_pong_and_manual_use_backup_for_lead_and_named_work
         "moved-out runs must rest on backup row (rule B2)"
     );
     wait(20, "lead1 received auto failover handover", || {
-        scene.out("lead-handover-auto.txt").contains("automatically failed over")
+        scene.out("lead-handover-auto.txt").contains("automatically moved to its backup")
     });
+    assert!(
+        !scene.out("lead-handover-auto.txt").contains("harness reported"),
+        "handover must not leak diagnostic cause: {}",
+        scene.out("lead-handover-auto.txt")
+    );
 
     // lead1 on `other` ALSO triggers `END_IN_ERROR`: backup row is resting, so NO ping-pong back!
-    // Instead, Chief (NOT Person!) receives the coordinator attention note.
+    // Chief receives the sanitized coordinator attention note, and Person receives one technical
+    // diagnostic note for the unrecovered Lead failure.
     wait(20, "chief alerted on second failure without ping-pong", || scene.out("chief-alert.txt").contains("lead1"));
+    assert!(
+        !scene.out("chief-alert.txt").contains("harness reported"),
+        "Chief attention note must omit harness cause: {}",
+        scene.out("chief-alert.txt")
+    );
     assert_eq!(member_shown(&scene, "lead1").harness, "other", "must NOT ping-pong onto resting backup");
-    assert!(!scene.cf4(&["messages"]).contains("lead1"), "Lead attention note must go to Chief, not Person");
+    let person_msgs = scene.cf4(&["messages"]);
+    assert!(
+        person_msgs.contains("Lead lead1 hit a harness error") && person_msgs.contains("cf4 screen lead1"),
+        "Person must receive the single technical diagnostic note on unrecovered Lead failure: {person_msgs}"
+    );
+    assert_eq!(
+        person_msgs.matches("Lead lead1").count(),
+        1,
+        "only one diagnostic note for the unrecovered failure (none for the earlier seamless failover): {person_msgs}"
+    );
 
     // Manual `cf4 team use-backup lead1 --now` by Chief overrides backup rest and clears BOTH cooldowns!
     scene.cf4_as_chief(&["team", "use-backup", "lead1", "--now"]);

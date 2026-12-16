@@ -3,6 +3,14 @@
 use super::*;
 use cf_ledger::{HeldWhy, Refusal, RefusalCoverage as Coverage, StopRun, Switch};
 
+/// Optional context for an automatic Lead exchange (refusal or error-streak failover).
+#[derive(Default)]
+pub(super) struct AutoExchange {
+    pub fact: Option<Refusal>,
+    pub cause: Option<OwnedCause>,
+    pub cooldown: Option<EpochMs>,
+}
+
 #[derive(Clone)]
 pub(super) struct Exchange {
     pub member: Member,
@@ -13,6 +21,11 @@ pub(super) struct Exchange {
     /// Outgoing conversation registered before detach for synchronous off-turn `copy_said`.
     sync_copy: Option<Arc<said::Pending>>,
     fact: Option<Refusal>,
+    /// Typed cause of an automatic Lead exchange, carried for full `Party::Person` diagnostics
+    /// if the stop is blocked or the backup becomes unavailable (`m-4431`).
+    cause: Option<OwnedCause>,
+    /// Whether `Party::Person` was already sent the blocked-stop diagnostic note for this exchange.
+    told_person_blocked: bool,
     /// The original waiter has first claim on the result, even if a
     /// simultaneous positive observation releases the guard first.
     pub waiting: bool,
@@ -102,9 +115,9 @@ impl BoardRuntime {
         backup: Member,
         request: Switch,
         pane: &str,
-        fact: Option<Refusal>,
-        cooldown: Option<EpochMs>,
+        auto: AutoExchange,
     ) -> Result<StopRun, BoardError> {
+        let AutoExchange { fact, cause, cooldown } = auto;
         let key = PaneKey::own(member.id);
         let ledger = self.board.ledger();
         let conversation = ledger.conversation_of(member.id, None)?;
@@ -149,6 +162,8 @@ impl BoardRuntime {
             conversation,
             sync_copy,
             fact,
+            cause,
+            told_person_blocked: false,
             waiting: true,
             cooldown,
             cut,
@@ -206,12 +221,26 @@ impl BoardRuntime {
         if !gone || self.start_blocked(key).is_some() {
             let why = lifecycle::STOP_NOT_CONFIRMED;
             self.slots().entry(key).or_default().start_error = Some(why.into());
-            if current.fact.is_some()
-                && !self.op_spent(key)
-                && self.board.ledger().switch_of(key.member)?.as_ref() == Some(&current.request)
-                && self.board.ledger().refusal(key.member, None)?.is_some_and(|f| current.owns_fact(&f))
-            {
-                self.board.tell_blocked_exchange(key.member)?;
+            let alive_request =
+                !self.op_spent(key) && self.board.ledger().switch_of(key.member)?.as_ref() == Some(&current.request);
+            if alive_request {
+                let cause = current.cause.as_ref().map(OwnedCause::as_cause);
+                let sent = if current.fact.is_some()
+                    && self.board.ledger().refusal(key.member, None)?.is_some_and(|f| current.owns_fact(&f))
+                {
+                    self.board.tell_blocked_exchange(key.member, cause.as_ref())?
+                } else if let Some(cause) = cause.filter(|_| !current.told_person_blocked) {
+                    self.board.tell_blocked_exchange_for_failure(key.member, &cause)?
+                } else {
+                    false
+                };
+                if sent {
+                    if let Some(x) = self.slots().get_mut(&key).and_then(|s| s.exchange.as_mut()) {
+                        if x.run == *run {
+                            x.told_person_blocked = true;
+                        }
+                    }
+                }
             }
             self.announce(key.member);
             return Err(refused(why));
@@ -278,15 +307,30 @@ impl BoardRuntime {
         }
         let held = ledger.atomic(|| -> Result<Option<HeldWhy>, BoardError> {
             ledger.switch_clear(id)?;
-            let Some(mut f) = ledger.refusal(id, None)?.filter(|f| x.owns_fact(f)) else {
-                return Ok(None);
-            };
             let interrupted = cleared
                 || self.op_spent(key)
                 || self.closing.load(std::sync::atomic::Ordering::SeqCst)
                 || self.is_paused(x.member.project_id)
                 || ledger.member(id)?.as_ref() != Some(&x.member)
                 || ledger.conversation_of(id, None)? != x.conversation;
+            let Some(mut f) = ledger.refusal(id, None)?.filter(|f| x.owns_fact(f)) else {
+                // Non-refusal automatic Lead exchange (harness error / unavailable model / sign-in):
+                // if the backup became unavailable during stop, alert Chief and send ONE diagnostic
+                // note to Person (deduplicated if blocked-stop already notified Person).
+                if let Some(cause) = &x.cause {
+                    let lost = !interrupted
+                        && (ledger.backup_of(id)?.is_none_or(|b| b.id != x.backup.id)
+                            || self.board.backup_to_use(&x.member)?.as_ref() != Some(&x.backup));
+                    if lost {
+                        self.board.tell_coordinator_attention_with_person(
+                            id,
+                            cause.as_cause(),
+                            !x.told_person_blocked,
+                        )?;
+                    }
+                }
+                return Ok(None);
+            };
             let lost = if interrupted {
                 None
             } else if ledger.backup_of(id)?.is_none_or(|b| b.id != x.backup.id) {
@@ -295,15 +339,18 @@ impl BoardRuntime {
                 self.board.refusal_reserve(&x.member)?.err()
             };
             let why = lost.unwrap_or(HeldWhy::MoveNotCommitted);
+            let person_already_told = f.told || x.told_person_blocked;
             f.coverage = Coverage::Held(why);
             // The blocked-stop notice was for the person. The transition to
-            // an unusable backup owes the Chief a separate, single notice.
+            // an unusable backup owes the Chief a separate, single notice,
+            // while deduplicating the technical diagnostic note to Person.
             let tell = lost.is_some();
             f.told |= tell;
             ledger.refusal_end(id, None)?;
             ledger.refusal_record(&f)?;
             if tell {
-                self.tell_seat_hold(&f, why)?;
+                let cause = x.cause.as_ref().map(OwnedCause::as_cause);
+                self.tell_seat_hold(&f, why, cause.as_ref(), !person_already_told)?;
             }
             Ok(Some(why))
         })?;

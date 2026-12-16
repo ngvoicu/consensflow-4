@@ -2494,7 +2494,15 @@ mod links {
                     r.rt.error_stood(r.key, &r.pane, seq, Some("independent".into()), (None, None));
                     assert!(!r.live(|live| live.error_check || live.telling.in_turn()));
                     let chief = ledger.chief(r.project.id).unwrap().unwrap().id;
-                    assert!(ledger.unread_for_member(chief).unwrap().iter().any(|m| m.body.contains("independent")));
+                    let chief_notes = ledger.unread_for_member(chief).unwrap();
+                    assert!(
+                        chief_notes
+                            .iter()
+                            .any(|m| m.body.contains("hit a harness error") && !m.body.contains("independent")),
+                        "{chief_notes:?}"
+                    );
+                    let person_notes = ledger.unread_for_person(r.project.id).unwrap();
+                    assert!(person_notes.iter().any(|m| m.body.contains("independent")), "{person_notes:?}");
                 } else {
                     // A standing seat checks for a refusal at each turn's end
                     // too; the record reader's callback ends that check.
@@ -3737,19 +3745,24 @@ mod links {
                     let seq = r.live(|live| live.error_seq);
                     r.rt.error_stood(r.key, &r.pane, seq, Some("independent".into()), (None, None));
                     assert_eq!(r.owner_inbox().len(), 1);
-                    assert!(r.owner_inbox()[0].body.contains("independent"));
+                    assert!(!r.owner_inbox()[0].body.contains("independent"), "{}", r.owner_inbox()[0].body);
+                    let person_notes = r.rt.board.ledger().unread_for_person(r.project.id).unwrap();
+                    assert!(person_notes.iter().any(|m| m.body.contains("independent")), "{person_notes:?}");
                     assert!(r.rt.board.active_cooldown(r.key.member).unwrap().is_none());
                 }
                 _ => {
                     let end = s.failed_done();
                     r.rt.turn_ended_as_known(end, Some(refusal(Refused::Usage)), None, None);
                     assert_eq!(r.owner_inbox().len(), 1);
-                    assert!(r.owner_inbox()[0].body.contains("provider refused"));
+                    let owner_body = &r.owner_inbox()[0].body;
+                    assert!(owner_body.contains("on hold") && !owner_body.contains("provider refused"), "{owner_body}");
                     // No rest (`QM-11`): with no backup, the refused task is held.
                     assert!(r.rt.board.active_cooldown(r.key.member).unwrap().is_none());
                     let fact = r.rt.board.ledger().refusal(r.key.member, r.key.task).unwrap().unwrap();
                     assert_eq!(fact.coverage, cf_ledger::RefusalCoverage::Held(cf_ledger::HeldWhy::NoBackup));
-                    assert!(r.owner_inbox()[0].body.contains(&fact.heading));
+                    assert!(!owner_body.contains(&fact.heading), "{owner_body}");
+                    let person_notes = r.rt.board.ledger().unread_for_person(r.project.id).unwrap();
+                    assert!(person_notes.iter().any(|m| m.body.contains(&fact.heading)), "{person_notes:?}");
                 }
             }
             assert!(r.rt.board.ledger().turn_under_way(r.key.member).unwrap().is_none());

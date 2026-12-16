@@ -874,7 +874,7 @@ async fn say_reports_queued_while_working_only_when_recipient_is_actively_mid_tu
             ..Default::default()
         },
     );
-    let BoardReply::Message { message, queued_while_working } = rt
+    let BoardReply::Message { message, queued_while_working, .. } = rt
         .handle(
             Some("rg-counsel"),
             Some("p"),
@@ -977,7 +977,7 @@ async fn counsel_copy_is_person_only_sets_queued_while_working_and_preserves_cou
     assert!(matches!(err, BoardError::Refused(ref why) if why.contains("not a Counsel")), "{err:?}");
 
     // Person sends a copy to an idle counsel2 -> queued_while_working = false.
-    let BoardReply::Message { message: copy1, queued_while_working: q1 } = rt
+    let BoardReply::Message { message: copy1, queued_while_working: q1, .. } = rt
         .handle(
             None,
             Some("p"),
@@ -1006,7 +1006,7 @@ async fn counsel_copy_is_person_only_sets_queued_while_working_and_preserves_cou
         PaneKey::own(counsel2.id),
         TerminalSlot { live: Some(dummy_live_pane("pane-c2", "rg-c2", c2_telling)), ..Default::default() },
     );
-    let BoardReply::Message { message: copy2, queued_while_working: q2 } = rt
+    let BoardReply::Message { message: copy2, queued_while_working: q2, .. } = rt
         .handle(
             None,
             Some("p"),

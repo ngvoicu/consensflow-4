@@ -721,7 +721,11 @@ mod tests {
                 env: Vec::new(),
                 files: Vec::new(),
                 door: cf_harness::DeliveryDoor::TypedLine { enter_after_ms: 250 },
-                status: cf_harness::StatusSource { settle_ms: 400, first_turn_within_ms: 0 },
+                status: cf_harness::StatusSource {
+                    settle_ms: 400,
+                    first_turn_within_ms: 0,
+                    passive_permission_block: None,
+                },
                 briefed: true,
                 conversation: cf_harness::Named::NotKept,
             }

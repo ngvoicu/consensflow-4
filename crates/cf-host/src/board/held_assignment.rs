@@ -49,6 +49,7 @@ pub(super) struct HeldJoin {
     to: i64,
     project: i64,
     asked_by: Party,
+    reads_diagnostics: bool,
     reserved: bool,
     receipt: Option<ReceiptKey>,
     word: Arc<StopWord>,
@@ -93,7 +94,9 @@ pub(super) struct Joined {
     run: StopRun,
     word: Arc<StopWord>,
     stage: i64,
+    asked_by: Party,
     reserved: bool,
+    reads_diagnostics: bool,
     project: i64,
     /// Spent by a pause or a close of its project while it waits, even if resumed since.
     authorized: bool,
@@ -173,22 +176,28 @@ impl BoardRuntime {
         }
         let expected = staged.as_ref().map(|h| h.stage_id);
         let now = self.board.now();
-        let view = |id: i64| -> Result<BoardReply, BoardError> {
+        let view_for = |id: i64, party: Party| -> Result<BoardReply, BoardError> {
             let task = ledger.task(id)?.ok_or_else(|| BoardError::NotFound(format!("{label} is gone")))?;
-            Ok(BoardReply::Task { task: self.board.task_view(&task)? })
+            Ok(BoardReply::Task { task: self.board.task_view_for_party(&task, party)? })
         };
         // Held while the case is decided and a waiting stage registered: the word of the stop's
         // owner is given only once this is let go, so it is never given to nobody.
         let mut joins = self.held_joins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // A request still waiting on the task's current stage is replaced: its reply, reserved,
         // is finished with the task as it is recorded, not moved.
-        let replaced = joins.get(&task.id).filter(|j| expected == Some(j.stage)).map(|j| j.reserved);
+        let replaced = joins
+            .get(&task.id)
+            .filter(|j| expected == Some(j.stage))
+            .map(|j| (j.reserved, j.reads_diagnostics, j.asked_by));
         let superseded = match replaced {
-            Some(true) => Some(json(&view(task.id)?)?),
+            Some((true, diag, who)) => Some(json(&views::scope_reply_for_flag(diag, view_for(task.id, who)?))?),
             _ => None,
         };
         let reply_from = |task: &cf_ledger::Task| -> Result<String, BoardError> {
-            json(&BoardReply::Task { task: self.board.task_view(task)? })
+            json(&views::scope_reply(
+                caller,
+                BoardReply::Task { task: self.board.task_view_for_party(task, caller.party())? },
+            ))
         };
         let proven = stop.proven_at_ms.is_some() && !ledger.stop_unproven(holder, Some(task.id))?;
         let ending = !proven && self.ends_now(key, &run);
@@ -240,7 +249,9 @@ impl BoardRuntime {
                     run: run.clone(),
                     word: word.clone(),
                     stage,
+                    asked_by: caller.party(),
                     reserved: ask.receipt.is_some(),
+                    reads_diagnostics: caller.reads_diagnostics(),
                     project: project.id,
                     authorized: true,
                 },
@@ -252,13 +263,14 @@ impl BoardRuntime {
                 to: to.id,
                 project: project.id,
                 asked_by: caller.party(),
+                reads_diagnostics: caller.reads_diagnostics(),
                 reserved: ask.receipt.is_some(),
                 receipt: ask.receipt.clone(),
                 word,
             });
             drop(joins);
             self.announce(holder);
-            return view(task.id);
+            return view_for(task.id, caller.party());
         }
         // Cases 2 and 3: staged and finished at once, in one transaction with the receipt.
         let reply = ledger.atomic(|| -> Result<BoardReply, BoardError> {
@@ -268,7 +280,10 @@ impl BoardRuntime {
             } else {
                 self.board.block_held_move(caller, project, &run, to.id, stage, None)?.0
             };
-            let reply = BoardReply::Task { task: self.board.task_view(&recorded)? };
+            let reply = views::scope_reply(
+                caller,
+                BoardReply::Task { task: self.board.task_view_for_party(&recorded, caller.party())? },
+            );
             if let Some((scope, op_id, digest)) = &ask.receipt {
                 ledger.operation_receipt_put(scope, op_id, digest, &json(&reply)?, now)?;
             }
@@ -422,7 +437,10 @@ impl BoardRuntime {
         // blocked, a proof come since or not (`QM-A33`): only a fresh request moves it after that.
         let moves = confirmed && proven;
         let reply_from = |task: &cf_ledger::Task| -> Result<String, BoardError> {
-            json(&BoardReply::Task { task: self.board.task_view(task)? })
+            json(&views::scope_reply_for_flag(
+                join.reads_diagnostics,
+                BoardReply::Task { task: self.board.task_view_for_party(task, join.asked_by)? },
+            ))
         };
         let reply: Option<ReplyFrom<'_>> = join.reserved.then_some(&reply_from);
         let made = match &still {
@@ -435,7 +453,9 @@ impl BoardRuntime {
                     };
                     match said {
                         Some(said) => reply_of(&said),
-                        None => Ok(BoardReply::Task { task: self.board.task_view(&recorded)? }),
+                        None => {
+                            Ok(BoardReply::Task { task: self.board.task_view_for_party(&recorded, join.asked_by)? })
+                        }
                     }
                 }))
             }
@@ -469,7 +489,10 @@ impl BoardRuntime {
         let view = || -> Result<BoardReply, BoardError> {
             let label = cf_proto::board::task_label(join.task);
             let task = ledger.task(join.task)?.ok_or_else(|| BoardError::NotFound(format!("{label} is gone")))?;
-            Ok(BoardReply::Task { task: self.board.task_view(&task)? })
+            Ok(views::scope_reply_for_flag(
+                join.reads_diagnostics,
+                BoardReply::Task { task: self.board.task_view_for_party(&task, join.asked_by)? },
+            ))
         };
         ledger.atomic(|| -> Result<BoardReply, BoardError> {
             let said = ledger.pending_handoff_finish_with(join.task, join.stage, outcome, now, || {

@@ -27,8 +27,8 @@ impl BoardRuntime {
     /// running terminal is taken under T-700's guard and the move made only on that run's proven
     /// end ([`Self::move_task_to_backup`], [`Self::exchange_lead_with_backup`]); an end not
     /// confirmed blocks it, with a durable `failover_blocked_notice` to the person and owner.
-    pub(super) fn moved_to_backup(self: &Arc<Self>, key: PaneKey, why: &str) -> FailoverOutcome {
-        self.moved_to_backup_for(key, why, None, None)
+    pub(super) fn moved_to_backup(self: &Arc<Self>, key: PaneKey, cause: &Cause<'_>) -> FailoverOutcome {
+        self.moved_to_backup_for(key, cause, None, None)
     }
 
     /// Automatic failover for a live pane trigger, verifying `expected_pane_id` and applying an
@@ -36,19 +36,19 @@ impl BoardRuntime {
     pub(super) fn moved_to_backup_for(
         self: &Arc<Self>,
         key: PaneKey,
-        why: &str,
+        cause: &Cause<'_>,
         expected_pane_id: Option<&str>,
         cooldown: Option<Cooldown<'_>>,
     ) -> FailoverOutcome {
-        let outcome = self.move_to_backup_core(key, why, false, expected_pane_id, cooldown);
+        let outcome = self.move_to_backup_core(key, cause, false, expected_pane_id, cooldown);
         self.finish_failover_slot(key, outcome);
         outcome
     }
 
     /// Same two-phase stop-confirmed failover for callers that already hold `self.turn`
     /// (`start_pane` when `try_start` failed `START_TRIES` times).
-    pub(super) fn moved_to_backup_under_turn(self: &Arc<Self>, key: PaneKey, why: &str) -> FailoverOutcome {
-        let outcome = self.move_to_backup_core(key, why, true, None, None);
+    pub(super) fn moved_to_backup_under_turn(self: &Arc<Self>, key: PaneKey, cause: &Cause<'_>) -> FailoverOutcome {
+        let outcome = self.move_to_backup_core(key, cause, true, None, None);
         self.finish_failover_slot(key, outcome);
         outcome
     }
@@ -61,7 +61,6 @@ impl BoardRuntime {
         op: &'static str,
         key: PaneKey,
         attention: Attention<'_>,
-        said: Option<&str>,
         until_ms: EpochMs,
     ) {
         let now = self.wall_now();
@@ -74,7 +73,7 @@ impl BoardRuntime {
             slot.attention_until_ms = Some(until_ms);
             slot.live.as_ref().map(OpenAttention::runs_of)
         };
-        match self.board.alert_coordinator(key.member, attention, said) {
+        match self.board.alert_coordinator(key.member, attention) {
             Ok(Some(message_id)) => {
                 if let (Some(runs), Some(slot)) = (runs, self.slots().get_mut(&key)) {
                     slot.open_attention = Some(OpenAttention { message_id, runs });
@@ -142,14 +141,14 @@ impl BoardRuntime {
     fn move_to_backup_core(
         self: &Arc<Self>,
         key: PaneKey,
-        why: &str,
+        cause: &Cause<'_>,
         holds_turn: bool,
         expected_pane_id: Option<&str>,
         cooldown: Option<Cooldown<'_>>,
     ) -> FailoverOutcome {
         match key.task {
-            None => self.exchange_lead_with_backup(key, why, holds_turn, expected_pane_id, cooldown),
-            Some(_) => self.move_task_to_backup(key, why, holds_turn, expected_pane_id, cooldown),
+            None => self.exchange_lead_with_backup(key, cause, holds_turn, expected_pane_id, cooldown),
+            Some(_) => self.move_task_to_backup(key, cause, holds_turn, expected_pane_id, cooldown),
         }
     }
 
@@ -163,7 +162,7 @@ impl BoardRuntime {
     fn exchange_lead_with_backup(
         self: &Arc<Self>,
         key: PaneKey,
-        why: &str,
+        cause: &Cause<'_>,
         holds_turn: bool,
         expected_pane_id: Option<&str>,
         cooldown: Option<Cooldown<'_>>,
@@ -200,7 +199,7 @@ impl BoardRuntime {
         };
         let now = self.wall_now();
         let failed_until = cooldown.map_or_else(|| now.saturating_add_ms(DEFAULT_QUOTA_COOLDOWN_MS), |c| c.until_ms);
-        let switch = self.exchange_request(&backup, Some(why.to_owned()));
+        let switch = self.exchange_request(&backup, Some(cause.stored_reason()));
         let existing = self.board.active_cooldown(member.id).ok().flatten().map_or(0, |c| c.until_ms);
         let until = Some(failed_until.max(EpochMs::from_raw(existing)));
         let live = self.slots().get(&key).and_then(|s| s.live.as_ref()).map(|l| l.pane_id.clone());
@@ -211,7 +210,13 @@ impl BoardRuntime {
             }
             let gate = self.input_owner.gate(&pane);
             let Ok(held) = gate.try_lock() else { return FailoverOutcome::Stale };
-            let Ok(run) = self.take_exchange(&member, backup, switch, &pane, None, until) else {
+            let Ok(run) = self.take_exchange(
+                &member,
+                backup,
+                switch,
+                &pane,
+                AutoExchange { fact: None, cause: Some(cause.to_owned_cause()), cooldown: until },
+            ) else {
                 return FailoverOutcome::Stale;
             };
             // Its terminal is no longer the seat's: shown now, not once the backup runs.
@@ -242,7 +247,7 @@ impl BoardRuntime {
     fn move_task_to_backup(
         self: &Arc<Self>,
         key: PaneKey,
-        why: &str,
+        cause: &Cause<'_>,
         holds_turn: bool,
         expected_pane_id: Option<&str>,
         cooldown: Option<Cooldown<'_>>,
@@ -281,7 +286,7 @@ impl BoardRuntime {
             // Nothing runs there: what its earlier terminals left is ended under this turn, no
             // terminal taken, so that nothing starts there before the move is decided.
             let stopped = self.end_removed_pane(key, None);
-            return self.automatic_not_running(key, &backup, stopped, why, cooldown);
+            return self.automatic_not_running(key, &backup, stopped, cause, cooldown);
         };
         // The under-turn caller handles a start that never had a pane: its turn is not let go.
         if holds_turn {
@@ -290,12 +295,13 @@ impl BoardRuntime {
         let gate = self.input_owner.gate(&pane);
         let Ok(held) = gate.try_lock() else { return FailoverOutcome::NotEligible };
         let now = self.board.now();
+        let stored_why = cause.stored_reason();
         let taken = self.detach_protected(key, &pane, |run| {
             let request = HandoffRequest {
                 task_id: task,
                 from_member: key.member,
                 to_member: backup.id,
-                why,
+                why: &stored_why,
                 asked_by: Party::Board,
                 run: HandoffRun::Begin(run),
                 reservation: None,
@@ -318,11 +324,11 @@ impl BoardRuntime {
                 }
                 ledger.pending_handoff_finish(task, stage, HandoffOutcome::Moved, None, now)?;
                 copy = self.active_copy(key);
-                self.commit_automatic(key, &backup, why, cooldown)
+                self.commit_automatic(key, &backup, cause, cooldown)
             };
             let held = || {
                 if !spent {
-                    self.automatic_held(key, &backup.name, why);
+                    self.automatic_held(key, &backup.name, cause);
                 }
                 Ok(())
             };
@@ -348,7 +354,7 @@ impl BoardRuntime {
         key: PaneKey,
         backup: &Member,
         stopped: bool,
-        why: &str,
+        cause: &Cause<'_>,
         cooldown: Option<Cooldown<'_>>,
     ) -> FailoverOutcome {
         let ledger = self.board.ledger();
@@ -363,12 +369,12 @@ impl BoardRuntime {
         if !stopped {
             // Nothing else runs the task until that end is confirmed: no pass, move or start.
             self.slots().entry(key).or_default().ends_unconfirmed = true;
-            self.automatic_held(key, &backup.name, why);
+            self.automatic_held(key, &backup.name, cause);
             return FailoverOutcome::Blocked;
         }
         // Its active conversation, read before it is archived, is copied off the turn (`A2-16`).
         let copy = self.active_copy(key);
-        match ledger.atomic(|| self.commit_automatic(key, backup, why, cooldown)) {
+        match ledger.atomic(|| self.commit_automatic(key, backup, cause, cooldown)) {
             Ok(true) => self.automatic_moved(key, backup.id, copy),
             _ => FailoverOutcome::NotEligible,
         }
@@ -381,17 +387,20 @@ impl BoardRuntime {
         &self,
         key: PaneKey,
         backup: &Member,
-        why: &str,
+        cause: &Cause<'_>,
         cooldown: Option<Cooldown<'_>>,
     ) -> Result<bool, BoardError> {
         let Some(task) = key.task else { return Ok(false) };
         let ledger = self.board.ledger();
-        if self.board.moved_to_backup_with(key.member, task, why, false, None)?.is_none_or(|b| b.id != backup.id) {
+        if self.board.moved_to_backup_with(key.member, task, cause, false, None)?.is_none_or(|b| b.id != backup.id) {
             return Err(cf_ledger::LedgerError::StaleHandoff.into());
         }
         let now = self.wall_now();
-        let (until, reason) =
-            cooldown.map_or((now.saturating_add_ms(DEFAULT_QUOTA_COOLDOWN_MS), why), |c| (c.until_ms, c.reason));
+        let stored_why = cause.stored_reason();
+        let (until, reason) = cooldown
+            .map_or((now.saturating_add_ms(DEFAULT_QUOTA_COOLDOWN_MS), stored_why.as_str()), |c| {
+                (c.until_ms, c.reason)
+            });
         let existing = ledger.member_cooldown_active(key.member, now.as_u64())?.map_or(0, |c| c.until_ms);
         if until > EpochMs::from_raw(existing) {
             ledger.member_cooldown_set(key.member, until.as_u64(), reason)?;
@@ -401,10 +410,10 @@ impl BoardRuntime {
 
     /// An automatic move held for an end that is not confirmed: the person and the task's
     /// owner are told why, and its terminal says so.
-    fn automatic_held(&self, key: PaneKey, backup: &str, why: &str) {
+    fn automatic_held(&self, key: PaneKey, backup: &str, cause: &Cause<'_>) {
         let Some(task) = key.task else { return };
         tracing::warn!(member_id = key.member, task_id = task, backup, "failover blocked: stop not confirmed");
-        warn_err("failover_blocked_notice", self.board.failover_blocked_notice(key.member, task, backup, why));
+        warn_err("failover_blocked_notice", self.board.failover_blocked_notice(key.member, task, backup, cause));
         if let Some(slot) = self.slots().get_mut(&key) {
             slot.moving = false;
             slot.told_unread = true;
@@ -480,7 +489,7 @@ impl BoardRuntime {
         if let Some(pane) = live.filter(|_| immediate) {
             let gate = self.input_owner.gate(&pane);
             let _held = gate.try_lock().map_err(|_| refused("the terminal is receiving input"))?;
-            *exchange = Some(self.take_exchange(&member, backup, request, &pane, None, None)?);
+            *exchange = Some(self.take_exchange(&member, backup, request, &pane, AutoExchange::default())?);
         } else {
             board.ledger().switch_set(member.id, &request)?;
         }
@@ -515,6 +524,8 @@ struct TakenWorker {
     run: StopRun,
     task: i64,
     movement: Option<(i64, Member)>,
+    cause: OwnedCause,
+    said: String,
 }
 
 impl BoardRuntime {
@@ -576,11 +587,7 @@ impl BoardRuntime {
                 if key.task.is_some() {
                     warn_err(
                         "tell_of_rate",
-                        self.board.tell_of(
-                            key.member,
-                            key.task,
-                            &Trouble::Refused { why: &refusal.reason, said: &refusal.said },
-                        ),
+                        self.board.tell_of(key.member, key.task, &Trouble::Refused(refusal.as_cause())),
                     );
                 }
                 return false;
@@ -590,11 +597,12 @@ impl BoardRuntime {
             Kind::ModelUnavailable => {
                 drop(turn);
                 drop(held);
-                return self.moved_to_backup_for(key, &refusal.why(), Some(pane_id), refusal.cooldown())
+                return self.moved_to_backup_for(key, &refusal.as_cause(), Some(pane_id), refusal.cooldown())
                     != FailoverOutcome::NotEligible;
             }
         };
         let heading = Refused::heading(observed.refused, refusal.scope);
+        let diagnostic_detail = refusal.diagnostic_detail(&heading);
         let fact = Refusal {
             member_id: key.member,
             task_id: key.task,
@@ -607,8 +615,14 @@ impl BoardRuntime {
             stage_id: None,
             to_member_id: None,
         };
+        let refusal_cause = Cause::ProviderRefusal {
+            kind: refusal.refusal_cause(),
+            detail: &diagnostic_detail,
+            said: Some(&refusal.raw_said),
+            backup_why: None,
+        };
         let Some(task) = key.task else {
-            let taken = self.refuse_seat(&member, pane_id, fact);
+            let taken = self.refuse_seat(&member, pane_id, fact, Some(&refusal_cause));
             drop(turn);
             drop(held);
             match taken {
@@ -622,7 +636,7 @@ impl BoardRuntime {
             self.wake.notify_one();
             return true;
         };
-        let taken = self.take_refused_worker(key, &member, task, pane_id, fact);
+        let taken = self.take_refused_worker(key, &member, task, pane_id, fact, &refusal_cause, &refusal.raw_said);
         let taken = match taken {
             Ok(taken) => taken,
             Err(err) => {
@@ -644,23 +658,44 @@ impl BoardRuntime {
 
     /// Keep the first notice across retries and host opens. An incident on
     /// the swapped-in runs must still name the row with the refused runs.
-    pub(super) fn tell_seat_hold(&self, fact: &Refusal, why: HeldWhy) -> Result<(), BoardError> {
+    pub(super) fn tell_seat_hold(
+        &self,
+        fact: &Refusal,
+        why: HeldWhy,
+        refusal_cause: Option<&Cause<'_>>,
+        notify_person: bool,
+    ) -> Result<(), BoardError> {
         use cf_ledger::BackupHold;
-        let detail = match why {
-            HeldWhy::BackupHeld(BackupHold::Model) => "backup model unavailable",
-            HeldWhy::BackupHeld(BackupHold::Errors) => "backup on hold after repeated harness errors",
-            HeldWhy::BackupHeld(BackupHold::Other) => "backup on hold",
-            HeldWhy::BackupStopped => "backup stopped",
-            HeldWhy::BackupBusy(_) => "backup busy",
-            HeldWhy::BackupLeft => "backup left the team",
-            _ => "",
+        let backup_why = match why {
+            HeldWhy::BackupHeld(BackupHold::Model) => Some("backup model unavailable"),
+            HeldWhy::BackupHeld(BackupHold::Errors) => Some("backup on hold after repeated harness errors"),
+            HeldWhy::BackupHeld(BackupHold::Other) => Some("backup on hold"),
+            HeldWhy::BackupStopped => Some("backup stopped"),
+            HeldWhy::BackupBusy(_) => Some("backup busy"),
+            HeldWhy::BackupLeft => Some("backup left the team"),
+            _ => None,
         };
-        let reason = if detail.is_empty() { fact.heading.clone() } else { format!("{}, {detail}", fact.heading) };
-        self.board.tell_coordinator_attention(fact.member_id, &reason, None)?;
+        let (detail, said) = match refusal_cause {
+            Some(Cause::ProviderRefusal { detail, said, .. }) => ((*detail).to_owned(), *said),
+            _ => {
+                let now = self.board.now();
+                let detail = match fact.provider_reset_ms.filter(|&at| at > now) {
+                    Some(at) => {
+                        let minutes = at.saturating_sub(now).div_ceil(60_000);
+                        format!("{}; resets in about {} h {} min", fact.heading, minutes / 60, minutes % 60)
+                    }
+                    None => fact.heading.clone(),
+                };
+                (detail, None)
+            }
+        };
+        let cause =
+            Cause::ProviderRefusal { kind: RefusalCause::from_ledger(fact.kind), detail: &detail, said, backup_why };
+        self.board.tell_coordinator_attention_with_person(fact.member_id, cause, notify_person)?;
         Ok(())
     }
 
-    fn hold_seat(&self, mut fact: Refusal, why: HeldWhy) -> Result<(), BoardError> {
+    fn hold_seat(&self, mut fact: Refusal, why: HeldWhy, refusal_cause: Option<&Cause<'_>>) -> Result<(), BoardError> {
         let ledger = self.board.ledger();
         let id = fact.member_id;
         ledger.atomic(|| -> Result<(), BoardError> {
@@ -676,7 +711,7 @@ impl BoardRuntime {
             fact.coverage = RefusalCoverage::Held(why);
             ledger.refusal_record(&fact)?;
             if ledger.refusal_mark_told(id)? {
-                self.tell_seat_hold(&fact, why)?;
+                self.tell_seat_hold(&fact, why, refusal_cause, true)?;
             }
             Ok(())
         })?;
@@ -686,7 +721,13 @@ impl BoardRuntime {
 
     /// Caller holds this pane's input gate and the turn. No timer or
     /// bucket state belongs to this decision.
-    fn refuse_seat(&self, member: &Member, pane: &str, mut fact: Refusal) -> Result<Option<StopRun>, BoardError> {
+    fn refuse_seat(
+        &self,
+        member: &Member,
+        pane: &str,
+        mut fact: Refusal,
+        refusal_cause: Option<&Cause<'_>>,
+    ) -> Result<Option<StopRun>, BoardError> {
         let ledger = self.board.ledger();
         let id = member.id;
         let key = PaneKey::own(id);
@@ -729,10 +770,17 @@ impl BoardRuntime {
                 request.asked_at_ms = fact.at_ms;
                 fact.coverage = RefusalCoverage::Blocked;
                 fact.to_member_id = Some(backup.id);
-                self.take_exchange(member, backup, request, pane, Some(fact), None).map(Some)
+                self.take_exchange(
+                    member,
+                    backup,
+                    request,
+                    pane,
+                    AutoExchange { fact: Some(fact), cause: refusal_cause.map(Cause::to_owned_cause), cooldown: None },
+                )
+                .map(Some)
             }
             Err(why) => {
-                self.hold_seat(fact, why)?;
+                self.hold_seat(fact, why, refusal_cause)?;
                 let submitted = {
                     let mut slots = self.slots();
                     let Some(live) = slots.get_mut(&key).and_then(|s| s.live.as_mut()) else { return Ok(None) };
@@ -752,6 +800,7 @@ impl BoardRuntime {
 
     /// The input gate and turn cover validation through detach. No tree wait,
     /// slot lock or external I/O is needed inside the transaction.
+    #[allow(clippy::too_many_arguments)]
     fn take_refused_worker(
         &self,
         key: PaneKey,
@@ -759,6 +808,8 @@ impl BoardRuntime {
         task: i64,
         pane_id: &str,
         mut fact: Refusal,
+        cause: &Cause<'_>,
+        said: &str,
     ) -> Result<TakenWorker, BoardError> {
         let ledger = self.board.ledger();
         let (run, movement) = self.detach_protected(key, pane_id, |run| {
@@ -791,18 +842,14 @@ impl BoardRuntime {
             };
             ledger.refusal_record(&fact)?;
             if movement.is_none() {
-                self.board.tell_of(
-                    key.member,
-                    key.task,
-                    &Trouble::Refused { why: &fact.heading, said: &fact.heading },
-                )?;
+                self.board.tell_of(key.member, key.task, &Trouble::Refused(*cause))?;
             }
             Ok(movement)
         })?;
         if let Some((stage, _)) = &movement {
             self.slots().entry(key).or_default().automatic_move = Some(*stage);
         }
-        Ok(TakenWorker { run, task, movement })
+        Ok(TakenWorker { run, task, movement, cause: cause.to_owned_cause(), said: said.to_owned() })
     }
 
     /// A late wait may prove a run, but only its original operation can finish. Replacements,
@@ -813,6 +860,8 @@ impl BoardRuntime {
         let Some((stage, target)) = taken.movement else { return Ok(()) };
         let ledger = self.board.ledger();
         let task = taken.task;
+        let said = taken.said;
+        let cause = taken.cause;
         let mut copy = None;
         let moved = ledger.atomic(|| -> Result<bool, BoardError> {
             let (spent, proven) = self.automatic_end(key, &taken.run, stage, target.project_id, gone)?;
@@ -822,13 +871,13 @@ impl BoardRuntime {
                 }
                 copy = self.active_copy(key);
                 // A disqualified backup has already produced a specific hold.
-                Ok(self.board.move_refused_task(task, stage)?.is_some())
+                Ok(self.board.move_refused_task_with_said(task, stage, Some(&said))?.is_some())
             };
             // A late confirmation releases the execution guard. It cannot turn an unconfirmed
             // wait into an automatic move.
             let held = || -> Result<(), BoardError> {
                 if !spent && ledger.task(task)?.is_some_and(|t| !t.told) {
-                    self.board.failover_blocked_notice(key.member, task, &target.name, "provider refusal")?;
+                    self.board.failover_blocked_notice(key.member, task, &target.name, &cause.as_cause())?;
                     ledger.task_set_told(task, true)?;
                 }
                 Ok(())

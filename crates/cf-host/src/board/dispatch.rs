@@ -534,6 +534,19 @@ impl BoardRuntime {
         op_id: Option<&str>,
         call: BoardCall,
     ) -> Result<BoardReply, BoardError> {
+        let (caller, reply) = self.dispatch_raw(bound, pass, project, session, op_id, call)?;
+        Ok(views::scope_reply(&caller, reply))
+    }
+
+    fn dispatch_raw(
+        self: &Arc<Self>,
+        bound: Option<&BoundMember>,
+        pass: Option<&str>,
+        project: Option<&str>,
+        session: Option<&str>,
+        op_id: Option<&str>,
+        call: BoardCall,
+    ) -> Result<(Caller, BoardReply), BoardError> {
         // A dedicated socket never uses the legacy caller lookup (including its person
         // fallback). Serialize even a fast retry with Ready, replacement and retirement.
         let lock_turn = || self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -597,7 +610,7 @@ impl BoardRuntime {
             Ok(reply)
         };
         if let Some(reply) = replay()? {
-            return Ok(reply);
+            return Ok((caller, reply));
         }
         drop(auth);
         // Probe harness model lists and saved session records OUTSIDE `self.turn` so slow
@@ -674,7 +687,7 @@ impl BoardRuntime {
         }
         if !looks {
             if let Some(reply) = replay()? {
-                return Ok(reply);
+                return Ok((caller, reply));
             }
         }
         // Its `op_id` is this call's until its receipt is saved, through any wait off the turn:
@@ -1020,7 +1033,7 @@ impl BoardRuntime {
             // Validate the run last, inside the same transaction as mark_read, the
             // turn marker and any op_id. A lost pane rolls all of them back.
             self.board.ledger().atomic(|| -> Result<BoardReply, BoardError> {
-                let reply = execute(&mut changes)?;
+                let reply = views::scope_reply(&caller, execute(&mut changes)?);
                 if let Some((scope, id, digest)) = &receipt_key {
                     let reply_json = serde_json::to_string(&reply)
                         .map_err(|e| BoardError::Refused(format!("failed to serialize receipt: {e}")))?;
@@ -1217,6 +1230,7 @@ impl BoardRuntime {
                     live.rules_owed = changes.rules_owed;
                 }
             }
+            let reply = views::scope_reply(&caller, reply);
             if let Some((scope, id, digest)) = &receipt_key {
                 if let Ok(reply_json) = serde_json::to_string(&reply) {
                     let _ = self.board.ledger().operation_receipt_put(scope, id, digest, &reply_json, self.board.now());
@@ -1274,7 +1288,7 @@ impl BoardRuntime {
         if wake {
             self.wake.notify_one();
         }
-        Ok(reply)
+        Ok((caller, reply))
     }
 
     /// Before `execute` checks `start_blocked` / `ends_unconfirmed` on explicit person recovery
@@ -1503,7 +1517,7 @@ impl BoardRuntime {
     ) -> Result<BoardReply, BoardError> {
         let board = &self.board;
         let message = |m| -> Result<BoardReply, BoardError> {
-            Ok(BoardReply::Message { message: board.message_view(&m)?, queued_while_working: false })
+            Ok(BoardReply::Message { message: board.message_view(&m)?, queued_while_working: false, held_retry: None })
         };
         let task = |t| -> Result<BoardReply, BoardError> { Ok(BoardReply::Task { task: board.task_view(&t)? }) };
         // `task show`'s alone: who owns the task, and whether its caller does, so that the next
@@ -2413,9 +2427,10 @@ impl BoardRuntime {
                 let tid = task_id.as_deref().map(Self::task_id).transpose()?;
                 match board.say_or_tell(caller, project, &to, &body, tid)? {
                     cf_engine::Said::Message(m) => {
-                        changes.held_wake = self.held_wake_of(&m)?;
+                        let (wake, held_retry) = self.held_wake_of(&m)?;
+                        changes.held_wake = wake;
                         let queued_while_working = self.recipient_is_working(&m);
-                        Ok(BoardReply::Message { message: board.message_view(&m)?, queued_while_working })
+                        Ok(BoardReply::Message { message: board.message_view(&m)?, queued_while_working, held_retry })
                     }
                     cf_engine::Said::Brief(t) => task(t),
                 }
@@ -2824,8 +2839,13 @@ impl BoardRuntime {
                 let answer = board.answer(caller, project, id, &body)?;
                 // A fresh answer to the question of a member whose task is held wakes it as a
                 // note does, read as committed (`QM-06`).
-                changes.held_wake = self.held_wake_of(&answer)?;
-                message(answer)
+                let (wake, held_retry) = self.held_wake_of(&answer)?;
+                changes.held_wake = wake;
+                Ok(BoardReply::Message {
+                    message: board.message_view(&answer)?,
+                    queued_while_working: false,
+                    held_retry,
+                })
             }
             BoardCall::QuestionDismiss { message_id } => {
                 let id = parse_label('m', &message_id)
@@ -2959,9 +2979,10 @@ impl BoardRuntime {
             }
             BoardCall::CounselCopy { to, body, source } => {
                 let sent = board.counsel_copy(caller, project, &to, &body, source.as_deref())?;
-                changes.held_wake = self.held_wake_of(&sent)?;
+                let (wake, held_retry) = self.held_wake_of(&sent)?;
+                changes.held_wake = wake;
                 let queued_while_working = self.recipient_is_working(&sent);
-                Ok(BoardReply::Message { message: board.message_view(&sent)?, queued_while_working })
+                Ok(BoardReply::Message { message: board.message_view(&sent)?, queued_while_working, held_retry })
             }
         }
     }

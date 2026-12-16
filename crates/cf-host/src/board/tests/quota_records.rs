@@ -310,17 +310,22 @@ async fn qm_a03_a09_six_native_quota_records_hold_once_past_every_stated_reset_o
         assert_eq!(fact.coverage, RefusalCoverage::Held(HeldWhy::NoBackup), "{name}");
         let notes = ledger.unread_for_member(e.owner).unwrap();
         assert_eq!(notes.len(), 1, "{name}");
-        assert!(notes[0].body.contains(row.heading), "{name}: {:?}", notes[0].body);
-        // QM-A30: the one holder's note says why new work for its slot waits, and how to go on.
+        assert!(!notes[0].body.contains(row.heading), "{name}: owner must not see heading: {:?}", notes[0].body);
+        // T-1393 §4.2: the owner's held note says why it is held, how to retry/reassign/cancel,
+        // and to keep assigning by role/tier; Person gets ONE technical diagnostic note.
         let label = cf_proto::board::task_label(task);
-        let how = format!(
-            "There is no backup. New tasks for this slot wait. Give {label} to another member with \
-             task assign {label} <member>, or resume it on @seat by writing to it once it can run. \
-             Nothing will retry it on its own."
+        let expected_owner = format!(
+            "{label} is on hold with @seat: it could not run there, and it has no backup. @seat may be available \
+             again at any time, and nothing retries {label} by itself. A new note from you to @seat about {label}, \
+             or your answer to a question @seat asked on it, tries it again once; the reply says whether it was \
+             taken. You can also reassign {label} to another worker, or cancel it. Keep assigning work by role and \
+             tier as usual. Work given to @seat by name waits behind {label}."
         );
-        assert!(notes[0].body.ends_with(&how), "{name}: {:?}", notes[0].body);
+        assert_eq!(notes[0].body, expected_owner, "{name}: {:?}", notes[0].body);
         row.assert_clean(&notes);
-        assert!(ledger.unread_for_person(e.project.id).unwrap().is_empty());
+        let person_notes = ledger.unread_for_person(e.project.id).unwrap();
+        assert_eq!(person_notes.len(), 1, "{name}: {person_notes:?}");
+        assert!(person_notes[0].body.contains(row.heading), "{name}: {:?}", person_notes[0].body);
         // QM-A09: what the hold's stop left, the ended pane's proven end and no guard or run.
         let (stopped, stop) = (teardown::Snapshot::of(&e.rt, e.key), ledger.latest_stop(e.seat, Some(task)).unwrap());
         assert!(stopped.pane(e.key).is_none() && stopped.stop_guard.is_none(), "{name}: {stopped:?}");
@@ -336,7 +341,7 @@ async fn qm_a03_a09_six_native_quota_records_hold_once_past_every_stated_reset_o
         assert_eq!(ledger.member_refusals(e.seat).unwrap(), [fact]);
         assert_eq!(ledger.unread_for_member(e.owner).unwrap(), notes);
         assert_eq!(ledger.message(unread).unwrap().unwrap().read_at_ms, None);
-        assert!(ledger.unread_for_person(e.project.id).unwrap().is_empty());
+        assert_eq!(ledger.unread_for_person(e.project.id).unwrap(), person_notes);
         // Try again is the member's own: the held task starts once, and the sibling's
         // unrecognised hold stays. No note is added.
         let reply = e.call(BoardCall::MemberStart { name: "seat".to_owned() }).unwrap();
@@ -347,7 +352,7 @@ async fn qm_a03_a09_six_native_quota_records_hold_once_past_every_stated_reset_o
         assert_eq!(kept_hold, Some(unknown), "{name}");
         assert!(stored(&e, e.seat).is_none() && stored(&e, free.id).is_none(), "{name}");
         assert_eq!(ledger.unread_for_member(e.owner).unwrap(), notes, "{name}");
-        assert!(ledger.unread_for_person(e.project.id).unwrap().is_empty(), "{name}");
+        assert_eq!(ledger.unread_for_person(e.project.id).unwrap(), person_notes, "{name}");
     }
 }
 
@@ -414,7 +419,14 @@ async fn qm_a07_native_devin_rate_record_without_a_backup_is_one_note_and_no_fac
     assert_eq!(e.rt.error_streaks.count(e.seat), 0);
     let notes = ledger.unread_for_member(e.owner).unwrap();
     assert_eq!(notes.len(), 1);
-    assert!(notes[0].body.contains(row.heading), "{:?}", notes[0].body);
+    assert!(
+        notes[0].body.contains("T-1 did not run on @seat just now.")
+            && notes[0].body.contains("A new note from you to @seat about T-1 tries it again once.")
+            && !notes[0].body.contains(row.heading),
+        "{:?}",
+        notes[0].body
+    );
+    assert!(ledger.unread_for_person(e.project.id).unwrap().is_empty());
     row.assert_clean(&notes);
     e.passes();
     assert!(e.launches().is_empty());

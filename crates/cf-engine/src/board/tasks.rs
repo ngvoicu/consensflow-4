@@ -1083,10 +1083,13 @@ impl Board {
         }
         // QM-05 boundary: quota and credit holds stay on their held-task reassignment rules.
         if let Some(fact) = self.ledger.refusal(holder.id, Some(task.id))? {
-            return refused(format!(
-                "{label} is held by a provider refusal on @{} ({}) and stays on the held-task move rules",
-                holder.name, fact.heading
-            ));
+            let why = match fact.coverage {
+                RefusalCoverage::Moving => {
+                    format!("{label} is being moved off @{} and cannot be reassigned yet", holder.name)
+                }
+                _ => format!("{label} is on hold on @{} and stays on the held-task move rules", holder.name),
+            };
+            return refused(why);
         }
         if self.ledger.stop_unproven(holder.id, Some(task.id))? {
             return refused(format!(

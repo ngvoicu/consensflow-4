@@ -412,7 +412,7 @@ impl cf_harness::Harness for FailingHarness {
             env: Vec::new(),
             files: Vec::new(),
             door: cf_harness::DeliveryDoor::TypedLine { enter_after_ms: 50 },
-            status: cf_harness::StatusSource { settle_ms: 50, first_turn_within_ms: 0 },
+            status: cf_harness::StatusSource { settle_ms: 50, first_turn_within_ms: 0, passive_permission_block: None },
             briefed: true,
             conversation: cf_harness::Named::NotKept,
         }
@@ -454,7 +454,7 @@ impl cf_harness::Harness for StuckDoorHarness {
             env,
             files: vec![cf_harness::LaunchFile { path: grant_file, contents: grant }],
             door: cf_harness::DeliveryDoor::File { path: door_file },
-            status: cf_harness::StatusSource { settle_ms: 50, first_turn_within_ms: 0 },
+            status: cf_harness::StatusSource { settle_ms: 50, first_turn_within_ms: 0, passive_permission_block: None },
             briefed: true,
             conversation: cf_harness::Named::NotKept,
         }

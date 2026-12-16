@@ -7,7 +7,7 @@
 
 use cf_ledger::{Member, Message, NewMessage, Party, Project};
 use cf_proto::board::message_label;
-use cf_proto::{BoardTaskFilter, MessageKind, TaskState};
+use cf_proto::{BoardTaskFilter, MemberRole, MessageKind, TaskState};
 
 use super::messages::BATCH_BODY_LIMIT;
 use super::{refused, Board, BoardError, Caller};
@@ -63,6 +63,28 @@ pub fn compact_preview(body: &str, max_chars: usize) -> (String, bool) {
     out.truncate(trimmed_len);
     out.push('…');
     (out, true)
+}
+
+/// Single audience predicate for provider/harness diagnostics (`m-4431`).
+///
+/// Returns `true` for the user (`None` / `Party::Person`) and for `MemberRole::Counsel`, and
+/// `false` for every operational role. Both host reply callers and notice recipients map through
+/// this one predicate; exhaustive matching ensures any future `MemberRole` must be classified.
+pub const fn reads_diagnostics(role: Option<MemberRole>) -> bool {
+    match role {
+        None | Some(MemberRole::Counsel) => true,
+        Some(
+            MemberRole::Chief
+            | MemberRole::Lead
+            | MemberRole::Worker
+            | MemberRole::Frontend
+            | MemberRole::Architect
+            | MemberRole::Advisor
+            | MemberRole::Reviewer
+            | MemberRole::Tester
+            | MemberRole::Designer,
+        ) => false,
+    }
 }
 
 /// Whether a task in `state` matches a [`BoardTaskFilter`] requested via `BoardCall::Show`.

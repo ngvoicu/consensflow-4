@@ -483,7 +483,7 @@ impl Harness for Held {
         LaunchSpec {
             program: "/bin/cat".to_owned(),
             args: Vec::new(),
-            status: StatusSource { settle_ms: 0, first_turn_within_ms: 0 },
+            status: StatusSource { settle_ms: 0, first_turn_within_ms: 0, passive_permission_block: None },
             conversation: Named::AsAsked,
             ..MockHarness(self.id()).launch(member)
         }
@@ -659,7 +659,7 @@ fn coverage(e: &Ends, key: PaneKey) -> Option<cf_ledger::RefusalCoverage> {
 
 /// The owner's notes that `key`'s task is held, the backup being busy with `other`'s.
 fn busy_notes(e: &Ends, key: PaneKey, other: PaneKey) -> usize {
-    let busy = format!("The backup is busy with {}.", cf_proto::board::task_label(other.task.unwrap()));
+    let busy = format!("its backup is busy with {}", cf_proto::board::task_label(other.task.unwrap()));
     let unread = e.rt.board.ledger().unread_for_member(e.owner).unwrap();
     unread.iter().filter(|m| m.task_id == key.task && m.body.contains(&busy)).count()
 }
@@ -871,12 +871,11 @@ async fn a_pass_makes_a_manual_move_its_operation_let_go_unfinished_observed() {
 /// and its lead's.
 fn held_notes(e: &Ends, key: PaneKey) -> (usize, usize) {
     let ledger = e.rt.board.ledger();
-    let held = "was NOT moved to backup";
     let person = ledger.messages_for_person(e.project.id).unwrap();
     let lead = ledger.unread_for_member(e.owner).unwrap();
     (
-        person.iter().filter(|m| m.task_id == key.task && m.body.contains(held)).count(),
-        lead.iter().filter(|m| m.task_id == key.task && m.body.contains(held)).count(),
+        person.iter().filter(|m| m.task_id == key.task && m.body.contains("was NOT moved to backup")).count(),
+        lead.iter().filter(|m| m.task_id == key.task && m.body.contains("was not moved to @")).count(),
     )
 }
 

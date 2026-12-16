@@ -481,7 +481,14 @@ fn a2_04_accept_cancel_and_failover_archive_conversations_and_task_new_after_ser
         .task_new_routed(&demo.chief, &demo.project, "Failover", "Do", MemberRole::Worker, Tier::Standard)
         .unwrap();
     demo.board.ledger().conversation_set(w1, Some(t4.id), "pi", "sess-t4", 300).unwrap();
-    let moved = demo.board.moved_to_backup(w1, t4.id, "quota").unwrap();
+    let moved = demo
+        .board
+        .moved_to_backup(
+            w1,
+            t4.id,
+            &Cause::ProviderRefusal { kind: RefusalCause::Usage, detail: "quota", said: None, backup_why: None },
+        )
+        .unwrap();
     assert!(moved.is_some());
     assert_eq!(demo.board.ledger().earlier_conversation_for_task(w1, t4.id, "pi").unwrap().as_deref(), Some("sess-t4"));
 }
@@ -863,7 +870,14 @@ fn an_after_follows_the_backup_its_task_moved_to_before_it_was_accepted() {
     board.task_finish(&w1_caller, Some(t0.id), "busy").unwrap();
     board.accepted(board.may_accept(&lead, &project, t0.id).unwrap().id).unwrap();
     assert_eq!(board.reread(t1.id).unwrap().assignee, Some(w1));
-    board.moved_to_backup(w1, t1.id, "quota").unwrap().unwrap();
+    board
+        .moved_to_backup(
+            w1,
+            t1.id,
+            &Cause::ProviderRefusal { kind: RefusalCause::Usage, detail: "quota", said: None, backup_why: None },
+        )
+        .unwrap()
+        .unwrap();
     assert_eq!(board.reread(t1.id).unwrap().assignee, Some(backup.id));
     let backup_caller = board.caller(Some("p-b1")).unwrap();
     board.task_finish(&backup_caller, Some(t1.id), "part 1").unwrap();
@@ -1619,7 +1633,7 @@ fn qm05_a_held_task_given_to_a_free_worker_moves_once_with_its_decisions_after_i
     assert_eq!(
         (record[0].body.as_str(), record[0].reply_to, record[0].read_at_ms.is_some()),
         (
-            format!("{label} is moved from @w1 to @w2, as @lead1 asked: @w1 could not run it (Usage limit reached). It finishes there.")
+            format!("{label} is moved from @w1 to @w2, as @lead1 asked: it was on hold on @w1. It finishes there.")
                 .as_str(),
             Some(given_w1[0].id),
             true
@@ -1694,7 +1708,7 @@ fn qm05_a_held_task_given_to_a_busy_worker_waits_at_the_end_of_its_line_and_is_g
     assert_eq!(
         records.iter().filter(|m| m.from == Party::Board).map(|m| (m.body.as_str(), m.read_at_ms.is_some())).collect::<Vec<_>>(),
         vec![(
-            format!("{label} is moved from @w1 to @w2, as @lead1 asked: @w1 could not run it (Usage limit reached). It waits in @w2's line, and finishes there.")
+            format!("{label} is moved from @w1 to @w2, as @lead1 asked: it was on hold on @w1. It waits in @w2's line, and finishes there.")
                 .as_str(),
             true
         )]
@@ -1770,7 +1784,7 @@ fn qm05_a_held_task_needing_unfinished_work_waits_in_the_free_workers_line_and_i
     let given = || written(&board, &project, &task, Party::Member(id(&w3)), MessageKind::Task);
     assert!(given().is_empty());
     let line = written(&board, &project, &task, Party::Member(id(&l1)), MessageKind::Note);
-    let moved_line = format!("{label} is moved from @w1 to @w3, as the user asked: @w1 could not run it (Usage limit reached). It waits in @w3's line, and finishes there.");
+    let moved_line = format!("{label} is moved from @w1 to @w3, as the user asked: it was on hold on @w1. It waits in @w3's line, and finishes there.");
     assert_eq!(line.iter().filter(|m| m.from == Party::Board).map(|m| &m.body).collect::<Vec<_>>(), vec![&moved_line]);
     assert_eq!(line.last().unwrap().read_at_ms, None, "lead1 is told: the person moved it");
     assert_eq!(ledger.messages_for_person(project.id).unwrap(), to_person);
@@ -2829,7 +2843,7 @@ fn bcc01_proven_blocked_retry_allows_stopped_holder_and_notice_never_says_backup
         )
         .unwrap();
     board.ledger().pending_handoff_finish(t1.id, old_stage, HandoffOutcome::Blocked, None, 1_100).unwrap();
-    board.reassignment_blocked_notice(w1_id, t1.id, "w2", proof.handoff_why()).unwrap();
+    board.reassignment_blocked_notice(w1_id, t1.id, "w2", &Cause::Board(proof.handoff_why())).unwrap();
     let notices: Vec<_> = board
         .ledger()
         .messages_of(project.id)

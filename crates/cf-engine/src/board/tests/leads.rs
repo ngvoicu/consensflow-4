@@ -613,21 +613,28 @@ fn a_lead_waiting_on_its_own_question_is_not_fired_until_its_feature_is_finished
 #[test]
 fn a_failed_turn_alert_gets_its_later_turn_once_in_place_for_its_own_reader() {
     let said = "API Error: 404 model not found";
+    let cause = Cause::HarnessError { said: Some(said), rested_note: None };
     let l = leads();
     let lead = member_of(&l.lead).clone();
     let chief = member_of(&l.chief).clone();
-    for (who, to) in [(&lead, Party::Member(chief.id)), (&chief, Party::Person)] {
+    for (who, to, expected_reader) in
+        [(&lead, Party::Member(chief.id), text::Reader::Chief), (&chief, Party::Person, text::Reader::Person)]
+    {
         for read in [false, true] {
             let ledger = l.board.ledger();
-            let id = l.board.alert_coordinator(who.id, Attention::TurnFailed, Some(said)).unwrap().unwrap();
+            let id = l.board.alert_coordinator(who.id, Attention::TurnFailed(cause)).unwrap().unwrap();
             let sent = ledger.message(id).unwrap().unwrap();
             assert_eq!(sent.to, to);
-            assert_eq!(sent.body, text::coordinator_turn_failed_body(who.role, &who.name, Some(said), false));
-            assert!(
-                sent.body.contains(&format!("> {said}")) && !sent.body.contains("cannot continue"),
-                "{}",
-                sent.body
+            assert_eq!(
+                sent.body,
+                text::coordinator_turn_failed_body(who.role, &who.name, &cause, false, expected_reader)
             );
+            assert!(!sent.body.contains("cannot continue"), "{}", sent.body);
+            if expected_reader.reads_diagnostics() {
+                assert!(sent.body.contains(&format!("> {said}")), "{}", sent.body);
+            } else {
+                assert!(!sent.body.contains(said), "non-diagnostic Chief must not see harness quote: {}", sent.body);
+            }
             if read {
                 ledger.mark_read(&[id], 5_000).unwrap();
             }
@@ -650,62 +657,58 @@ fn a_failed_turn_alert_gets_its_later_turn_once_in_place_for_its_own_reader() {
         }
     }
     // A worker is no coordinator: no alert at all.
-    assert_eq!(l.board.alert_coordinator(member_of(&l.w1).id, Attention::TurnFailed, None).unwrap(), None);
+    let empty_err = Cause::HarnessError { said: None, rested_note: None };
+    assert_eq!(l.board.alert_coordinator(member_of(&l.w1).id, Attention::TurnFailed(empty_err)).unwrap(), None);
 }
 
 #[test]
 fn coordinator_attention_for_a_lead_offers_a_backup_switch_only_with_an_active_backup() {
-    // No backup at all: the backup CTA is omitted.
+    let usage = Cause::ProviderRefusal {
+        kind: RefusalCause::Usage,
+        detail: "quota reached",
+        said: Some("quota"),
+        backup_why: None,
+    };
+    // No backup at all: the backup CTA is omitted; Chief gets T-1393 §4.2 wording without quota.
     let l = leads();
     let lead_id = member_of(&l.lead).id;
-    assert!(l.board.tell_coordinator_attention(lead_id, "quota reached", Some("quota")).unwrap());
+    assert!(l.board.tell_coordinator_attention(lead_id, usage).unwrap());
     let told = l.unread_for(&l.chief);
     assert_eq!(told.len(), 1);
-    assert!(!told[0].body.contains("Switch @lead1 to its backup now"), "{}", told[0].body);
-    assert!(
-        told[0].body.contains("Ask the user to inspect @lead1's terminal or switch its harness or model."),
-        "{}",
-        told[0].body
-    );
+    assert!(!told[0].body.contains("switch @lead1 to its backup now"), "{}", told[0].body);
+    assert!(told[0].body.contains("Otherwise tell the user what you need."), "{}", told[0].body);
+    assert!(!told[0].body.contains("quota"), "{}", told[0].body);
 
     // An active backup: the backup CTA is included.
     let l = leads();
     let lead_id = member_of(&l.lead).id;
     l.board.member_backup(&Caller::Person, &l.project, "lead1", None, &runs_on("codex"), "p-b1").unwrap();
-    assert!(l.board.tell_coordinator_attention(lead_id, "quota reached", None).unwrap());
+    assert!(l.board.tell_coordinator_attention(lead_id, usage).unwrap());
     let told = l.unread_for(&l.chief);
     assert_eq!(told.len(), 1);
-    assert!(told[0].body.contains("Switch @lead1 to its backup now"), "{}", told[0].body);
+    assert!(told[0].body.contains("You can also switch @lead1 to its backup now."), "{}", told[0].body);
 
     // Only a stopped backup: the backup CTA is omitted again.
     let l = leads();
     let lead_id = member_of(&l.lead).id;
     let backup = l.board.member_backup(&Caller::Person, &l.project, "lead1", None, &runs_on("codex"), "p-b1").unwrap();
     l.board.ledger().member_set_stopped(backup.id, true).unwrap();
-    assert!(l.board.tell_coordinator_attention(lead_id, "quota reached", None).unwrap());
+    assert!(l.board.tell_coordinator_attention(lead_id, usage).unwrap());
     let told = l.unread_for(&l.chief);
     assert_eq!(told.len(), 1);
-    assert!(!told[0].body.contains("Switch @lead1 to its backup now"), "{}", told[0].body);
-    assert!(
-        told[0].body.contains("Ask the user to inspect @lead1's terminal or switch its harness or model."),
-        "{}",
-        told[0].body
-    );
+    assert!(!told[0].body.contains("switch @lead1 to its backup now"), "{}", told[0].body);
+    assert!(told[0].body.contains("Otherwise tell the user what you need."), "{}", told[0].body);
 
     // Only a removed backup: the backup CTA is omitted again.
     let l = leads();
     let lead_id = member_of(&l.lead).id;
     l.board.member_backup(&Caller::Person, &l.project, "lead1", None, &runs_on("codex"), "p-b1").unwrap();
     l.board.member_remove(&Caller::Person, &l.project, "lead1-backup").unwrap();
-    assert!(l.board.tell_coordinator_attention(lead_id, "quota reached", None).unwrap());
+    assert!(l.board.tell_coordinator_attention(lead_id, usage).unwrap());
     let told = l.unread_for(&l.chief);
     assert_eq!(told.len(), 1);
-    assert!(!told[0].body.contains("Switch @lead1 to its backup now"), "{}", told[0].body);
-    assert!(
-        told[0].body.contains("Ask the user to inspect @lead1's terminal or switch its harness or model."),
-        "{}",
-        told[0].body
-    );
+    assert!(!told[0].body.contains("switch @lead1 to its backup now"), "{}", told[0].body);
+    assert!(told[0].body.contains("Otherwise tell the user what you need."), "{}", told[0].body);
 }
 
 /// One way a lead writes a task, for the feature it names (`None`: none).

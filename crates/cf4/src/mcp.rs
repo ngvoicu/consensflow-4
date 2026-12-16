@@ -1278,4 +1278,46 @@ mod tests {
         assert_eq!(refused["_meta"], json!({ "errorCode": CatalogError::BOARD_REFUSED }), "{refused}");
         assert_eq!(refused["content"][0]["text"], "[BOARD_REFUSED] task awaits recovery", "{refused}");
     }
+
+    #[test]
+    fn mcp_say_renders_held_retry_feedback_without_cli_syntax() {
+        use cf_engine::text::Channel;
+        use cf_proto::BoardReply;
+
+        let taken: BoardReply = serde_json::from_value(json!({
+            "reply": "message",
+            "message": {
+                "id": "m-9", "from": "chief", "to": "w1", "kind": "note",
+                "body": "Retry please", "taskId": "T-7", "createdAtMs": 1_000, "read": false
+            },
+            "held_retry": { "state": "taken" }
+        }))
+        .unwrap();
+        let not_taken: BoardReply = serde_json::from_value(json!({
+            "reply": "message",
+            "message": {
+                "id": "m-10", "from": "chief", "to": "w1", "kind": "note",
+                "body": "Retry again", "taskId": "T-7", "createdAtMs": 1_001, "read": false
+            },
+            "held_retry": { "state": "notTaken", "why": "its stop is not confirmed yet" }
+        }))
+        .unwrap();
+        let lines = [
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"say","arguments":{"to":"w1","task_id":"T-7","body":"Retry please"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"say","arguments":{"to":"w1","task_id":"T-7","body":"Retry again"}}}),
+        ];
+        let replies = [&taken, &not_taken];
+        let mut idx = 0;
+        let answers = talk_as(MemberRole::Chief, &lines, &mut |call| {
+            let reply = replies[idx];
+            idx += 1;
+            Ok(crate::render::reply_for_call(Channel::Mcp, Some(MemberRole::Chief), &call, reply))
+        });
+        assert_eq!(answers.len(), 2);
+        let t0 = answers[0]["result"]["content"][0]["text"].as_str().unwrap();
+        let t1 = answers[1]["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(t0, "m-9 is sent to w1.\nRetry taken: one retry scheduled for @w1.\n");
+        assert_eq!(t1, "m-10 is sent to w1.\nRetry not taken: its stop is not confirmed yet.\n");
+        assert!(!t0.contains("cf4") && !t1.contains("cf4"));
+    }
 }

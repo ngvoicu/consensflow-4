@@ -97,21 +97,32 @@ fn a_refusal_for_quota_or_credit_is_told_of_once_with_why_and_what_its_harness_s
     let demo = demo();
     given(&demo);
     let worker = member_of(&demo.worker).id;
-    let refused = Trouble::Refused {
-        why: "its quota ran out, and resets in about 1 h 5 min",
-        said: "You've hit your usage limit.",
-    };
+    let refused = Trouble::Refused(Cause::ProviderRefusal {
+        kind: RefusalCause::Usage,
+        detail: "its quota ran out, and resets in about 1 h 5 min",
+        said: Some("You've hit your usage limit."),
+        backup_why: None,
+    });
     assert!(demo.board.tell_of(worker, None, &refused).unwrap());
     assert!(!demo.board.tell_of(worker, None, &refused).unwrap(), "once for the round");
+    // Chief receives non-diagnostic wording (no quota/reset/provider quote); Person receives the
+    // single technical diagnostic note with the full refusal/reset/harness detail (`m-4431`).
     let told = read(&demo, &demo.chief);
     assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        !told[0].body.contains("quota") && !told[0].body.contains("resets") && !told[0].body.contains("usage limit"),
+        "{}",
+        told[0].body
+    );
+    let for_person = demo.board.ledger().unread_for_person(demo.project.id).unwrap();
+    assert_eq!(for_person.len(), 1, "{for_person:?}");
     assert_eq!(
-        told[0].body,
+        for_person[0].body,
         "Worker w1's provider refused its turn while holding T-1: its quota ran out, and \
          resets in about 1 h 5 min.\nWhat its harness said (not a report):\n> You've hit your \
-         usage limit.\nT-1 is still open: nothing was reported for it. Only the user can inspect \
-         its terminal: tell the user what you need. Once resolved, send a message to \
-         resume: write to @w1 on the board about T-1."
+         usage limit.\nT-1 is still open: nothing was reported for it. Look at its terminal: \
+         cf4 screen w1 T-1. Once resolved, send a message to resume: cf4 say w1 --task T-1 \
+         \"<what to do>\"."
     );
 }
 
@@ -121,24 +132,33 @@ fn a_harness_error_is_told_of_once_for_a_round_with_what_the_harness_said() {
     let task = given(&demo);
     let worker = member_of(&demo.worker).id;
     // Before the worker has read its task, and after: work is under way either way.
-    let error = Trouble::HarnessError { said: Some("API Error: 529 overloaded") };
+    let error =
+        Trouble::HarnessError(Cause::HarnessError { said: Some("API Error: 529 overloaded"), rested_note: None });
     assert!(demo.board.tell_of(worker, None, &error).unwrap());
     assert!(!demo.board.tell_of(worker, None, &error).unwrap(), "once for the round");
+    // Chief receives sanitized wording (no raw harness quote, no unverified retry promise);
+    // Person receives the single diagnostic note with the harness quote (`m-4431`).
     let told = read(&demo, &demo.chief);
     assert_eq!(told.len(), 1, "{told:?}");
     assert_eq!(
         told[0].body,
         "Worker w1's harness reported an error while holding T-1. This is a harness error, \
-         not a question waiting for an answer.\nWhat the harness said (not a report):\n\
-         > API Error: 529 overloaded\nT-1 is still open: nothing was reported for it. Only the \
-         user can inspect its terminal: tell the user what you need. Once resolved, send \
-         a message to start a turn: write to @w1 on the board about T-1."
+         not a question waiting for an answer. T-1 is still open: nothing was reported for it. \
+         Only the user can inspect its terminal: tell the user what you need."
+    );
+    let for_person = demo.board.ledger().unread_for_person(demo.project.id).unwrap();
+    assert_eq!(for_person.len(), 1, "{for_person:?}");
+    assert!(
+        for_person[0].body.contains("What the harness said (not a report):\n> API Error: 529 overloaded\n"),
+        "{}",
+        for_person[0].body
     );
     assert_eq!(demo.board.ledger().task(task.id).unwrap().unwrap().state, TaskState::Queued);
     // The Chief writes to it: a new round, and an error after that is told of again,
     // this time with nothing the harness said.
+    let empty_err = Trouble::HarnessError(Cause::HarnessError { said: None, rested_note: None });
     demo.board.say(&demo.chief, &demo.project, "w1", "Try again.").unwrap();
-    assert!(demo.board.tell_of(worker, None, &Trouble::HarnessError { said: None }).unwrap());
+    assert!(demo.board.tell_of(worker, None, &empty_err).unwrap());
     let told = read(&demo, &demo.chief);
     assert!(told[0].body.starts_with("Worker w1's harness reported an error while holding T-1. This is a harness error, not a question waiting for an answer. T-1 is still open"), "{}", told[0].body);
     // The worker has read its task by now (the Chief's line came with it): what it
@@ -146,7 +166,7 @@ fn a_harness_error_is_told_of_once_for_a_round_with_what_the_harness_said() {
     assert!(!told[0].body.contains("cf4 task diff"), "not read yet: {}", told[0].body);
     read(&demo, &demo.worker);
     demo.board.say(&demo.chief, &demo.project, "w1", "And again.").unwrap();
-    assert!(demo.board.tell_of(worker, None, &Trouble::HarnessError { said: None }).unwrap());
+    assert!(demo.board.tell_of(worker, None, &empty_err).unwrap());
     assert!(!read(&demo, &demo.chief)[0].body.contains("cf4 task diff"));
     // A member that holds no work under way is told of to nobody.
     read(&demo, &demo.worker);
@@ -156,7 +176,7 @@ fn a_harness_error_is_told_of_once_for_a_round_with_what_the_harness_said() {
     // Sent back after a result, and its harness errors before it reads that: the note
     // does not say that nothing was reported, when a result was.
     demo.board.rework(&demo.chief, &demo.project, task.id, "Say hello instead.").unwrap();
-    assert!(demo.board.tell_of(worker, None, &Trouble::HarnessError { said: None }).unwrap());
+    assert!(demo.board.tell_of(worker, None, &empty_err).unwrap());
     let told = read(&demo, &demo.chief);
     assert!(
         told[0].body.contains("T-1 is still open: no new result has been reported since it was sent back."),

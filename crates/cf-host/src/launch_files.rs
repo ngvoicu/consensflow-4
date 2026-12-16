@@ -202,6 +202,7 @@ mod tests {
             role_brief: brief,
             board_only_ask: role.asks_on_board_only(),
             own_settings: cf_harness::OwnSettings::None,
+            global_settings: cf_harness::OwnSettings::None,
             conversation: Some(cf_harness::Conversation::New { name: "0b9e6c1e-7d2f-4a8b-9c3d-5e6f7a8b9c0d" }),
             via_batch_shim: false,
             specmint: None,

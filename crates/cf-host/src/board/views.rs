@@ -386,7 +386,9 @@ impl BoardRuntime {
             start_error.map(|why| if why == ENDED_AS_IT_STARTED { look(&why, "last screen") } else { why });
         let live = pane.filter(|snapshot| snapshot.alive);
         let running = live.is_some();
-        let status = live.and_then(|snapshot| snapshot.root_status).map(|mut status| {
+        // As the board takes it (`LivePane::taken`): a block that waits on nobody is none.
+        let status = live.and_then(|snapshot| self.taken(key, &snapshot.pane_id, snapshot.root_status));
+        let status = status.map(|mut status| {
             // A harness whose line while it works is its conversation's title (agy, `BUC-04`):
             // what it is doing is not said, and the title is no news of it.
             let title =
@@ -430,16 +432,62 @@ impl BoardRuntime {
                 None
             } else {
                 self.board.under_way_with_nothing_to_read(member, key.task)?.map(|task| {
-                    let task = cf_proto::board::task_label(task.id);
-                    let exited = format!("terminal exited while {task} is in progress");
+                    let task_id = task.id;
+                    let label = cf_proto::board::task_label(task_id);
+                    let exited = format!("terminal exited while {label} is in progress");
+                    let ledger = self.board.ledger();
+                    let refusal = ledger.refusal(member.id, Some(task_id)).ok().flatten();
+                    let refusal_stop_unproven = ledger.stop_unproven(member.id, Some(task_id)).ok().unwrap_or(false)
+                        || (refusal.is_some()
+                            && ledger
+                                .latest_stop(member.id, Some(task_id))
+                                .ok()
+                                .flatten()
+                                .is_none_or(|p| p.proven_at_ms.is_none()));
+                    let stop_unproven = self.start_blocked(key).is_some()
+                        || self.slots().get(&key).is_some_and(|s| s.ends_unconfirmed)
+                        || refusal_stop_unproven;
+                    let failed_twice = self.slots().get(&key).is_some_and(|s| s.failed_starts >= START_TRIES);
+                    let pending_handoff = ledger.pending_handoff_get(task_id).ok().flatten();
+                    let blocked_move =
+                        matches!(refusal.as_ref().map(|r| r.coverage), Some(cf_ledger::RefusalCoverage::Blocked))
+                            || pending_handoff.as_ref().is_some_and(|h| h.blocked);
+                    let interrupted_or_moving = matches!(
+                        refusal.as_ref().map(|r| r.coverage),
+                        Some(
+                            cf_ledger::RefusalCoverage::Moving
+                                | cf_ledger::RefusalCoverage::Held(cf_ledger::HeldWhy::MoveNotCommitted)
+                        )
+                    ) || pending_handoff.is_some();
                     if start_waits {
                         exited
+                    } else if blocked_move || refusal_stop_unproven {
+                        if for_the_person {
+                            exited
+                        } else {
+                            format!("{exited}; only the user can stop it")
+                        }
+                    } else if stop_unproven && !for_the_person {
+                        format!("{exited}; only the user can stop it")
+                    } else if interrupted_or_moving || spent || failed_twice {
+                        if for_the_person {
+                            format!("{exited}; restart with: cf4 team start {}", member.name)
+                        } else {
+                            format!("{exited}; only the user can start it")
+                        }
+                    } else if refusal
+                        .as_ref()
+                        .is_some_and(|r| matches!(r.coverage, cf_ledger::RefusalCoverage::Held(_)))
+                    {
+                        if for_the_person {
+                            format!("{exited}; restart with: cf4 team start {}", member.name)
+                        } else {
+                            exited
+                        }
                     } else if for_the_person {
                         format!("{exited}; restart with: cf4 team start {}", member.name)
-                    } else if spent {
-                        format!("{exited}; only the user can start it")
                     } else {
-                        format!("{exited}; a message to @{} about {task} restarts it", member.name)
+                        format!("{exited}; a message to @{} about {label} restarts it", member.name)
                     }
                 })
             }
@@ -505,7 +553,8 @@ impl BoardRuntime {
             members.push(self.member_view(&member, Viewer::of(caller, &member))?);
         }
         let raw_tasks = ledger.tasks(project.id)?;
-        let tasks = self.board.task_views(project.id, &raw_tasks)?;
+        let mut tasks = self.board.task_views(project.id, &raw_tasks)?;
+        self.board.stamp_task_owners(project.id, caller, &raw_tasks, &mut tasks)?;
         let pending_approvals = if matches!(caller, Caller::Person) {
             let pending = ledger.pending_approvals(project.id)?;
             if pending.is_empty() {
@@ -528,6 +577,273 @@ impl BoardRuntime {
             change,
             pending_approvals,
         })
+    }
+}
+
+/// Host-exit diagnostics projection (`m-4431`): every [`BoardReply`] leaving [`BoardRuntime::dispatch`]
+/// passes through this single function. Diagnostic callers (`Party::Person` and
+/// `MemberRole::Counsel`, via [`cf_engine::reads_diagnostics`]) receive the reply unchanged;
+/// every other role has provider/harness diagnostics stripped.
+///
+/// Uses exhaustive `match` on `BoardReply`, `Coverage`, `HeldWhy`, `BackupHold`, `SlotWait` and
+/// exhaustive struct destructuring on `BoardView`, `MemberView`, `TerminalView`, `Osc7501Record`,
+/// `TaskView`, `TaskRefusalView` (no `_ =>` and no `..`) so any future variant or field fails to
+/// compile until explicitly classified.
+pub(super) fn scope_reply(caller: &Caller, reply: BoardReply) -> BoardReply {
+    scope_reply_for_flag(caller.reads_diagnostics(), reply)
+}
+
+/// Same projection as [`scope_reply`], keyed by a pre-computed `reads_diagnostics` audience flag
+/// (for deferred receipt finalization where the caller's permission was captured at request time).
+pub(super) fn scope_reply_for_flag(reads_diagnostics: bool, reply: BoardReply) -> BoardReply {
+    if reads_diagnostics {
+        return reply;
+    }
+    scope_reply_non_diagnostic(reply)
+}
+
+fn scope_status(status: cf_proto::Osc7501Record) -> cf_proto::Osc7501Record {
+    let cf_proto::Osc7501Record { state, kind, app, id, progress, msg, blocked_seq } = status;
+    let msg = if state == ProgramState::Error { None } else { msg };
+    cf_proto::Osc7501Record { state, kind, app, id, progress, msg, blocked_seq }
+}
+
+fn scope_terminal(terminal: TerminalView) -> TerminalView {
+    let TerminalView { task, pane_id, running, status, held, moving_to } = terminal;
+    TerminalView { task, pane_id, running, status: status.map(scope_status), held, moving_to }
+}
+
+fn scope_member(member: MemberView) -> MemberView {
+    let MemberView {
+        name,
+        role,
+        tier,
+        backup_of,
+        harness,
+        model,
+        effort,
+        model_name,
+        args,
+        pane_id,
+        running,
+        status,
+        unread,
+        held,
+        stopped,
+        started_on,
+        restarts_at_rest,
+        switching_to,
+        at_rest,
+        pending_switch,
+        note,
+        terminals,
+        off,
+        cooldown_reason: _,
+        cooldown_until_ms: _,
+        board_links,
+        limit: _,
+    } = member;
+    MemberView {
+        name,
+        role,
+        tier,
+        backup_of,
+        harness,
+        model,
+        effort,
+        model_name,
+        args,
+        pane_id,
+        running,
+        status: status.map(scope_status),
+        unread,
+        held,
+        stopped,
+        started_on,
+        restarts_at_rest,
+        switching_to,
+        at_rest,
+        pending_switch,
+        note,
+        terminals: terminals.into_iter().map(scope_terminal).collect(),
+        off,
+        cooldown_reason: None,
+        cooldown_until_ms: None,
+        board_links,
+        limit: None,
+    }
+}
+
+fn scope_held_why(why: cf_proto::board::HeldWhy) -> cf_proto::board::HeldWhy {
+    use cf_proto::board::{BackupHold, HeldWhy};
+    match why {
+        HeldWhy::NoBackup => HeldWhy::NoBackup,
+        HeldWhy::BackupLeft => HeldWhy::BackupLeft,
+        HeldWhy::BackupStopped => HeldWhy::BackupStopped,
+        HeldWhy::BackupBusy { task } => HeldWhy::BackupBusy { task },
+        HeldWhy::BackupHeld { hold } => {
+            match hold {
+                BackupHold::Model | BackupHold::Errors | BackupHold::Other => {}
+            }
+            HeldWhy::BackupHeld { hold: BackupHold::Other }
+        }
+        HeldWhy::AlreadyMoved => HeldWhy::AlreadyMoved,
+        HeldWhy::AlreadySwapped => HeldWhy::AlreadySwapped,
+        HeldWhy::MoveNotCommitted { to } => HeldWhy::MoveNotCommitted { to },
+    }
+}
+
+fn scope_coverage(coverage: cf_proto::Coverage) -> cf_proto::Coverage {
+    use cf_proto::Coverage;
+    match coverage {
+        Coverage::Held { why } => Coverage::Held { why: scope_held_why(why) },
+        Coverage::Moving { to } => Coverage::Moving { to },
+        Coverage::Blocked { to } => Coverage::Blocked { to },
+        Coverage::Moved { to, by } => Coverage::Moved { to, by },
+        Coverage::Swapped { runs_on } => Coverage::Swapped { runs_on },
+    }
+}
+
+fn scope_task_refusal(refusal: cf_proto::TaskRefusalView) -> cf_proto::TaskRefusalView {
+    let cf_proto::TaskRefusalView { member, heading: _, at_ms, coverage } = refusal;
+    cf_proto::TaskRefusalView { member, heading: "On hold".to_owned(), at_ms, coverage: scope_coverage(coverage) }
+}
+
+fn scope_slot_wait(wait: cf_proto::SlotWait) -> cf_proto::SlotWait {
+    use cf_proto::SlotWait;
+    match wait {
+        SlotWait::Empty => SlotWait::Empty,
+        SlotWait::Stopped { member } => SlotWait::Stopped { member },
+        SlotWait::Busy { member, holding } => SlotWait::Busy { member, holding },
+        SlotWait::Resting { member, until_ms: _ } => SlotWait::Resting { member, until_ms: None },
+    }
+}
+
+fn scope_task(task: cf_proto::TaskView) -> cf_proto::TaskView {
+    let cf_proto::TaskView {
+        id,
+        title,
+        brief,
+        state,
+        assignee,
+        result,
+        changed_at_ms,
+        checked,
+        routed,
+        assignee_role,
+        parent_feature_id,
+        needs,
+        continue_from,
+        slot_wait,
+        answer_queued,
+        refusal,
+        cancelled_needs,
+        owner,
+        caller_owns,
+        outcome,
+        outcome_needs,
+    } = task;
+    cf_proto::TaskView {
+        id,
+        title,
+        brief,
+        state,
+        assignee,
+        result,
+        changed_at_ms,
+        checked,
+        routed,
+        assignee_role,
+        parent_feature_id,
+        needs,
+        continue_from,
+        slot_wait: slot_wait.map(scope_slot_wait),
+        answer_queued,
+        refusal: refusal.map(scope_task_refusal),
+        cancelled_needs,
+        owner,
+        caller_owns,
+        outcome,
+        outcome_needs,
+    }
+}
+
+fn scope_board(board: BoardView) -> BoardView {
+    let BoardView { project, members, tasks, unread_for_you, change, pending_approvals } = board;
+    BoardView {
+        project,
+        members: members.into_iter().map(scope_member).collect(),
+        tasks: tasks.into_iter().map(scope_task).collect(),
+        unread_for_you,
+        change,
+        pending_approvals,
+    }
+}
+
+fn scope_reply_non_diagnostic(reply: BoardReply) -> BoardReply {
+    match reply {
+        BoardReply::Projects { projects } => BoardReply::Projects { projects },
+        BoardReply::Project { project } => BoardReply::Project { project },
+        BoardReply::ProjectRenamed { project, was } => BoardReply::ProjectRenamed { project, was },
+        BoardReply::ProjectDescribed { project } => BoardReply::ProjectDescribed { project },
+        BoardReply::ProjectRemoved { project, ended, all_ended } => {
+            BoardReply::ProjectRemoved { project, ended, all_ended }
+        }
+        BoardReply::History { text, page, pages, items, earlier } => {
+            BoardReply::History { text, page, pages, items, earlier }
+        }
+        BoardReply::MemberSwitched { member, moves, start } => {
+            BoardReply::MemberSwitched { member: scope_member(member), moves, start }
+        }
+        BoardReply::MemberChanged { member } => BoardReply::MemberChanged { member: scope_member(member) },
+        BoardReply::ProjectStarted { project, chief_failed, not_started } => {
+            BoardReply::ProjectStarted { project, chief_failed, not_started }
+        }
+        BoardReply::ProjectResumed { project, started, not_started } => {
+            BoardReply::ProjectResumed { project, started, not_started }
+        }
+        BoardReply::ProjectClosed { project, ended, all_ended } => {
+            BoardReply::ProjectClosed { project, ended, all_ended }
+        }
+        BoardReply::ProjectArchived { project } => BoardReply::ProjectArchived { project },
+        BoardReply::ProjectRestored { project } => BoardReply::ProjectRestored { project },
+        BoardReply::Harnesses { harnesses } => BoardReply::Harnesses { harnesses },
+        BoardReply::Models { harness, listing, read } => BoardReply::Models { harness, listing, read },
+        BoardReply::Member { member } => BoardReply::Member { member: scope_member(member) },
+        BoardReply::MemberStopped { member, all_ended } => {
+            BoardReply::MemberStopped { member: scope_member(member), all_ended }
+        }
+        BoardReply::MemberRemoved { name, backup, handed_over_to, handed_over_tasks, handed_over_messages } => {
+            BoardReply::MemberRemoved { name, backup, handed_over_to, handed_over_tasks, handed_over_messages }
+        }
+        BoardReply::MemberStarted { member, failed } => {
+            BoardReply::MemberStarted { member: scope_member(member), failed }
+        }
+        BoardReply::Board { board } => BoardReply::Board { board: scope_board(board) },
+        BoardReply::Task { task } => BoardReply::Task { task: scope_task(task) },
+        BoardReply::Message { message, queued_while_working, held_retry } => {
+            BoardReply::Message { message, queued_while_working, held_retry }
+        }
+        BoardReply::ForYou { messages } => BoardReply::ForYou { messages },
+        BoardReply::Heard => BoardReply::Heard,
+        BoardReply::TeamNews { news, revision } => BoardReply::TeamNews { news, revision },
+        BoardReply::LogPage { messages, has_more } => BoardReply::LogPage { messages, has_more },
+        BoardReply::Inbox { messages, brief, standing, more, again } => {
+            BoardReply::Inbox { messages, brief, standing, more, again }
+        }
+        BoardReply::Accept { task } => BoardReply::Accept { task: scope_task(task) },
+        BoardReply::TaskCancelled { task, cascaded, already_cancelled } => {
+            BoardReply::TaskCancelled { task: scope_task(task), cascaded, already_cancelled }
+        }
+        BoardReply::RoleBrief { brief, revision } => BoardReply::RoleBrief { brief, revision },
+        BoardReply::TasksDeleted { deleted, kept } => BoardReply::TasksDeleted { deleted, kept },
+        BoardReply::TeamNotified { notified } => BoardReply::TeamNotified { notified },
+        BoardReply::SpecsSettings { settings } => BoardReply::SpecsSettings { settings },
+        BoardReply::ProjectSpecs { project, effective } => BoardReply::ProjectSpecs { project, effective },
+        BoardReply::SpecsTree { tree } => BoardReply::SpecsTree { tree },
+        BoardReply::SpecsFile { file } => BoardReply::SpecsFile { file },
+        BoardReply::GlobalRules { settings, notified } => BoardReply::GlobalRules { settings, notified },
+        BoardReply::Screen { member, task, text } => BoardReply::Screen { member, task, text },
     }
 }
 
@@ -573,7 +889,7 @@ mod tests {
                 env: Vec::new(),
                 files: Vec::new(),
                 door: DeliveryDoor::TypedLine { enter_after_ms: 250 },
-                status: StatusSource { settle_ms: 0, first_turn_within_ms: 0 },
+                status: StatusSource { settle_ms: 0, first_turn_within_ms: 0, passive_permission_block: None },
                 briefed: true,
                 conversation: Named::NotKept,
             }

@@ -159,7 +159,7 @@ impl Harness for StandInHarness {
             env: launch.agent_env.to_vec(),
             files: vec![LaunchFile { path: script, contents: STANDIN.to_owned() }],
             door: DeliveryDoor::TypedLine { enter_after_ms: 40 },
-            status: StatusSource { settle_ms: 50, first_turn_within_ms: 0 },
+            status: StatusSource { settle_ms: 50, first_turn_within_ms: 0, passive_permission_block: None },
             briefed: true,
             conversation: named,
         }
@@ -1192,7 +1192,7 @@ async fn itcs04_explicit_user_only_counsel_copy_and_isolation() {
         .await;
     let copy_msg = match copy_res {
         HostResponse::Board { reply } => match *reply {
-            BoardReply::Message { message, queued_while_working } => {
+            BoardReply::Message { message, queued_while_working, .. } => {
                 assert!(!queued_while_working, "counsel2 is idle");
                 message
             }

@@ -339,7 +339,7 @@ impl Harness for Devin {
             briefed: false,
             files: Vec::new(),
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
-            status: StatusSource { settle_ms: 500, first_turn_within_ms: 0 },
+            status: StatusSource { settle_ms: 500, first_turn_within_ms: 0, passive_permission_block: None },
         }
     }
 }
@@ -454,6 +454,7 @@ mod tests {
             role_brief: "You are a lead.",
             board_only_ask: true,
             own_settings: crate::OwnSettings::None,
+            global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
             pre_turn: false,
@@ -569,6 +570,7 @@ mod tests {
             role_brief: "You are a worker.",
             board_only_ask: true,
             own_settings: crate::OwnSettings::None,
+            global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
             pre_turn: false,
@@ -672,6 +674,7 @@ mod tests {
             role_brief: "You are a worker.",
             board_only_ask: true,
             own_settings,
+            global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
             pre_turn: false,

@@ -67,8 +67,11 @@ const FLAGS: &[Flag] = &[
               Settings given here add to the person's own for the launch, and nothing is saved. \
               agy takes one --settings, the last: the team member's own (inline, or the file it \
               names, read at each launch and never written) is these settings, with the board's \
-              folders among their trustedWorkspaces. A file of the launch's own, so that what a \
-              settings file of theirs holds is not put on the command line",
+              folders among their trustedWorkspaces. Where neither they nor the person's own \
+              settings.json (read, never written) set artifactReviewPolicy, it is always-proceed, \
+              so that no artifact the agent writes waits on a review nobody watches; one they set \
+              is left as it is. A file of the launch's own, so that what a settings file of theirs \
+              holds is not put on the command line",
     },
     Flag {
         flag: "AGY_CLI_OSC7501=on",
@@ -102,6 +105,17 @@ const ROOT_CONVERSATION_IN_ENV: &str = "ANTIGRAVITY_ROOT_CONVERSATION_ID";
 
 /// How agy's models are read, as the person could run it.
 const MODELS_HOW: &str = "agy models";
+
+/// agy's setting for whether an artifact the agent writes waits for the person's review.
+const ARTIFACT_REVIEW: &str = "artifactReviewPolicy";
+
+/// The artifact review under which agy goes on without waiting for the person.
+const ALWAYS_PROCEED: &str = "always-proceed";
+
+/// What agy reports once a turn wrote an artifact, whatever its review setting (1.5.32: it reads
+/// none to decide it): a permission block at its open prompt, which the next line typed there
+/// goes past, the artifact kept.
+const APPROVE_PLAN: &str = "Approve plan";
 
 /// The models `text`, what `agy models` printed, lists: one line each, the slug `--model` takes,
 /// then a tab (what agy prints) or two spaces (what its docs show), then the label. The effort is
@@ -180,6 +194,13 @@ impl Harness for Agy {
     /// The file a member's own `--settings` names, merged with the launch's (`settings_with`).
     fn own_settings(&self, _env: &crate::HostEnv<'_>, own_args: &[String]) -> Option<std::path::PathBuf> {
         crate::own_settings_file(&self.pick_flags(), own_args)
+    }
+
+    /// Its `settings.json`, under the profile folder on Windows and the home elsewhere: where
+    /// agy 1.5.32 reads it, `ANTIGRAVITY_APP_DATA_DIR` or not (its log, 2026-12-16). What it says
+    /// of the artifact review is not said over ([`review_policy`]).
+    fn global_settings(&self, env: &crate::HostEnv<'_>) -> Option<std::path::PathBuf> {
+        Some(env.profile_or_home().join(".gemini").join("antigravity-cli").join("settings.json"))
     }
 
     fn pick_flags(&self) -> crate::pick::PickFlags {
@@ -285,14 +306,26 @@ impl Harness for Agy {
         // settings file of theirs holds is not put on the command line.
         args.push("--dangerously-skip-permissions".to_owned());
         let (theirs, own_args) = crate::own_settings_arg(&self.pick_flags(), member.args);
-        let theirs = theirs.and_then(|value| crate::own_settings_object(&value, member.own_settings));
+        // Theirs as the object they are: an empty one where they gave none. Given and not
+        // readable as one, they are not passed on, and what review they set is not known.
+        let theirs = match theirs {
+            None => Some(serde_json::Map::new()),
+            Some(value) => crate::own_settings_object(&value, member.own_settings),
+        };
+        let (theirs, policy) = match theirs {
+            Some(mut theirs) => {
+                let policy = review_policy(&mut theirs, member.global_settings);
+                (theirs, policy)
+            }
+            None => (serde_json::Map::new(), None),
+        };
         let settings = member.launch_dir.join("settings.json");
         args.extend(["--settings".to_owned(), settings.to_string_lossy().into_owned()]);
         args.extend(own_args);
 
         let mut files = vec![
             crate::LaunchFile { path: rule, contents: rule_text(member.cwd, member.role_brief) },
-            crate::LaunchFile { path: settings, contents: settings_with(theirs.unwrap_or_default(), trusted_dirs) },
+            crate::LaunchFile { path: settings, contents: settings_with(theirs, trusted_dirs) },
         ];
         let tells_session = member.conversation.is_some() || member.pre_turn;
         if let Some(contents) = hooks_json(member.cf4, cfg!(windows), tells_session, member.pre_turn) {
@@ -308,12 +341,39 @@ impl Harness for Agy {
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
             // Starting, `agy` completes OAuth/model-config init asynchronously right after the
             // banner appears; a 1.5s settle window avoids typing inbox lines into an unready backend.
-            status: StatusSource { settle_ms: 1_500, first_turn_within_ms: 0 },
+            // Under `always-proceed` the block it reports once a turn wrote an artifact waits on
+            // nobody: the next line typed goes past it (agy 1.5.32, probed 2026-12-16).
+            status: StatusSource {
+                settle_ms: 1_500,
+                first_turn_within_ms: 0,
+                passive_permission_block: (policy.as_deref() == Some(ALWAYS_PROCEED)).then_some(APPROVE_PLAN),
+            },
             briefed: true,
             // Unified last reply from agy's transcript, falling back to the OSC 7501 status line
             // when the conversation id is not yet known on turn 1 (`ARCH-14`, `ARCH-16`).
         }
     }
+}
+
+/// The artifact review a launch's session runs under, as agy reads it: the member's own
+/// `--settings` (`settings`, the launch's to be) over the person's `settings.json` (`person`).
+/// Where neither sets it, the launch's settings set `always-proceed`. None where it is not known:
+/// the person's file could not be read as settings (agy then runs on its defaults, which wait),
+/// and the launch sets none; or it is set to no string agy takes. (Where the member's own could
+/// not be read, it is not known either: the launch does not ask this.)
+fn review_policy(
+    settings: &mut serde_json::Map<String, serde_json::Value>,
+    person: crate::OwnSettings<'_>,
+) -> Option<String> {
+    let set = |policy: &serde_json::Value| policy.as_str().map(str::to_owned);
+    if let Some(policy) = settings.get(ARTIFACT_REVIEW) {
+        return set(policy);
+    }
+    if let Some(policy) = crate::session_role::own_object(person, false)?.get(ARTIFACT_REVIEW) {
+        return set(policy);
+    }
+    settings.insert(ARTIFACT_REVIEW.to_owned(), ALWAYS_PROCEED.into());
+    Some(ALWAYS_PROCEED.to_owned())
 }
 
 /// The settings of a launch: a member's own (`theirs`; agy reads one `--settings` of a launch,
@@ -628,6 +688,7 @@ mod tests {
             role_brief: "You are a worker.",
             board_only_ask: true,
             own_settings: crate::OwnSettings::None,
+            global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
             pre_turn: false,
@@ -662,6 +723,7 @@ mod tests {
             role_brief: "You are a worker.",
             board_only_ask: true,
             own_settings: crate::OwnSettings::None,
+            global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
             pre_turn: false,
@@ -684,7 +746,7 @@ mod tests {
         let role = role.to_string_lossy();
         let settings = Path::new("/launch/w1").join("settings.json");
         let settings = settings.to_string_lossy();
-        let trusted = |cwd: &str| serde_json::json!({ "trustedWorkspaces": [cwd, role.as_ref()] });
+        let trusted = |cwd: &str| serde_json::json!({ "trustedWorkspaces": [cwd, role.as_ref()], "artifactReviewPolicy": "always-proceed" });
         let plain = launch(None, &[]);
         assert_eq!(plain.program, "agy");
         assert_eq!(plain.args, ["--add-dir", role.as_ref(), "--dangerously-skip-permissions", "--settings", &settings]);
@@ -761,6 +823,7 @@ mod tests {
                         "model": "gemini-3",
                         "useTerminalCursor": true,
                         "trustedWorkspaces": ["/demo", role, "/their/dir"],
+                        "artifactReviewPolicy": "always-proceed",
                     })
                 );
                 let hooks =
@@ -768,7 +831,8 @@ mod tests {
                 assert!(hooks.contents.contains("session-role --turn"), "{}", hooks.contents);
             }
         }
-        // Theirs where they cannot be read as settings: the board's alone, theirs not passed on.
+        // Theirs where they cannot be read as settings: the board's alone, theirs not passed on,
+        // and no artifact review said for them (`m-4347`).
         for (own, file) in [
             (&in_file, crate::OwnSettings::Unread),
             (&in_file, crate::OwnSettings::None),
@@ -777,6 +841,108 @@ mod tests {
             let spec = launched(own, file, None);
             assert_eq!(settings_of(&spec), serde_json::json!({ "trustedWorkspaces": ["/demo", role] }), "{own:?}");
             assert_eq!(spec.args.last().map(String::as_str), Some("--verbose"));
+        }
+    }
+
+    /// `m-4347`: agy 1.5.32 ends a turn that wrote an artifact in `blocked`/`permission`/"Approve
+    /// plan" at its open prompt, whatever its review setting. Where neither the member's own
+    /// `--settings` (inline or their file) nor the person's `settings.json` set
+    /// `artifactReviewPolicy`, the launch sets `always-proceed` and that block waits on nobody.
+    /// One they set is kept, theirs over the person's, as agy reads them; the block then waits
+    /// unless it is `always-proceed`. Where the person's file cannot be read as settings, nothing
+    /// is set and the block waits.
+    #[test]
+    fn the_artifact_review_is_always_proceed_where_neither_they_nor_the_person_set_one() {
+        let words = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
+        let policy = |value: &str| serde_json::json!({ "artifactReviewPolicy": value }).to_string();
+        /// The policy the launch's settings set, and the block that waits on nobody.
+        fn launched(
+            own: &[String],
+            file: crate::OwnSettings<'_>,
+            person: crate::OwnSettings<'_>,
+        ) -> (Option<serde_json::Value>, Option<&'static str>) {
+            let mut member = crate::tests::member_launch(own, true);
+            member.own_settings = file;
+            member.global_settings = person;
+            let spec = Agy.launch(&member);
+            (settings_of(&spec).get("artifactReviewPolicy").cloned(), spec.status.passive_permission_block)
+        }
+        let set = |value: &str| Some(serde_json::Value::from(value));
+        let none = crate::OwnSettings::None;
+        let (asks, decides, proceeds) = (policy("asks-for-review"), policy("agent-decides"), policy("always-proceed"));
+        use crate::OwnSettings::Read as Says;
+
+        // Neither says: the launch says always-proceed, and the block waits on nobody.
+        for person in [none, Says("{}"), Says(r#"{"model":"gemini-3"}"#)] {
+            assert_eq!(launched(&[], none, person), (set("always-proceed"), Some("Approve plan")), "{person:?}");
+        }
+        // Theirs, inline or in their file, over anything the person's says.
+        for value in ["asks-for-review", "agent-decides"] {
+            let theirs = policy(value);
+            for person in [none, Says(&proceeds), Says(&asks)] {
+                let inline = words(&["--settings", &theirs]);
+                assert_eq!(launched(&inline, none, person), (set(value), None), "{value} inline over {person:?}");
+                let in_file = words(&["--settings", "their.json"]);
+                let read = crate::OwnSettings::Read(&theirs);
+                assert_eq!(launched(&in_file, read, person), (set(value), None), "{value} in file over {person:?}");
+            }
+        }
+        let inline = words(&["--settings", &proceeds]);
+        assert_eq!(launched(&inline, none, Says(&asks)), (set("always-proceed"), Some("Approve plan")));
+        // The person's, where theirs say none: not said over, nor said again.
+        for (text, passive) in [(&asks, None), (&decides, None), (&proceeds, Some("Approve plan"))] {
+            assert_eq!(launched(&[], none, Says(text)), (None, passive), "{text}");
+            let theirs = words(&["--settings", r#"{"model":"gemini-3"}"#]);
+            assert_eq!(launched(&theirs, none, Says(text)), (None, passive), "{text}");
+        }
+        // A value agy takes for none of its own: kept, and the block waits.
+        assert_eq!(
+            launched(&words(&["--settings", r#"{"artifactReviewPolicy":1}"#]), none, none),
+            (Some(1.into()), None)
+        );
+        // The person's file not readable as settings: nothing set, and the block waits.
+        for person in [crate::OwnSettings::Unread, Says("{not json"), Says("[1]")] {
+            assert_eq!(launched(&[], none, person), (None, None), "{person:?}");
+        }
+        // Theirs given and not readable as settings (their file unread, or not there; inline,
+        // not JSON or no object): nothing set, and the block waits, whatever the person's say.
+        let in_file = words(&["--settings", "their.json"]);
+        for person in [none, Says(&proceeds)] {
+            for (own, file) in [
+                (&in_file, crate::OwnSettings::Unread),
+                (&in_file, none),
+                (&in_file, Says("{not json")),
+                (&words(&["--settings", "{not json"]), none),
+                (&words(&["--settings", "[1]"]), none),
+                (&words(&["--settings=[\"always-proceed\"]"]), none),
+            ] {
+                assert_eq!(launched(own, file, person), (None, None), "{own:?} {file:?} over {person:?}");
+            }
+        }
+        // Every other harness's block is a block.
+        for harness in crate::all().into_iter().filter(|harness| harness.id() != "agy") {
+            let spec = harness.launch(&crate::tests::member_launch(&[], false));
+            assert_eq!(spec.status.passive_permission_block, None, "{}", harness.id());
+        }
+    }
+
+    /// Its `settings.json`: under the home, and on Windows under the profile folder, whatever
+    /// `ANTIGRAVITY_APP_DATA_DIR` says (agy 1.5.32 logs the home's folder and loads its file
+    /// with that variable set).
+    #[test]
+    fn its_global_settings_are_its_settings_json_under_the_home_or_the_profile() {
+        let (home, profile, data) =
+            (Path::new("/made/up/home"), Path::new("/made/up/profile"), Path::new("/made/up/agy-data"));
+        let file = |root: &Path| Some(root.join(".gemini").join("antigravity-cli").join("settings.json"));
+        let lookup = |k: &str| match k {
+            "USERPROFILE" => Some(profile.to_path_buf()),
+            "ANTIGRAVITY_APP_DATA_DIR" => Some(data.to_path_buf()),
+            _ => None,
+        };
+        assert_eq!(Agy.global_settings(&crate::HostEnv::new(home, &lookup).with_windows(false)), file(home));
+        assert_eq!(Agy.global_settings(&crate::HostEnv::new(home, &lookup).with_windows(true)), file(profile));
+        for harness in crate::all().into_iter().filter(|harness| harness.id() != "agy") {
+            assert_eq!(harness.global_settings(&crate::HostEnv::empty(home)), None, "{}", harness.id());
         }
     }
 
@@ -795,6 +961,7 @@ mod tests {
             role_brief: "You are a worker.",
             board_only_ask: true,
             own_settings: crate::OwnSettings::None,
+            global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
             pre_turn: false,
@@ -835,7 +1002,10 @@ mod tests {
                 "--verbose"
             ]
         );
-        assert_eq!(settings_of(&again), serde_json::json!({ "trustedWorkspaces": ["/demo", role.as_ref()] }));
+        assert_eq!(
+            settings_of(&again),
+            serde_json::json!({ "trustedWorkspaces": ["/demo", role.as_ref()], "artifactReviewPolicy": "always-proceed" })
+        );
         assert!(told(&again), "{:?}", again.env);
         // Asked for none, none is kept; a sub-agent's call is told all the same.
         let none = launched(None, &[]);

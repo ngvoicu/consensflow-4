@@ -208,7 +208,7 @@ impl Harness for StandIn {
                 LaunchFile { path: script, contents: STANDIN.to_owned() },
                 LaunchFile { path: queue, contents: QUEUE.to_owned() },
             ],
-            status: StatusSource { settle_ms: self.settle_ms, first_turn_within_ms: 0 },
+            status: StatusSource { settle_ms: self.settle_ms, first_turn_within_ms: 0, passive_permission_block: None },
             briefed: true,
             conversation: cf_harness::Named::NotKept,
         }

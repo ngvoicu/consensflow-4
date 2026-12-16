@@ -108,41 +108,156 @@ impl BoardRuntime {
     }
 
     /// Whether `key`'s held task starts again now for `by`, and on what: its member neither gone,
-    /// stopped nor paused, no end of that terminal's awaited, no pane running there, and the
-    /// store's evidence ([`Self::held_evidence`]). Anything that cannot be read says no.
+    /// stopped nor paused, no end of that terminal's awaited, no pane running there, start tries
+    /// not spent for a message relaunch, and the store's evidence ([`Self::held_evidence`]).
+    /// Anything that cannot be read says no.
     pub(super) fn held_restart(&self, key: PaneKey, by: Relaunch) -> Option<HeldRestart> {
         let member = self.board.ledger().member(key.member).ok()??;
+        let slot_blocked = self.slots().get(&key).is_some_and(|slot| {
+            slot.live.is_some()
+                || slot.ends_unconfirmed
+                || slot.link_restart.is_some()
+                || (by == Relaunch::Message && slot.failed_starts >= START_TRIES)
+        });
         if self.closing.load(std::sync::atomic::Ordering::SeqCst)
             || member.left
             || member.stopped
             || self.is_paused(member.project_id)
+            || self.is_archived(member.project_id)
             || self.start_blocked(key).is_some()
-            || self.slots().get(&key).is_some_and(|slot| slot.live.is_some())
+            || slot_blocked
         {
             return None;
         }
         self.held_evidence(key, by).ok().flatten()
     }
 
-    /// In the transaction that commits `message`: the held task it wakes, if any. Only a note, or
-    /// an answer to the member's own question, to the member the task is held on, about that
-    /// task, from the person or the task's coordinator, read from the message as committed (an
-    /// answer goes to whoever holds the task it was asked about), never from what the caller
-    /// wrote. An answer the task's line keeps for its brief is read already, and wakes nothing.
-    pub(super) fn held_wake_of(&self, message: &Message) -> Result<Option<HeldWake>, BoardError> {
-        let (Party::Member(holder), Some(task_id)) = (&message.to, message.task_id) else { return Ok(None) };
+    /// In the transaction that commits `message`: the held task it wakes (if any) AND the honest
+    /// retry outcome (`Option<cf_proto::HeldRetry>`) for `BoardReply::Message` (`m-4492`).
+    ///
+    /// Returns `(None, None)` for every message that does not target a task with an active hold,
+    /// moving, or blocked refusal on its holder. When the message DOES target such a task from
+    /// an authorized sender (the user or the task's owner), returns either:
+    /// - `(Some(HeldWake), Some(HeldRetry::Taken))` when a fresh launch is scheduled, or
+    /// - `(None, Some(HeldRetry::NotTaken { why }))` with a plain state reason (never provider or
+    ///   quota cause!).
+    pub(super) fn held_wake_of(
+        &self,
+        message: &Message,
+    ) -> Result<(Option<HeldWake>, Option<cf_proto::HeldRetry>), BoardError> {
+        use cf_proto::HeldRetry;
+        let (Party::Member(holder), Some(task_id)) = (&message.to, message.task_id) else {
+            return Ok((None, None));
+        };
         if !matches!(message.kind, MessageKind::Note | MessageKind::Answer)
             || message.withheld.is_some()
             || message.read_at_ms.is_some()
         {
-            return Ok(None);
+            return Ok((None, None));
         }
-        let Some(task) = self.board.ledger().task(task_id)? else { return Ok(None) };
-        if message.from != Party::Person && message.from != self.board.owner_of(&task)? {
-            return Ok(None);
+        let ledger = self.board.ledger();
+        let Some(task) = ledger.task(task_id)? else {
+            return Ok((None, None));
+        };
+        let given = task.assignee == Some(*holder)
+            && matches!(task.state, TaskState::Queued | TaskState::Working | TaskState::Waiting);
+        if !given {
+            return Ok((None, None));
         }
+        let Some(fact) = ledger.refusal(*holder, Some(task_id))? else {
+            return Ok((None, None));
+        };
+        if matches!(fact.coverage, RefusalCoverage::Moved(_) | RefusalCoverage::Swapped) {
+            return Ok((None, None));
+        }
+        let owner = self.board.owner_of(&task)?;
+        if message.from != Party::Person && message.from != owner {
+            let why = match owner {
+                Party::Member(id) => format!(
+                    "only the task's owner (@{}) or the user can retry it",
+                    self.board.party_name(Party::Member(id))?
+                ),
+                Party::Person | Party::Board => "only the user can retry it".to_owned(),
+            };
+            return Ok((None, Some(HeldRetry::NotTaken { why })));
+        }
+        let Some(member) = ledger.member(*holder)? else {
+            return Ok((None, Some(HeldRetry::NotTaken { why: "its worker left the team".to_owned() })));
+        };
         let key = PaneKey { member: *holder, task: Some(task_id) };
-        Ok(self.held_restart(key, Relaunch::Message).map(|hold| HeldWake { key, hold }))
+        let not_taken = |why: String| Ok((None, Some(HeldRetry::NotTaken { why })));
+        if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            return not_taken("the host is closing".to_owned());
+        }
+        if member.left {
+            return not_taken(format!("@{} left the team", member.name));
+        }
+        if self.is_archived(member.project_id) {
+            return not_taken("the project is archived".to_owned());
+        }
+        if self.is_paused(member.project_id) {
+            return not_taken("the project is paused".to_owned());
+        }
+        if member.stopped {
+            return not_taken(format!("@{} is stopped", member.name));
+        }
+        // Check non-retryable refusal coverage BEFORE stop confirmation so blocked / interrupted
+        // moves report their exact state reason rather than a generic stop wait.
+        match fact.coverage {
+            RefusalCoverage::Blocked => {
+                return not_taken(format!("its move is blocked: only the user can stop @{}", member.name));
+            }
+            RefusalCoverage::Held(HeldWhy::MoveNotCommitted) => {
+                return not_taken("its move was interrupted".to_owned());
+            }
+            RefusalCoverage::Moving => {
+                return not_taken("its stop is not confirmed yet".to_owned());
+            }
+            RefusalCoverage::Held(_) => {
+                if let Some(h) = ledger.pending_handoff_get(task_id)? {
+                    if h.blocked {
+                        return not_taken(format!("its move is blocked: only the user can stop @{}", member.name));
+                    }
+                    return not_taken("its stop is not confirmed yet".to_owned());
+                }
+                if fact.stage_id.is_some() {
+                    return not_taken("its stop is not confirmed yet".to_owned());
+                }
+            }
+            RefusalCoverage::Moved(_) | RefusalCoverage::Swapped => return Ok((None, None)),
+        }
+        let (has_live, ends_unconfirmed, failed_starts, link_held) = {
+            let slots = self.slots();
+            match slots.get(&key) {
+                Some(slot) => (
+                    slot.live.is_some(),
+                    slot.ends_unconfirmed,
+                    slot.failed_starts >= START_TRIES,
+                    slot.link_restart.is_some(),
+                ),
+                None => (false, false, false, false),
+            }
+        };
+        let stop_unconfirmed = self.start_blocked(key).is_some()
+            || ends_unconfirmed
+            || ledger.stop_unproven(key.member, key.task)?
+            || ledger.latest_stop(key.member, key.task)?.is_none_or(|p| p.proven_at_ms.is_none());
+        if stop_unconfirmed {
+            return not_taken("its stop is not confirmed yet".to_owned());
+        }
+        if has_live {
+            return not_taken(format!("@{}'s terminal is already running", member.name));
+        }
+        if failed_starts {
+            return not_taken("it did not start twice: only the user can start it".to_owned());
+        }
+        if link_held {
+            return not_taken("its terminal is held: only the user can start it".to_owned());
+        }
+        match self.held_restart(key, Relaunch::Message) {
+            Some(hold) => Ok((Some(HeldWake { key, hold }), Some(HeldRetry::Taken))),
+            None => not_taken("its stop is not confirmed yet".to_owned()),
+        }
     }
 
     /// Once the message that woke it is committed, under the same turn: the task starts again,

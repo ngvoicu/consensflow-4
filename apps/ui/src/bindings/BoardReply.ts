@@ -3,6 +3,7 @@ import type { BoardView } from "./BoardView";
 import type { EffectiveSpecs } from "./EffectiveSpecs";
 import type { GlobalRulesView } from "./GlobalRulesView";
 import type { HarnessView } from "./HarnessView";
+import type { HeldRetry } from "./HeldRetry";
 import type { HistoryItemView } from "./HistoryItemView";
 import type { KeptTask } from "./KeptTask";
 import type { MemberView } from "./MemberView";
@@ -58,7 +59,12 @@ all_ended: boolean, } | { "reply": "memberRemoved", name: string, backup: string
  * Transient send-time indicator that the recipient was mid-turn (`Hold::Working`),
  * so the message is queued until the current turn ends or before finish (`ITCS-01`).
  */
-queued_while_working?: boolean, } | { "reply": "forYou", messages: Array<MessageView>, } | { "reply": "heard" } | { "reply": "teamNews", news?: string, revision?: string, } | { "reply": "logPage", messages: Array<MessageView>, has_more: boolean, } | { "reply": "inbox", messages: Array<MessageView>, 
+queued_while_working?: boolean, 
+/**
+ * Outcome of retrying a held task when this message targets one (`m-4492`).
+ * Left off the wire when the message is not about a held task.
+ */
+held_retry?: HeldRetry, } | { "reply": "forYou", messages: Array<MessageView>, } | { "reply": "heard" } | { "reply": "teamNews", news?: string, revision?: string, } | { "reply": "logPage", messages: Array<MessageView>, has_more: boolean, } | { "reply": "inbox", messages: Array<MessageView>, 
 /**
  * The member's place on the board, given with the first read of a pane whose harness
  * could not be handed it at launch.

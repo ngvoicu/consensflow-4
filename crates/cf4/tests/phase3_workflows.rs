@@ -398,7 +398,11 @@ fn a_note_before_the_answer_leaves_the_worker_waiting_for_its_question() {
     let ask = BoardCall::Ask { question: question.body.clone(), task_id: None };
     for text in render(
         ask,
-        BoardReply::Message { message: board.message_view(&question).unwrap(), queued_while_working: false },
+        BoardReply::Message {
+            message: board.message_view(&question).unwrap(),
+            queued_while_working: false,
+            held_retry: None,
+        },
     ) {
         assert!(text.contains(&format!("`{marker}`")), "{text}");
     }
@@ -447,8 +451,18 @@ fn dag_cycle_detection_and_coordinator_attention_work() {
     assert!(err.to_string().contains("cycle"), "{err}");
 
     // Coordinator attention alert delivers a durable note to the person.
-    assert!(board.tell_coordinator_attention(chief.id, "quota ran out", Some("429 rate limit")).unwrap());
-    assert!(!board.tell_coordinator_attention(w1.id, "not a coordinator", None).unwrap());
+    assert!(board
+        .tell_coordinator_attention(
+            chief.id,
+            cf_engine::Cause::ProviderRefusal {
+                kind: cf_engine::RefusalCause::Usage,
+                detail: "quota ran out",
+                said: Some("429 rate limit"),
+                backup_why: None,
+            },
+        )
+        .unwrap());
+    assert!(!board.tell_coordinator_attention(w1.id, cf_engine::Cause::Board("not a coordinator")).unwrap());
     let notes = board.ledger().unread_for_person(project.id).unwrap();
     assert_eq!(notes.len(), 1);
     assert!(

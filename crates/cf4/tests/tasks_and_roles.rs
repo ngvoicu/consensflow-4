@@ -1246,10 +1246,8 @@ fn a_task_whose_member_cannot_start_starts_over_with_its_backup_and_its_giver_is
         "w1 was tried twice"
     );
     let to_chief: String = messages_to_chief(&scene).into_iter().map(|m| m.body).collect::<Vec<_>>().join("\n");
-    assert!(
-        to_chief.contains("T-1 is moved to @w1-backup, w1's backup: w1 could not run it (harness exited during startup 2 times in a row). It finishes there."),
-        "{to_chief}"
-    );
+    assert!(to_chief.contains("T-1 is moved to @w1-backup, @w1's backup. It finishes there."), "{to_chief}");
+    assert!(!to_chief.contains("harness exited"), "no harness diagnostic to Chief: {to_chief}");
     assert!(!to_chief.contains("has not reached"), "told once: {to_chief}");
     assert!(member_shown(&scene, "w1").held.is_none(), "w1 holds nothing now");
 }
@@ -1389,23 +1387,33 @@ fn a_worker_out_of_credit_goes_to_its_backup_and_a_backup_out_of_quota_is_told_o
     std::fs::write(&steps, format!("cf4 inbox > /dev/null && {}\n", refusal("You have hit your usage limit"))).unwrap();
     scene.cf4(&["team", "backup", "w1", "--harness", "other", "--", &steps.to_string_lossy()]);
     scene.cf4(&["task", "new", "Write hello.txt", "--brief", "One word.", "--tier", "standard", "--role", "worker"]);
-    let held = "@w1-backup holds T-1 because its provider refused the turn (quota reached). This task has already \
-                moved to its backup. New tasks for this slot wait. Give T-1 to another member with task assign T-1 \
-                <member>, or resume it on @w1-backup by writing to it once it can run. Nothing will retry it on its own.";
+    let held = "T-1 is on hold with @w1-backup: it could not run there, and it already moved to a backup once. \
+                @w1-backup may be available again at any time, and nothing retries T-1 by itself. A new note from you \
+                to @w1-backup about T-1, or your answer to a question @w1-backup asked on it, tries it again once; \
+                the reply says whether it was taken. You can also reassign T-1 to another worker, or cancel it. \
+                Keep assigning work by role and tier as usual. Work given to @w1-backup by name waits behind T-1.";
     wait(30, "the backup's refusal told to Chief", || {
-        messages_to_chief(&scene).iter().any(|m| m.body.contains("@w1-backup holds T-1"))
+        messages_to_chief(&scene).iter().any(|m| m.body.contains("T-1 is on hold with @w1-backup"))
     });
     let all_bodies = || messages_to_chief(&scene).into_iter().map(|m| m.body).collect::<Vec<_>>().join("\n");
     let bodies = all_bodies();
     assert_eq!(bodies.matches(held).count(), 1, "{bodies}");
-    assert!(bodies.contains("T-1 is moved to @w1-backup"), "sanitized move notice to Chief: {bodies}");
-    assert!(!scene.cf4(&["inbox"]).contains("is moved to"));
-    for raw in ["402 Your credit", "credit balance is too low", "hit your usage limit"] {
-        assert!(!bodies.contains(raw), "not the provider's words ({raw}): {bodies}");
+    assert!(
+        bodies.contains("T-1 is moved to @w1-backup, @w1's backup. It finishes there."),
+        "sanitized move notice to Chief: {bodies}"
+    );
+    let person_inbox = scene.cf4(&["inbox"]);
+    assert!(!person_inbox.contains("is moved to"), "no move notice to Person: {person_inbox}");
+    assert!(
+        person_inbox.contains("@w1-backup holds T-1") && person_inbox.contains("quota reached"),
+        "Person receives the single technical diagnostic note for the held backup: {person_inbox}"
+    );
+    for raw in ["402 Your credit", "credit balance is too low", "hit your usage limit", "quota", "task assign"] {
+        assert!(!bodies.contains(raw), "not provider diagnostics or CLI syntax to Chief ({raw}): {bodies}");
     }
     // Time goes by: it is not told again.
     std::thread::sleep(std::time::Duration::from_secs(3));
-    assert_eq!(all_bodies().matches("@w1-backup holds T-1").count(), 1, "told once");
+    assert_eq!(all_bodies().matches("T-1 is on hold with @w1-backup").count(), 1, "told once");
     let task = scene.task("T-1");
     assert_eq!((task.assignee.as_deref(), task.state), (Some("w1-backup"), TaskState::Working));
     let attempt = task.refusal.expect("T-1 carries its refused attempt");
@@ -1458,16 +1466,9 @@ fn a_task_whose_harness_errs_or_asks_to_sign_in_and_stays_so_goes_to_the_backup(
         [Some("w1-backup".to_owned()), Some("w2-backup".to_owned()), Some("w3".to_owned())]
     );
     let told: String = messages_to_chief(&scene).into_iter().map(|m| m.body).collect::<Vec<_>>().join("\n");
-    assert!(
-        told.contains("T-1 is moved to @w1-backup, w1's backup: w1 could not run it (harness reported an error"),
-        "{told}"
-    );
-    assert!(
-        told.contains(
-            "T-2 is moved to @w2-backup, w2's backup: w2 could not run it (harness is waiting to be signed in"
-        ),
-        "{told}"
-    );
+    assert!(told.contains("T-1 is moved to @w1-backup, @w1's backup. It finishes there."), "{told}");
+    assert!(told.contains("T-2 is moved to @w2-backup, @w2's backup. It finishes there."), "{told}");
+    assert!(!told.contains("harness reported") && !told.contains("signed in"), "no diagnostics to Chief: {told}");
     assert!(!told.contains("T-3 is moved") && !told.contains("has not reached"), "{told}");
 }
 

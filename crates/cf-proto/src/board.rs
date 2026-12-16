@@ -1747,6 +1747,20 @@ fn default_one_page() -> u32 {
     1
 }
 
+/// Whether a note or answer written about a task on hold triggered a retry on its holder
+/// (`m-4492`). Left off the wire (`None`) for every message that is not about a task with a
+/// hold. Never carries provider, quota, credit, or harness diagnostics — only plain task/seat
+/// state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "state", rename_all = "camelCase")]
+#[ts(export)]
+pub enum HeldRetry {
+    /// The message qualified and the host scheduled one fresh launch attempt for the held task.
+    Taken,
+    /// The message was saved, and no retry was started: `why` names the plain board state.
+    NotTaken { why: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "reply", rename_all = "camelCase")]
 #[ts(export)]
@@ -1894,6 +1908,11 @@ pub enum BoardReply {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[ts(as = "Option<bool>", optional)]
         queued_while_working: bool,
+        /// Outcome of retrying a held task when this message targets one (`m-4492`).
+        /// Left off the wire when the message is not about a held task.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        held_retry: Option<HeldRetry>,
     },
     /// What [`BoardCall::ForYou`] lists.
     ForYou {
@@ -3174,14 +3193,35 @@ mod tests {
 
         let legacy_reply = json!({"reply": "message", "message": legacy_msg});
         let reply: BoardReply = from_value(legacy_reply).unwrap();
-        assert_eq!(reply, BoardReply::Message { message: view.clone(), queued_while_working: false });
+        assert_eq!(reply, BoardReply::Message { message: view.clone(), queued_while_working: false, held_retry: None });
         let reply_wire = to_value(&reply).unwrap();
         assert!(reply_wire.get("queued_while_working").is_none(), "{reply_wire}");
+        assert!(reply_wire.get("held_retry").is_none(), "{reply_wire}");
         assert_eq!(reply_wire, json!({"reply": "message", "message": to_value(&view).unwrap()}));
-        let queued_reply = BoardReply::Message { message: view, queued_while_working: true };
+        let queued_reply = BoardReply::Message { message: view.clone(), queued_while_working: true, held_retry: None };
         let queued_wire = to_value(&queued_reply).unwrap();
         assert_eq!(queued_wire["queued_while_working"], json!(true));
+        assert!(queued_wire.get("held_retry").is_none(), "{queued_wire}");
         assert_eq!(from_value::<BoardReply>(queued_wire).unwrap(), queued_reply);
+
+        // `BoardReply::Message.held_retry`: additive Protocol 22 field, omitted when None.
+        let taken_reply = BoardReply::Message {
+            message: view.clone(),
+            queued_while_working: false,
+            held_retry: Some(HeldRetry::Taken),
+        };
+        let taken_wire = to_value(&taken_reply).unwrap();
+        assert_eq!(taken_wire["held_retry"], json!({"state": "taken"}));
+        assert_eq!(from_value::<BoardReply>(taken_wire).unwrap(), taken_reply);
+
+        let not_taken_reply = BoardReply::Message {
+            message: view,
+            queued_while_working: false,
+            held_retry: Some(HeldRetry::NotTaken { why: "its stop is not confirmed yet".to_owned() }),
+        };
+        let not_taken_wire = to_value(&not_taken_reply).unwrap();
+        assert_eq!(not_taken_wire["held_retry"], json!({"state": "notTaken", "why": "its stop is not confirmed yet"}));
+        assert_eq!(from_value::<BoardReply>(not_taken_wire).unwrap(), not_taken_reply);
 
         // TS declarations expose the new optional fields cleanly.
         let call_ts = BoardCall::decl(&config);
@@ -3191,5 +3231,9 @@ mod tests {
         assert!(msg_ts.contains("truncated?: boolean"), "{msg_ts}");
         let reply_ts = BoardReply::decl(&config);
         assert!(reply_ts.contains("queued_while_working?: boolean"), "{reply_ts}");
+        assert!(reply_ts.contains("held_retry?: HeldRetry"), "{reply_ts}");
+        let retry_ts = HeldRetry::decl(&config);
+        assert!(retry_ts.contains("\"state\": \"taken\""), "{retry_ts}");
+        assert!(retry_ts.contains("\"state\": \"notTaken\""), "{retry_ts}");
     }
 }

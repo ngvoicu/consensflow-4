@@ -58,30 +58,22 @@ impl BoardRuntime {
         let mut events = pane.subscribe_lifecycle();
         // What was reported before this began to listen.
         let now = pane.snapshot();
-        self.notice_status(key, &pane_id, &pane, now.root_status.as_ref());
-        if let Some(root) = now.root_status {
-            let (me, pid) = (Arc::clone(&self), pane_id.clone());
-            let _ = tokio::task::spawn_blocking(move || me.reported(key, &pid, Some((root.state, root.msg)))).await;
+        if now.root_status.is_some() {
+            self.heard(key, &pane_id, &pane, now.root_status).await;
+        } else {
+            self.notice_status(key, &pane_id, &pane, None);
         }
         let mut alive = now.alive;
         while alive {
             match events.recv().await {
                 // With no root report, the harness has taken its report back.
-                Ok(PaneLifecycleEvent::StatusChanged { root, .. }) => {
-                    self.notice_status(key, &pane_id, &pane, root.as_ref());
-                    let (me, pid) = (Arc::clone(&self), pane_id.clone());
-                    let report = root.map(|root| (root.state, root.msg));
-                    let _ = tokio::task::spawn_blocking(move || me.reported(key, &pid, report)).await;
-                }
+                Ok(PaneLifecycleEvent::StatusChanged { root, .. }) => self.heard(key, &pane_id, &pane, root).await,
                 Ok(PaneLifecycleEvent::Exited { .. }) | Err(broadcast::error::RecvError::Closed) => {
                     alive = false;
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     let now = pane.snapshot();
-                    self.notice_status(key, &pane_id, &pane, now.root_status.as_ref());
-                    let (me, pid) = (Arc::clone(&self), pane_id.clone());
-                    let report = now.root_status.map(|root| (root.state, root.msg));
-                    let _ = tokio::task::spawn_blocking(move || me.reported(key, &pid, report)).await;
+                    self.heard(key, &pane_id, &pane, now.root_status).await;
                     alive = now.alive;
                 }
             }
@@ -92,6 +84,22 @@ impl BoardRuntime {
         // too, so that nothing of a terminal that is gone works on in the project's folder.
         let me = Arc::clone(&self);
         let _ = tokio::task::spawn_blocking(move || me.end_leftovers(&pane)).await;
+    }
+
+    /// What a terminal's harness reports, as the board takes it ([`LivePane::hear`]): for the
+    /// notes the person may need of it, then for its turn and its telling.
+    pub(super) async fn heard(
+        self: &Arc<Self>,
+        key: PaneKey,
+        pane_id: &str,
+        pane: &Arc<PaneHandle>,
+        root: Option<cf_proto::Osc7501Record>,
+    ) {
+        let root = self.hear(key, pane_id, root);
+        self.notice_status(key, pane_id, pane, root.as_ref());
+        let (me, pid) = (Arc::clone(self), pane_id.to_owned());
+        let report = root.map(|root| (root.state, root.msg));
+        let _ = tokio::task::spawn_blocking(move || me.reported(key, &pid, report)).await;
     }
 
     /// What a terminal's harness reports, for the notes the person may need of it: one that
@@ -276,16 +284,14 @@ impl BoardRuntime {
                     .and_then(|slot| slot.live.as_ref())
                     .is_some_and(|live| live.pane_id == pane_id);
                 if still && its {
-                    let why = "harness is waiting to be signed in";
                     let until = me.wall_now().saturating_add_ms(DEFAULT_QUOTA_COOLDOWN_MS);
-                    if me.moved_to_backup_for(key, why, Some(&pane_id), None) == FailoverOutcome::NotEligible
+                    if me.moved_to_backup_for(key, &Cause::SignIn, Some(&pane_id), None) == FailoverOutcome::NotEligible
                         && key.task.is_none()
                     {
                         me.notify_coordinator_attention(
                             "tell_coordinator_attention_signin",
                             key,
-                            Attention::Blocked(why),
-                            None,
+                            Attention::Blocked(Cause::SignIn),
                             until,
                         );
                     }
@@ -821,12 +827,8 @@ impl BoardRuntime {
         let rate = refusal.as_ref().is_some_and(|r| r.refused == cf_harness::record::Refused::Rate);
         // What its harness said of it (its terminal's status line), else what its record says the
         // turn ended in.
-        let mut said = said.or_else(|| turn_error.filter(|_| refused.is_none()).map(|error| error.said));
-        let why = match (&refused, said.as_deref()) {
-            (Some(refused), _) => refused.why(),
-            (None, Some(said)) => format!("harness reported an error: {said}"),
-            (None, None) => "harness reported an error".to_owned(),
-        };
+        let said = said.or_else(|| turn_error.filter(|_| refused.is_none()).map(|error| error.said));
+        let harness_cause = Cause::HarnessError { said: said.as_deref(), rested_note: None };
         if let Some(observed) = refusal.as_ref() {
             if self.on_refusal(key, pane_id, observed, |live| {
                 live.error_seq == error_seq && live.telling.state() == Some(ProgramState::Error)
@@ -842,7 +844,7 @@ impl BoardRuntime {
                 self.finish_pending_exit(key, pane_id);
                 return;
             }
-        } else if self.moved_to_backup_for(key, &why, Some(pane_id), None) != FailoverOutcome::NotEligible {
+        } else if self.moved_to_backup_for(key, &harness_cause, Some(pane_id), None) != FailoverOutcome::NotEligible {
             return;
         }
         // An error in a task's terminal after its task was reported done is no error of work
@@ -850,34 +852,24 @@ impl BoardRuntime {
         let counts = refused.is_none()
             && (key.task.is_none() || self.board.work_under_way(key.member, key.task).unwrap_or(false));
         let rested = if counts { self.rested_for_errors_in_a_row(key.member, now_ms) } else { None };
-        if let Some(rested) = &rested {
-            said = Some(match said {
-                Some(said) => format!("{said}\n{rested}"),
-                None => rested.clone(),
-            });
-        }
         if key.task.is_none() {
             // A provider's refusal blocks the seat; any other error failed this turn alone.
-            let (attention, attention_said) = match &refused {
-                Some(refused) => (Attention::Blocked(&why), Some(refused.said.as_str())),
-                None => (Attention::TurnFailed, said.as_deref()),
+            let attention = match &refused {
+                Some(refused) => Attention::Blocked(refused.as_cause()),
+                None => Attention::TurnFailed(Cause::HarnessError { said: said.as_deref(), rested_note: None }),
             };
             let until = match cooldown {
                 Some(rest) => rest.until_ms,
                 None if rate => now_ms,
                 None => now_ms.saturating_add_ms(DEFAULT_QUOTA_COOLDOWN_MS),
             };
-            self.notify_coordinator_attention(
-                "tell_coordinator_attention_error",
-                key,
-                attention,
-                attention_said,
-                until,
-            );
+            self.notify_coordinator_attention("tell_coordinator_attention_error", key, attention, until);
         }
         let trouble = match &refused {
-            Some(refused) => Trouble::Refused { why: &refused.reason, said: &refused.said },
-            None => Trouble::HarnessError { said: said.as_deref() },
+            Some(refused) => Trouble::Refused(refused.as_cause()),
+            None => {
+                Trouble::HarnessError(Cause::HarnessError { said: said.as_deref(), rested_note: rested.as_deref() })
+            }
         };
         if !rate {
             warn_err("tell_of_error_stood", self.board.tell_of(key.member, key.task, &trouble));
@@ -1075,18 +1067,13 @@ impl BoardRuntime {
                     self.notify_coordinator_attention(
                         "tell_coordinator_attention_refusal",
                         key,
-                        Attention::Blocked(&refused.why()),
-                        Some(&refused.said),
+                        Attention::Blocked(refused.as_cause()),
                         refused.cooldown().map_or(now_ms, |rest| rest.until_ms),
                     );
                 } else if refusal.refused != cf_harness::record::Refused::Rate {
                     warn_err(
                         "tell_of_refused",
-                        self.board.tell_of(
-                            key.member,
-                            key.task,
-                            &Trouble::Refused { why: &refused.reason, said: &refused.said },
-                        ),
+                        self.board.tell_of(key.member, key.task, &Trouble::Refused(refused.as_cause())),
                     );
                 }
             }
@@ -1626,7 +1613,10 @@ impl BoardRuntime {
         }
         // Its member cannot run its task: the task goes to the member's backup, if it has one.
         if let Some(why) = gave_up {
-            if matches!(self.moved_to_backup(key, &why), FailoverOutcome::Moved | FailoverOutcome::Blocked) {
+            if matches!(
+                self.moved_to_backup(key, &Cause::TerminalFailure { why: &why }),
+                FailoverOutcome::Moved | FailoverOutcome::Blocked
+            ) {
                 return;
             }
         }

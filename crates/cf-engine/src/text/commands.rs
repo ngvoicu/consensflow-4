@@ -3,7 +3,8 @@
 //! `cf4`'s parity test verifies `commands(role, has_leads)` stays aligned with
 //! `catalog::OPERATIONS` for every role and both `has_leads` values.
 
-use cf_proto::{BoardLinkAction, BoardLinkState, BoardLinkView, MemberRole, MessageKind};
+use cf_proto::board::HeldWhy;
+use cf_proto::{BoardLinkAction, BoardLinkState, BoardLinkView, Coverage, MemberRole, MessageKind};
 
 use super::Channel;
 
@@ -429,6 +430,65 @@ pub fn guidance_for(
             Some(format!("Answer by calling `answer` with `message_id: \"{message}\"`."))
         }
         _ => None,
+    }
+}
+
+/// Non-diagnostic backup clause `[B]` for a task on hold (`T-1393 §4.2` / `§4.3`), never
+/// exposing another team member's cooldown kind.
+pub fn held_backup_clause(why: &HeldWhy) -> String {
+    match why {
+        HeldWhy::NoBackup => "it has no backup".to_owned(),
+        HeldWhy::BackupLeft => "its backup left the team".to_owned(),
+        HeldWhy::BackupStopped => "its backup is stopped".to_owned(),
+        HeldWhy::BackupBusy { task } => format!("its backup is busy with {task}"),
+        HeldWhy::BackupHeld { .. } => "its backup cannot take it now".to_owned(),
+        HeldWhy::AlreadyMoved | HeldWhy::AlreadySwapped => "it already moved to a backup once".to_owned(),
+        HeldWhy::MoveNotCommitted { to } => {
+            if to.is_empty() {
+                "its move was interrupted".to_owned()
+            } else {
+                format!("its move to @{to} was interrupted")
+            }
+        }
+    }
+}
+
+/// Per-channel action calls for a coordinator reading a refused/held task line (`T-1393 §4.3`).
+///
+/// Never mixes CLI `cf4` syntax into `Channel::Mcp` or MCP tool names into `Channel::Cli`.
+/// Emits a Retry call ONLY for states where a note actually retries the task (never for
+/// `MoveNotCommitted`, `Blocked`, `Moving`, `Moved`, or `Swapped`).
+pub fn held_task_actions(channel: Channel, task: &str, member: &str, coverage: &Coverage) -> Option<String> {
+    let (reassign, cancel) = match channel {
+        Channel::Cli => {
+            (format!("Reassign: cf4 task assign {task} <name>."), format!("Cancel: cf4 task cancel {task}."))
+        }
+        Channel::Mcp => (
+            format!("Reassign: call `task_assign` with `task_id: \"{task}\"` and `member`."),
+            format!("Cancel: call `task_cancel` with `task_id: \"{task}\"`."),
+        ),
+    };
+    match coverage {
+        Coverage::Held { why: HeldWhy::MoveNotCommitted { .. } } => Some(format!("{reassign} {cancel}")),
+        Coverage::Held { .. } => {
+            if member.is_empty() {
+                Some(format!("{reassign} {cancel}"))
+            } else {
+                let retry = match channel {
+                    Channel::Cli => format!("Retry: cf4 say {member} --task {task} \"<text>\"."),
+                    Channel::Mcp => {
+                        format!("Retry: call `say` with `to: \"{member}\"`, `task_id: \"{task}\"` and `body`.")
+                    }
+                };
+                Some(format!("{retry} {reassign} {cancel}"))
+            }
+        }
+        Coverage::Blocked { .. } => Some(if member.is_empty() {
+            "Only the user can stop it.".to_owned()
+        } else {
+            format!("Only the user can stop {member}.")
+        }),
+        Coverage::Moving { .. } | Coverage::Moved { .. } | Coverage::Swapped { .. } => None,
     }
 }
 

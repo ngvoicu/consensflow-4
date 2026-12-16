@@ -37,6 +37,10 @@ impl Harness for Seen {
         self.real.own_settings(env, own_args)
     }
 
+    fn global_settings(&self, env: &cf_harness::HostEnv<'_>) -> Option<PathBuf> {
+        self.real.global_settings(env)
+    }
+
     fn names_a_conversation(&self, own_args: &[String]) -> bool {
         self.real.names_a_conversation(own_args)
     }
@@ -45,10 +49,13 @@ impl Harness for Seen {
         self.real.working_line_is_title()
     }
 
+    /// The mock's terminal, its status read as the adapter's launch says.
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let real = self.real.launch(member);
+        let mut spec = MockHarness(self.real.id()).launch(member);
+        spec.status.passive_permission_block = real.status.passive_permission_block;
         self.launched.lock().unwrap().push((real.args, real.files));
-        MockHarness(self.real.id()).launch(member)
+        spec
     }
 }
 
@@ -175,6 +182,54 @@ async fn a_members_own_arguments_are_kept_as_given_and_dropped_from_its_launch_o
     in_p(&rt, change("w2", None, Vec::new()));
     assert!(member(&rt, &p, "w2").args.is_empty());
     assert!(view_of(&rt, "w2").args.is_empty());
+}
+
+/// `m-4347`: an agy launch reads the person's own `settings.json` (under the home), never writes
+/// it: where neither it nor the member's own `--settings` set `artifactReviewPolicy`, the launch's
+/// settings set `always-proceed`, and its terminal takes "Approve plan" for no block. One they
+/// set is kept, the member's over the person's, and "Approve plan" is a block unless it is
+/// `always-proceed`.
+#[tokio::test]
+async fn an_agy_launch_reads_the_persons_settings_and_never_writes_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (rt, launched) = seen_runtime(tmp.path(), &["agy"]);
+    let p = project_with_chief(&rt, tmp.path(), "p");
+    let person = tmp.path().join(".gemini").join("antigravity-cli").join("settings.json");
+    std::fs::create_dir_all(person.parent().unwrap()).unwrap();
+    std::fs::write(Path::new(&p.dir).join("s.json"), r#"{"artifactReviewPolicy":"agent-decides"}"#).unwrap();
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "agy", None, None);
+    let key = routed_task_on(&rt, &p, &w1);
+    let launch = |own: &[String], persons: Option<&str>| {
+        match persons {
+            Some(text) => std::fs::write(&person, text).unwrap(),
+            // None: the file is not there.
+            None => assert!(!person.exists()),
+        }
+        let before = std::fs::read(&person).ok().zip(std::fs::metadata(&person).and_then(|m| m.modified()).ok());
+        set_args(&rt, &w1, own);
+        rt.start_pane(&member(&rt, &p, "w1"), key);
+        let (args, files) = launched.lock().unwrap().pop().expect("a launch");
+        let passive = rt.slots()[&key].live.as_ref().expect("its terminal").passive_permission_block;
+        rt.end_pane(key);
+        let after = std::fs::read(&person).ok().zip(std::fs::metadata(&person).and_then(|m| m.modified()).ok());
+        assert_eq!(after, before, "the person's settings are as they were, byte for byte");
+        let path = given(&args, "--settings");
+        let file = files.iter().find(|file| [file.path.to_string_lossy().into_owned()] == path[..]).unwrap();
+        let settings: serde_json::Value = serde_json::from_str(&file.contents).unwrap();
+        (settings.get("artifactReviewPolicy").and_then(|policy| policy.as_str().map(str::to_owned)), passive)
+    };
+    let set = |policy: &str| Some(policy.to_owned());
+    // Neither says: always-proceed.
+    assert_eq!(launch(&[], None), (set("always-proceed"), Some("Approve plan")));
+    assert_eq!(launch(&[], Some(r#"{"model":"gemini-3"}"#)), (set("always-proceed"), Some("Approve plan")));
+    // The person's, not said over nor again.
+    assert_eq!(launch(&[], Some(r#"{"artifactReviewPolicy":"asks-for-review"}"#)), (None, None));
+    assert_eq!(launch(&[], Some(r#"{"artifactReviewPolicy":"always-proceed"}"#)), (None, Some("Approve plan")));
+    // The member's own file over the person's.
+    assert_eq!(
+        launch(&words("--settings s.json"), Some(r#"{"artifactReviewPolicy":"always-proceed"}"#)),
+        (set("agent-decides"), None)
+    );
 }
 
 /// A harness whose record says a model the person picked in its terminal (`/model`), after the

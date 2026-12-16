@@ -238,7 +238,7 @@ impl Harness for Pi {
                 LaunchFile { path: role, contents: member.role_brief.to_owned() },
             ],
             door: DeliveryDoor::File { path: door },
-            status: StatusSource { settle_ms: 500, first_turn_within_ms: 0 },
+            status: StatusSource { settle_ms: 500, first_turn_within_ms: 0, passive_permission_block: None },
             briefed: true,
             // Unified last reply from Pi's own session transcript (`ARCH-14`).
         }
@@ -267,6 +267,7 @@ mod tests {
             role_brief: "You are a worker.",
             board_only_ask: true,
             own_settings: crate::OwnSettings::None,
+            global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
             pre_turn: false,
@@ -588,6 +589,7 @@ console.log('done')
                 role_brief: "",
                 board_only_ask: false,
                 own_settings: crate::OwnSettings::None,
+                global_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 specmint: None,
                 pre_turn: false,
@@ -757,6 +759,7 @@ console.log(JSON.stringify({ said: said ?? null, waited: Date.now() - started })
             role_brief: "",
             board_only_ask: false,
             own_settings: crate::OwnSettings::None,
+            global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             specmint: None,
             pre_turn: false,

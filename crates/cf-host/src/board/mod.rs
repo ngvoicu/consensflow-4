@@ -14,7 +14,10 @@ use std::time::{Duration, Instant};
 
 use cf_base::env::Env;
 use cf_base::time::SystemClock;
-use cf_engine::{text, Attention, Board, BoardError, Caller, GaveUp, Hold, Step, Telling, Trouble, Way};
+use cf_engine::{
+    text, Attention, Board, BoardError, Caller, Cause, GaveUp, Hold, OwnedCause, RefusalCause, Step, Telling, Trouble,
+    Way,
+};
 use cf_harness::{Conversation, DeliveryDoor, Harness, McpServer, MemberLaunch, Named, QuotaScope};
 use cf_ledger::{Ledger, Member, Party, Project};
 use cf_panes::{PaneConfig, PaneHandle, PaneLifecycleEvent};
@@ -50,6 +53,7 @@ mod watchers;
 mod tests;
 
 use error_streak::{ErrorStreaks, CONSECUTIVE_ERROR_COOLDOWN_AFTER, REPEATED_ERRORS};
+use exchange::AutoExchange;
 use input_owner::PaneInputOwner;
 #[cfg(all(test, unix))]
 pub(crate) use member_link::fixture;
@@ -395,6 +399,16 @@ struct LivePane {
     /// it), and whether the person was told of it: told once while it stands, with one wait
     /// timed for it. Forgotten once it is over.
     blocked_state: Option<(Option<cf_proto::BlockedKind>, Option<String>, bool)>,
+    /// The words of a permission block its launch says waits on nobody
+    /// ([`cf_harness::StatusSource::passive_permission_block`]): taken for what it is
+    /// ([`LivePane::taken`]) wherever its harness's report is heard or shown.
+    passive_permission_block: Option<&'static str>,
+    /// How its watcher took the passive block it heard last ([`LivePane::hear`]): the wait it is
+    /// (`blocked_seq`) and the state it was taken for. The same wait reported again (a change of
+    /// a sub-status, a lagged read) is taken alike, so that no state it was not in is made up for
+    /// it: a turn's end taken again as an idle prompt would close the screen the person opened
+    /// there (`/artifact`). Forgotten with any other report.
+    passive_taken: Option<(Option<u64>, ProgramState)>,
     /// Where this terminal's harness's adapter answers prompts it reads in a log of its own
     /// ([`Harness::supports_auto_answer`]): that log, and its size as the pane was started. What
     /// was there before is not read.
@@ -420,7 +434,54 @@ struct LivePane {
     first: FirstAttempt,
 }
 
+/// What a harness reports, as the board takes it: the permission block its launch says waits on
+/// nobody (`passive`: agy's "Approve plan" under `always-proceed`, at its open prompt) is the end
+/// of the turn it ended (`in_turn`), or out of a turn an idle prompt, such as a conversation taken
+/// up in it starts at; the same wait taken before (`before`: its `blocked_seq`, and the state it
+/// was taken for) is taken alike. Any other report, and any other block (a tool's, a question, a
+/// sign-in, the folder's trust), as reported.
+fn passive_block_taken(
+    root: cf_proto::Osc7501Record,
+    passive: Option<&str>,
+    before: Option<(Option<u64>, ProgramState)>,
+    in_turn: bool,
+) -> cf_proto::Osc7501Record {
+    if !is_passive_block(&root, passive) {
+        return root;
+    }
+    let state = before
+        .filter(|(wait, _)| *wait == root.blocked_seq)
+        .map_or(if in_turn { ProgramState::Done } else { ProgramState::Idle }, |(_, state)| state);
+    cf_proto::Osc7501Record { state, kind: None, msg: None, blocked_seq: None, ..root }
+}
+
+/// Whether `root` is the permission block a launch says waits on nobody, in its words exactly.
+fn is_passive_block(root: &cf_proto::Osc7501Record, passive: Option<&str>) -> bool {
+    passive.is_some_and(|words| {
+        root.state == ProgramState::Blocked
+            && root.kind == Some(cf_proto::BlockedKind::Permission)
+            && root.msg.as_deref() == Some(words)
+    })
+}
+
 impl LivePane {
+    /// What its harness reports, as the board takes it ([`passive_block_taken`]).
+    fn taken(&self, root: cf_proto::Osc7501Record) -> cf_proto::Osc7501Record {
+        passive_block_taken(root, self.passive_permission_block, self.passive_taken, self.telling.in_turn())
+    }
+
+    /// What its harness reports, as its watcher hears it: as the board takes it ([`Self::taken`]),
+    /// how a passive block was taken remembered for the same wait reported again.
+    fn hear(&mut self, root: Option<cf_proto::Osc7501Record>) -> Option<cf_proto::Osc7501Record> {
+        let wait = root
+            .as_ref()
+            .filter(|root| is_passive_block(root, self.passive_permission_block))
+            .map(|root| root.blocked_seq);
+        let taken = root.map(|root| self.taken(root));
+        self.passive_taken = wait.zip(taken.as_ref().map(|taken| taken.state));
+        taken
+    }
+
     /// Whether its session may hold an older role brief than the one of `revision`: the launch's,
     /// which its harness brings into each session it begins here, or, in a conversation taken up
     /// and not given the brief since, one from before this launch.
@@ -785,8 +846,12 @@ const MODEL_UNAVAILABLE_HOLD_MS: u64 = 24 * 60 * 60 * 1000;
 /// Why a member cannot go on, from its provider's refusal, in the board's words (when a limit
 /// resets, where its record says), and what its harness wrote of it.
 struct Refused {
+    kind: cf_harness::record::Refused,
     reason: String,
     said: String,
+    /// Raw provider text preserved even for standing seats so the single `Party::Person`
+    /// diagnostic note keeps full provider detail (`m-4431`).
+    raw_said: String,
     until_ms: Option<EpochMs>,
     scope: QuotaScope,
 }
@@ -833,7 +898,21 @@ impl BoardRuntime {
         use cf_harness::record::Refused as Kind;
         if member.is_some_and(|m| m.standing()) && matches!(refusal.refused, Kind::Usage | Kind::Credits) {
             let reason = Refused::heading(refusal.refused, scope);
-            return Refused { said: reason.clone(), reason, scope, until_ms: None };
+            let with_reset = match refusal.resets_at_ms.map(EpochMs::from_raw).filter(|at| *at > now) {
+                Some(at) if refusal.refused == Kind::Usage => {
+                    let minutes = at.saturating_sub(now).div_ceil(60_000);
+                    format!("{reason}; resets in about {} h {} min", minutes / 60, minutes % 60)
+                }
+                _ => reason.clone(),
+            };
+            return Refused {
+                kind: refusal.refused,
+                said: reason,
+                reason: with_reset,
+                raw_said: refusal.said.clone(),
+                scope,
+                until_ms: None,
+            };
         }
         Refused::of(refusal, now, scope)
     }
@@ -868,7 +947,7 @@ impl Refused {
             cf_harness::record::Refused::ModelUnavailable => "model unavailable or moved".to_owned(),
         };
         let said = if refusal.refused == R::Rate { "Too many requests".to_owned() } else { refusal.said.clone() };
-        Self { reason, said, until_ms, scope }
+        Self { kind: refusal.refused, reason, said, raw_said: refusal.said.clone(), until_ms, scope }
     }
 
     /// Until when (epoch ms) routed tasks bypass this member for its backup: an unavailable
@@ -883,9 +962,37 @@ impl Refused {
         Some(Cooldown { until_ms: self.until_ms?, reason: &self.reason })
     }
 
-    /// The board's words with the harness's one-line explanation, for a task moved to a backup.
-    fn why(&self) -> String {
-        format!("{}: {}", self.reason, self.said)
+    fn refusal_cause(&self) -> RefusalCause {
+        match self.kind {
+            cf_harness::record::Refused::Usage => RefusalCause::Usage,
+            cf_harness::record::Refused::Credits => RefusalCause::Credit,
+            cf_harness::record::Refused::Rate => RefusalCause::Rate,
+            cf_harness::record::Refused::ModelUnavailable => RefusalCause::ModelUnavailable,
+        }
+    }
+
+    /// Diagnostic detail combining the board's `heading` with any reset timing from `self.reason`.
+    fn diagnostic_detail(&self, heading: &str) -> String {
+        if heading != "quota reached" {
+            if let Some(rest) = self.reason.strip_prefix("quota reached") {
+                return format!("{heading}{rest}");
+            }
+        }
+        if self.reason == "quota reached" {
+            heading.to_owned()
+        } else {
+            self.reason.clone()
+        }
+    }
+
+    /// Typed [`Cause`] for diagnostic/non-diagnostic notice wording (`m-4431`).
+    fn as_cause(&self) -> Cause<'_> {
+        Cause::ProviderRefusal {
+            kind: self.refusal_cause(),
+            detail: &self.reason,
+            said: Some(&self.said),
+            backup_why: None,
+        }
     }
 }
 
@@ -2565,6 +2672,38 @@ impl BoardRuntime {
     fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<PaneKey, TerminalSlot>> {
         // A panic while the map was held leaves the map as it was; it is still the truth.
         self.terminals.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// What the terminal `key` runs reports, as the board takes it ([`LivePane::taken`]), when
+    /// `pane_id` is the pane it runs; as reported when it is not.
+    fn taken(
+        &self,
+        key: PaneKey,
+        pane_id: &str,
+        root: Option<cf_proto::Osc7501Record>,
+    ) -> Option<cf_proto::Osc7501Record> {
+        let root = root?;
+        let slots = self.slots();
+        let live = slots.get(&key).and_then(|slot| slot.live.as_ref()).filter(|live| live.pane_id == pane_id);
+        Some(match live {
+            Some(live) => live.taken(root),
+            None => root,
+        })
+    }
+
+    /// What the terminal `key` runs reports, as its watcher hears it ([`LivePane::hear`]), when
+    /// `pane_id` is the pane it runs; as reported when it is not.
+    fn hear(
+        &self,
+        key: PaneKey,
+        pane_id: &str,
+        root: Option<cf_proto::Osc7501Record>,
+    ) -> Option<cf_proto::Osc7501Record> {
+        let mut slots = self.slots();
+        match slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| live.pane_id == pane_id) {
+            Some(live) => live.hear(root),
+            None => root,
+        }
     }
 
     fn is_working(&self, key: PaneKey) -> bool {

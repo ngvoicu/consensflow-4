@@ -148,7 +148,9 @@ fn a_task_its_member_cannot_run_starts_over_with_its_backup_finishes_there_and_i
     let w1_in_task = board.caller(Some(&format!("p-w1/{}", task.id))).unwrap();
     board.inbox(&w1_in_task, &project).unwrap();
     assert_eq!(board.reread(task.id).unwrap().state, TaskState::Working);
-    let moved = board.moved_to_backup(w1.id, task.id, "its harness ended as it started").unwrap();
+    let moved = board
+        .moved_to_backup(w1.id, task.id, &Cause::TerminalFailure { why: "its harness ended as it started" })
+        .unwrap();
     assert_eq!(moved.map(|m| m.name).as_deref(), Some("w1-backup"));
     // The backup holds it, given afresh, in a terminal of its own; it was first w1's.
     let now = board.reread(task.id).unwrap();
@@ -163,16 +165,16 @@ fn a_task_its_member_cannot_run_starts_over_with_its_backup_finishes_there_and_i
         "{}",
         given[0].body
     );
-    // Its giver is told, in one line.
+    // Its giver (Lead) is told in one line without provider/harness cause (`m-4431`).
     let told = board.ledger().unread_for_member(member_of(&lead).id).unwrap();
     assert_eq!(told.len(), 1, "{told:?}");
     assert_eq!(
         told[0].body,
-        format!("{} is moved to @w1-backup, w1's backup: w1 could not run it (its harness ended as it started). It finishes there.", task_label(task.id))
+        format!("{} is moved to @w1-backup, @w1's backup. It finishes there.", task_label(task.id))
     );
     // Once moved, it finishes there: never moved again, nor back.
-    assert!(board.moved_to_backup(backup.id, task.id, "again").unwrap().is_none());
-    assert!(board.moved_to_backup(w1.id, task.id, "again").unwrap().is_none());
+    assert!(board.moved_to_backup(backup.id, task.id, &Cause::Board("again")).unwrap().is_none());
+    assert!(board.moved_to_backup(w1.id, task.id, &Cause::Board("again")).unwrap().is_none());
     assert_eq!(board.ledger().unread_for_member(member_of(&lead).id).unwrap().len(), 1, "told once");
     // While the backup still holds `task`, the slot is busy (`A2-01`): `second` waits in line
     // until `task` is accepted on the backup, then dispatches to w1.
@@ -185,7 +187,10 @@ fn a_task_its_member_cannot_run_starts_over_with_its_backup_finishes_there_and_i
     let second = board.reread(second.id).unwrap();
     assert_eq!((second.state, holder(&board, &second).as_deref()), (TaskState::Queued, Some("w1")));
     // A task not yet read starts with the backup with no word of changes.
-    board.moved_to_backup(w1.id, second.id, "its terminal could not be started").unwrap().unwrap();
+    board
+        .moved_to_backup(w1.id, second.id, &Cause::TerminalFailure { why: "its terminal could not be started" })
+        .unwrap()
+        .unwrap();
     let given = board.ledger().unread_for_member(backup.id).unwrap();
     assert_eq!(given.len(), 1);
     assert!(!given[0].body.contains("could not go on"), "{}", given[0].body);
@@ -212,7 +217,10 @@ fn a_task_sent_back_and_then_moved_carries_what_sent_it_back_to_the_backup() {
     board.rework(&lead, &project, task.id, "No full stop either: just hi.").unwrap();
     // w1 never reads the second note: its harness cannot run it.
     assert_eq!(board.reread(task.id).unwrap().state, TaskState::Queued);
-    board.moved_to_backup(w1.id, task.id, "its harness ended as it started").unwrap().unwrap();
+    board
+        .moved_to_backup(w1.id, task.id, &Cause::TerminalFailure { why: "its harness ended as it started" })
+        .unwrap()
+        .unwrap();
     let given = board.ledger().unread_for_member(backup.id).unwrap();
     assert_eq!(given.len(), 1, "{given:?}");
     let body = &given[0].body;
@@ -239,7 +247,10 @@ fn a_question_waiting_when_its_task_moves_is_answered_to_the_backup() {
     board.inbox(&w1_in_task, &project).unwrap();
     let asked = board.ask(&w1_in_task, None, "Which word?").unwrap();
     assert_eq!(board.reread(task.id).unwrap().state, TaskState::Waiting);
-    board.moved_to_backup(w1.id, task.id, "its harness ended as it started").unwrap().unwrap();
+    board
+        .moved_to_backup(w1.id, task.id, &Cause::TerminalFailure { why: "its harness ended as it started" })
+        .unwrap()
+        .unwrap();
     let label = task_label(task.id);
     let question = message_label(asked.id);
     let given = board.ledger().unread_for_member(backup.id).unwrap();
@@ -274,7 +285,10 @@ fn an_answer_its_member_never_read_goes_to_the_backup_with_the_task() {
     board.inbox(&w1_in_task, &project).unwrap();
     let asked = board.ask(&w1_in_task, None, "Which word?").unwrap();
     board.answer(&lead, &project, asked.id, "hi").unwrap();
-    board.moved_to_backup(w1.id, task.id, "its terminal could not be started").unwrap().unwrap();
+    board
+        .moved_to_backup(w1.id, task.id, &Cause::TerminalFailure { why: "its terminal could not be started" })
+        .unwrap()
+        .unwrap();
     let given = board.ledger().unread_for_member(backup.id).unwrap();
     assert_eq!(given.len(), 1, "{given:?}");
     assert!(
@@ -306,7 +320,19 @@ fn every_question_of_the_task_goes_to_the_backup_with_its_answer_read_or_not() {
     let unread = board.ask(&w1_in_task, None, "Capitals?").unwrap();
     board.answer(&Caller::Person, &project, unread.id, "No capitals").unwrap();
     let waits = board.ask(&w1_in_task, None, "Which folder?").unwrap();
-    board.moved_to_backup(w1.id, task.id, "its quota ran out").unwrap().unwrap();
+    board
+        .moved_to_backup(
+            w1.id,
+            task.id,
+            &Cause::ProviderRefusal {
+                kind: RefusalCause::Usage,
+                detail: "its quota ran out",
+                said: None,
+                backup_why: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
     let given = board.ledger().unread_for_member(backup.id).unwrap();
     assert_eq!(given.len(), 1, "{given:?}");
     let body = &given[0].body;
@@ -349,16 +375,25 @@ fn a_task_given_by_name_or_whose_member_has_no_backup_free_is_not_moved() {
     let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
     // By name: w1's, whatever becomes of it.
     let named = board.task_new_given(&lead, &project, "Mine", "", "w1").unwrap();
-    assert!(board.moved_to_backup(w1.id, named.id, "its harness ended as it started").unwrap().is_none());
+    assert!(board
+        .moved_to_backup(w1.id, named.id, &Cause::TerminalFailure { why: "its harness ended as it started" })
+        .unwrap()
+        .is_none());
     assert_eq!(board.reread(named.id).unwrap().assignee, Some(w1.id));
     // No backup: nothing to move it to.
     let w2 = board.ledger().member_by_name(project.id, "w2").unwrap().unwrap();
     let complex = board.task_new_routed(&lead, &project, "Hard", "", MemberRole::Worker, Tier::Complex).unwrap();
-    assert!(board.moved_to_backup(w2.id, complex.id, "its harness ended as it started").unwrap().is_none());
+    assert!(board
+        .moved_to_backup(w2.id, complex.id, &Cause::TerminalFailure { why: "its harness ended as it started" })
+        .unwrap()
+        .is_none());
     // A backup the person stopped is not given it.
     board.ledger().member_set_stopped(backup.id, true).unwrap();
     let routed = board.task_new_routed(&lead, &project, "By tier", "", MemberRole::Worker, Tier::Standard).unwrap();
-    assert!(board.moved_to_backup(w1.id, routed.id, "its harness ended as it started").unwrap().is_none());
+    assert!(board
+        .moved_to_backup(w1.id, routed.id, &Cause::TerminalFailure { why: "its harness ended as it started" })
+        .unwrap()
+        .is_none());
     assert!(board.ledger().unread_for_member(member_of(&lead).id).unwrap().is_empty(), "nobody is told of a move");
 }
 
@@ -415,7 +450,19 @@ fn failover_candidate_and_blocked_notice_keep_task_on_original_owner_until_stop_
 
     // When outgoing terminal exit cannot be confirmed, failover_blocked_notice alerts both
     // person and task owner while leaving the task assigned to w1 (no dual writers!).
-    demo.board.failover_blocked_notice(w1_id, t1.id, &candidate.name, "quota ran out").unwrap();
+    demo.board
+        .failover_blocked_notice(
+            w1_id,
+            t1.id,
+            &candidate.name,
+            &Cause::ProviderRefusal {
+                kind: RefusalCause::Usage,
+                detail: "quota ran out",
+                said: None,
+                backup_why: None,
+            },
+        )
+        .unwrap();
     assert_eq!(demo.board.ledger().task(t1.id).unwrap().unwrap().assignee, Some(w1_id));
     let for_person = demo.board.ledger().unread_for_person(demo.project.id).unwrap();
     assert!(for_person.iter().any(|m| m.body.contains("NOT moved to backup @w1-backup")), "{for_person:?}");
@@ -445,7 +492,8 @@ fn manual_failover_candidate_allows_a_stopped_primary_worker_and_named_tasks() {
     demo.board.ledger().member_set_stopped(w1_id, true).unwrap();
     assert!(demo.board.failover_candidate(w1_id, t1.id, false).unwrap().is_none());
     assert_eq!(demo.board.failover_candidate(w1_id, t1.id, true).unwrap().unwrap().name, "w1-backup");
-    let moved = demo.board.moved_to_backup_with(w1_id, t1.id, "switched to backup by you", true, None).unwrap();
+    let moved =
+        demo.board.moved_to_backup_with(w1_id, t1.id, &Cause::Board("switched to backup by you"), true, None).unwrap();
     assert_eq!(moved.map(|backup| backup.name).as_deref(), Some("w1-backup"));
     let task = demo.board.ledger().task(t1.id).unwrap().unwrap();
     assert_ne!(task.assignee, Some(w1_id));
@@ -536,7 +584,12 @@ fn lead_backup_exchange_preserves_member_id_given_by_and_enforces_cooldown_and_a
                 read_in_cut_turn: None,
                 cut_by: text::CutBy::Host,
                 cause: &super::SwitchCause::Failed {
-                    why: "quota exhausted".to_owned(),
+                    cause: OwnedCause::ProviderRefusal {
+                        kind: RefusalCause::Usage,
+                        detail: "quota exhausted".to_owned(),
+                        said: None,
+                        backup_why: None,
+                    },
                     cooldown_until_ms: 10_000 + 60_000,
                 },
                 exchange_with: Some(live_b.id),
@@ -571,8 +624,16 @@ fn lead_backup_exchange_preserves_member_id_given_by_and_enforces_cooldown_and_a
     // Automatic worker failover skips named (--to) task; manual moved_to_backup_with(..., true) moves it
     // even when backup is resting and clears the backup's cooldown.
     board.ledger().member_cooldown_set(wb_m.id, 10_000 + 60_000, "earlier quota").unwrap();
-    assert!(board.moved_to_backup(w1_m.id, wt.id, "quota").unwrap().is_none());
-    let moved = board.moved_to_backup_with(w1_m.id, wt.id, "switched by @lead1", true, None).unwrap().unwrap();
+    assert!(board
+        .moved_to_backup(
+            w1_m.id,
+            wt.id,
+            &Cause::ProviderRefusal { kind: RefusalCause::Usage, detail: "quota", said: None, backup_why: None },
+        )
+        .unwrap()
+        .is_none());
+    let moved =
+        board.moved_to_backup_with(w1_m.id, wt.id, &Cause::Board("switched by @lead1"), true, None).unwrap().unwrap();
     assert_eq!(moved.id, wb_m.id);
     assert_eq!(board.reread(wt.id).unwrap().assignee, Some(wb_m.id));
     assert_eq!(board.reread(wt.id).unwrap().parent_feature_id, Some(feat.id), "moved to a backup, still the feature's");
@@ -752,7 +813,10 @@ fn a11_06_a_task_moved_to_the_backup_carries_the_notes_and_answers_written_on_it
     // The board's own line on the task, and the person's note w1 never read.
     assert!(board.started_again(w1.id, Some(task.id)).unwrap());
     board.say_about(&Caller::Person, &project, "w1", "No trailing newline.", Some(task.id)).unwrap();
-    board.moved_to_backup(w1.id, task.id, "its harness ended as it started").unwrap().unwrap();
+    board
+        .moved_to_backup(w1.id, task.id, &Cause::TerminalFailure { why: "its harness ended as it started" })
+        .unwrap()
+        .unwrap();
     let given = board.ledger().unread_for_member(backup.id).unwrap();
     assert_eq!(given.len(), 1, "{given:?}");
     let body = &given[0].body;
@@ -1078,7 +1142,14 @@ fn qm04_accept_ends_the_origin_refusal_and_continues_on_the_backup() {
     let (run, stage) = stage_held_move(&board, &task, backup.id, &lead);
     assert!(ledger.record_stop_proof(&run, 1000).unwrap());
     ledger.pending_handoff_finish(task.id, stage, cf_ledger::HandoffOutcome::Moved, Some("moved"), 1000).unwrap();
-    board.moved_to_backup(run.member_id, task.id, "usage limit").unwrap().unwrap();
+    board
+        .moved_to_backup(
+            run.member_id,
+            task.id,
+            &Cause::ProviderRefusal { kind: RefusalCause::Usage, detail: "usage limit", said: None, backup_why: None },
+        )
+        .unwrap()
+        .unwrap();
     let origin = ledger.task_refusal(task.id).unwrap().unwrap();
     assert_eq!((origin.member_id, origin.to_member_id), (run.member_id, Some(backup.id)));
     assert_eq!(origin.coverage, cf_ledger::RefusalCoverage::Moved(Party::Member(member_of(&lead).id)));

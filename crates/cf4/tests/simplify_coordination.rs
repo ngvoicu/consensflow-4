@@ -41,7 +41,7 @@ impl Harness for UnstartableHarness {
             env: launch.agent_env.to_vec(),
             files: Vec::new(),
             door: DeliveryDoor::TypedLine { enter_after_ms: 50 },
-            status: StatusSource { settle_ms: 50, first_turn_within_ms: 0 },
+            status: StatusSource { settle_ms: 50, first_turn_within_ms: 0, passive_permission_block: None },
             briefed: true,
             conversation: cf_harness::Named::NotKept,
         }
