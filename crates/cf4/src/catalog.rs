@@ -611,11 +611,17 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }
         "say" => {
             let description = if role == MemberRole::Chief {
-                "Write to a team member by its name (pass `task_id` when a taking member holds multiple open tasks), or to the user as \"person\" (\"you\" and \"human\" are accepted aliases). Write to a task as `to: \"T-<n>\"`: added to its brief until its member reads it, then to whoever holds it.".to_owned()
+                format!(
+                    "Write to a team member by its name (pass `task_id` when a taking member holds multiple open tasks), or to the user as \"person\" (\"you\" and \"human\" are accepted aliases). {} Write to a task as `to: \"T-<n>\"`: added to its brief until its member reads it, then to whoever holds it.",
+                    cf_engine::text::SAY_PERSON_INBOX
+                )
             } else if role == MemberRole::Lead {
                 "Write to the Chief, or to a worker holding a task you gave, by its name (pass `task_id` when that worker holds multiple open tasks). Write to a task you gave as `to: \"T-<n>\"`: added to its brief until its member reads it, then to whoever holds it.".to_owned()
             } else if role.is_counsel() {
-                "Write directly to the user (\"person\" / \"you\"), or draft a note to the Chief — held pending user approval before delivery; its message id is returned, to revise it with `message_revise` while it waits. Cannot message leads, workers, or another Counsel.".to_owned()
+                format!(
+                    "Write directly to the user (\"person\" / \"you\"), or draft a note to the Chief — held pending user approval before delivery; its message id is returned, to revise it with `message_revise` while it waits. {} Cannot message leads, workers, or another Counsel.",
+                    cf_engine::text::SAY_PERSON_INBOX
+                )
             } else {
                 format!(
                     "Write to whoever gave you your task something that needs no answer. {}",
@@ -1265,10 +1271,17 @@ mod tests {
                 assert!(!whole.contains("the person"), "{role:?} {} says 'the person': {whole}", tool["name"]);
             }
             // A lead cannot write to the user: its `say` never offers "person" (`T-118` #6).
+            let say_desc = list.iter().find(|t| t["name"] == "say").unwrap()["description"].as_str().unwrap();
             if role == MemberRole::Lead {
                 let say = list.iter().find(|t| t["name"] == "say").unwrap().to_string();
                 assert!(!say.contains("person"), "lead say offers person: {say}");
             }
+            // Chief and Counsel `say` explicitly link `person` to the user's Inbox (`m-4331`).
+            assert_eq!(
+                say_desc.contains(cf_engine::text::SAY_PERSON_INBOX),
+                matches!(role, MemberRole::Chief | MemberRole::Counsel),
+                "{role:?} say desc: {say_desc}"
+            );
             if !role.is_counsel() {
                 let ask = list.iter().find(|t| t["name"] == "ask").unwrap()["description"].as_str().unwrap();
                 if role.takes_tasks() {

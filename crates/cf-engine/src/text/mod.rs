@@ -1,5 +1,21 @@
 //! Board-authored text and role briefs. Single source of truth shared by CLI and MCP.
 
+/// Expands to `concat!` with the single shared Chief/Counsel `say` Inbox clarification (`m-4331`).
+macro_rules! with_say_person_inbox {
+    () => {
+        "Use `person` to leave a note in the user's Inbox."
+    };
+    ($before:literal) => {
+        concat!($before, " Use `person` to leave a note in the user's Inbox.")
+    };
+    ($before:literal, $after:literal) => {
+        concat!($before, " Use `person` to leave a note in the user's Inbox. ", $after)
+    };
+}
+
+/// Shared clarification for Chief and Counsel `say` descriptions (CLI & MCP, `m-4331`).
+pub const SAY_PERSON_INBOX: &str = with_say_person_inbox!();
+
 mod bodies;
 mod brief;
 mod commands;
@@ -1432,11 +1448,11 @@ mod tests {
     /// The Lead's feature report bullet.
     const LEAD_REPORT_BULLET: &str = "\n- When a feature is complete, report the outcome, significant findings, \
         verification and remaining risks to the Chief.\n";
-    /// Every task-taking role's finish bullet, its scratch-file sentence kept (m-3512).
-    const FINISH_BULLET: &str = "\n- For your finish result, start with the outcome and any decision needed. \
-        Summarize significant findings, what you verified and remaining risks. Include enough evidence to act on the \
-        result. Add detail only when it helps the recipient. Put long logs, tables or listings in a scratch file \
-        outside the project's files and return its path.\n";
+    /// Every task-taking role's finish bullet (updated per m-4330).
+    const FINISH_BULLET: &str = "\n- Keep the board result short and self-contained. Lead with the outcome, \
+        blockers and any decision needed. Include key evidence, what you verified and remaining risks. Put lengthy \
+        analysis, logs or tables in a scratch file accessible to the recipient and include its path. Keep everything \
+        needed for a decision in the message.\n";
 
     /// The Chief and Lead brief concisely, the Lead reports its feature outcome first and every
     /// task-taking role finishes outcome first: in either channel and in the Settings preview.
@@ -1461,8 +1477,20 @@ mod tests {
                     "report what changed, what you verified and any remaining issues to the Chief",
                     "Begin your finish result",
                     "followed by details and evidence",
+                    "long logs, tables or listings",
                 ] {
                     assert!(!prompt.contains(gone), "{role:?} holds {gone:?}:\n{prompt}");
+                }
+                let says_inbox = matches!(role, MemberRole::Chief | MemberRole::Counsel);
+                if prompt.contains("`say`") || prompt.contains("`cf4 say") {
+                    assert_eq!(
+                        prompt.matches(SAY_PERSON_INBOX).count(),
+                        usize::from(says_inbox),
+                        "{role:?}:\n{prompt}"
+                    );
+                } else {
+                    // Settings preview omits generated commands; role prompts themselves must not duplicate SAY_PERSON_INBOX.
+                    assert_eq!(prompt.matches(SAY_PERSON_INBOX).count(), 0, "{role:?}:\n{prompt}");
                 }
             }
         }

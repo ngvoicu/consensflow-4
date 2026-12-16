@@ -23,7 +23,8 @@ For an agent on the team
   cf4 say <name|person|T-n> [--task <T-n>] [\"<text>\"|-|--file <path>]
                                       write to a team member (pass --task when a worker holds
                                       several open tasks), to the person (\"person\", or
-                                      \"you\"/\"human\"), or to a task (T-n): its brief until it
+                                      \"you\"/\"human\" — use `person` to leave a note in the
+                                      user's Inbox), or to a task (T-n): its brief until it
                                       is read, then whoever holds it. For taking members, it
                                       goes to whoever gave you your task, whatever name you write
 
@@ -1729,9 +1730,15 @@ mod tests {
 
     #[test]
     fn the_help_says_where_a_task_takers_notes_go() {
-        let say = USAGE.lines().skip_while(|line| !line.contains("cf4 say")).take(6).collect::<Vec<_>>().join(" ");
+        let say = USAGE
+            .lines()
+            .skip_while(|line| !line.contains("cf4 say"))
+            .take_while(|line| !line.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
         let say = say.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(say.contains("whoever gave you your task"), "{say}");
+        assert!(say.contains("leave a note in the user's Inbox"), "{say}");
     }
 
     #[test]

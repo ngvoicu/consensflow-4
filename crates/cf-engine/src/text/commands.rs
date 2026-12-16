@@ -175,7 +175,10 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
         MemberRole::Chief => Command {
             op: "say",
             cli: "cf4 say <name|person|T-n> [--task <T-n>] \"<text>\"",
-            what: "Message a team member (include task id for a worker task) or `person` (the user). To `T-n`: added to its brief until its member reads it.",
+            what: with_say_person_inbox!(
+                "Message a team member (include task id for a worker task) or `person` (the user).",
+                "To `T-n`: added to its brief until its member reads it."
+            ),
         },
         MemberRole::Lead => Command {
             op: "say",
@@ -185,7 +188,9 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
         MemberRole::Counsel => Command {
             op: "say",
             cli: "cf4 say <person|chief> \"<text>\"",
-            what: "Message `person` immediately, or draft a message to the Chief (held for user approval).",
+            what: with_say_person_inbox!(
+                "Message `person` immediately, or draft a message to the Chief (held for user approval)."
+            ),
         },
         _ => Command { op: "say", cli: "cf4 say <name> \"<text>\"", what: super::NOTES_GO },
     });
