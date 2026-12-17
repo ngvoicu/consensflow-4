@@ -265,6 +265,16 @@ mod tests {
                 kind: BrowserDiagnosticKind::LighthousePerformanceSeo,
                 url: None,
             },
+            BoardCall::BrowserDiagnose {
+                target: BrowserTarget::Isolated,
+                kind: BrowserDiagnosticKind::LighthousePerformanceSeo,
+                url: None,
+            },
+            BoardCall::BrowserDiagnose {
+                target: BrowserTarget::Isolated,
+                kind: BrowserDiagnosticKind::InternalTraceMetrics,
+                url: Some("http://127.0.0.1:4000".into()),
+            },
         ] {
             assert!(
                 matches!(rt.handle(Some(&blind_grant), None, None, None, denied), Err(BoardError::NotAllowed(_))),

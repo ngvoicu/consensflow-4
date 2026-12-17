@@ -1,11 +1,11 @@
 // @vitest-environment jsdom
-// A project's CF4 browser, on the owner's side (BCU-08): the panel that opens it for sign-in,
-// hands it back to the agents, stops it and clears its profile, and the remote view of it on a
-// host with no screen, whose frames are drawn and whose pointer and keys are sent back.
+// This host's shared CF4 browser, on the owner's side (BCU-08, m-5229): the panel that opens it
+// for sign-in, hands it back to agents, stops it and clears its host profile, and the remote view
+// of it on a host with no screen, whose frames are drawn and whose pointer and keys are sent back.
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BrowserAuthSessionView } from "../../bindings/BrowserAuthSessionView";
 import type { BrowserViewerInputEvent } from "../../bindings/BrowserViewerInputEvent";
 import type { HostEvent } from "../../bindings/HostEvent";
@@ -24,6 +24,7 @@ HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) {
 
 let root: Root | null = null;
 afterEach(() => {
+  vi.useRealTimers();
   act(() => root?.unmount());
   root = null;
   document.body.replaceChildren();
@@ -51,10 +52,10 @@ async function settle(): Promise<void> {
   });
 }
 
-/** Long enough for moves and wheel turns that were held back to be sent. */
-async function pace(): Promise<void> {
+/** Advances fake timers by one pacing window (`PACE_MS = 40`) so held moves/wheel turns flush deterministically. */
+async function advancePace(): Promise<void> {
   await act(async () => {
-    await new Promise((done) => setTimeout(done, 60));
+    await vi.advanceTimersByTimeAsync(40);
   });
 }
 
@@ -90,13 +91,13 @@ type BrowserRequest = Extract<
 
 /** The host's own notice, as `cf-host` words it. */
 const HOST_NOTICE =
-  "During manual sign-in, ConsensFlow suspends all CF4 browser automation, captures, tracing, and diagnostics for this project. However, other processes running under the same OS user account on this host could still observe the browser profile or display.";
+  "Saved logins in the CF4 browser are shared across projects on this host. During manual sign-in, ConsensFlow suspends authenticated browser automation, captures, tracing, and diagnostics on this host (isolated disposable browser sessions remain available). Other processes running under the same OS user account on this host could still observe the browser profile or display.";
 
 /** What a host with no `Xvnc` answers a viewer start with. */
 const NO_XVNC = "The remote viewer needs TigerVNC on this host, and Xvnc was not found.\nInstall it, then open the viewer again:\n  sudo apt install tigervnc-standalone-server";
 
 /**
- * A host that keeps one project's CF4 browser as the real one does: opened, it waits for the
+ * A host that keeps one host-shared CF4 browser as the real one does: opened, it waits for the
  * owner's sign-in; resumed, it is the agents'; stopped, it keeps its profile; cleared, it has
  * none. It starts one viewer at a time and names each anew. It says frames when told to
  * (`frame`), can be slow to answer (`hold`), and can refuse (`refuseNext`).
@@ -105,7 +106,6 @@ function browserHost(start: Partial<BrowserAuthSessionView> = {}) {
   const sent: BrowserRequest[] = [];
   const listeners = new Set<(event: HostEvent) => void>();
   let session: BrowserAuthSessionView = {
-    projectSlug: "demo",
     state: "idle",
     interactiveViewerAvailable: false,
     viewerTokenActive: false,
@@ -145,7 +145,7 @@ function browserHost(start: Partial<BrowserAuthSessionView> = {}) {
       case "browserViewerStart":
         viewers += 1;
         session = { ...session, viewerTokenActive: true };
-        return { kind: "browserViewer", session: { viewerId: `v-${viewers}`, projectSlug: asked.project_slug, active: true, width: asked.cols ?? 1280, height: asked.rows ?? 800 } };
+        return { kind: "browserViewer", session: { viewerId: `v-${viewers}`, active: true, width: asked.cols ?? 1280, height: asked.rows ?? 800 } };
       case "browserViewerInput":
         return { kind: "browserViewerAck" };
       case "browserViewerStop":
@@ -219,15 +219,16 @@ const pointer = (type: string, clientX: number, clientY: number, button = 0) => 
 const key = (type: "keydown" | "keyup", name: string, init: KeyboardEventInit = {}) => new KeyboardEvent(type, { bubbles: true, cancelable: true, key: name, ...init });
 
 describe("BrowserAuthPanel", () => {
-  it("reads the browser's state when shown, and says which host it acts on", async () => {
+  it("reads the host browser's state when shown, and says which host it acts on", async () => {
     const host = browserHost();
-    const page = await mount(<BrowserAuthPanel bridge={host.bridge} projectSlug="demo" hostLabel="Linux Box" isHeadless />);
-    expect(host.sent).toEqual([{ op: "browserAuthStatus", project_slug: "demo" }]);
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Linux Box" isHeadless />);
+    expect(host.sent).toEqual([{ op: "browserAuthStatus" }]);
     expect(page.querySelector(".browser-auth h3")?.textContent).toBe("CF4 browser");
     expect(page.querySelector(".browser-host")?.textContent).toBe("Host: Linux Box (no screen)");
     expect(stateOf(page)?.textContent).toBe("Idle");
     expect(stateOf(page)?.dataset.state).toBe("idle");
-    expect(page.textContent).toContain("Not opened yet for this project.");
+    expect(page.textContent).toContain("Not opened yet on Linux Box.");
+    expect(page.textContent).toContain("saved logins are shared across projects on this host");
     // Nothing runs: there is nothing to stop.
     expect(button(page, "Stop")?.disabled).toBe(true);
     expect(button(page, "Open CF4 browser")?.disabled).toBe(false);
@@ -243,7 +244,7 @@ describe("BrowserAuthPanel", () => {
       ["stopped", "Stopped"],
     ];
     for (const [state, name] of names) {
-      const page = await mount(<BrowserAuthPanel bridge={browserHost({ state }).bridge} projectSlug="demo" hostLabel="Local" />);
+      const page = await mount(<BrowserAuthPanel bridge={browserHost({ state }).bridge} hostLabel="Local" />);
       expect(stateOf(page)?.dataset.state).toBe(state);
       expect(stateOf(page)?.textContent).toBe(name);
       act(() => root?.unmount());
@@ -251,16 +252,17 @@ describe("BrowserAuthPanel", () => {
     }
   });
 
-  it("always says, in plain words, what is paused and that it is no isolation from the owner's other programs", async () => {
+  it("always says, in plain words, that saved logins are shared across projects, what is paused, and that it is no isolation from the owner's other programs", async () => {
     const host = browserHost();
-    const page = await mount(<BrowserAuthPanel bridge={host.bridge} projectSlug="demo" hostLabel="Linux Box" />);
-    // Its own words, where the host sends none: what is paused, and no promise of isolation.
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Linux Box" />);
+    // Its own words, where the host sends none: host-shared scope, what is paused, and no promise of isolation.
     expect(noticeOf(page)).toBe(
-      "While you sign in, ConsensFlow pauses its browser automation, captures, tracing and diagnostics for this project. This is not operating-system isolation: other programs running as your user on Linux Box could still read the browser's profile or see its window.",
+      "Saved logins in the CF4 browser are shared across projects on Linux Box. While you sign in, ConsensFlow pauses authenticated browser automation, captures, tracing, and diagnostics on this host (isolated disposable sessions stay available). This is not operating-system isolation: other programs running as your user on Linux Box could still read the browser's profile or see its window.",
     );
     // There in every state, and nothing to approve: it is said, not asked.
     for (const act of ["Open CF4 browser", "Resume agent", "Stop"]) {
       await press(button(page, act));
+      expect(noticeOf(page)).toContain("shared across projects");
       expect(noticeOf(page)).toContain("This is not operating-system isolation");
     }
     expect(page.textContent).not.toMatch(/approve|allow this/i);
@@ -268,17 +270,17 @@ describe("BrowserAuthPanel", () => {
 
   it("says the host's own notice, word for word, where it sends one", async () => {
     const host = browserHost({ sameUserNotice: HOST_NOTICE });
-    const page = await mount(<BrowserAuthPanel bridge={host.bridge} projectSlug="demo" hostLabel="Local" />);
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Local" />);
     expect(noticeOf(page)).toBe(HOST_NOTICE);
   });
 
   it("opens the CF4 browser with no start page, or with the one typed", async () => {
     const host = browserHost();
     const said: string[] = [];
-    const page = await mount(<BrowserAuthPanel bridge={host.bridge} projectSlug="demo" hostLabel="Local" onSaid={(words) => said.push(words)} />);
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Local" onSaid={(words) => said.push(words)} />);
     await press(button(page, "Open CF4 browser"));
     // Blank: no page is named, and the host opens its own.
-    expect(host.of("browserAuthOpen")).toEqual([{ op: "browserAuthOpen", project_slug: "demo" }]);
+    expect(host.of("browserAuthOpen")).toEqual([{ op: "browserAuthOpen" }]);
     expect(stateOf(page)?.textContent).toBe("Awaiting sign-in");
     expect(said).toEqual(["CF4 browser opened on Local. Sign in, then resume the agent."]);
 
@@ -288,35 +290,38 @@ describe("BrowserAuthPanel", () => {
     await fire(urlOf(page), enter);
     await settle();
     expect(enter.defaultPrevented).toBe(true);
-    expect(host.of("browserAuthOpen").at(-1)).toEqual({ op: "browserAuthOpen", project_slug: "demo", url: "https://accounts.example.com/login" });
+    expect(host.of("browserAuthOpen").at(-1)).toEqual({ op: "browserAuthOpen", url: "https://accounts.example.com/login" });
   });
 
-  it("says, while the owner signs in, that ConsensFlow is paused, and hands the browser back at Resume agent", async () => {
+  it("says, while the owner signs in, that ConsensFlow is paused and saved logins are shared across projects, and hands the browser back at Resume agent", async () => {
     const host = browserHost();
     const said: string[] = [];
-    const page = await mount(<BrowserAuthPanel bridge={host.bridge} projectSlug="demo" hostLabel="Local" onSaid={(words) => said.push(words)} />);
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Local" onSaid={(words) => said.push(words)} />);
     expect(page.querySelector(".browser-auth-signin")).toBeNull();
     await press(button(page, "Open CF4 browser"));
 
     const signin = page.querySelector(".browser-auth-signin");
     expect(signin?.getAttribute("role")).toBe("status");
-    expect(signin?.querySelector("strong")?.textContent).toBe("CF4 automation, captures, tracing, and diagnostics are paused while you sign in.");
+    expect(signin?.querySelector("strong")?.textContent).toBe(
+      "Authenticated CF4 automation, captures, tracing, and diagnostics are paused while you sign in (isolated sessions stay available).",
+    );
     expect(signin?.textContent).toContain("Sign in in the browser window on Local.");
+    expect(signin?.textContent).toContain("Saved logins are shared across projects on Local.");
     // A host with a screen has a window to sign in to: no remote viewer is offered.
     expect(button(page, "Open remote viewer")).toBeUndefined();
     expect(button(page, "Stop")?.disabled).toBe(false);
 
     await press(button(page, "Resume agent"));
-    expect(host.of("browserAuthResume")).toEqual([{ op: "browserAuthResume", project_slug: "demo" }]);
+    expect(host.of("browserAuthResume")).toEqual([{ op: "browserAuthResume" }]);
     expect(stateOf(page)?.textContent).toBe("Authenticated");
     expect(page.querySelector(".browser-auth-signin")).toBeNull();
-    expect(page.textContent).toContain("Signed in. Agents of this project reuse the saved session");
+    expect(page.textContent).toContain("Signed in. Saved logins are shared across projects on Local");
     expect(said.at(-1)).toBe("Sign-in handed back: agents resume with the saved CF4 browser session.");
   });
 
   it("on a headless host without Xvnc, explains how to install the remote viewer instead of claiming a local window exists", async () => {
     const host = browserHost({ state: "awaitingLogin", interactiveViewerAvailable: false });
-    const page = await mount(<BrowserAuthPanel bridge={host.bridge} projectSlug="demo" hostLabel="Linux Box" isHeadless />);
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Linux Box" isHeadless />);
     const signin = page.querySelector(".browser-auth-signin");
     expect(signin?.textContent).toContain("Linux Box has no screen and no interactive remote viewer (Xvnc) is available yet");
     expect(signin?.textContent).toContain("tigervnc-standalone-server");
@@ -327,51 +332,52 @@ describe("BrowserAuthPanel", () => {
   it("stops the browser and says its profile is kept", async () => {
     const host = browserHost({ state: "authenticated" });
     const said: string[] = [];
-    const page = await mount(<BrowserAuthPanel bridge={host.bridge} projectSlug="demo" hostLabel="Linux Box" onSaid={(words) => said.push(words)} />);
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Linux Box" onSaid={(words) => said.push(words)} />);
     await press(button(page, "Stop"));
-    expect(host.of("browserAuthStop")).toEqual([{ op: "browserAuthStop", project_slug: "demo" }]);
+    expect(host.of("browserAuthStop")).toEqual([{ op: "browserAuthStop" }]);
     expect(stateOf(page)?.textContent).toBe("Stopped");
     expect(page.textContent).toContain("Not running. The saved profile is kept on Linux Box.");
     expect(button(page, "Stop")?.disabled).toBe(true);
     expect(said).toEqual(["CF4 browser stopped on Linux Box. The saved profile is kept."]);
   });
 
-  it("clears the local profile only when asked twice", async () => {
+  it("clears the host profile only when asked twice, clearly warning about host-wide impact", async () => {
     const host = browserHost({ state: "stopped" });
-    const page = await mount(<BrowserAuthPanel bridge={host.bridge} projectSlug="demo" hostLabel="Linux Box" />);
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Linux Box" />);
     const confirm = () => page.querySelector<HTMLElement>(".browser-auth-confirm");
     expect(confirm()).toBeNull();
 
-    await press(button(page, "Clear local profile"));
+    await press(button(page, "Clear saved profile"));
     expect(host.of("browserAuthClear")).toEqual([]);
     expect(confirm()?.getAttribute("role")).toBe("alert");
-    expect(confirm()?.textContent).toContain("Delete this project's saved CF4 browser profile on Linux Box?");
+    expect(confirm()?.textContent).toContain("Delete the saved CF4 browser profile on Linux Box?");
+    expect(confirm()?.textContent).toContain("saved sign-ins are removed for all projects on this host");
     // The safe answer has the keyboard, and the first press cannot be pressed through to the second.
     expect(document.activeElement).toBe(button(page, "Cancel"));
-    expect(button(page, "Clear local profile")?.disabled).toBe(true);
+    expect(button(page, "Clear saved profile")?.disabled).toBe(true);
 
     await press(button(page, "Cancel"));
     expect(confirm()).toBeNull();
     expect(host.of("browserAuthClear")).toEqual([]);
 
     // Escape takes back the question, and nothing around it.
-    await press(button(page, "Clear local profile"));
+    await press(button(page, "Clear saved profile"));
     const escape = key("keydown", "Escape");
     await fire(button(page, "Cancel"), escape);
     expect(escape.defaultPrevented).toBe(true);
     expect(confirm()).toBeNull();
     expect(host.of("browserAuthClear")).toEqual([]);
 
-    await press(button(page, "Clear local profile"));
+    await press(button(page, "Clear saved profile"));
     await press(button(page, "Delete profile"));
-    expect(host.of("browserAuthClear")).toEqual([{ op: "browserAuthClear", project_slug: "demo" }]);
+    expect(host.of("browserAuthClear")).toEqual([{ op: "browserAuthClear" }]);
     expect(confirm()).toBeNull();
     expect(stateOf(page)?.textContent).toBe("Idle");
   });
 
   it("tells the owner to open the browser again when the saved sign-in has expired", async () => {
     const host = browserHost({ state: "expired" });
-    const page = await mount(<BrowserAuthPanel bridge={host.bridge} projectSlug="demo" hostLabel="Local" />);
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Local" />);
     expect(stateOf(page)?.textContent).toBe("Expired");
     expect(page.querySelector('.browser-auth-line[data-tone="warn"]')?.textContent).toBe(
       "The saved sign-in has expired. Open the CF4 browser again and sign in to renew it. Until then agents work signed out.",
@@ -382,7 +388,7 @@ describe("BrowserAuthPanel", () => {
 
   it("reads the state again at Refresh: what the host changed by itself is then shown", async () => {
     const host = browserHost({ state: "authenticated" });
-    const page = await mount(<BrowserAuthPanel bridge={host.bridge} projectSlug="demo" hostLabel="Local" />);
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Local" />);
     host.become({ state: "expired" });
     expect(stateOf(page)?.textContent).toBe("Authenticated");
     await press(button(page, "Refresh"));
@@ -393,7 +399,7 @@ describe("BrowserAuthPanel", () => {
   it("says the host's words when it refuses, and goes on working", async () => {
     const host = browserHost();
     host.refuseNext("browserAuthStatus", "CF4 host-private browser adapter is not configured yet");
-    const page = await mount(<BrowserAuthPanel bridge={host.bridge} projectSlug="demo" hostLabel="Local" />);
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Local" />);
     expect(page.querySelector('[role="alert"]')?.textContent).toBe("CF4 host-private browser adapter is not configured yet");
     expect(stateOf(page)).toBeNull();
     // Nothing is known of the browser: nothing is done to it until it is read.
@@ -423,35 +429,36 @@ describe("BrowserAuthPanel", () => {
 
   it("says so when the host cannot be reached at all", async () => {
     const bridge: Bridge = { onEvent: () => () => undefined, request: () => Promise.reject(new Error("the host is not connected")) };
-    const page = await mount(<BrowserAuthPanel bridge={bridge} projectSlug="demo" hostLabel="Local" />);
+    const page = await mount(<BrowserAuthPanel bridge={bridge} hostLabel="Local" />);
     expect(page.querySelector('[role="alert"]')?.textContent).toBe("the host is not connected");
   });
 
   it("asks a host too old for the CF4 browser nothing, and says why", async () => {
     const host = browserHost();
-    const page = await mount(<BrowserAuthPanel bridge={host.bridge} projectSlug="demo" hostLabel="Old Box" supported={false} />);
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Old Box" supported={false} />);
     expect(page.textContent).toContain("The host on Old Box is too old for the CF4 browser. Update it, then open this again.");
     expect(page.querySelector(".browser-host")?.textContent).toBe("Host: Old Box");
     expect(page.querySelectorAll("button, input")).toHaveLength(0);
     expect(host.sent).toEqual([]);
   });
 
-  it("reads another project's browser when it is given one, and drops what was said of the first", async () => {
-    const host = browserHost({ state: "authenticated" });
-    const page = await mount(<BrowserAuthPanel bridge={host.bridge} projectSlug="demo" hostLabel="Local" />);
+  it("reads another host bridge's browser when swapped, and drops what was said of the first", async () => {
+    const host1 = browserHost({ state: "authenticated" });
+    const host2 = browserHost({ state: "stopped" });
+    const page = await mount(<BrowserAuthPanel bridge={host1.bridge} hostLabel="Host A" />);
     expect(stateOf(page)?.textContent).toBe("Authenticated");
-    const letGo = host.hold("browserAuthStatus");
-    await show(<BrowserAuthPanel bridge={host.bridge} projectSlug="other" hostLabel="Local" />);
+    const letGo = host2.hold("browserAuthStatus");
+    await show(<BrowserAuthPanel bridge={host2.bridge} hostLabel="Host B" />);
     expect(stateOf(page)).toBeNull();
-    expect(host.of("browserAuthStatus").at(-1)).toEqual({ op: "browserAuthStatus", project_slug: "other" });
+    expect(host2.of("browserAuthStatus")).toEqual([{ op: "browserAuthStatus" }]);
     letGo();
     await settle();
-    expect(stateOf(page)?.textContent).toBe("Authenticated");
+    expect(stateOf(page)?.textContent).toBe("Stopped");
   });
 
   it("on a host with no screen, signs in through the remote viewer and reads the state again when it stops", async () => {
     const host = browserHost({ interactiveViewerAvailable: true, sameUserNotice: HOST_NOTICE });
-    const page = await mount(<BrowserAuthPanel bridge={host.bridge} projectSlug="demo" hostLabel="Linux Box" isHeadless />);
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Linux Box" isHeadless />);
     // Offered while the owner is to sign in, not before.
     expect(button(page, "Open remote viewer")).toBeUndefined();
     await press(button(page, "Open CF4 browser"));
@@ -460,7 +467,7 @@ describe("BrowserAuthPanel", () => {
     expect(host.of("browserViewerStart")).toEqual([]);
 
     await press(button(page, "Open remote viewer"));
-    expect(host.of("browserViewerStart")).toEqual([{ op: "browserViewerStart", project_slug: "demo" }]);
+    expect(host.of("browserViewerStart")).toEqual([{ op: "browserViewerStart" }]);
     expect(viewerOf(page)?.closest("dialog")?.open).toBe(true);
     expect(viewerOf(page)?.querySelector(".browser-host")?.textContent).toBe("Host: Linux Box");
     await host.frame("v-1", 1, "AAAA");
@@ -487,7 +494,7 @@ describe("BrowserAuthPanel", () => {
 
   it("shows what the viewer's stop left on the host, when nothing else was asked meanwhile", async () => {
     const host = browserHost({ state: "awaitingLogin", interactiveViewerAvailable: true });
-    const page = await mount(<BrowserAuthPanel bridge={host.bridge} projectSlug="demo" hostLabel="Linux Box" isHeadless />);
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Linux Box" isHeadless />);
     await press(button(page, "Open remote viewer"));
     // The browser went away under the viewer: closing it shows so, with no Refresh.
     host.become({ state: "stopped" });
@@ -500,7 +507,7 @@ describe("BrowserViewerModal", () => {
   async function open(host: ReturnType<typeof browserHost>, props: Partial<React.ComponentProps<typeof BrowserViewerModal>> = {}) {
     const closes = { closed: 0, stopped: 0 };
     const element = (
-      <BrowserViewerModal bridge={host.bridge} projectSlug="demo" hostLabel="Linux Box" onClose={() => (closes.closed += 1)} onStopped={() => (closes.stopped += 1)} {...props} />
+      <BrowserViewerModal bridge={host.bridge} hostLabel="Linux Box" onClose={() => (closes.closed += 1)} onStopped={() => (closes.stopped += 1)} {...props} />
     );
     const page = await mount(element);
     return { page, closes };
@@ -509,7 +516,7 @@ describe("BrowserViewerModal", () => {
   it("starts a viewer when shown, and says the host, the screen's size and that it is connected", async () => {
     const host = browserHost();
     const { page } = await open(host);
-    expect(host.sent).toEqual([{ op: "browserViewerStart", project_slug: "demo" }]);
+    expect(host.sent).toEqual([{ op: "browserViewerStart" }]);
     const viewer = viewerOf(page);
     expect(viewer?.closest("dialog")?.open).toBe(true);
     expect(viewer?.querySelector("h2")?.textContent).toBe("CF4 browser, remote view");
@@ -538,7 +545,7 @@ describe("BrowserViewerModal", () => {
       sized(1144.4, 702);
       const host = browserHost();
       const { page } = await open(host);
-      expect(host.of("browserViewerStart")).toEqual([{ op: "browserViewerStart", project_slug: "demo", cols: 1144, rows: 702 }]);
+      expect(host.of("browserViewerStart")).toEqual([{ op: "browserViewerStart", cols: 1144, rows: 702 }]);
       expect(viewerOf(page)?.querySelector(".browser-viewer-size")?.textContent).toBe("1144 × 702");
       act(() => root?.unmount());
       document.body.replaceChildren();
@@ -547,13 +554,13 @@ describe("BrowserViewerModal", () => {
       sized(520, 300);
       const small = browserHost();
       await open(small);
-      expect(small.of("browserViewerStart")).toEqual([{ op: "browserViewerStart", project_slug: "demo", cols: 800, rows: 600 }]);
+      expect(small.of("browserViewerStart")).toEqual([{ op: "browserViewerStart", cols: 800, rows: 600 }]);
       act(() => root?.unmount());
       document.body.replaceChildren();
       sized(4000, 3000);
       const huge = browserHost();
       await open(huge);
-      expect(huge.of("browserViewerStart")).toEqual([{ op: "browserViewerStart", project_slug: "demo", cols: 1920, rows: 1200 }]);
+      expect(huge.of("browserViewerStart")).toEqual([{ op: "browserViewerStart", cols: 1920, rows: 1200 }]);
     } finally {
       delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
       delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight;
@@ -658,30 +665,35 @@ describe("BrowserViewerModal", () => {
     await host.frame("v-1", 1, "AAAA");
     place(frameOf(page));
 
-    await fire(frameOf(page), pointer("pointermove", 110, 60));
-    expect(host.inputs()).toEqual([{ kind: "mouseMove", x: 20, y: 20 }]);
-    for (let step = 1; step <= 20; step += 1) {
-      await fire(frameOf(page), pointer("pointermove", 110 + step * 10, 60 + step * 5));
-    }
-    expect(host.inputs()).toHaveLength(1);
-    await pace();
-    expect(host.inputs()).toEqual([
-      { kind: "mouseMove", x: 20, y: 20 },
-      { kind: "mouseMove", x: 420, y: 220 },
-    ]);
-    // Nothing more is sent of a pointer that rests.
-    await pace();
-    expect(host.inputs()).toHaveLength(2);
+    vi.useFakeTimers();
+    try {
+      await fire(frameOf(page), pointer("pointermove", 110, 60));
+      expect(host.inputs()).toEqual([{ kind: "mouseMove", x: 20, y: 20 }]);
+      for (let step = 1; step <= 20; step += 1) {
+        await fire(frameOf(page), pointer("pointermove", 110 + step * 10, 60 + step * 5));
+      }
+      expect(host.inputs()).toHaveLength(1);
+      await advancePace();
+      expect(host.inputs()).toEqual([
+        { kind: "mouseMove", x: 20, y: 20 },
+        { kind: "mouseMove", x: 420, y: 220 },
+      ]);
+      // Nothing more is sent of a pointer that rests.
+      await advancePace();
+      expect(host.inputs()).toHaveLength(2);
 
-    // A press does not wait for a move held back: the move goes first, then the press.
-    await fire(frameOf(page), pointer("pointermove", 200, 100));
-    await fire(frameOf(page), pointer("pointermove", 300, 150));
-    await fire(frameOf(page), pointer("pointerdown", 300, 150));
-    expect(host.inputs().slice(2)).toEqual([
-      { kind: "mouseMove", x: 200, y: 100 },
-      { kind: "mouseMove", x: 400, y: 200 },
-      { kind: "mouseButton", x: 400, y: 200, button: 0, pressed: true },
-    ]);
+      // A press does not wait for a move held back: the move goes first, then the press.
+      await fire(frameOf(page), pointer("pointermove", 200, 100));
+      await fire(frameOf(page), pointer("pointermove", 300, 150));
+      await fire(frameOf(page), pointer("pointerdown", 300, 150));
+      expect(host.inputs().slice(2)).toEqual([
+        { kind: "mouseMove", x: 200, y: 100 },
+        { kind: "mouseMove", x: 400, y: 200 },
+        { kind: "mouseButton", x: 400, y: 200, button: 0, pressed: true },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("sends a wheel turn as one event a notch, and keeps it from scrolling the window", async () => {
@@ -692,38 +704,43 @@ describe("BrowserViewerModal", () => {
     const wheel = (deltaY: number, init: WheelEventInit = {}) => new WheelEvent("wheel", { bubbles: true, cancelable: true, clientX: 420, clientY: 250, deltaY, ...init });
     const down = { kind: "wheel", x: 640, y: 400, dx: 0, dy: 53 };
 
-    // The host makes one notch of each event, whatever it says: a mouse wheel's turn of two
-    // notches' worth is two events, and what is left of it is kept for the next turn.
-    const first = wheel(120);
-    await fire(frameOf(page), first);
-    expect(first.defaultPrevented).toBe(true);
-    expect(host.inputs()).toEqual([down, down]);
+    vi.useFakeTimers();
+    try {
+      // The host makes one notch of each event, whatever it says: a mouse wheel's turn of two
+      // notches' worth is two events, and what is left of it is kept for the next turn.
+      const first = wheel(120);
+      await fire(frameOf(page), first);
+      expect(first.defaultPrevented).toBe(true);
+      expect(host.inputs()).toEqual([down, down]);
 
-    // A trackpad's many small turns scroll the remote page no further than they would this one:
-    // nothing is sent until they add up to a notch (14 were left of the first turn).
-    for (let turn = 0; turn < 9; turn += 1) {
-      const small = wheel(4);
-      await fire(frameOf(page), small);
-      expect(small.defaultPrevented).toBe(true);
+      // A trackpad's many small turns scroll the remote page no further than they would this one:
+      // nothing is sent until they add up to a notch (14 were left of the first turn).
+      for (let turn = 0; turn < 9; turn += 1) {
+        const small = wheel(4);
+        await fire(frameOf(page), small);
+        expect(small.defaultPrevented).toBe(true);
+      }
+      await advancePace();
+      expect(host.inputs()).toHaveLength(2);
+      await fire(frameOf(page), wheel(3));
+      await advancePace();
+      expect(host.inputs().slice(2)).toEqual([down]);
+
+      // Up, sideways, and both at once: each way by its own notches.
+      await fire(frameOf(page), wheel(-106, { deltaX: 60 }));
+      await advancePace();
+      expect(host.inputs().slice(3)).toEqual([
+        { kind: "wheel", x: 640, y: 400, dx: 53, dy: -53 },
+        { kind: "wheel", x: 640, y: 400, dx: 0, dy: -53 },
+      ]);
+
+      // Told in lines, three to a notch.
+      await fire(frameOf(page), wheel(4, { deltaMode: WheelEvent.DOM_DELTA_LINE }));
+      await advancePace();
+      expect(host.inputs().slice(5)).toEqual([down]);
+    } finally {
+      vi.useRealTimers();
     }
-    await pace();
-    expect(host.inputs()).toHaveLength(2);
-    await fire(frameOf(page), wheel(3));
-    await pace();
-    expect(host.inputs().slice(2)).toEqual([down]);
-
-    // Up, sideways, and both at once: each way by its own notches.
-    await fire(frameOf(page), wheel(-106, { deltaX: 60 }));
-    await pace();
-    expect(host.inputs().slice(3)).toEqual([
-      { kind: "wheel", x: 640, y: 400, dx: 53, dy: -53 },
-      { kind: "wheel", x: 640, y: 400, dx: 0, dy: -53 },
-    ]);
-
-    // Told in lines, three to a notch.
-    await fire(frameOf(page), wheel(4, { deltaMode: WheelEvent.DOM_DELTA_LINE }));
-    await pace();
-    expect(host.inputs().slice(5)).toEqual([down]);
   });
 
   it("sends typed characters as text and named keys as keys, with what is held beside them", async () => {

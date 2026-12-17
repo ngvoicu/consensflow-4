@@ -327,7 +327,6 @@ class FixtureLink implements Link {
         return {
           kind: "browserAuth",
           session: {
-            projectSlug: request.project_slug,
             state: "idle",
             interactiveViewerAvailable: false,
             viewerTokenActive: false,

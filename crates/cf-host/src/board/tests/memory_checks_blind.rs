@@ -1788,6 +1788,7 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
         panic!("expected Board reply");
     };
     assert!(blind_view.members.is_empty(), "blind_board_view must hide all team members");
+    assert_eq!(blind_view.change, 0, "blind_board_view must neutralize host-wide change counter");
     assert_eq!(blind_view.tasks.len(), 1);
     let own_v = &blind_view.tasks[0];
     assert_eq!(own_v.id, blind_task.id);
@@ -3287,7 +3288,9 @@ async fn oe11_host_blind_pre_receipt_denial_and_withdraw_incarnation_receipt_iso
     let blind_tid = parse_label('T', &blind.id).unwrap();
     let rev1_grant = issue_grant(&rt, &rev1, Some(blind_tid), "oe11-rev1-blind");
 
-    // Blind caller saves its own fresh M-2 with `op-blind-fresh` (committing a receipt for that op_id).
+    // Blind caller saves its own fresh note with `op-blind-fresh` (committing a receipt for that op_id).
+    // Its ack handle MUST be masked (`M-blind`) on BOTH initial save AND `op_id` replay so blind
+    // callers cannot infer project `MAX(seq)+1`, while non-blind search still sees the real `M-2` row!
     let m2 = saved_ack(
         rt.handle(
             Some(&rev1_grant),
@@ -3298,7 +3301,121 @@ async fn oe11_host_blind_pre_receipt_denial_and_withdraw_incarnation_receipt_iso
         )
         .unwrap(),
     );
-    assert_eq!(m2.handle, "M-2");
+    assert_eq!(m2.handle, "M-blind", "blind memory_save must mask sequential handle");
+    let m2_replay = saved_ack(
+        rt.handle(
+            Some(&rev1_grant),
+            Some("oe11host"),
+            None,
+            Some("op-blind-fresh"),
+            memory_save_call(MemoryKind::Finding, MemoryTopic::Gap, Some("Blind own note"), None, None),
+        )
+        .unwrap(),
+    );
+    assert_eq!(m2_replay.handle, "M-blind", "blind memory_save op_id replay must also stay masked");
+
+    // Seed a historical pre-upgrade unmasked receipt (`"handle":"M-77"`) into `operation_receipts`
+    // and replay it as the blind worker: reply-time masking MUST still return `"M-blind"` (`T-1660` #7)!
+    let blind_scope = cf_ledger::project_incarnation_receipt_scope(&p, &format!("m:{}:t:{blind_tid}", rev1.id));
+    let stored_receipt = rt
+        .board
+        .ledger()
+        .operation_receipt_get(&blind_scope, "op-blind-fresh")
+        .unwrap()
+        .expect("fresh blind receipt must be persisted");
+    let legacy_unmasked_json = stored_receipt.reply_json.replace("\"M-blind\"", "\"M-77\"");
+    assert!(legacy_unmasked_json.contains("\"M-77\""), "{legacy_unmasked_json}");
+    rt.board
+        .ledger()
+        .operation_receipt_put(
+            &blind_scope,
+            "op-blind-legacy-unmasked",
+            &stored_receipt.request_digest,
+            &legacy_unmasked_json,
+            NOW,
+        )
+        .unwrap();
+    let legacy_replay = saved_ack(
+        rt.handle(
+            Some(&rev1_grant),
+            Some("oe11host"),
+            None,
+            Some("op-blind-legacy-unmasked"),
+            memory_save_call(MemoryKind::Finding, MemoryTopic::Gap, Some("Blind own note"), None, None),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        legacy_replay.handle, "M-blind",
+        "historical unmasked blind receipt must be masked to M-blind at reply time"
+    );
+
+    // Non-blind Chief search still observes the real stored sequential handle `M-2`!
+    let (chief_hits, _, _) = search_hits(
+        rt.handle(
+            Some(&chief_grant),
+            Some("oe11host"),
+            None,
+            None,
+            BoardCall::MemorySearch {
+                query: Some("Blind own note".to_owned()),
+                task_id: None,
+                kind: None,
+                topic: None,
+                handle: None,
+                history: false,
+                limit: None,
+            },
+        )
+        .unwrap(),
+    );
+    assert_eq!(chief_hits.len(), 1);
+    assert_eq!(chief_hits[0].record.handle, "M-2");
+
+    // Blind `Show` MUST return neutralized `change: 0` even after host activity increments `changes`,
+    // and blind `BrowserDiagnose` MUST return uniform `NotAllowed(BLIND_DENIED)` regardless of URL
+    // or sign-in state (zero sign-in-state oracle!).
+    let BoardReply::Board { board: chief_view } =
+        rt.handle(Some(&chief_grant), Some("oe11host"), None, None, BoardCall::Show { tasks: None }).unwrap()
+    else {
+        panic!("expected Board reply");
+    };
+    assert!(chief_view.change > 0, "non-blind view should observe host activity counter");
+    let BoardReply::Board { board: blind_show } =
+        rt.handle(Some(&rev1_grant), Some("oe11host"), None, None, BoardCall::Show { tasks: None }).unwrap()
+    else {
+        panic!("expected Board reply");
+    };
+    assert_eq!(blind_show.change, 0, "blind Show must neutralize host-wide change counter");
+
+    let diag_no_url = rt
+        .handle(
+            Some(&rev1_grant),
+            Some("oe11host"),
+            None,
+            None,
+            BoardCall::BrowserDiagnose {
+                target: cf_proto::BrowserTarget::Isolated,
+                kind: cf_proto::BrowserDiagnosticKind::LighthousePerformanceSeo,
+                url: None,
+            },
+        )
+        .expect_err("blind BrowserDiagnose without URL must be uniformly denied");
+    let diag_with_url = rt
+        .handle(
+            Some(&rev1_grant),
+            Some("oe11host"),
+            None,
+            None,
+            BoardCall::BrowserDiagnose {
+                target: cf_proto::BrowserTarget::Isolated,
+                kind: cf_proto::BrowserDiagnosticKind::InternalTraceMetrics,
+                url: Some("http://127.0.0.1:4000".to_owned()),
+            },
+        )
+        .expect_err("blind BrowserDiagnose with URL must be uniformly denied");
+    assert!(matches!(diag_no_url, BoardError::NotAllowed(_)), "{diag_no_url:?}");
+    assert_eq!(diag_no_url.to_string(), diag_with_url.to_string());
 
     // Every blind maintenance call — across M-1 (other), M-2 (own!), M-99999 (missing), and a
     // malformed canary — MUST return the EXACT SAME uniform `NotAllowed(BLIND_DENIED)` BEFORE

@@ -544,14 +544,15 @@ impl BoardRuntime {
     }
 
     pub(super) fn view(&self, project: &Project, caller: &Caller) -> Result<BoardView, BoardError> {
+        // Persisted `--blind` (`B2`, `T-1639` #7): return ONLY project header + own neutral
+        // `blind_task_view` (empty `members`, `unread_for_you: 0`, neutralized `change: 0`,
+        // `pending_approvals: None`, stripped `checks`) BEFORE reading host-wide activity counters.
+        if let Some(own_blind) = self.board.blind_caller_task(caller)? {
+            return self.board.blind_board_view(project, caller, &own_blind);
+        }
         // Read before the board is: the board may then be newer than its number says, which
         // costs one more asking, and never older.
         let change = self.changes.load(std::sync::atomic::Ordering::SeqCst);
-        // Persisted `--blind` (`B2`): return ONLY project header + own neutral `blind_task_view`
-        // (empty `members`, `unread_for_you: 0`, `pending_approvals: None`, stripped `checks`).
-        if let Some(own_blind) = self.board.blind_caller_task(caller)? {
-            return self.board.blind_board_view(project, caller, &own_blind, change);
-        }
         let ledger = self.board.ledger();
         let mut members = Vec::new();
         for member in ledger.members(project.id)? {
@@ -615,6 +616,25 @@ pub(super) fn strip_checks_from_reply(reply: &mut BoardReply) {
         }
         BoardReply::Task { task } | BoardReply::Accept { task } | BoardReply::TaskCancelled { task, .. } => {
             task.checks.clear();
+        }
+        _ => {}
+    }
+}
+
+/// Neutralizes project-global sequence/change handles inside a [`BoardReply`] returned to a blind
+/// task caller — covering BOTH fresh replies AND historical receipts persisted before
+/// `BLIND_MEMORY_HANDLE` masking (`T-1639` #7, `T-1660`).
+pub(super) fn mask_blind_reply(reply: &mut BoardReply) {
+    match reply {
+        BoardReply::MemorySaved { saved } => {
+            saved.handle = cf_engine::BLIND_MEMORY_HANDLE.to_owned();
+            saved.supersedes = None;
+        }
+        BoardReply::MemoryWithdrawn { withdrawn } => {
+            withdrawn.handle = cf_engine::BLIND_MEMORY_HANDLE.to_owned();
+        }
+        BoardReply::Board { board } => {
+            board.change = 0;
         }
         _ => {}
     }

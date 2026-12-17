@@ -136,7 +136,7 @@ pub struct HostCapabilitiesView {
     pub auth_browser_supported: bool,
 }
 
-/// Lifecycle state of a project's CF4-managed persistent authenticated browser session.
+/// Lifecycle state of the host's CF4-managed persistent authenticated browser session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -149,15 +149,16 @@ pub enum BrowserAuthState {
     Stopped,
 }
 
-/// Owner-facing status snapshot of a project's authenticated CF4 browser handover session.
+/// Owner-facing status snapshot of the host-shared authenticated CF4 browser handover session.
+///
+/// `same_user_notice` carries a plain-language boundary notice stating logins are shared across
+/// projects on this host and that other same-user processes could observe the profile or display
+/// (`m-4556`, `m-5229`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct BrowserAuthSessionView {
-    pub project_slug: String,
     pub state: BrowserAuthState,
-    /// Plain-language boundary notice when other same-user processes could observe the profile or
-    /// display (`m-4556`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub same_user_notice: Option<String>,
@@ -173,7 +174,6 @@ pub struct BrowserAuthSessionView {
 #[ts(export)]
 pub struct BrowserViewerView {
     pub viewer_id: String,
-    pub project_slug: String,
     pub active: bool,
     pub width: u16,
     pub height: u16,

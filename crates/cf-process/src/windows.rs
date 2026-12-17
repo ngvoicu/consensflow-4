@@ -11,12 +11,13 @@
 //! found by who started it, and ended with it.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, Thread32First, Thread32Next, PROCESSENTRY32W,
+    TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectBasicAccountingInformation,
@@ -25,8 +26,9 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessTimes, OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, OpenThread, ResumeThread, TerminateProcess, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    THREAD_SUSPEND_RESUME,
 };
 
 use crate::tree::{Ending, Root};
@@ -44,6 +46,9 @@ struct Handle(HANDLE);
 
 // SAFETY: a handle is a number the system gives this process; it may be used from any thread.
 unsafe impl Send for Handle {}
+// SAFETY: Win32 kernel HANDLEs are immutable process-table tokens safe to query/terminate across threads;
+// `CloseHandle` runs only once when the last owning `Arc<Handle>` drops.
+unsafe impl Sync for Handle {}
 
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -73,10 +78,22 @@ fn started_of(process: &Handle) -> Option<u64> {
 }
 
 pub(crate) fn started(pid: u32) -> Option<u64> {
-    started_of(&open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?)
+    let process = open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE)
+        .or_else(|| open(pid, PROCESS_QUERY_LIMITED_INFORMATION))?;
+    if has_ended(&process) {
+        return None;
+    }
+    started_of(&process)
 }
 
 fn has_ended(process: &Handle) -> bool {
+    // Check kernel object signaled state first so an exited process whose EPROCESS is still kept
+    // alive by a retained `Child` handle (or one that exited with status 259 / STILL_ACTIVE) is
+    // ALWAYS reported as ended (`T-1660` #5).
+    // SAFETY: `process` is a valid open handle; timeout 0 is a non-blocking poll.
+    if unsafe { WaitForSingleObject(process.0, 0) } == WAIT_OBJECT_0 {
+        return true;
+    }
     let mut code = 0u32;
     // SAFETY: the handle is open for this call; the code is written into a local.
     let told = unsafe { GetExitCodeProcess(process.0, &mut code) };
@@ -101,8 +118,20 @@ pub(crate) fn listed() -> Option<Vec<(u32, u32)>> {
     (!all.is_empty()).then_some(all)
 }
 
-/// The job each terminal's program was put in, by its number and when it started.
-static JOBS: Mutex<Vec<(u32, u64, Handle)>> = Mutex::new(Vec::new());
+struct TrackedJob {
+    pid: u32,
+    started: u64,
+    job: Arc<Handle>,
+    /// Pinned jobs (`known_contained`, e.g. managed/manual browser processes) stay in `JOBS`
+    /// after clean exit until their owner explicitly calls `forget_job` or `end`, so starting an
+    /// unrelated terminal or browser never evicts an exited manual browser's job before
+    /// `active_job_processes` confirms clean handover (`T-1661` #5). Unpinned terminal jobs
+    /// (`known_terminal_program`) remain prunable so `JOBS` stays bounded (`ARCH-28`).
+    pinned: bool,
+}
+
+/// The job each terminal's or browser's program was put in, by its number and when it started.
+static JOBS: Mutex<Vec<TrackedJob>> = Mutex::new(Vec::new());
 /// Host-scoped named Job Object (`Local\consensflow4-host-<pid>-<started>`) holding every
 /// terminal program started by this host so a separate proxy process (such as `LocalCliProxy`)
 /// can confirm ancestry via `OpenJobObjectW` + `IsProcessInJob` even after an intermediate parent
@@ -131,9 +160,26 @@ fn assign_to_host_job(process: &Handle) {
     }
 }
 
-fn with_jobs<T>(f: impl FnOnce(&mut Vec<(u32, u64, Handle)>) -> T) -> T {
+fn with_jobs<T>(f: impl FnOnce(&mut Vec<TrackedJob>) -> T) -> T {
     let mut jobs = JOBS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     f(&mut jobs)
+}
+
+/// Prunes any unpinned Job Object handles whose root and child processes have already exited
+/// naturally so `JOBS` stays bounded even if a terminal caller never invokes `end` (`ARCH-28`).
+/// Pinned browser containment jobs (`known_contained`) are retained until explicit `forget_job`
+/// or `end` (`T-1661` #5).
+fn prune_idle_jobs() {
+    with_jobs(|jobs| {
+        jobs.retain(|entry| {
+            if entry.pinned {
+                return true;
+            }
+            let root_alive = started(entry.pid) == Some(entry.started);
+            let active = active_in(&entry.job).unwrap_or(1);
+            root_alive || active > 0
+        });
+    });
 }
 
 fn root_of(pid: u32, started: u64) -> Root {
@@ -146,26 +192,84 @@ pub fn known(pid: u32) -> Option<Root> {
     Some(Root { session: 0, ..root_of(pid, started) })
 }
 
+/// As [`known_terminal_program`], but fails closed (`None`) unless `pid` is successfully attached
+/// to an owned `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object so surviving helper descendants
+/// (e.g. Chromium renderers/GPU workers after a launcher exits) are always detected and killed.
+pub fn known_contained(pid: u32) -> Option<Root> {
+    let process =
+        open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_SET_QUOTA | PROCESS_TERMINATE)?;
+    if has_ended(&process) {
+        return None;
+    }
+    let started_at = started_of(&process)?;
+    prune_idle_jobs();
+    assign_to_host_job(&process);
+    let job = new_job()?;
+    // SAFETY: both handles are open for this call.
+    if unsafe { AssignProcessToJobObject(job.0, process.0) } == 0 {
+        return None;
+    }
+    with_jobs(|jobs| jobs.push(TrackedJob { pid, started: started_at, job: Arc::new(job), pinned: true }));
+    Some(root_of(pid, started_at))
+}
+
+/// Resumes the suspended thread(s) of a child spawned with `CREATE_SUSPENDED` after Job Object
+/// containment and recovery metadata have been recorded (`T-1660` #5). Returns `true` iff at
+/// least one thread of `pid` was successfully resumed (`ResumeThread != u32::MAX`).
+pub fn resume_suspended_process(pid: u32) -> bool {
+    // SAFETY: plain ToolHelp thread snapshot owned by `Handle`.
+    let Some(snapshot) = Handle::opened(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }) else {
+        return false;
+    };
+    // SAFETY: plain-data Win32 struct zeroed before initializing `dwSize`.
+    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+    let Ok(size) = u32::try_from(std::mem::size_of::<THREADENTRY32>()) else {
+        return false;
+    };
+    entry.dwSize = size;
+    let mut resumed_any = false;
+    // SAFETY: `snapshot` is open and `entry.dwSize` is initialized.
+    let mut more = unsafe { Thread32First(snapshot.0, &mut entry) } != 0;
+    while more {
+        if entry.th32OwnerProcessID == pid {
+            // SAFETY: returned handle is owned by `Handle` and closed on drop.
+            if let Some(thread) = Handle::opened(unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) }) {
+                // SAFETY: `thread` is open with `THREAD_SUSPEND_RESUME`.
+                if unsafe { ResumeThread(thread.0) } != u32::MAX {
+                    resumed_any = true;
+                }
+            }
+        }
+        entry.dwSize = size;
+        // SAFETY: as above.
+        more = unsafe { Thread32Next(snapshot.0, &mut entry) } != 0;
+    }
+    resumed_any
+}
+
+/// Returns the active process count inside `root`'s owned Windows Job Object without terminating
+/// or detaching the job (`None` if no job exists for `root` or the query failed).
+pub fn active_job_processes(root: &Root) -> Option<u32> {
+    let job = with_jobs(|jobs| {
+        jobs.iter()
+            .find(|entry| entry.pid == root.pid && entry.started.to_string() == root.started)
+            .map(|entry| Arc::clone(&entry.job))
+    })?;
+    active_in(&job)
+}
+
 /// As [`known`], for a terminal's program: it is put in a job of its own, and so is everything
 /// it starts from now on. A program that cannot be put in one is still known; what it starts
 /// is then found by who started it.
 pub fn known_terminal_program(pid: u32) -> Option<Root> {
     let process = open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA | PROCESS_TERMINATE)?;
     let started_at = started_of(&process)?;
-    // Prune any Job Object handles whose root and child processes have already exited
-    // naturally so `JOBS` stays bounded even if a caller never invokes `end` (`ARCH-28`).
-    with_jobs(|jobs| {
-        jobs.retain(|(job_pid, job_started, job)| {
-            let root_alive = started(*job_pid) == Some(*job_started);
-            let active = active_in(job).unwrap_or(1);
-            root_alive || active > 0
-        });
-    });
+    prune_idle_jobs();
     assign_to_host_job(&process);
     if let Some(job) = new_job() {
         // SAFETY: both handles are open for this call.
         if unsafe { AssignProcessToJobObject(job.0, process.0) } != 0 {
-            with_jobs(|jobs| jobs.push((pid, started_at, job)));
+            with_jobs(|jobs| jobs.push(TrackedJob { pid, started: started_at, job: Arc::new(job), pinned: false }));
         }
     }
     Some(root_of(pid, started_at))
@@ -175,8 +279,8 @@ pub fn known_terminal_program(pid: u32) -> Option<Root> {
 /// and has zero active processes left in the job (`ARCH-28`).
 pub fn forget_job(root: &Root) {
     with_jobs(|jobs| {
-        if let Some(at) = jobs.iter().position(|(pid, job_started, job)| {
-            *pid == root.pid && job_started.to_string() == root.started && active_in(job) == Some(0)
+        if let Some(at) = jobs.iter().position(|entry| {
+            entry.pid == root.pid && entry.started.to_string() == root.started && active_in(&entry.job) == Some(0)
         }) {
             // Dropping the `Handle` calls `CloseHandle` and releases the OS Job Object.
             let _ = jobs.swap_remove(at);
@@ -232,13 +336,11 @@ fn in_a_job_of(pid: u32, roots: &[Root]) -> bool {
     };
     with_jobs(|jobs| {
         jobs.iter()
-            .filter(|(job_pid, started, _)| {
-                roots.iter().any(|root| root.pid == *job_pid && root.started == started.to_string())
-            })
-            .any(|(_, _, job)| {
+            .filter(|entry| roots.iter().any(|root| root.pid == entry.pid && root.started == entry.started.to_string()))
+            .any(|entry| {
                 let mut inside = 0;
                 // SAFETY: both handles are open for this call; the answer is written into a local.
-                let told = unsafe { IsProcessInJob(process.0, job.0, &mut inside) };
+                let told = unsafe { IsProcessInJob(process.0, entry.job.0, &mut inside) };
                 told != 0 && inside != 0
             })
     })
@@ -365,12 +467,14 @@ fn active_in(job: &Handle) -> Option<u32> {
 /// once; the handle says whether all of it is gone.
 pub fn end(root: &Root) -> Ending {
     let job = with_jobs(|jobs| {
-        let at = jobs.iter().position(|(pid, started, _)| *pid == root.pid && started.to_string() == root.started)?;
-        Some(jobs.swap_remove(at).2)
+        jobs.iter()
+            .find(|entry| entry.pid == root.pid && entry.started.to_string() == root.started)
+            .map(|entry| Arc::clone(&entry.job))
     });
     let tree = tree_of(root);
     let busy_job = job.as_ref().is_some_and(|job| active_in(job).is_none_or(|n| n > 0));
     if tree.is_empty() && !busy_job {
+        forget_job(root);
         return Ending::Nothing;
     }
     if let Some(job) = &job {
@@ -380,6 +484,7 @@ pub fn end(root: &Root) -> Ending {
     for &(pid, started) in &tree {
         terminate(pid, started);
     }
+    let root_for_cleanup = root.clone();
     std::thread::Builder::new()
         .name("cf-tree-end".to_owned())
         .spawn(move || {
@@ -391,6 +496,7 @@ pub fn end(root: &Root) -> Ending {
                         .is_none_or(|p| has_ended(&p) || started_of(&p) != Some(started))
                 });
                 if job_empty && tree_gone {
+                    forget_job(&root_for_cleanup);
                     return true;
                 }
                 if Instant::now() >= give_up {
@@ -410,6 +516,20 @@ mod tests {
     #[allow(clippy::disallowed_methods)]
     fn started_apart(line: &str) -> std::process::Child {
         std::process::Command::new("cmd.exe").args(["/c", line]).spawn().unwrap()
+    }
+
+    /// A program started suspended with no console window so its Job Object can be attached
+    /// before execution begins (`T-1660` #5 / `T-1661` #5).
+    #[allow(clippy::disallowed_methods)]
+    fn started_suspended(line: &str) -> std::process::Child {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd.exe")
+            .args(["/C", line])
+            .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap()
     }
 
     fn running(pid: u32) -> bool {
@@ -513,5 +633,54 @@ mod tests {
         let Ending::Under(done) = end(&term) else { panic!("not ended") };
         assert!(done.join().unwrap());
         let _ = child.wait();
+    }
+
+    #[test]
+    fn suspended_spawn_contains_immediate_helper_and_exited_handle_disappears_from_started() {
+        // 1. Clean exit while Child handle is STILL retained: `started(pid)` / `identity::of(pid)`
+        //    must return `None` once signaled, even before `child` is dropped!
+        let mut clean = started_suspended("exit 0");
+        let clean_pid = clean.id();
+        let clean_root = known_contained(clean_pid).expect("suspended process must attach to Job Object");
+        assert!(started(clean_pid).is_some(), "suspended process must report creation time");
+        assert!(resume_suspended_process(clean_pid), "suspended process must resume cleanly");
+        assert!(clean.wait().unwrap().success());
+
+        // Starting another terminal or contained process (which runs `prune_idle_jobs()`) after
+        // clean exit and BEFORE handover MUST NOT evict the pinned `known_contained` job (`T-1661` #5)!
+        let mut unrelated = started_apart("exit 0");
+        let _unrelated_root = known_terminal_program(unrelated.id()).expect("unrelated terminal registered");
+        let _ = unrelated.wait();
+        let mut second_contained = started_suspended("exit 0");
+        let second_root = known_contained(second_contained.id()).expect("second contained process attached");
+        assert!(resume_suspended_process(second_contained.id()));
+        assert!(second_contained.wait().unwrap().success());
+        forget_job(&second_root);
+
+        assert_eq!(
+            active_job_processes(&clean_root),
+            Some(0),
+            "pinned known_contained job must survive prune_idle_jobs() until explicit forget_job"
+        );
+        assert!(
+            started(clean_pid).is_none(),
+            "exited process with retained Child handle must not report live started()"
+        );
+        assert!(
+            crate::identity::of(clean_pid).is_none(),
+            "exited process with retained Child handle must not report live Identity"
+        );
+        forget_job(&clean_root);
+        assert_eq!(active_job_processes(&clean_root), None);
+
+        // 2. Immediate helper spawned on the very first command line: because the Job Object was
+        //    assigned BEFORE resume, the helper can NEVER escape the job!
+        let mut launcher = started_suspended("start /b ping -n 30 127.0.0.1 > nul & exit 0");
+        let launcher_root = known_contained(launcher.id()).expect("suspended launcher must attach to Job Object");
+        assert!(resume_suspended_process(launcher.id()));
+        assert!(launcher.wait().unwrap().success());
+        assert!(wait_for(5, || active_job_processes(&launcher_root).is_some_and(|n| n >= 1)));
+        let Ending::Under(done) = end(&launcher_root) else { panic!("expected active job helper to end") };
+        assert!(done.join().unwrap());
     }
 }

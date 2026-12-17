@@ -67,29 +67,6 @@ const SENSITIVE_QUERY_KEYS: &[&str] = &[
     "signature",
 ];
 
-/// Validates a project slug before using it as a single directory component under `profiles/`.
-///
-/// Rejects empty strings, overly long slugs, path separators, parent/current directory segments,
-/// leading dots, whitespace, NUL, and control characters.
-pub fn validate_project_slug(slug: &str) -> Result<&str, String> {
-    if slug.is_empty() {
-        return Err("project_slug must not be empty".to_owned());
-    }
-    if slug.len() > 128 {
-        return Err("project_slug exceeds maximum length of 128 bytes".to_owned());
-    }
-    if slug == "." || slug == ".." || slug.starts_with('.') || slug.contains("..") {
-        return Err("project_slug contains disallowed relative path segment".to_owned());
-    }
-    if slug.contains('/') || slug.contains('\\') || slug.contains('\0') {
-        return Err("project_slug must not contain path separators or NUL bytes".to_owned());
-    }
-    if !slug.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
-        return Err("project_slug may contain only ASCII letters, digits, '-', '_', and '.'".to_owned());
-    }
-    Ok(slug)
-}
-
 /// Validates that a caller-supplied URL uses strictly `http://` or `https://` with a non-empty host
 /// and no control characters or embedded whitespace.
 pub fn validate_http_url(raw: &str) -> Result<String, String> {

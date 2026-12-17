@@ -874,12 +874,12 @@ describe("a board change cut off by a dropped connection", () => {
 
     // HostRequest::BrowserAuth* & BrowserViewer* gated on browser-use
     for (const req of [
-      { op: "browserAuthStatus", project_slug: "demo" } as HostRequest,
-      { op: "browserAuthOpen", project_slug: "demo" } as HostRequest,
-      { op: "browserAuthResume", project_slug: "demo" } as HostRequest,
-      { op: "browserAuthStop", project_slug: "demo" } as HostRequest,
-      { op: "browserAuthClear", project_slug: "demo" } as HostRequest,
-      { op: "browserViewerStart", project_slug: "demo" } as HostRequest,
+      { op: "browserAuthStatus" } as HostRequest,
+      { op: "browserAuthOpen" } as HostRequest,
+      { op: "browserAuthResume" } as HostRequest,
+      { op: "browserAuthStop" } as HostRequest,
+      { op: "browserAuthClear" } as HostRequest,
+      { op: "browserViewerStart" } as HostRequest,
       { op: "browserViewerInput", viewer_id: "v-1", event: { kind: "mouseMove", x: 1, y: 2 } } as HostRequest,
       { op: "browserViewerStop", viewer_id: "v-1" } as HostRequest,
     ]) {
@@ -920,7 +920,7 @@ describe("a board change cut off by a dropped connection", () => {
     await settle();
 
     await expect(link2.request({ op: "hostCapabilitiesGet" })).resolves.toEqual({ kind: "ok" });
-    await expect(link2.request({ op: "browserAuthStatus", project_slug: "demo" })).resolves.toEqual({ kind: "ok" });
+    await expect(link2.request({ op: "browserAuthStatus" })).resolves.toEqual({ kind: "ok" });
     await expect(
       link2.request(board({ call: "browserRun", target: "isolated", action: { action: "inspect" } })),
     ).resolves.toEqual({ kind: "ok" });

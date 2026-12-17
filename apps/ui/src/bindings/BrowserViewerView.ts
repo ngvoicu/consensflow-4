@@ -3,4 +3,4 @@
 /**
  * Active interactive remote browser viewer session (e.g. headless Linux Xvnc-over-SSH stream).
  */
-export type BrowserViewerView = { viewerId: string, projectSlug: string, active: boolean, width: number, height: number, };
+export type BrowserViewerView = { viewerId: string, active: boolean, width: number, height: number, };

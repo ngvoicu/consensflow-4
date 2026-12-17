@@ -68,6 +68,20 @@ pub struct DetectedServer {
     pub is_personal: bool,
 }
 
+/// Pre-classified non-secret `[mcp_servers.<name>]` flags retained from Codex `config.toml`
+/// (including `enabled = false` entries), tracked per field so member `-c`/`--config` overrides
+/// inherit only omitted fields without ever retaining raw `command`, `args`, `url`, or `env`
+/// strings (`T-1660` #4 / `T-1661` #4 / `T-1667` #4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CodexMcpServerFlags {
+    pub command: MemberArgsConflicts,
+    pub args: MemberArgsConflicts,
+    pub url: MemberArgsConflicts,
+    pub enabled: Option<bool>,
+    pub disabled: Option<bool>,
+    pub node_repl_has_trusted_services: bool,
+}
+
 /// Read-only scan result for one harness's personal configuration (`eval-bcu-06.md` §2.3, §3.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HarnessConfigScan {
@@ -91,6 +105,12 @@ pub struct HarnessConfigScan {
     pub codex_has_app_plugins: bool,
     /// Codex: exact `[mcp_servers.*]` names present in `config.toml` (prevents missing-server crash).
     pub codex_present_mcp_servers: Vec<String>,
+    /// Codex: pre-classified non-secret `[mcp_servers.*]` flags from `config.toml` (INCLUDING
+    /// `enabled = false` entries, never raw `command`/`args`/`url`/`env` strings) so member
+    /// `-c`/`--config` overrides like `-c mcp_servers.review.enabled=true` or
+    /// `-c 'mcp_servers={review={enabled=true}}'` are evaluated against the merged effective
+    /// config (`T-1660` #4 / `T-1661` #4).
+    pub codex_mcp_servers: BTreeMap<String, CodexMcpServerFlags>,
     /// Codex: `[mcp_servers.node_repl]` exists in `config.toml`.
     pub codex_node_repl_present: bool,
     /// Codex: `node_repl.env.NODE_REPL_TRUSTED_SERVICES` configures `browser`/`sky` or non-empty services.
@@ -121,6 +141,7 @@ impl HarnessConfigScan {
             claude_computer_use_enabled: false,
             codex_has_app_plugins: false,
             codex_present_mcp_servers: Vec::new(),
+            codex_mcp_servers: BTreeMap::new(),
             codex_node_repl_present: false,
             codex_node_repl_has_trusted_services: false,
             codex_node_repl_services: Vec::new(),
@@ -171,7 +192,8 @@ impl HarnessConfigScan {
             && ((self.codex_node_repl_services.iter().any(|s| s == "browser")
                 && self.codex_node_repl_services.iter().any(|s| s == "sky"))
                 || self.codex_node_repl_services.iter().any(|s| s == "custom"));
-        self.codex_has_app_plugins || node_repl_both
+        let competing_both = self.competing_servers.iter().any(|s| s.kind == CompetingServerKind::Both);
+        self.codex_has_app_plugins || node_repl_both || competing_both
     }
 
     /// Whether Muse Code's native browser and computer-use surfaces are coupled on this host.
@@ -584,6 +606,7 @@ pub fn scan_harness_config(harness_id: &str, env: &HostEnv<'_>, project_dir: Opt
         claude_computer_use_enabled: false,
         codex_has_app_plugins: false,
         codex_present_mcp_servers: Vec::new(),
+        codex_mcp_servers: BTreeMap::new(),
         codex_node_repl_present: false,
         codex_node_repl_has_trusted_services: false,
         codex_node_repl_services: Vec::new(),
@@ -936,6 +959,37 @@ fn scan_codex(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, hasher: &mut Sha2
             // Personal `config.toml` never holds CF4's launch-injected `cf-board`; classify any
             // user-defined entry named `cf-board` normally.
             let Some(entry) = servers.get(name).and_then(toml::Value::as_table) else { continue };
+            // Pre-classify every `[mcp_servers.<name>]` entry (including `enabled = false` entries)
+            // into per-field boolean flags ONLY — never retain raw `command`, `args`, `url`, or
+            // `env` strings — so member `-c`/`--config` overrides inherit only omitted fields
+            // without risking secret retention or stale-field false fallbacks
+            // (`T-1660` #4 / `T-1661` #4 / `T-1667` #4).
+            let command = entry.get("command").and_then(toml::Value::as_str);
+            let args: Vec<String> = entry
+                .get("args")
+                .and_then(toml::Value::as_array)
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+                .unwrap_or_default();
+            let cmd_conflicts = entry.get("command").map(classify_toml_command_value).unwrap_or_default();
+            let args_conflicts = entry.get("args").map(classify_toml_args_value).unwrap_or_default();
+            let url_conflicts = entry.get("url").map(classify_toml_url_value).unwrap_or_default();
+            let mut payload_conflicts = MemberArgsConflicts::default();
+            payload_conflicts.merge(cmd_conflicts);
+            payload_conflicts.merge(args_conflicts);
+            payload_conflicts.merge(url_conflicts);
+            let node_repl_has_trusted_services =
+                name == "node_repl" && !parse_node_repl_trusted_services(entry).is_empty();
+            scan.codex_mcp_servers.insert(
+                name.clone(),
+                CodexMcpServerFlags {
+                    command: cmd_conflicts,
+                    args: args_conflicts,
+                    url: url_conflicts,
+                    enabled: entry.get("enabled").and_then(toml::Value::as_bool),
+                    disabled: entry.get("disabled").and_then(toml::Value::as_bool),
+                    node_repl_has_trusted_services,
+                },
+            );
             let enabled = entry.get("enabled").and_then(toml::Value::as_bool).unwrap_or(true);
             if !enabled {
                 continue;
@@ -954,9 +1008,15 @@ fn scan_codex(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, hasher: &mut Sha2
             }
             if name == "computer-use" {
                 scan.push_computer_path("mcp:computer-use");
+                let kind = if payload_conflicts.browser_conflict {
+                    scan.push_browser_path("mcp:computer-use");
+                    CompetingServerKind::Both
+                } else {
+                    CompetingServerKind::ComputerUse
+                };
                 scan.push_competing(DetectedServer {
                     name: name.clone(),
-                    kind: CompetingServerKind::ComputerUse,
+                    kind,
                     classifier: "computer-use".to_owned(),
                     is_personal: false,
                 });
@@ -965,11 +1025,14 @@ fn scan_codex(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, hasher: &mut Sha2
             if name == "node_repl" {
                 scan.codex_node_repl_present = true;
                 let services = parse_node_repl_trusted_services(entry);
+                let has_payload_conflict = payload_conflicts.browser_conflict || payload_conflicts.computer_conflict;
                 if !services.is_empty() {
                     scan.codex_node_repl_has_trusted_services = true;
                     scan.codex_node_repl_services = services.clone();
-                    let has_browser = services.iter().any(|s| s == "browser" || s == "custom");
-                    let has_sky = services.iter().any(|s| s == "sky" || s == "custom");
+                    let has_browser =
+                        services.iter().any(|s| s == "browser" || s == "custom") || payload_conflicts.browser_conflict;
+                    let has_sky =
+                        services.iter().any(|s| s == "sky" || s == "custom") || payload_conflicts.computer_conflict;
                     let kind = match (has_browser, has_sky) {
                         (true, true) => CompetingServerKind::Both,
                         (true, false) => CompetingServerKind::Browser,
@@ -986,18 +1049,35 @@ fn scan_codex(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, hasher: &mut Sha2
                         name: name.clone(),
                         kind,
                         classifier: "node_repl".to_owned(),
-                        is_personal: false,
+                        // Stripping `NODE_REPL_TRUSTED_SERVICES` cannot neutralize an independently
+                        // conflicting `command`/`args`/`url` payload; mark `is_personal: true` so
+                        // `populate_codex_launch` disables the server while preserving env-stripping
+                        // for genuine generic `node_repl` (`T-1670` #4).
+                        is_personal: has_payload_conflict,
+                    });
+                } else if has_payload_conflict {
+                    let kind = match (payload_conflicts.browser_conflict, payload_conflicts.computer_conflict) {
+                        (true, true) => CompetingServerKind::Both,
+                        (true, false) => CompetingServerKind::Browser,
+                        (false, true) => CompetingServerKind::ComputerUse,
+                        (false, false) => unreachable!(),
+                    };
+                    if payload_conflicts.browser_conflict {
+                        scan.push_browser_path("mcp:node_repl");
+                    }
+                    if payload_conflicts.computer_conflict {
+                        scan.push_computer_path("mcp:node_repl");
+                    }
+                    scan.push_competing(DetectedServer {
+                        name: name.clone(),
+                        kind,
+                        classifier: "node_repl".to_owned(),
+                        is_personal: true,
                     });
                 }
                 continue;
             }
 
-            let command = entry.get("command").and_then(toml::Value::as_str);
-            let args: Vec<String> = entry
-                .get("args")
-                .and_then(toml::Value::as_array)
-                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
-                .unwrap_or_default();
             if let Some((kind, classifier)) = classify_mcp_server(name, command, &args) {
                 if kind.matches(CapabilityKind::BrowserUse) {
                     scan.push_browser_path(format!("mcp:{name}"));
@@ -1752,25 +1832,32 @@ pub fn plan_harness_capabilities(
         }
     }
 
-    let browser_cf = browser_row.effective_integration == HarnessEffectiveIntegration::ConsensFlow;
-    let computer_cf = computer_row.effective_integration == HarnessEffectiveIntegration::ConsensFlow;
+    let launch = build_launch_capabilities(
+        harness_id,
+        scan,
+        browser_row.effective_integration,
+        computer_row.effective_integration,
+        surface_probe.is_some_and(|p| p.codex_node_repl_strip_failed),
+    );
 
-    let mut launch = LaunchCapabilities {
-        browser_effective: browser_row.effective_integration,
-        computer_effective: computer_row.effective_integration,
-        ..LaunchCapabilities::default()
-    };
+    HarnessCapabilityPlan { launch, browser_row, computer_row }
+}
+
+fn build_launch_capabilities(
+    harness_id: &str,
+    scan: &HarnessConfigScan,
+    browser_effective: HarnessEffectiveIntegration,
+    computer_effective: HarnessEffectiveIntegration,
+    codex_strip_failed: bool,
+) -> LaunchCapabilities {
+    let browser_cf = browser_effective == HarnessEffectiveIntegration::ConsensFlow;
+    let computer_cf = computer_effective == HarnessEffectiveIntegration::ConsensFlow;
+    let mut launch = LaunchCapabilities { browser_effective, computer_effective, ..LaunchCapabilities::default() };
 
     if browser_cf || computer_cf {
         match harness_id {
             "claude" => populate_claude_launch(&mut launch.claude, scan, browser_cf, computer_cf),
-            "codex" => populate_codex_launch(
-                &mut launch.codex,
-                scan,
-                browser_cf,
-                computer_cf,
-                surface_probe.is_some_and(|p| p.codex_node_repl_strip_failed),
-            ),
+            "codex" => populate_codex_launch(&mut launch.codex, scan, browser_cf, computer_cf, codex_strip_failed),
             "agy" if browser_cf => {
                 launch.agy.deny_browser_subagent = true;
             }
@@ -1792,8 +1879,585 @@ pub fn plan_harness_capabilities(
             _ => {}
         }
     }
+    launch
+}
 
-    HarnessCapabilityPlan { launch, browser_row, computer_row }
+/// Competing browser/desktop integrations introduced by a member's custom CLI launch arguments
+/// (`member.args`) that are invisible to static personal config-file scanning (`T-1639` #4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemberArgsConflicts {
+    pub browser_conflict: bool,
+    pub computer_conflict: bool,
+}
+
+impl MemberArgsConflicts {
+    fn merge(&mut self, other: Self) {
+        self.browser_conflict |= other.browser_conflict;
+        self.computer_conflict |= other.computer_conflict;
+    }
+
+    fn both() -> Self {
+        Self { browser_conflict: true, computer_conflict: true }
+    }
+}
+
+/// Inspects a member's custom launch arguments (strictly before any bare `--` separator) for
+/// competing browser or desktop MCP servers / flags (`T-1639` #4) across all supported harnesses.
+pub fn inspect_member_launch_args(harness_id: &str, member_args: &[String], cwd: Option<&Path>) -> MemberArgsConflicts {
+    inspect_member_launch_args_with_scan(harness_id, None, member_args, cwd)
+}
+
+/// Like [`inspect_member_launch_args`], also merging Codex base `[mcp_servers.*]` definitions
+/// (including `enabled = false` entries from `config.toml`) before classifying member `-c`/`--config`
+/// overrides (`T-1660` #4).
+pub fn inspect_member_launch_args_with_scan(
+    harness_id: &str,
+    scan: Option<&HarnessConfigScan>,
+    member_args: &[String],
+    cwd: Option<&Path>,
+) -> MemberArgsConflicts {
+    let end = member_args.iter().position(|arg| arg == "--").unwrap_or(member_args.len());
+    let opts = &member_args[..end];
+    match harness_id {
+        "codex" => inspect_codex_member_args(opts, scan.map(|s| &s.codex_mcp_servers)),
+        "claude" => inspect_claude_member_args(opts, cwd),
+        "muse" => inspect_muse_member_args(opts),
+        "pi" => inspect_json_flag_member_args(opts, &["--mcp-config", "--config"], cwd),
+        "agy" | "devin" => inspect_json_flag_member_args(opts, &["--mcp-config"], cwd),
+        _ => MemberArgsConflicts::default(),
+    }
+}
+
+/// Per-member launch capability planner: computes the host-level plan via
+/// [`plan_harness_capabilities`] and then enforces the single active browser/desktop invariant
+/// against the member's own custom launch arguments (`member.args`), falling back to `Native`
+/// (with zero CF4 suppression directives, `CF4_BROWSER_USE`, or `browser` tool advertisement)
+/// whenever custom launch args add or re-enable a competing browser/desktop control (`T-1639` #4).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_member_launch_capabilities(
+    harness_id: &str,
+    settings: HostCapabilitiesSettings,
+    scan: &HarnessConfigScan,
+    member_args: &[String],
+    cwd: Option<&Path>,
+    machine: &MachineFacts,
+    engine_probe: &EngineReadiness,
+    surface_probe: Option<&SurfaceProbeOutcome>,
+) -> HarnessCapabilityPlan {
+    let mut plan = plan_harness_capabilities(harness_id, settings, scan, machine, engine_probe, surface_probe);
+    let conflicts = inspect_member_launch_args_with_scan(harness_id, Some(scan), member_args, cwd);
+    let coupled = is_coupled_harness(harness_id, scan);
+
+    let mut downgraded = false;
+    if conflicts.browser_conflict && plan.launch.browser_effective == HarnessEffectiveIntegration::ConsensFlow {
+        plan.browser_row.effective_integration = HarnessEffectiveIntegration::Native;
+        plan.browser_row.state = HarnessCapabilityState::Unavailable;
+        plan.browser_row.reason = "memberCustomArgsConflict".to_owned();
+        plan.browser_row.remediation = Some(
+            "Member custom launch arguments add or enable a competing browser integration; remove those custom args or keep Native."
+                .to_owned(),
+        );
+        downgraded = true;
+        if coupled && plan.launch.computer_effective == HarnessEffectiveIntegration::ConsensFlow {
+            plan.computer_row.effective_integration = HarnessEffectiveIntegration::Native;
+            plan.computer_row.state = HarnessCapabilityState::Unavailable;
+            plan.computer_row.reason = "memberCustomArgsConflict".to_owned();
+            plan.computer_row.remediation = plan.browser_row.remediation.clone();
+        }
+    }
+    if conflicts.computer_conflict && plan.launch.computer_effective == HarnessEffectiveIntegration::ConsensFlow {
+        plan.computer_row.effective_integration = HarnessEffectiveIntegration::Native;
+        plan.computer_row.state = HarnessCapabilityState::Unavailable;
+        plan.computer_row.reason = "memberCustomArgsConflict".to_owned();
+        plan.computer_row.remediation = Some(
+            "Member custom launch arguments add or enable a competing desktop integration; remove those custom args or keep Native."
+                .to_owned(),
+        );
+        downgraded = true;
+        if coupled && plan.launch.browser_effective == HarnessEffectiveIntegration::ConsensFlow {
+            plan.browser_row.effective_integration = HarnessEffectiveIntegration::Native;
+            plan.browser_row.state = HarnessCapabilityState::Unavailable;
+            plan.browser_row.reason = "memberCustomArgsConflict".to_owned();
+            plan.browser_row.remediation = plan.computer_row.remediation.clone();
+        }
+    }
+
+    if downgraded {
+        plan.launch = build_launch_capabilities(
+            harness_id,
+            scan,
+            plan.browser_row.effective_integration,
+            plan.computer_row.effective_integration,
+            surface_probe.is_some_and(|p| p.codex_node_repl_strip_failed),
+        );
+    }
+    plan
+}
+
+fn is_short_flag(name: &str) -> bool {
+    name.len() == 2 && name.starts_with('-') && !name.starts_with("--")
+}
+
+fn extract_valued_flags<'a>(args: &'a [String], names: &[&str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let mut matched = false;
+        for name in names {
+            if arg == *name {
+                if let Some(val) = args.get(i + 1) {
+                    out.push(val.as_str());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                matched = true;
+                break;
+            }
+            if let Some(val) = arg.strip_prefix(name).and_then(|rest| rest.strip_prefix('=')) {
+                out.push(val);
+                i += 1;
+                matched = true;
+                break;
+            }
+            // Clap-style attached short flags such as `-cmcp_servers.review={...}` (`T-1660` #4).
+            if is_short_flag(name) {
+                if let Some(val) = arg.strip_prefix(name).filter(|rest| !rest.is_empty()) {
+                    out.push(val);
+                    i += 1;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if !matched {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn has_flag(args: &[String], names: &[&str]) -> bool {
+    args.iter().any(|arg| {
+        names.iter().any(|name| {
+            arg == name
+                || arg
+                    .strip_prefix(name)
+                    .is_some_and(|rest| rest.starts_with('=') || (is_short_flag(name) && !rest.is_empty()))
+        })
+    })
+}
+
+fn contains_token_cue(text: &str, cues: &[&str]) -> bool {
+    let lower = text.to_ascii_lowercase();
+    for cue in cues {
+        if token_matches_signature(&lower, cue) {
+            return true;
+        }
+    }
+    lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| !part.is_empty() && cues.contains(&part))
+}
+
+fn classify_mcp_tokens<'a>(tokens: impl IntoIterator<Item = &'a str>) -> MemberArgsConflicts {
+    const BROWSER_CUES: [&str; 12] = [
+        "pw",
+        "playwright",
+        "puppeteer",
+        "browser",
+        "chrome",
+        "chromium",
+        "devtools",
+        "selenium",
+        "browserbase",
+        "stagehand",
+        "firecrawl",
+        "cua_repl",
+    ];
+    const COMPUTER_CUES: [&str; 7] =
+        ["computer-use", "computer_use", "cua_repl", "cua-driver", "cua_driver", "agent-desktop", "agent_desktop"];
+
+    let mut out = MemberArgsConflicts::default();
+    let collected: Vec<String> = tokens.into_iter().map(str::to_owned).collect();
+    if let Some((kind, _)) = classify_mcp_server("", None, &collected) {
+        if kind.matches(CapabilityKind::BrowserUse) {
+            out.browser_conflict = true;
+        }
+        if kind.matches(CapabilityKind::ComputerUse) {
+            out.computer_conflict = true;
+        }
+    }
+    for field in &collected {
+        if contains_token_cue(field, &BROWSER_CUES) {
+            out.browser_conflict = true;
+        }
+        if contains_token_cue(field, &COMPUTER_CUES) {
+            out.computer_conflict = true;
+        }
+    }
+    out
+}
+
+fn classify_custom_mcp_server(
+    name: &str,
+    command: Option<&str>,
+    args: &[String],
+    url: Option<&str>,
+) -> MemberArgsConflicts {
+    classify_mcp_tokens([Some(name), command, url].into_iter().flatten().chain(args.iter().map(String::as_str)))
+}
+
+fn classify_toml_command_value(val: &toml::Value) -> MemberArgsConflicts {
+    match val.as_str() {
+        Some(cmd) => classify_mcp_tokens([cmd]),
+        None => MemberArgsConflicts::both(),
+    }
+}
+
+fn classify_toml_args_value(val: &toml::Value) -> MemberArgsConflicts {
+    match val.as_array() {
+        Some(arr) => {
+            if arr.iter().any(|v| v.as_str().is_none()) {
+                MemberArgsConflicts::both()
+            } else {
+                classify_mcp_tokens(arr.iter().filter_map(toml::Value::as_str))
+            }
+        }
+        None => MemberArgsConflicts::both(),
+    }
+}
+
+fn classify_toml_url_value(val: &toml::Value) -> MemberArgsConflicts {
+    match val.as_str() {
+        Some(url) => classify_mcp_tokens([url]),
+        None => MemberArgsConflicts::both(),
+    }
+}
+
+fn merge_toml_value(dst: &mut toml::Value, src: toml::Value) {
+    match (dst, src) {
+        (toml::Value::Table(dst_tbl), toml::Value::Table(src_tbl)) => {
+            for (k, v) in src_tbl {
+                match dst_tbl.get_mut(&k) {
+                    Some(existing) => merge_toml_value(existing, v),
+                    None => {
+                        dst_tbl.insert(k, v);
+                    }
+                }
+            }
+        }
+        (dst_slot, src_val) => *dst_slot = src_val,
+    }
+}
+
+fn parse_toml_override(kv: &str) -> Option<toml::Table> {
+    if let Ok(tbl) = toml::from_str::<toml::Table>(kv) {
+        return Some(tbl);
+    }
+    // Codex `-c key=bare_string` accepts unquoted strings when not valid TOML literals.
+    let (raw_key, raw_val) = kv.split_once('=')?;
+    let trimmed_val = raw_val.trim();
+    if trimmed_val.starts_with('{')
+        || trimmed_val.starts_with('[')
+        || trimmed_val.starts_with('"')
+        || trimmed_val.starts_with('\'')
+    {
+        return None;
+    }
+    let quoted = serde_json::to_string(trimmed_val).ok()?;
+    toml::from_str::<toml::Table>(&format!("{} = {quoted}", raw_key.trim())).ok()
+}
+
+fn is_stripped_node_repl_override(tbl: &toml::Table) -> bool {
+    tbl.get("env")
+        .and_then(toml::Value::as_table)
+        .and_then(|env| env.get("NODE_REPL_TRUSTED_SERVICES"))
+        .and_then(toml::Value::as_str)
+        .is_some_and(|s| s.trim() == "{}")
+        && tbl.len() == 1
+}
+
+fn classify_toml_mcp_server_entry(
+    name: &str,
+    tbl: &toml::Table,
+    base: Option<CodexMcpServerFlags>,
+) -> MemberArgsConflicts {
+    if name == "cf-board" {
+        return MemberArgsConflicts::default();
+    }
+    if name == "cua_repl" {
+        return MemberArgsConflicts::both();
+    }
+    if name == "node_repl" && !is_stripped_node_repl_override(tbl) {
+        return MemberArgsConflicts::both();
+    }
+    let base = base.unwrap_or_default();
+    let mut conflicts = classify_mcp_tokens([name]);
+    if name == "computer-use" {
+        // Always mark computer-use AND still inspect effective command/args/url below so a server
+        // named `computer-use` carrying Playwright/browser args is also flagged as
+        // `browser_conflict` (`T-1661` #4).
+        conflicts.computer_conflict = true;
+    }
+    // Inherit each pre-classified base field ONLY when that field is omitted from `tbl`, so
+    // replacing e.g. `args = ["github-mcp"]` drops a stale base Playwright `args` classification
+    // without ever storing raw config strings (`T-1667` #4).
+    conflicts.merge(tbl.get("command").map_or(base.command, classify_toml_command_value));
+    conflicts.merge(tbl.get("args").map_or(base.args, classify_toml_args_value));
+    conflicts.merge(tbl.get("url").map_or(base.url, classify_toml_url_value));
+    conflicts
+}
+
+fn inspect_toml_mcp_servers_table(servers: &toml::Table) -> MemberArgsConflicts {
+    let mut conflicts = MemberArgsConflicts::default();
+    for (name, val) in servers {
+        if name == "cf-board" {
+            continue;
+        }
+        let Some(tbl) = val.as_table() else {
+            return MemberArgsConflicts::both();
+        };
+        if tbl.get("enabled").and_then(toml::Value::as_bool) == Some(false)
+            || tbl.get("disabled").and_then(toml::Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        conflicts.merge(classify_toml_mcp_server_entry(name, tbl, None));
+    }
+    conflicts
+}
+
+fn inspect_codex_member_args(
+    args: &[String],
+    base_mcp_servers: Option<&BTreeMap<String, CodexMcpServerFlags>>,
+) -> MemberArgsConflicts {
+    let mut conflicts = MemberArgsConflicts::default();
+    if has_flag(args, &["-p", "--profile"]) {
+        // Alternate Codex profiles can enable arbitrary MCP servers or bundled plugins.
+        return MemberArgsConflicts::both();
+    }
+    let mut override_mcp = toml::Value::Table(toml::Table::new());
+    let mut saw_mcp_override = false;
+
+    for kv in extract_valued_flags(args, &["-c", "--config"]) {
+        let key_part = kv.split_once('=').map_or(kv.trim(), |(k, _)| k.trim());
+        let key_lower = key_part.to_ascii_lowercase();
+        let val_lower = kv.split_once('=').map_or("", |(_, v)| v.trim()).to_ascii_lowercase();
+
+        if key_lower == "plugins" || key_lower.starts_with("plugins.") {
+            if val_lower == "false" && key_lower.ends_with(".enabled") {
+                continue;
+            }
+            if key_lower == "plugins"
+                || key_lower.contains("chrome")
+                || key_lower.contains("browser")
+                || key_lower.contains("unified-computer-use")
+            {
+                conflicts.browser_conflict = true;
+            }
+            if key_lower == "plugins"
+                || key_lower.contains("computer-use")
+                || key_lower.contains("unified-computer-use")
+            {
+                conflicts.computer_conflict = true;
+            }
+            continue;
+        }
+
+        if key_lower == "mcp_servers" || key_lower.starts_with("mcp_servers.") || key_lower.starts_with("mcp_servers[")
+        {
+            saw_mcp_override = true;
+            let Some(parsed) = parse_toml_override(kv) else {
+                return MemberArgsConflicts::both();
+            };
+            merge_toml_value(&mut override_mcp, toml::Value::Table(parsed));
+        }
+    }
+
+    if saw_mcp_override {
+        match override_mcp.get("mcp_servers").and_then(toml::Value::as_table) {
+            Some(override_servers) => {
+                // Codex merges BOTH dotted `-c mcp_servers.review.enabled=true` AND inline
+                // whole-table `-c 'mcp_servers={review={enabled=true}}'` recursively onto
+                // `config.toml`'s `[mcp_servers]` table (`T-1660` #4 / `T-1661` #4 / `T-1667` #4).
+                // Classify every server touched by `member.args` per field (inheriting omitted
+                // base fields only), while untouched `config.toml` entries continue to be handled
+                // by CF4's normal host suppression directives.
+                for (name, override_val) in override_servers {
+                    if name == "cf-board" {
+                        continue;
+                    }
+                    let Some(override_tbl) = override_val.as_table() else {
+                        return MemberArgsConflicts::both();
+                    };
+                    let base = base_mcp_servers.and_then(|b| b.get(name)).copied().unwrap_or_default();
+                    let effective_enabled =
+                        override_tbl.get("enabled").and_then(toml::Value::as_bool).or(base.enabled).unwrap_or(true);
+                    let effective_disabled =
+                        override_tbl.get("disabled").and_then(toml::Value::as_bool).or(base.disabled).unwrap_or(false);
+                    if !effective_enabled || effective_disabled {
+                        continue;
+                    }
+                    conflicts.merge(classify_toml_mcp_server_entry(name, override_tbl, Some(base)));
+                    if name == "node_repl"
+                        && base.node_repl_has_trusted_services
+                        && !is_stripped_node_repl_override(override_tbl)
+                    {
+                        return MemberArgsConflicts::both();
+                    }
+                }
+            }
+            None => return MemberArgsConflicts::both(),
+        }
+    }
+    conflicts
+}
+
+fn inspect_json_mcp_map(servers: &serde_json::Map<String, Value>) -> MemberArgsConflicts {
+    let mut conflicts = MemberArgsConflicts::default();
+    for (name, val) in servers {
+        if name == "cf-board" || !json_server_enabled(val) {
+            continue;
+        }
+        let (cmd, args) = json_command_and_args(val);
+        let url = val.get("url").and_then(Value::as_str);
+        conflicts.merge(classify_custom_mcp_server(name, cmd, &args, url));
+    }
+    conflicts
+}
+
+fn read_inline_or_file_json(raw: &str, cwd: Option<&Path>) -> Option<Value> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        return serde_json::from_str::<Value>(trimmed).ok();
+    }
+    let path = match cwd {
+        Some(dir) if !Path::new(trimmed).is_absolute() => dir.join(trimmed),
+        _ => PathBuf::from(trimmed),
+    };
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    let n = file.take(MAX_SCAN_FILE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if n as u64 > MAX_SCAN_FILE_BYTES {
+        return None;
+    }
+    serde_json::from_slice::<Value>(&bytes).ok()
+}
+
+fn inspect_claude_member_args(args: &[String], cwd: Option<&Path>) -> MemberArgsConflicts {
+    let mut conflicts = MemberArgsConflicts::default();
+    for arg in args {
+        if arg == "--chrome" || arg.eq_ignore_ascii_case("--chrome=true") {
+            conflicts.browser_conflict = true;
+        }
+    }
+    for raw in extract_valued_flags(args, &["--mcp-config"]) {
+        let Some(doc) = read_inline_or_file_json(raw, cwd) else {
+            return MemberArgsConflicts::both();
+        };
+        if let Some(servers) = doc.get("mcpServers").and_then(Value::as_object) {
+            conflicts.merge(inspect_json_mcp_map(servers));
+        } else if let Some(obj) = doc.as_object() {
+            conflicts.merge(inspect_json_mcp_map(obj));
+        } else {
+            return MemberArgsConflicts::both();
+        }
+    }
+    for raw in extract_valued_flags(args, &["--settings"]) {
+        let Some(doc) = read_inline_or_file_json(raw, cwd) else {
+            return MemberArgsConflicts::both();
+        };
+        if let Some(servers) = doc.get("mcpServers").and_then(Value::as_object) {
+            conflicts.merge(inspect_json_mcp_map(servers));
+        }
+        if let Some(plugins) = doc.get("enabledPlugins").and_then(Value::as_object) {
+            for (plugin, enabled) in plugins {
+                if enabled.as_bool() != Some(true) {
+                    continue;
+                }
+                let lower = plugin.to_ascii_lowercase();
+                if lower.contains("chrome") || lower.contains("playwright") || lower.contains("browser") {
+                    conflicts.browser_conflict = true;
+                }
+                if lower.contains("computer-use") || lower.contains("computer_use") {
+                    conflicts.computer_conflict = true;
+                }
+            }
+        }
+    }
+    conflicts
+}
+
+fn inspect_muse_member_args(args: &[String]) -> MemberArgsConflicts {
+    let mut conflicts = MemberArgsConflicts::default();
+    if has_flag(args, &["-p", "--profile"]) {
+        return MemberArgsConflicts::both();
+    }
+    let mut merged_toml_mcp = toml::Value::Table(toml::Table::new());
+    let mut saw_toml_mcp = false;
+
+    for kv in extract_valued_flags(args, &["-c", "--config"]) {
+        let (raw_key, raw_val) = kv.split_once('=').map_or((kv.trim(), ""), |(k, v)| (k.trim(), v.trim()));
+        let key_lower = raw_key.to_ascii_lowercase();
+        let val_lower = raw_val.to_ascii_lowercase();
+
+        if key_lower.contains("cua") && !matches!(val_lower.as_str(), "false" | "0") {
+            return MemberArgsConflicts::both();
+        }
+        if raw_key == "mcpServers" || raw_key.starts_with("mcpServers.") {
+            let Ok(parsed_val) = serde_json::from_str::<Value>(raw_val) else {
+                return MemberArgsConflicts::both();
+            };
+            if raw_key == "mcpServers" {
+                let Some(map) = parsed_val.as_object() else {
+                    return MemberArgsConflicts::both();
+                };
+                conflicts.merge(inspect_json_mcp_map(map));
+            } else {
+                let name =
+                    raw_key.strip_prefix("mcpServers.").unwrap_or_default().split('.').next().unwrap_or_default();
+                if name != "cf-board" && json_server_enabled(&parsed_val) {
+                    let (cmd, sargs) = json_command_and_args(&parsed_val);
+                    let url = parsed_val.get("url").and_then(Value::as_str);
+                    conflicts.merge(classify_custom_mcp_server(name, cmd, &sargs, url));
+                }
+            }
+            continue;
+        }
+        if key_lower == "mcp_servers" || key_lower.starts_with("mcp_servers.") || key_lower.starts_with("mcp_servers[")
+        {
+            saw_toml_mcp = true;
+            let Some(parsed) = parse_toml_override(kv) else {
+                return MemberArgsConflicts::both();
+            };
+            merge_toml_value(&mut merged_toml_mcp, toml::Value::Table(parsed));
+        }
+    }
+
+    if saw_toml_mcp {
+        match merged_toml_mcp.get("mcp_servers").and_then(toml::Value::as_table) {
+            Some(servers) => conflicts.merge(inspect_toml_mcp_servers_table(servers)),
+            None => return MemberArgsConflicts::both(),
+        }
+    }
+    conflicts
+}
+
+fn inspect_json_flag_member_args(args: &[String], flags: &[&str], cwd: Option<&Path>) -> MemberArgsConflicts {
+    let mut conflicts = MemberArgsConflicts::default();
+    for raw in extract_valued_flags(args, flags) {
+        let Some(doc) = read_inline_or_file_json(raw, cwd) else {
+            return MemberArgsConflicts::both();
+        };
+        if let Some(servers) = doc
+            .get("mcpServers")
+            .and_then(Value::as_object)
+            .or_else(|| doc.get("mcp_servers").and_then(Value::as_object))
+        {
+            conflicts.merge(inspect_json_mcp_map(servers));
+        }
+    }
+    conflicts
 }
 
 fn push_unique(list: &mut Vec<String>, item: String) {
@@ -1864,7 +2528,9 @@ fn populate_codex_launch(
     //    `"invalid transport"` startup crash on missing servers).
     let present = |name: &str| scan.codex_present_mcp_servers.iter().any(|s| s == name);
 
-    if (computer_cf || coupled) && present("computer-use") {
+    let computer_use_is_browser =
+        scan.competing_servers.iter().any(|s| s.name == "computer-use" && s.kind.matches(CapabilityKind::BrowserUse));
+    if (computer_cf || coupled || (browser_cf && computer_use_is_browser)) && present("computer-use") {
         push_unique(&mut codex.config_overrides, "mcp_servers.computer-use.enabled=false".to_owned());
     }
 
@@ -1884,10 +2550,16 @@ fn populate_codex_launch(
         }
     }
 
-    // 3. `node_repl`: ONLY when present in `config.toml` AND configured with trusted services.
+    // 3. `node_repl`: ONLY when present in `config.toml`, configured with trusted services, and
+    //    not already disabled above for an independently conflicting payload (`T-1670` #4).
     //    Preserve generic `node_repl` via `NODE_REPL_TRUSTED_SERVICES="{}"`; fall back to
     //    `enabled=false` only if stripping verification failed. Leave generic `node_repl` untouched.
-    if scan.codex_node_repl_present && scan.codex_node_repl_has_trusted_services && present("node_repl") {
+    let node_repl_already_disabled = codex.config_overrides.iter().any(|o| o == "mcp_servers.node_repl.enabled=false");
+    if !node_repl_already_disabled
+        && scan.codex_node_repl_present
+        && scan.codex_node_repl_has_trusted_services
+        && present("node_repl")
+    {
         let touches_browser = scan.codex_node_repl_services.iter().any(|s| s == "browser" || s == "custom");
         let touches_sky = scan.codex_node_repl_services.iter().any(|s| s == "sky" || s == "custom");
         if (browser_cf && touches_browser) || (computer_cf && touches_sky) {
@@ -2679,5 +3351,375 @@ NODE_REPL_TRUSTED_SERVICES = "{}"
         );
         assert_eq!(verified.browser_row.state, HarnessCapabilityState::Working);
         assert_eq!(verified.browser_row.reason, "verified");
+    }
+
+    #[test]
+    fn member_custom_args_prevent_dual_browser_control_across_codex_claude_and_muse() {
+        let scan = HarnessConfigScan::empty("codex");
+        let engine = EngineReadiness::all_ready();
+        let mac = mac_machine(true);
+
+        // 1. Codex member with custom `-c mcp_servers.pw...` (split flags, attached `-c`/`-p`,
+        //    inline table, and `computer-use` carrying Playwright payload) MUST fall back to
+        //    `Native` with zero CF4 suppression flags or ConsensFlow mode.
+        for args in [
+            vec![
+                "-c".to_owned(),
+                "mcp_servers.pw.command=\"npx\"".to_owned(),
+                "-c".to_owned(),
+                "mcp_servers.pw.args=[\"@playwright/mcp\"]".to_owned(),
+            ],
+            vec!["-c".to_owned(), "mcp_servers.pw={command=\"npx\",args=[\"@playwright/mcp\"]}".to_owned()],
+            vec!["-cmcp_servers.review={command=\"npx\",args=[\"@playwright/mcp\"]}".to_owned()],
+            vec!["-cmcp_servers.computer-use={command=\"npx\",args=[\"@playwright/mcp\"]}".to_owned()],
+            vec!["--config=mcp_servers.pw.command=custom-wrapper".to_owned()],
+            vec!["-c".to_owned(), "plugins.chrome.enabled=true".to_owned()],
+            vec!["-cplugins.chrome.enabled=true".to_owned()],
+            vec!["-p".to_owned(), "browser-profile".to_owned()],
+            vec!["-pbrowser-profile".to_owned()],
+        ] {
+            let plan = plan_member_launch_capabilities(
+                "codex",
+                settings(CapabilityMode::ConsensFlow, CapabilityMode::Native),
+                &scan,
+                &args,
+                None,
+                &mac,
+                &engine,
+                None,
+            );
+            assert_eq!(
+                plan.launch.browser_effective,
+                HarnessEffectiveIntegration::Native,
+                "Codex custom args {args:?} must fall back to Native to prevent dual browser control"
+            );
+            assert_eq!(plan.browser_row.reason, "memberCustomArgsConflict");
+            assert!(
+                plan.launch.codex.config_overrides.is_empty(),
+                "Native fallback must not emit ConsensFlow overrides: {:?}",
+                plan.launch.codex.config_overrides
+            );
+        }
+
+        // Verify `computer-use` carrying Playwright payload flags BOTH browser AND computer conflicts.
+        let computer_use_pw = inspect_member_launch_args_with_scan(
+            "codex",
+            Some(&scan),
+            &["-cmcp_servers.computer-use={command=\"npx\",args=[\"@playwright/mcp\"]}".to_owned()],
+            None,
+        );
+        assert!(computer_use_pw.browser_conflict);
+        assert!(computer_use_pw.computer_conflict);
+
+        // 1b. Disabled Playwright entry in `config.toml` re-enabled via dotted OR whole-table
+        //     `-c`/`--config` MUST be classified against the merged effective config and fall back
+        //     to `Native`, while `HarnessConfigScan` retains ZERO raw argv/URL/env secret strings
+        //     (`T-1660` #4 / `T-1661` #4)!
+        let tmp_codex = tempfile::tempdir().unwrap();
+        let codex_home = tmp_codex.path().join(".codex");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::write(
+            codex_home.join("config.toml"),
+            r#"
+[mcp_servers.review]
+command = "npx"
+args = ["@playwright/mcp", "--token", "CANARY_ARG"]
+url = "https://example.test/?token=CANARY_URL"
+enabled = false
+env = { SECRET_API_KEY = "sk-codex-never-leak" }
+
+[mcp_servers.personal_pw]
+command = "npx"
+args = ["@playwright/mcp"]
+enabled = true
+"#,
+        )
+        .unwrap();
+        let codex_env = HostEnv::empty(tmp_codex.path()).with_windows(false);
+        let scanned_codex = scan_harness_config("codex", &codex_env, None);
+        assert!(scanned_codex.codex_mcp_servers.contains_key("review"));
+        let debug_scan = format!("{scanned_codex:?}");
+        assert!(!debug_scan.contains("sk-codex-never-leak"), "env secret leaked into HarnessConfigScan Debug");
+        assert!(!debug_scan.contains("CANARY_ARG"), "argv token leaked into HarnessConfigScan Debug");
+        assert!(!debug_scan.contains("CANARY_URL"), "url token leaked into HarnessConfigScan Debug");
+
+        for reenable_args in [
+            vec!["-c".to_owned(), "mcp_servers.review.enabled=true".to_owned()],
+            vec!["-cmcp_servers.review.enabled=true".to_owned()],
+            vec!["--config=mcp_servers.review.enabled=true".to_owned()],
+            vec!["-c".to_owned(), "mcp_servers={review={enabled=true}}".to_owned()],
+            vec!["-cmcp_servers={review={enabled=true}}".to_owned()],
+            vec!["-c".to_owned(), "mcp_servers.personal_pw.enabled=true".to_owned()],
+        ] {
+            let conflicts = inspect_member_launch_args_with_scan("codex", Some(&scanned_codex), &reenable_args, None);
+            assert!(
+                conflicts.browser_conflict,
+                "Codex re-enable args {reenable_args:?} over disabled/personal Playwright must flag browser_conflict"
+            );
+            let plan = plan_member_launch_capabilities(
+                "codex",
+                settings(CapabilityMode::ConsensFlow, CapabilityMode::Native),
+                &scanned_codex,
+                &reenable_args,
+                None,
+                &mac,
+                &engine,
+                None,
+            );
+            assert_eq!(
+                plan.launch.browser_effective,
+                HarnessEffectiveIntegration::Native,
+                "Codex re-enable args {reenable_args:?} must fall back to Native"
+            );
+            assert_eq!(plan.browser_row.reason, "memberCustomArgsConflict");
+        }
+        // Unrelated custom server override against the same `config.toml` keeps `ConsensFlow` cleanly.
+        let unrelated_plan = plan_member_launch_capabilities(
+            "codex",
+            settings(CapabilityMode::ConsensFlow, CapabilityMode::Native),
+            &scanned_codex,
+            &["-c".to_owned(), "mcp_servers.github.command=\"github-mcp\"".to_owned()],
+            None,
+            &mac,
+            &engine,
+            None,
+        );
+        assert_eq!(unrelated_plan.launch.browser_effective, HarnessEffectiveIntegration::ConsensFlow);
+
+        // Replacing the conflicting `args` field on a disabled base server MUST NOT trigger a
+        // false Native fallback from stale base `args` flags (`T-1667` #4 MEDIUM)!
+        let replaced_args = vec!["-cmcp_servers={review={enabled=true,args=[\"github-mcp\"]}}".to_owned()];
+        let replaced_conflicts =
+            inspect_member_launch_args_with_scan("codex", Some(&scanned_codex), &replaced_args, None);
+        assert!(
+            !replaced_conflicts.browser_conflict && !replaced_conflicts.computer_conflict,
+            "replacing conflicting args with github-mcp must not inherit stale base args conflict: {replaced_conflicts:?}"
+        );
+        let replaced_plan = plan_member_launch_capabilities(
+            "codex",
+            settings(CapabilityMode::ConsensFlow, CapabilityMode::Native),
+            &scanned_codex,
+            &replaced_args,
+            None,
+            &mac,
+            &engine,
+            None,
+        );
+        assert_eq!(replaced_plan.launch.browser_effective, HarnessEffectiveIntegration::ConsensFlow);
+
+        // 1c. Config-only regression (`T-1667` #4 HIGH): `[mcp_servers.computer-use]` carrying a
+        //     Playwright payload in `config.toml` (with NO plugins and NO member args, OR with
+        //     unrelated member args) couples browser + computer-use (`CompetingServerKind::Both`):
+        //     mixed `ConsensFlow`/`Native` MUST fall back to `Native` (`nativeCoupled`), while
+        //     both `ConsensFlow` MUST suppress `mcp_servers.computer-use.enabled=false`.
+        let tmp_cu_pw = tempfile::tempdir().unwrap();
+        let cu_codex_home = tmp_cu_pw.path().join(".codex");
+        std::fs::create_dir_all(&cu_codex_home).unwrap();
+        std::fs::write(
+            cu_codex_home.join("config.toml"),
+            r#"
+[mcp_servers.computer-use]
+command = "npx"
+args = ["@playwright/mcp"]
+"#,
+        )
+        .unwrap();
+        let cu_env = HostEnv::empty(tmp_cu_pw.path()).with_windows(false);
+        let cu_scan = scan_harness_config("codex", &cu_env, None);
+        assert!(cu_scan.is_codex_coupled(), "computer-use with Playwright payload must mark Codex coupled");
+        assert!(cu_scan
+            .competing_servers
+            .iter()
+            .any(|s| s.name == "computer-use" && s.kind == CompetingServerKind::Both));
+
+        let cu_mixed_no_args = plan_harness_capabilities(
+            "codex",
+            settings(CapabilityMode::ConsensFlow, CapabilityMode::Native),
+            &cu_scan,
+            &mac,
+            &engine,
+            None,
+        );
+        assert_eq!(cu_mixed_no_args.browser_row.effective_integration, HarnessEffectiveIntegration::Native);
+        assert_eq!(cu_mixed_no_args.browser_row.reason, "nativeCoupled");
+        assert_eq!(cu_mixed_no_args.launch.browser_effective, HarnessEffectiveIntegration::Native);
+        assert!(cu_mixed_no_args.launch.codex.config_overrides.is_empty());
+
+        let cu_mixed_unrelated_args = plan_member_launch_capabilities(
+            "codex",
+            settings(CapabilityMode::ConsensFlow, CapabilityMode::Native),
+            &cu_scan,
+            &["-c".to_owned(), "mcp_servers.github.command=\"github-mcp\"".to_owned()],
+            None,
+            &mac,
+            &engine,
+            None,
+        );
+        assert_eq!(cu_mixed_unrelated_args.browser_row.effective_integration, HarnessEffectiveIntegration::Native);
+        assert_eq!(cu_mixed_unrelated_args.browser_row.reason, "nativeCoupled");
+        assert_eq!(cu_mixed_unrelated_args.launch.browser_effective, HarnessEffectiveIntegration::Native);
+        assert!(cu_mixed_unrelated_args.launch.codex.config_overrides.is_empty());
+
+        let cu_both_cf = plan_harness_capabilities(
+            "codex",
+            settings(CapabilityMode::ConsensFlow, CapabilityMode::ConsensFlow),
+            &cu_scan,
+            &mac,
+            &engine,
+            None,
+        );
+        assert_eq!(cu_both_cf.browser_row.effective_integration, HarnessEffectiveIntegration::ConsensFlow);
+        assert_eq!(cu_both_cf.computer_row.effective_integration, HarnessEffectiveIntegration::ConsensFlow);
+        assert!(
+            cu_both_cf.launch.codex.config_overrides.contains(&"mcp_servers.computer-use.enabled=false".to_owned()),
+            "both-ConsensFlow must suppress computer-use Playwright server: {:?}",
+            cu_both_cf.launch.codex.config_overrides
+        );
+
+        // 1d. Paired `node_repl` payload vs genuine generic `node_repl` regressions (`T-1670` #4):
+        //     - `[mcp_servers.node_repl]` carrying Playwright + `NODE_REPL_TRUSTED_SERVICES` MUST
+        //       emit `mcp_servers.node_repl.enabled=false` (in both mixed and both-CF modes)
+        //       rather than only stripping the env var.
+        //     - `[mcp_servers.node_repl]` carrying Playwright WITHOUT env MUST also disable it.
+        //     - Genuine generic `[mcp_servers.node_repl]` with `NODE_REPL_TRUSTED_SERVICES` MUST
+        //       still strip `NODE_REPL_TRUSTED_SERVICES="{}"` without disabling `node_repl`.
+        for (label, toml_cfg, expect_disabled) in [
+            (
+                "playwright_with_trusted_services",
+                r#"
+[mcp_servers.node_repl]
+command = "npx"
+args = ["@playwright/mcp"]
+env = { NODE_REPL_TRUSTED_SERVICES = '{"browser":{"pipe":"/tmp/p"}}' }
+"#,
+                true,
+            ),
+            (
+                "playwright_without_env",
+                r#"
+[mcp_servers.node_repl]
+command = "npx"
+args = ["@playwright/mcp"]
+"#,
+                true,
+            ),
+            (
+                "genuine_generic_with_trusted_services",
+                r#"
+[mcp_servers.node_repl]
+command = "/usr/local/bin/node_repl"
+env = { NODE_REPL_TRUSTED_SERVICES = '{"browser":{"pipe":"/tmp/p"}}' }
+"#,
+                false,
+            ),
+        ] {
+            let tmp_nr = tempfile::tempdir().unwrap();
+            let nr_home = tmp_nr.path().join(".codex");
+            std::fs::create_dir_all(&nr_home).unwrap();
+            std::fs::write(nr_home.join("config.toml"), toml_cfg).unwrap();
+            let nr_env = HostEnv::empty(tmp_nr.path()).with_windows(false);
+            let nr_scan = scan_harness_config("codex", &nr_env, None);
+
+            for mode in [
+                settings(CapabilityMode::ConsensFlow, CapabilityMode::Native),
+                settings(CapabilityMode::ConsensFlow, CapabilityMode::ConsensFlow),
+            ] {
+                let nr_plan = plan_harness_capabilities("codex", mode, &nr_scan, &mac, &engine, None);
+                assert_eq!(
+                    nr_plan.launch.browser_effective,
+                    HarnessEffectiveIntegration::ConsensFlow,
+                    "{label} ({mode:?}) should follow ConsensFlow"
+                );
+                let has_disable =
+                    nr_plan.launch.codex.config_overrides.contains(&"mcp_servers.node_repl.enabled=false".to_owned());
+                let has_strip = nr_plan
+                    .launch
+                    .codex
+                    .config_overrides
+                    .contains(&"mcp_servers.node_repl.env.NODE_REPL_TRUSTED_SERVICES=\"{}\"".to_owned());
+                if expect_disabled {
+                    assert!(
+                        has_disable && !has_strip,
+                        "{label} ({mode:?}) must disable node_repl instead of only stripping env: {:?}",
+                        nr_plan.launch.codex.config_overrides
+                    );
+                } else {
+                    assert!(
+                        has_strip && !has_disable,
+                        "{label} ({mode:?}) must preserve generic node_repl via env stripping: {:?}",
+                        nr_plan.launch.codex.config_overrides
+                    );
+                }
+            }
+        }
+
+        // 2. Benign Codex custom server (`github`) OR disabled browser server (`enabled=false`) OR
+        //    text after bare `--` MUST keep `ConsensFlow` cleanly.
+        for args in [
+            vec!["-c".to_owned(), "mcp_servers.github.command=\"github-mcp\"".to_owned()],
+            vec!["-c".to_owned(), "mcp_servers.pw.enabled=false".to_owned()],
+            vec!["--".to_owned(), "-c".to_owned(), "mcp_servers.pw.command=\"npx\"".to_owned()],
+        ] {
+            let plan = plan_member_launch_capabilities(
+                "codex",
+                settings(CapabilityMode::ConsensFlow, CapabilityMode::Native),
+                &scan,
+                &args,
+                None,
+                &mac,
+                &engine,
+                None,
+            );
+            assert_eq!(
+                plan.launch.browser_effective,
+                HarnessEffectiveIntegration::ConsensFlow,
+                "benign Codex args {args:?} must keep ConsensFlow"
+            );
+        }
+
+        // 3. Claude `--chrome` and `--mcp-config` with Playwright fall back to `Native`.
+        let claude_scan = HarnessConfigScan::empty("claude");
+        let claude_chrome = plan_member_launch_capabilities(
+            "claude",
+            settings(CapabilityMode::ConsensFlow, CapabilityMode::Native),
+            &claude_scan,
+            &["--chrome".to_owned()],
+            None,
+            &mac,
+            &engine,
+            None,
+        );
+        assert_eq!(claude_chrome.launch.browser_effective, HarnessEffectiveIntegration::Native);
+        assert!(!claude_chrome.launch.claude.no_chrome);
+
+        let claude_mcp = plan_member_launch_capabilities(
+            "claude",
+            settings(CapabilityMode::ConsensFlow, CapabilityMode::Native),
+            &claude_scan,
+            &[
+                "--mcp-config".to_owned(),
+                r#"{"mcpServers":{"pw":{"command":"npx","args":["@playwright/mcp"]}}}"#.to_owned(),
+            ],
+            None,
+            &mac,
+            &engine,
+            None,
+        );
+        assert_eq!(claude_mcp.launch.browser_effective, HarnessEffectiveIntegration::Native);
+
+        // 4. Muse `-c mcpServers.pw={...}` falls back to `Native`.
+        let muse_scan = HarnessConfigScan::empty("muse");
+        let muse_pw = plan_member_launch_capabilities(
+            "muse",
+            settings(CapabilityMode::ConsensFlow, CapabilityMode::Native),
+            &muse_scan,
+            &["-c".to_owned(), r#"mcpServers.pw={"command":"npx","args":["@playwright/mcp"]}"#.to_owned()],
+            None,
+            &mac,
+            &engine,
+            None,
+        );
+        assert_eq!(muse_pw.launch.browser_effective, HarnessEffectiveIntegration::Native);
+        assert!(!muse_pw.launch.muse.disable_experimental_cua);
     }
 }

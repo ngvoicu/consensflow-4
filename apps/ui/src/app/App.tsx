@@ -54,15 +54,14 @@ type WindowDialog =
   | { kind: "rename" | "describe" | "settings" | "remove"; slug: string; fromMenu: boolean };
 
 /**
- * Whether a dialog is about the project `slug` while it is the one shown: its stack, specs,
- * CF4 browser and Team inbox, and what was opened for it by name. The window's own (machines,
- * updates, a new project, the app's settings) are not.
+ * Whether a dialog is about the project `slug` while it is the one shown: its stack, specs
+ * and Team inbox, and what was opened for it by name. The window's own (machines, updates, a
+ * new project, the host's CF4 browser, the app's settings) are not.
  */
 function dialogOfProject(dialog: WindowDialog, slug: string): boolean {
   switch (dialog.kind) {
     case "stack":
     case "specs":
-    case "browser":
     case "teamInbox":
       return true;
     case "rename":
@@ -137,7 +136,7 @@ export function App({
   // Kept through a brief drop, so terminals shown through it stay mounted and resume (`R1`).
   const latched = useLatchedConnection(state, connection);
   const sessionScope = `${connection}:${latched.hostId ?? ""}`;
-  // A host that keeps a CF4 browser for each project, and one that can say whether it has a screen.
+  // A host that keeps a shared CF4 browser profile, and one that can say whether it has a screen.
   const canBrowserUse = useHostCould(state, connection, "browser-use");
   const canHostCapabilities = useHostCould(state, connection, "host-capabilities");
   const since = state.kind === "connected" ? state.since : null;
@@ -628,13 +627,13 @@ export function App({
         <button type="button" className="quiet-button" disabled={!board} onClick={() => setDialog({ kind: "specs" })}>
           Specs
         </button>
-        {/* Only on a host that keeps CF4 browsers: an older one has nothing to open here. */}
+        {/* Only on a host that keeps a CF4 browser: an older one has nothing to open here. */}
         {canBrowserUse ? (
           <button
             type="button"
             className="quiet-button"
-            title="This project's CF4 browser: sign in yourself, and its agents work signed in"
-            disabled={!board}
+            title="Host CF4 browser: sign in once, and saved logins are shared across projects on this host"
+            disabled={state.kind !== "connected"}
             onClick={() => setDialog({ kind: "browser" })}
           >
             Browser
@@ -1070,13 +1069,11 @@ export function App({
           onClose={() => setDialog(null)}
         />
       ) : null}
-      {board && dialog?.kind === "browser" ? (
+      {dialog?.kind === "browser" ? (
         <BrowserAuthDialog
-          // Another machine, connection or project: its own CF4 browser, read afresh.
-          key={`${connection}:${board.project.slug}`}
+          // Another machine, or the same one connected to anew: its own host CF4 browser, read afresh.
+          key={connection}
           bridge={link}
-          projectSlug={board.project.slug}
-          projectName={board.project.name}
           hostLabel={activeMachineLabel}
           supported={canBrowserUse}
           canCapabilities={canHostCapabilities}

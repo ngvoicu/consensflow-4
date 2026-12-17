@@ -337,6 +337,11 @@ pub(crate) struct BoundMember {
 }
 
 impl BoundMember {
+    /// Exact run generation bound to this dedicated member MCP connection (`T-1660` #3).
+    pub(super) fn run_gen(&self) -> i64 {
+        self.run.run_gen
+    }
+
     /// Connection id that proves `live`'s live root conversation (`CID-06`): requires the exact
     /// pane, run generation, grant, role, active connection, and `LinkState::Ready`.
     pub(super) fn proved_conn(&self, live: &LivePane, pass: Option<&str>) -> Option<u64> {

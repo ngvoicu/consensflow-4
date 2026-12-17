@@ -58,10 +58,10 @@ fn terminal(name: &str) -> Option<String> {
 
 /// Reads a listing made with the terminal and the state of each process in it.
 fn parse(listing: &str) -> Vec<Listed> {
-    parse_as(listing, true)
+    parse_as(listing, true, true)
 }
 
-fn parse_as(listing: &str, with_terminals: bool) -> Vec<Listed> {
+fn parse_as(listing: &str, with_tty: bool, with_stat: bool) -> Vec<Listed> {
     listing
         .lines()
         .filter_map(|line| {
@@ -69,9 +69,8 @@ fn parse_as(listing: &str, with_terminals: bool) -> Vec<Listed> {
             let pid = words.next()?.parse().ok()?;
             let parent = words.next()?.parse().ok()?;
             let group = words.next()?.parse().ok()?;
-            let mut tty = None;
-            if with_terminals {
-                tty = terminal(words.next()?);
+            let tty = if with_tty { terminal(words.next()?) } else { None };
+            if with_stat {
                 // A process that has ended and only waits to be collected by its parent
                 // does nothing more: it is not listed.
                 if words.next()?.starts_with('Z') {
@@ -85,12 +84,21 @@ fn parse_as(listing: &str, with_terminals: bool) -> Vec<Listed> {
 }
 
 /// Every process, with its terminal and without those that have already ended. The system
-/// takes several times as long over this as over [`listed_quickly`].
+/// takes several times as long over this as over [`listed_without_tty`] or [`listed_quickly`].
 #[cfg(unix)]
 fn listed() -> Option<Vec<Listed>> {
     let done = Program::new("ps").args(["-axo", "pid=,ppid=,pgid=,tty=,stat=,lstart="]).output().ok()?;
     let all = parse(&String::from_utf8_lossy(&done.stdout));
     // A list with nobody in it is a list that could not be read.
+    (done.success() && !all.is_empty()).then(|| with_sessions(all))
+}
+
+/// Every live (non-zombie) process without querying controlling terminals (`tty=`), which avoids
+/// macOS's ~45x `ps -o tty=` slowdown when tearing down non-PTY process trees or polling `left_of`.
+#[cfg(unix)]
+fn listed_without_tty() -> Option<Vec<Listed>> {
+    let done = Program::new("ps").args(["-axo", "pid=,ppid=,pgid=,stat=,lstart="]).output().ok()?;
+    let all = parse_as(&String::from_utf8_lossy(&done.stdout), false, true);
     (done.success() && !all.is_empty()).then(|| with_sessions(all))
 }
 
@@ -135,7 +143,7 @@ fn with_sessions(mut all: Vec<Listed>) -> Vec<Listed> {
 #[cfg(unix)]
 fn listed_quickly() -> Option<Vec<Listed>> {
     let done = Program::new("ps").args(["-axo", "pid=,ppid=,pgid=,lstart="]).output().ok()?;
-    let all = parse_as(&String::from_utf8_lossy(&done.stdout), false);
+    let all = parse_as(&String::from_utf8_lossy(&done.stdout), false, false);
     (done.success() && !all.is_empty()).then(|| with_sessions(all))
 }
 
@@ -402,6 +410,44 @@ pub fn known(pid: u32) -> Option<Root> {
 #[cfg(windows)]
 pub fn known(pid: u32) -> Option<Root> {
     crate::windows::known(pid)
+}
+
+/// Like [`known`], and on Windows also attaches `pid` (and all future descendants) to an owned
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object, failing closed (`None`) if containment cannot
+/// be established.
+#[cfg(unix)]
+pub fn known_contained(pid: u32) -> Option<Root> {
+    known(pid)
+}
+
+#[cfg(windows)]
+pub fn known_contained(pid: u32) -> Option<Root> {
+    crate::windows::known_contained(pid)
+}
+
+/// On Windows, returns the current count of active processes inside `root`'s owned Job Object
+/// without terminating or detaching the job (`None` if no job exists or query failed).
+/// On non-Windows platforms, always returns `None`.
+#[cfg(windows)]
+pub fn active_job_processes(root: &Root) -> Option<u32> {
+    crate::windows::active_job_processes(root)
+}
+
+#[cfg(not(windows))]
+pub fn active_job_processes(_root: &Root) -> Option<u32> {
+    None
+}
+
+/// On Windows, resumes the suspended thread(s) of a child spawned with `CREATE_SUSPENDED` after
+/// Job Object attachment completes (`T-1660` #5). Always returns `true` on non-Windows platforms.
+#[cfg(windows)]
+pub fn resume_suspended(pid: u32) -> bool {
+    crate::windows::resume_suspended_process(pid)
+}
+
+#[cfg(not(windows))]
+pub fn resume_suspended(_pid: u32) -> bool {
+    true
 }
 
 /// As [`known`], for a program this one has just started as the leader of a session of its
@@ -724,7 +770,11 @@ pub fn end(root: &Root) -> Ending {
     if root.pid <= 1 || root.pid == me {
         return Ending::Unknown;
     }
-    let Some(all) = listed() else {
+    // `tree_of` only inspects controlling terminals when `root` leads its own session (a PTY pane)
+    // and actually owns a TTY; non-PTY process trees (browsers, Xvnc, piped tools) skip `ps -o tty=`
+    // completely, avoiding macOS's ~45x `tty=` lookup penalty.
+    let needs_tty = root.session == root.pid && (root.tty.is_some() || terminal_of(root.pid).is_some());
+    let Some(all) = (if needs_tty { listed() } else { listed_without_tty() }) else {
         return Ending::Unknown;
     };
     let tree = tree_of(&all, root, me);
@@ -743,7 +793,9 @@ pub fn end(root: &Root) -> Ending {
             let mut passes = 0;
             loop {
                 std::thread::sleep(LOOK);
-                let Some(now) = listed() else {
+                // `left_of` tracks PIDs, parents, process groups, and sessions only (never TTYs),
+                // so polling always uses the fast non-TTY listing while still filtering zombies.
+                let Some(now) = listed_without_tty() else {
                     return false;
                 };
                 let left = left_of(&now, &known, &marks, me);
@@ -1263,5 +1315,41 @@ mod tests {
         let program = said.as_deref().and_then(|said| said.strip_prefix("watch.sh (")).unwrap_or_default();
         assert!(program.ends_with(&format!("sh, pid {})", child.id())), "{said:?}");
         assert_eq!(program_label_of(child.id()), None, "it has ended");
+    }
+
+    #[test]
+    fn non_tty_listing_filters_zombies_and_preserves_start_time() {
+        let parsed = parse_as(
+            "  200   100   200 S   Fri Nov 27 10:00:01 2026
+  201   200   200 Z   Fri Nov 27 10:00:02 2026
+  202   200   200 Ss  Fri Nov 27 10:00:03 2026
+",
+            false,
+            true,
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].pid, 200);
+        assert_eq!(parsed[0].tty, None);
+        assert_eq!(parsed[0].started, "Fri Nov 27 10:00:01 2026");
+        assert_eq!(parsed[1].pid, 202);
+        assert_eq!(parsed[1].started, "Fri Nov 27 10:00:03 2026");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_pty_tree_teardown_completes_cleanly_without_tty_lookup() {
+        let mut child = Program::new("/bin/sh").args(["-c", "sleep 30"]).spawn_piped().unwrap();
+        let root = known_contained(child.id()).expect("root known");
+        // Piped children inherit the test runner's session (never leading a session of their own),
+        // so `end(&root)` skips `ps -o tty=` even when the test runner has a controlling TTY.
+        assert_ne!(root.session, root.pid);
+        let started = Instant::now();
+        match end(&root) {
+            Ending::Under(handle) => assert!(handle.join().unwrap(), "non-PTY tree should terminate cleanly"),
+            Ending::Nothing => {}
+            Ending::Unknown => panic!("tree::end returned Unknown"),
+        }
+        let _ = child.wait();
+        assert!(started.elapsed() < Duration::from_secs(3), "teardown took {:?}", started.elapsed());
     }
 }

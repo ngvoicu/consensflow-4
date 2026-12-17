@@ -821,6 +821,11 @@ pub fn memory_record_view(rec: &MemoryRecord) -> MemoryRecordView {
     }
 }
 
+/// Masked acknowledgment handle returned to `--blind` callers on fresh `memory_save` (and any
+/// `op_id` receipt replay of that save) so blind tasks cannot infer project-wide `MAX(seq)+1`
+/// while the underlying row still stores its real sequential `M-<n>` handle for non-blind search.
+pub const BLIND_MEMORY_HANDLE: &str = "M-blind";
+
 /// Non-sensitive acknowledgment built from a saved [`MemoryRecord`] — NEVER includes `summary`.
 fn saved_ack(rec: &MemoryRecord) -> MemorySavedAck {
     MemorySavedAck {
@@ -947,20 +952,20 @@ impl Board {
 
     /// Builds a strictly safe `BoardView` projection for a blind caller: contains ONLY the
     /// project header and the blind caller's own neutral [`Board::blind_task_view`], hiding all
-    /// other tasks, members, results, verdicts, check links, and approvals.
+    /// other tasks, members, results, verdicts, check links, approvals, and host-wide activity
+    /// counter (`change: 0`, `T-1639` #7).
     pub fn blind_board_view(
         &self,
         project: &Project,
         caller: &Caller,
         own_task: &Task,
-        change: u64,
     ) -> Result<BoardView, BoardError> {
         Ok(BoardView {
             project: Self::project_view(project, caller),
             members: Vec::new(),
             tasks: vec![self.blind_task_view(own_task)?],
             unread_for_you: 0,
-            change,
+            change: 0,
             pending_approvals: None,
         })
     }
@@ -1335,7 +1340,11 @@ impl Board {
                     supersedes_id,
                 })
                 .map_err(|err| map_memory_ledger_err(err, "cannot save memory referencing another project"))?;
-            Ok(saved_ack(&record))
+            let mut ack = saved_ack(&record);
+            if self.is_blind_caller(&live_caller)? {
+                ack.handle = BLIND_MEMORY_HANDLE.to_owned();
+            }
+            Ok(ack)
         })
     }
 

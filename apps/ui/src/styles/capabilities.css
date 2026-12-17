@@ -1,4 +1,4 @@
-/* Capabilities (in Settings), a project's CF4 browser, and the remote view of it. Brought in by
+/* Capabilities (in Settings), this host's CF4 browser, and the remote view of it. Brought in by
    the components that draw them, which may be before the window's other sheets: nothing here
    wins by coming later, only by naming more. Every colour is one of tokens.css's, or a tint
    mixed from one, so a change of theme there is a change here. */
@@ -198,7 +198,7 @@
 
 .capability-verified { display: flex; flex-wrap: wrap; gap: 1px 10px; }
 
-/* A project's CF4 browser: which host, what state, and the few things to do with it. It is laid
+/* The host's CF4 browser: which host, what state, and the few things to do with it. It is laid
    out for the room it is given, wherever it stands, not for the window's. */
 .browser-auth {
   container-type: inline-size;

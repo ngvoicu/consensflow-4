@@ -147,7 +147,7 @@ pub struct OwnedProcessRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_id: Option<String>,
     /// Ephemeral temp/socket root safe to remove during orphan cleanup.
-    /// NEVER points to a persistent project profile directory.
+    /// NEVER points to the persistent host profile directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owned_temp_root: Option<PathBuf>,
     pub recorded_at_ms: u64,
@@ -232,18 +232,40 @@ pub fn spawn_tracked(spec: TrackedSpawn) -> std::io::Result<TrackedChild> {
         cmd.process_group(0);
     }
     #[cfg(windows)]
-    if spec.hide_window {
+    {
         use std::os::windows::process::CommandExt as _;
+        // Spawn suspended on Windows so the child is assigned to its kill-on-close Job Object and
+        // recorded in `owned-processes.json` BEFORE executing a single instruction (zero window
+        // for immediate helper processes to escape containment; `T-1660` #5).
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        let mut flags = CREATE_SUSPENDED;
+        if spec.hide_window {
+            flags |= CREATE_NO_WINDOW;
+        }
+        cmd.creation_flags(flags);
     }
 
-    let child = cf_process::while_starting(|| cmd.spawn())?;
+    let mut child = cf_process::while_starting(|| cmd.spawn())?;
     let pid = child.id();
     let identity = cf_process::identity::of(pid);
-    let tree_root = cf_process::tree::known(pid);
+    let tree_root = cf_process::tree::known_contained(pid);
     let boot_id = cf_process::identity::boot();
     let record_id = format!("bp-{}", uuid::Uuid::new_v4().simple());
+
+    // Fail closed on Windows whenever owned Job Object containment or process creation identity
+    // cannot be established, terminating the still-suspended child before any helper can spawn.
+    #[cfg(windows)]
+    if tree_root.is_none() || identity.is_none() {
+        if let Some(root) = &tree_root {
+            let _ = cf_process::tree::end(root);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(std::io::Error::other(
+            "failed to attach Windows Job Object / process identity tracking for browser child",
+        ));
+    }
 
     let record = OwnedProcessRecord {
         record_id,
@@ -263,8 +285,27 @@ pub fn spawn_tracked(spec: TrackedSpawn) -> std::io::Result<TrackedChild> {
             pid,
             kind = ?record.kind,
             error = %err,
-            "failed to persist owned browser process record to recovery manifest"
+            "failed to persist owned browser process record to recovery manifest; failing closed"
         );
+        if let Some(root) = &tree_root {
+            let _ = cf_process::tree::end(root);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(std::io::Error::other(format!(
+            "failed to persist owned browser process record to recovery manifest: {err}"
+        )));
+    }
+
+    #[cfg(windows)]
+    if !cf_process::tree::resume_suspended(pid) {
+        if let Some(root) = &tree_root {
+            let _ = cf_process::tree::end(root);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        unrecord_owned_process(&spec.browser_root, &record.record_id);
+        return Err(std::io::Error::other("failed to resume Windows browser child after Job Object attachment"));
     }
 
     Ok(TrackedChild { child, record, tree_root, identity, browser_root: spec.browser_root })
@@ -307,23 +348,29 @@ pub fn stop_tracked_child(tracked: &mut TrackedChild, graceful_first: bool, dead
 
     // 1. If requested (e.g. manual browser flushing cookies/storage), send graceful TERM first.
     if !already_exited && graceful_first {
-        if let Some(id) = &tracked.identity {
-            let _ = cf_process::identity::ask_to_end(id);
-        }
-        let grace_end = (Instant::now() + Duration::from_millis(1200)).min(deadline);
-        while Instant::now() < grace_end {
-            if matches!(tracked.child.try_wait(), Ok(Some(_))) {
-                already_exited = true;
-                break;
+        let delivered = match &tracked.identity {
+            Some(id) => send_signal_to_same_process(id, false) != cf_process::identity::Sent::NotThere,
+            None => true,
+        };
+        if delivered {
+            let grace_end = (Instant::now() + Duration::from_millis(1200)).min(deadline);
+            while Instant::now() < grace_end {
+                if matches!(tracked.child.try_wait(), Ok(Some(_))) {
+                    already_exited = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
             }
-            std::thread::sleep(Duration::from_millis(25));
+        } else if matches!(tracked.child.try_wait(), Ok(Some(_))) {
+            already_exited = true;
         }
     }
 
     // 2. End the whole process tree (catches Chrome renderer/GPU/helper descendants even if root exited).
     //    Do NOT assume `tree_confirmed = true` when `tree_root` is None: only confirm when
-    //    `tree::end` explicitly confirms `Nothing`/`Under(true)` OR (when no tree handle exists)
-    //    both `already_exited && identity_gone`.
+    //    `tree::end` explicitly confirms `Nothing`/`Under(true)` OR (on Unix when no tree handle
+    //    exists) both `already_exited && identity_gone`. On Windows, missing Job Object containment
+    //    always fails closed (`false`).
     let tree_end_confirmed: Option<bool> = match &tracked.tree_root {
         Some(root) => match cf_process::tree::end(root) {
             cf_process::tree::Ending::Nothing => Some(true),
@@ -337,7 +384,7 @@ pub fn stop_tracked_child(tracked: &mut TrackedChild, graceful_first: bool, dead
     if !already_exited {
         if matches!(tracked.child.try_wait(), Ok(None)) {
             if let Some(id) = &tracked.identity {
-                let _ = cf_process::identity::end_now(id);
+                let _ = send_signal_to_same_process(id, true);
             }
             let _ = tracked.child.kill();
         }
@@ -360,12 +407,23 @@ pub fn stop_tracked_child(tracked: &mut TrackedChild, graceful_first: bool, dead
         }
     }
 
-    // 4. Verify identity no longer lives on the OS.
-    let identity_gone = match &tracked.identity {
-        Some(id) => !is_same_live_process(id.pid, Some(id.unique), Some(id.version)),
-        None => already_exited,
+    // 4. Verify identity no longer lives on the OS. On Windows, `tracked.child` still holds its
+    //    process handle until dropped, so a confirmed `try_wait()` exit (`already_exited`) paired
+    //    with confirmed empty Job Object (`tree_confirmed`) is authoritative (and `windows::started`
+    //    also checks signaled state via `WaitForSingleObject`; `T-1660` #5).
+    let identity_gone = if cfg!(windows) && already_exited {
+        true
+    } else {
+        match &tracked.identity {
+            Some(id) => !is_same_live_process(id.pid, Some(id.unique), Some(id.version)),
+            None => already_exited,
+        }
     };
-    let tree_confirmed = tree_end_confirmed.unwrap_or(already_exited && identity_gone);
+    let tree_confirmed = if cfg!(windows) {
+        tree_end_confirmed.unwrap_or(false)
+    } else {
+        tree_end_confirmed.unwrap_or(already_exited && identity_gone)
+    };
 
     // 5. Remove ephemeral temp root ONLY when process AND descendant tree exit are confirmed!
     //    Never delete `owned_temp_root` while process/tree teardown is still unconfirmed.
@@ -431,18 +489,57 @@ pub fn check_tracked_child_clean_exit(tracked: &mut TrackedChild, timeout_ms: u6
     }
 
     // Root exited cleanly with status 0; confirm OS identity and any helper descendants are also gone.
+    // On Windows, `tracked.child.try_wait()` already reaped the clean exit and the Job Object poll
+    // below confirms 0 active processes (avoiding false negatives from a retained `Child` handle;
+    // `T-1660` #5).
+    #[cfg(windows)]
+    let identity_gone = true;
+    #[cfg(not(windows))]
     let identity_gone = match &tracked.identity {
         Some(id) => !is_same_live_process(id.pid, Some(id.unique), Some(id.version)),
         None => true,
     };
-    let desc_deadline = Instant::now() + Duration::from_millis(1_500);
-    let tree_gone = match &tracked.tree_root {
-        Some(root) => match cf_process::tree::end(root) {
-            cf_process::tree::Ending::Nothing => true,
-            cf_process::tree::Ending::Under(handle) => join_within(handle, desc_deadline),
-            cf_process::tree::Ending::Unknown => false,
-        },
-        None => identity_gone,
+    #[cfg(windows)]
+    let tree_gone = {
+        let Some(root) = &tracked.tree_root else {
+            return CleanExitStatus::Interrupted {
+                detail: "Windows browser Job Object containment tracking is unavailable".to_owned(),
+            };
+        };
+        let desc_deadline = wait_deadline.max(Instant::now() + Duration::from_millis(1_500));
+        loop {
+            match cf_process::tree::active_job_processes(root) {
+                Some(0) => {
+                    cf_process::tree::forget_terminal(root);
+                    break true;
+                }
+                Some(_) => {
+                    if Instant::now() >= desc_deadline {
+                        // Helper processes are still running inside the Job Object after launcher
+                        // exit: NEVER force-kill on Resume and NEVER falsely report `CleanZero`!
+                        return CleanExitStatus::StillRunning;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                None => {
+                    return CleanExitStatus::Interrupted {
+                        detail: "Windows browser Job Object tracking was lost before helpers exited".to_owned(),
+                    };
+                }
+            }
+        }
+    };
+    #[cfg(not(windows))]
+    let tree_gone = {
+        let desc_deadline = Instant::now() + Duration::from_millis(1_500);
+        match &tracked.tree_root {
+            Some(root) => match cf_process::tree::end(root) {
+                cf_process::tree::Ending::Nothing => true,
+                cf_process::tree::Ending::Under(handle) => join_within(handle, desc_deadline),
+                cf_process::tree::Ending::Unknown => false,
+            },
+            None => identity_gone,
+        }
     };
 
     if identity_gone && tree_gone {
@@ -455,19 +552,55 @@ pub fn check_tracked_child_clean_exit(tracked: &mut TrackedChild, timeout_ms: u6
     }
 }
 
-/// Checks whether `pid` is currently running with the EXACT recorded `(unique, version)` identity.
-pub fn is_same_live_process(pid: u32, expected_unique: Option<u64>, expected_version: Option<u32>) -> bool {
+/// Returns the current live [`cf_process::identity::Identity`] when `pid` still belongs to the
+/// exact kernel process instance recorded at spawn time.
+///
+/// On macOS, `unique` (`proc_uniqidentifierinfo.uniqueid`) is boot-unique and preserved across
+/// `exec` while `version` (`idversion`) increments on every `exec`. Returning the refreshed live
+/// `Identity` lets `proc_signal_with_audittoken` (`ask_to_end` / `end_now`) deliver signals
+/// reliably after `exec` without weakening PID-reuse protection. On Linux and Windows, both
+/// `unique` and `version` derive from immutable creation time and must match exactly.
+fn live_same_process(
+    pid: u32,
+    expected_unique: Option<u64>,
+    expected_version: Option<u32>,
+) -> Option<cf_process::identity::Identity> {
     if pid <= 1 || pid == std::process::id() {
-        return false;
+        return None;
     }
-    let Some(now) = cf_process::identity::of(pid) else {
-        return false;
-    };
-    match (expected_unique, expected_version) {
+    let now = cf_process::identity::of(pid)?;
+    let matches = match (expected_unique, expected_version) {
+        #[cfg(target_os = "macos")]
+        (Some(u), _) => now.unique == u,
+        #[cfg(not(target_os = "macos"))]
         (Some(u), Some(v)) => now.unique == u && now.version == v,
+        #[cfg(not(target_os = "macos"))]
         (Some(u), None) => now.unique == u,
         (None, _) => false,
+    };
+    matches.then_some(now)
+}
+
+/// Delivers `TERM` (`force == false`) or `KILL` (`force == true`) to the verified live process
+/// matching `id`, refreshing macOS's `idversion` once on `Sent::NotThere` in case the child just
+/// executed `exec`.
+fn send_signal_to_same_process(id: &cf_process::identity::Identity, force: bool) -> cf_process::identity::Sent {
+    for _ in 0..2 {
+        let Some(live) = live_same_process(id.pid, Some(id.unique), Some(id.version)) else {
+            return cf_process::identity::Sent::NotThere;
+        };
+        let sent = if force { cf_process::identity::end_now(&live) } else { cf_process::identity::ask_to_end(&live) };
+        if sent != cf_process::identity::Sent::NotThere {
+            return sent;
+        }
     }
+    cf_process::identity::Sent::NotThere
+}
+
+/// Checks whether `pid` is currently running as the recorded process instance (allowing macOS
+/// post-`exec` `idversion` increments while preserving boot-unique `uniqueid` matching).
+pub fn is_same_live_process(pid: u32, expected_unique: Option<u64>, expected_version: Option<u32>) -> bool {
+    live_same_process(pid, expected_unique, expected_version).is_some()
 }
 
 /// Host-startup orphan reconciliation (`eval-bcu-04` §Crash containment, `eval-bcu-06` R3/R7).
@@ -524,47 +657,43 @@ pub fn reconcile_orphans(data_dir: &Path) -> usize {
         let mut still_alive = false;
         let tree_confirmed;
         if let (Some(unique), Some(version)) = (rec.start_unique, rec.start_version) {
-            // Exact `(pid, start_unique, start_version)` verification works even when `boot_id` is absent.
-            if let Some(live) = cf_process::identity::of(rec.pid) {
-                if live.unique == unique && live.version == version {
-                    let deadline = Instant::now() + Duration::from_secs(3);
-                    let tree_res = if let Some(started) = rec.started_at.as_ref().filter(|s| !s.is_empty()) {
-                        let root = cf_process::tree::Root {
-                            pid: rec.pid,
-                            started: started.clone(),
-                            tty: None,
-                            group: rec.group,
-                            session: rec.session,
-                        };
-                        match cf_process::tree::end(&root) {
-                            cf_process::tree::Ending::Nothing => Some(true),
-                            cf_process::tree::Ending::Under(handle) => Some(join_within(handle, deadline)),
-                            cf_process::tree::Ending::Unknown => Some(false),
-                        }
-                    } else {
-                        None
+            // Verified kernel-process identity matching works even when `boot_id` is absent
+            // (and refreshes macOS post-`exec` `idversion` when `unique` matches).
+            if let Some(live) = live_same_process(rec.pid, Some(unique), Some(version)) {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let tree_res = if let Some(started) = rec.started_at.as_ref().filter(|s| !s.is_empty()) {
+                    let root = cf_process::tree::Root {
+                        pid: rec.pid,
+                        started: started.clone(),
+                        tty: None,
+                        group: rec.group,
+                        session: rec.session,
                     };
-                    if is_same_live_process(rec.pid, Some(unique), Some(version)) {
-                        let _ = cf_process::identity::ask_to_end(&live);
-                        wait_until_gone(rec.pid, unique, version, Duration::from_millis(500));
-                    }
-                    if is_same_live_process(rec.pid, Some(unique), Some(version)) {
-                        let _ = cf_process::identity::end_now(&live);
-                        wait_until_gone(rec.pid, unique, version, Duration::from_millis(800));
-                    }
-                    if is_same_live_process(rec.pid, Some(unique), Some(version)) {
-                        still_alive = true;
-                        tree_confirmed = false;
-                    } else {
-                        reaped += 1;
-                        tree_confirmed = tree_res.unwrap_or(true);
+                    match cf_process::tree::end(&root) {
+                        cf_process::tree::Ending::Nothing => Some(true),
+                        cf_process::tree::Ending::Under(handle) => Some(join_within(handle, deadline)),
+                        cf_process::tree::Ending::Unknown => Some(false),
                     }
                 } else {
-                    // PID was reused by a completely different process -> original owned process is dead!
-                    tree_confirmed = true;
+                    None
+                };
+                if is_same_live_process(rec.pid, Some(unique), Some(version)) {
+                    let _ = send_signal_to_same_process(&live, false);
+                    wait_until_gone(rec.pid, unique, version, Duration::from_millis(500));
+                }
+                if is_same_live_process(rec.pid, Some(unique), Some(version)) {
+                    let _ = send_signal_to_same_process(&live, true);
+                    wait_until_gone(rec.pid, unique, version, Duration::from_millis(800));
+                }
+                if is_same_live_process(rec.pid, Some(unique), Some(version)) {
+                    still_alive = true;
+                    tree_confirmed = false;
+                } else {
+                    reaped += 1;
+                    tree_confirmed = tree_res.unwrap_or(!cfg!(windows));
                 }
             } else {
-                // PID is no longer live on the OS -> confirmed exited.
+                // PID is gone or reused by another process -> original owned process is dead!
                 tree_confirmed = true;
             }
         } else if confirmed_same_boot {
@@ -628,7 +757,8 @@ pub fn reconcile_orphans(data_dir: &Path) -> usize {
 
 /// Safely removes an ephemeral temp directory owned by a browser session or viewer.
 /// Refuses symlinks and refuses any path outside `<browser_root>/tmp`, `<browser_root>/viewers`,
-/// `<browser_root>/diag`, or a `cf4v-*` directory in the OS temp dir (and NEVER touches `profiles/`).
+/// `<browser_root>/diag`, or a `cf4v-*` directory in the OS temp dir (and NEVER touches
+/// `host-profile` or any legacy `profiles/` directory).
 pub fn remove_owned_temp_dir(browser_root: &Path, target: &Path) -> Result<(), String> {
     if !target.exists() && std::fs::symlink_metadata(target).is_err() {
         return Ok(());
@@ -694,34 +824,48 @@ fn write_manifest(path: &Path, manifest: &OwnedProcessesManifest) -> std::io::Re
 // StartGate — pre-start reservation fences eliminating `engine.start` TOCTOU races
 // ---------------------------------------------------------------------------
 
+/// Scope distinguishing host-shared persistent auth & diagnostic starts (which MUST fence and
+/// drain on `BrowserAuthOpen` / `Stop` / `Clear`) from independent `Isolated` disposable starts
+/// (which stay unblocked during `AwaitingLogin` while still obeying project-incarnation,
+/// member/task, and global stop fences).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartScope {
+    HostAuth,
+    Isolated,
+}
+
 #[derive(Default)]
 struct StartGateState {
     global_gen: u64,
-    project_gens: HashMap<String, u64>,
+    host_auth_gen: u64,
+    project_incarnation_gens: HashMap<u64, u64>,
     member_task_gens: HashMap<(i64, Option<i64>), u64>,
     member_all_gens: HashMap<i64, u64>,
-    in_flight_project: HashMap<String, usize>,
+    in_flight_host_auth: usize,
+    in_flight_project_incarnation: HashMap<u64, usize>,
     in_flight_member: HashMap<i64, usize>,
     in_flight_total: usize,
 }
 
 /// Coordinates generation fences and in-flight `engine.start_in_env` reservations so
-/// `BrowserAuthOpen`, `BrowserAuthStop`, `BrowserAuthClear`, `stop_member_sessions`, and
-/// `stop_all_sessions` never race a concurrent `engine.start` call.
+/// `BrowserAuthOpen`, `BrowserAuthStop`, `BrowserAuthClear`, `invalidate_project_incarnation`,
+/// `stop_member_sessions`, and `stop_all_sessions` never race a concurrent `engine.start` call.
 #[derive(Default)]
 pub struct StartGate {
     state: Mutex<StartGateState>,
     drained: Condvar,
 }
 
-/// RAII reservation held across one `engine.start_in_env` invocation.
+/// RAII reservation held across one `engine.start_in_env` or detached-close invocation.
 pub struct StartReservation {
     gate: Arc<StartGate>,
-    project_slug: String,
+    scope: StartScope,
+    project_incarnation: Option<u64>,
     member_id: Option<i64>,
     task_id: Option<i64>,
     global_gen: u64,
-    project_gen: u64,
+    host_auth_gen: u64,
+    project_incarnation_gen: u64,
     member_task_gen: u64,
     member_all_gen: u64,
 }
@@ -729,17 +873,25 @@ pub struct StartReservation {
 impl StartGate {
     pub fn reserve(
         self: &Arc<Self>,
-        project_slug: &str,
+        scope: StartScope,
+        project_incarnation: Option<u64>,
         member_id: Option<i64>,
         task_id: Option<i64>,
     ) -> StartReservation {
         let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let global_gen = st.global_gen;
-        let project_gen = st.project_gens.get(project_slug).copied().unwrap_or(0);
+        let host_auth_gen = st.host_auth_gen;
+        let project_incarnation_gen =
+            project_incarnation.and_then(|inc| st.project_incarnation_gens.get(&inc).copied()).unwrap_or(0);
         let member_task_gen = member_id.and_then(|m| st.member_task_gens.get(&(m, task_id)).copied()).unwrap_or(0);
         let member_all_gen = member_id.and_then(|m| st.member_all_gens.get(&m).copied()).unwrap_or(0);
 
-        *st.in_flight_project.entry(project_slug.to_owned()).or_insert(0) += 1;
+        if scope == StartScope::HostAuth {
+            st.in_flight_host_auth += 1;
+        }
+        if let Some(inc) = project_incarnation {
+            *st.in_flight_project_incarnation.entry(inc).or_insert(0) += 1;
+        }
         if let Some(m) = member_id {
             *st.in_flight_member.entry(m).or_insert(0) += 1;
         }
@@ -747,51 +899,63 @@ impl StartGate {
 
         StartReservation {
             gate: Arc::clone(self),
-            project_slug: project_slug.to_owned(),
+            scope,
+            project_incarnation,
             member_id,
             task_id,
             global_gen,
-            project_gen,
+            host_auth_gen,
+            project_incarnation_gen,
             member_task_gen,
             member_all_gen,
         }
     }
 
-    /// Reserves an in-flight close slot on `project_slug` BEFORE detaching a session from its
-    /// registry so a concurrent `BrowserAuthOpen` / `Clear` / `Stop` calling `wait_project_drained`
-    /// waits until `session.close(...)` finishes AND any `CleanupPending` handle is published into
-    /// `pending_cleanup` (closing the detach-to-pending-cleanup race window).
-    pub fn reserve_close(self: &Arc<Self>, project_slug: &str) -> StartReservation {
-        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let global_gen = st.global_gen;
-        let project_gen = st.project_gens.get(project_slug).copied().unwrap_or(0);
-        *st.in_flight_project.entry(project_slug.to_owned()).or_insert(0) += 1;
-        st.in_flight_total += 1;
-
-        StartReservation {
-            gate: Arc::clone(self),
-            project_slug: project_slug.to_owned(),
-            member_id: None,
-            task_id: None,
-            global_gen,
-            project_gen,
-            member_task_gen: 0,
-            member_all_gen: 0,
-        }
+    /// Reserves an in-flight close slot BEFORE detaching a session from its registry so a
+    /// concurrent `BrowserAuthOpen` / `Clear` / `Stop` (`wait_host_auth_drained`) or
+    /// `ProjectRemove` (`wait_project_incarnation_drained`) waits until `session.close(...)`
+    /// finishes AND any `CleanupPending` handle is published into `pending_cleanup`.
+    pub fn reserve_close(self: &Arc<Self>, scope: StartScope, project_incarnation: Option<u64>) -> StartReservation {
+        self.reserve(scope, project_incarnation, None, None)
     }
 
-    /// Bumps the generation fence for `project_slug` (invalidating any in-flight starts on it).
-    pub fn bump_project(&self, project_slug: &str) {
+    /// Bumps the host-wide auth/diagnostic generation fence (invalidating any in-flight
+    /// `HostAuth` starts across all projects while leaving `Isolated` runs unaffected).
+    pub fn bump_host_auth(&self) {
         let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = st.project_gens.entry(project_slug.to_owned()).or_insert(0);
+        st.host_auth_gen = st.host_auth_gen.saturating_add(1);
+    }
+
+    /// Waits (bounded by `timeout`) until all in-flight `HostAuth` starts/closes finish.
+    pub fn wait_host_auth_drained(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while st.in_flight_host_auth > 0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let (guard, _) = self.drained.wait_timeout(st, rem).unwrap_or_else(std::sync::PoisonError::into_inner);
+            st = guard;
+        }
+        true
+    }
+
+    /// Bumps the generation fence for one deleted `project_incarnation` (invalidating any
+    /// in-flight starts belonging to that deleted project without affecting other projects or an
+    /// owner's host-level `ManualOnly` browser).
+    pub fn bump_project_incarnation(&self, project_incarnation: u64) {
+        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = st.project_incarnation_gens.entry(project_incarnation).or_insert(0);
         *entry = entry.saturating_add(1);
     }
 
-    /// Waits (bounded by `timeout`) until all in-flight starts for `project_slug` finish and self-close.
-    pub fn wait_project_drained(&self, project_slug: &str, timeout: Duration) -> bool {
+    /// Waits (bounded by `timeout`) until all in-flight starts/closes for `project_incarnation`
+    /// finish and self-close.
+    pub fn wait_project_incarnation_drained(&self, project_incarnation: u64, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        while st.in_flight_project.get(project_slug).copied().unwrap_or(0) > 0 {
+        while st.in_flight_project_incarnation.get(&project_incarnation).copied().unwrap_or(0) > 0 {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 return false;
@@ -852,15 +1016,20 @@ impl StartGate {
 }
 
 impl StartReservation {
-    /// Returns `true` iff no project/member/global stop or auth handover invalidated this start
-    /// while `engine.start_in_env` was in flight.
+    /// Returns `true` iff no host-auth, project-incarnation, member, or global fence invalidated
+    /// this start while `probe_in_env` or `engine.start_in_env` was in flight.
     pub fn is_valid(&self) -> bool {
         let st = self.gate.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if st.global_gen != self.global_gen {
             return false;
         }
-        if st.project_gens.get(&self.project_slug).copied().unwrap_or(0) != self.project_gen {
+        if self.scope == StartScope::HostAuth && st.host_auth_gen != self.host_auth_gen {
             return false;
+        }
+        if let Some(inc) = self.project_incarnation {
+            if st.project_incarnation_gens.get(&inc).copied().unwrap_or(0) != self.project_incarnation_gen {
+                return false;
+            }
         }
         if let Some(m) = self.member_id {
             if st.member_all_gens.get(&m).copied().unwrap_or(0) != self.member_all_gen {
@@ -877,10 +1046,15 @@ impl StartReservation {
 impl Drop for StartReservation {
     fn drop(&mut self) {
         let mut st = self.gate.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cnt) = st.in_flight_project.get_mut(&self.project_slug) {
-            *cnt = cnt.saturating_sub(1);
-            if *cnt == 0 {
-                st.in_flight_project.remove(&self.project_slug);
+        if self.scope == StartScope::HostAuth {
+            st.in_flight_host_auth = st.in_flight_host_auth.saturating_sub(1);
+        }
+        if let Some(inc) = self.project_incarnation {
+            if let Some(cnt) = st.in_flight_project_incarnation.get_mut(&inc) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    st.in_flight_project_incarnation.remove(&inc);
+                }
             }
         }
         if let Some(m) = self.member_id {
@@ -900,15 +1074,16 @@ impl Drop for StartReservation {
 // ActiveDiagnosticRegistry (retains unclosed diagnostic children on CleanupPending)
 // ---------------------------------------------------------------------------
 
-/// Active subprocess registry mapping project slugs to live (and cleanup-pending) diagnostic
+/// Active host-wide subprocess registry holding live (and cleanup-pending) Layer 3 diagnostic
 /// sessions for `BrowserService`.
 #[derive(Default)]
 pub struct ActiveDiagnosticRegistry {
-    by_project: Mutex<HashMap<String, Vec<ActiveDiagnosticEntry>>>,
+    entries: Mutex<Vec<ActiveDiagnosticEntry>>,
 }
 
 pub struct ActiveDiagnosticEntry {
     pub id: String,
+    pub project_incarnation: u64,
     pub member_id: Option<i64>,
     pub task_id: Option<i64>,
     pub session: Arc<dyn super::OwnedBrowserSession>,
@@ -917,50 +1092,80 @@ pub struct ActiveDiagnosticEntry {
 impl ActiveDiagnosticRegistry {
     pub fn register(
         &self,
-        project_slug: &str,
+        project_incarnation: u64,
         member_id: Option<i64>,
         task_id: Option<i64>,
         session: Arc<dyn super::OwnedBrowserSession>,
     ) -> String {
         let id = format!("diag-{}", uuid::Uuid::new_v4().simple());
-        let mut map = self.by_project.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.entry(project_slug.to_owned()).or_default().push(ActiveDiagnosticEntry {
-            id: id.clone(),
-            member_id,
-            task_id,
-            session,
-        });
+        let mut list = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        list.push(ActiveDiagnosticEntry { id: id.clone(), project_incarnation, member_id, task_id, session });
         id
     }
 
-    pub fn unregister(&self, project_slug: &str, id: &str) {
-        let mut map = self.by_project.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(list) = map.get_mut(project_slug) {
-            list.retain(|e| e.id != id);
-            if list.is_empty() {
-                map.remove(project_slug);
-            }
-        }
+    pub fn unregister(&self, id: &str) {
+        let mut list = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        list.retain(|e| e.id != id);
     }
 
-    pub fn has_active_for_project(&self, project_slug: &str) -> bool {
-        let map = self.by_project.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.get(project_slug).is_some_and(|list| !list.is_empty())
+    pub fn has_active(&self) -> bool {
+        !self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
     }
 
-    /// Stops all diagnostic sessions for `project_slug`. Any session whose `close` returns
-    /// `CleanupPending` or `Err` is RETAINED in the registry so subsequent `Stop`/`Clear` retries!
-    pub fn stop_project(&self, project_slug: &str, deadline_ms: u64) -> (usize, Option<String>) {
+    /// Stops ALL diagnostic sessions on this host (used during host-wide `BrowserAuthOpen` /
+    /// `Resume` / `Stop` / `Clear`). Any session whose `close` returns `CleanupPending` or `Err`
+    /// is RETAINED so subsequent `Stop` / `Clear` retries.
+    pub fn stop_host_diagnostics(&self, deadline_ms: u64) -> (usize, Option<String>) {
         let entries = {
-            let mut map = self.by_project.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.remove(project_slug).unwrap_or_default()
+            let mut list = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *list)
         };
         let (stopped, pending_detail, retained) = stop_entries(entries, deadline_ms);
         if !retained.is_empty() {
-            let mut map = self.by_project.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.entry(project_slug.to_owned()).or_default().extend(retained);
+            let mut list = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            list.extend(retained);
         }
         (stopped, pending_detail)
+    }
+
+    /// Stops ONLY diagnostic sessions owned by removed `project_incarnation`. Retains any
+    /// `CleanupPending` handle so host `Stop`/`Clear` can still retry it.
+    pub fn stop_project_incarnation(
+        &self,
+        project_incarnation: u64,
+        deadline_ms: u64,
+        start_gate: &Arc<StartGate>,
+    ) -> (usize, Option<String>) {
+        let matched: Vec<(ActiveDiagnosticEntry, StartReservation)> = {
+            let mut list = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut keep = Vec::new();
+            let mut take = Vec::new();
+            for entry in list.drain(..) {
+                if entry.project_incarnation == project_incarnation {
+                    let close_res = start_gate.reserve_close(StartScope::HostAuth, Some(entry.project_incarnation));
+                    take.push((entry, close_res));
+                } else {
+                    keep.push(entry);
+                }
+            }
+            *list = keep;
+            take
+        };
+        let mut stopped = 0;
+        let mut pending = None;
+        for (entry, close_res) in matched {
+            let (s, detail, retained) = stop_entries(vec![entry], deadline_ms);
+            stopped += s;
+            if let Some(d) = detail {
+                pending.get_or_insert(d);
+            }
+            if !retained.is_empty() {
+                let mut list = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                list.extend(retained);
+            }
+            drop(close_res);
+        }
+        (stopped, pending)
     }
 
     pub fn stop_member(
@@ -970,32 +1175,30 @@ impl ActiveDiagnosticRegistry {
         deadline_ms: u64,
         start_gate: &Arc<StartGate>,
     ) -> usize {
-        let mut matched: Vec<(String, ActiveDiagnosticEntry, StartReservation)> = Vec::new();
-        {
-            let mut map = self.by_project.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.retain(|slug, list| {
-                let mut keep = Vec::new();
-                for entry in list.drain(..) {
-                    let matches_member = entry.member_id == Some(member_id);
-                    let matches_task = task_id.is_none() || entry.task_id == task_id;
-                    if matches_member && matches_task {
-                        let close_res = start_gate.reserve_close(slug);
-                        matched.push((slug.clone(), entry, close_res));
-                    } else {
-                        keep.push(entry);
-                    }
+        let matched: Vec<(ActiveDiagnosticEntry, StartReservation)> = {
+            let mut list = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut keep = Vec::new();
+            let mut take = Vec::new();
+            for entry in list.drain(..) {
+                let matches_member = entry.member_id == Some(member_id);
+                let matches_task = task_id.is_none() || entry.task_id == task_id;
+                if matches_member && matches_task {
+                    let close_res = start_gate.reserve_close(StartScope::HostAuth, Some(entry.project_incarnation));
+                    take.push((entry, close_res));
+                } else {
+                    keep.push(entry);
                 }
-                *list = keep;
-                !list.is_empty()
-            });
-        }
+            }
+            *list = keep;
+            take
+        };
         let mut stopped = 0;
-        for (slug, entry, close_res) in matched {
+        for (entry, close_res) in matched {
             let (s, _, retained) = stop_entries(vec![entry], deadline_ms);
             stopped += s;
             if !retained.is_empty() {
-                let mut map = self.by_project.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                map.entry(slug).or_default().extend(retained);
+                let mut list = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                list.extend(retained);
             }
             drop(close_res);
         }
@@ -1003,24 +1206,22 @@ impl ActiveDiagnosticRegistry {
     }
 
     pub fn stop_all(&self, deadline_ms: u64, start_gate: &Arc<StartGate>) -> usize {
-        let entries: Vec<(String, ActiveDiagnosticEntry, StartReservation)> = {
-            let mut map = self.by_project.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.drain()
-                .flat_map(|(slug, list)| {
-                    list.into_iter().map(move |e| {
-                        let close_res = start_gate.reserve_close(&slug);
-                        (slug.clone(), e, close_res)
-                    })
+        let entries: Vec<(ActiveDiagnosticEntry, StartReservation)> = {
+            let mut list = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            list.drain(..)
+                .map(|e| {
+                    let close_res = start_gate.reserve_close(StartScope::HostAuth, Some(e.project_incarnation));
+                    (e, close_res)
                 })
                 .collect()
         };
         let mut stopped = 0;
-        for (slug, entry, close_res) in entries {
+        for (entry, close_res) in entries {
             let (s, _, retained) = stop_entries(vec![entry], deadline_ms);
             stopped += s;
             if !retained.is_empty() {
-                let mut map = self.by_project.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                map.entry(slug).or_default().extend(retained);
+                let mut list = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                list.extend(retained);
             }
             drop(close_res);
         }

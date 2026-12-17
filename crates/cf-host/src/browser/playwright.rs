@@ -274,7 +274,6 @@ impl BrowserEngine for PlaywrightLibraryEngine {
         };
         let launch = BrowserLaunchRequest {
             mode: BrowserLaunchMode::Disposable,
-            project_slug: "self-test".to_owned(),
             session_key: format!("selftest-{}", uuid::Uuid::new_v4().simple()),
             profile_dir: None,
             url: None,
@@ -866,7 +865,6 @@ impl PipeBrowserSession {
                 BrowserLaunchMode::ControlledPersistent => "controlledPersistent",
                 BrowserLaunchMode::ManualOnly => "manualOnly",
             },
-            "projectSlug": launch.project_slug,
             "sessionKey": launch.session_key,
             "profileDir": launch.profile_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
             "executablePath": executable_path.map(|p| p.to_string_lossy().into_owned()),

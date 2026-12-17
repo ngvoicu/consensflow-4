@@ -318,11 +318,13 @@ fn build_view_from_snapshot(
                 if launched.revision < settings.revision {
                     return true;
                 }
-                let launched_effective = match row.capability {
-                    CapabilityKind::BrowserUse => launched.effective_browser,
-                    CapabilityKind::ComputerUse => launched.effective_computer,
+                let (launched_effective, custom_fallback) = match row.capability {
+                    CapabilityKind::BrowserUse => (launched.effective_browser, launched.custom_args_browser_fallback),
+                    CapabilityKind::ComputerUse => {
+                        (launched.effective_computer, launched.custom_args_computer_fallback)
+                    }
                 };
-                launched_effective != row.effective_integration
+                !custom_fallback && launched_effective != row.effective_integration
             });
             rows.push(row);
         }
@@ -1936,12 +1938,12 @@ esac
             HostRequest::HostCapabilitiesGet,
             HostRequest::HostCapabilitiesSet { browser_use: Some(CapabilityMode::ConsensFlow), computer_use: None },
             HostRequest::HostCapabilitiesVerify,
-            HostRequest::BrowserAuthStatus { project_slug: "demo".into() },
-            HostRequest::BrowserAuthOpen { project_slug: "demo".into(), url: None },
-            HostRequest::BrowserAuthResume { project_slug: "demo".into() },
-            HostRequest::BrowserAuthStop { project_slug: "demo".into() },
-            HostRequest::BrowserAuthClear { project_slug: "demo".into() },
-            HostRequest::BrowserViewerStart { project_slug: "demo".into(), cols: None, rows: None },
+            HostRequest::BrowserAuthStatus,
+            HostRequest::BrowserAuthOpen { url: None },
+            HostRequest::BrowserAuthResume,
+            HostRequest::BrowserAuthStop,
+            HostRequest::BrowserAuthClear,
+            HostRequest::BrowserViewerStart { cols: None, rows: None },
             HostRequest::BrowserViewerInput {
                 viewer_id: "v-1".into(),
                 event: BrowserViewerInputEvent::MouseMove { x: 1, y: 2 },

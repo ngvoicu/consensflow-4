@@ -1283,8 +1283,13 @@ impl OpenAttention {
 pub(crate) struct LaunchedCapabilities {
     pub harness: String,
     pub revision: u64,
+    pub run_gen: i64,
     pub effective_browser: cf_proto::HarnessEffectiveIntegration,
     pub effective_computer: cf_proto::HarnessEffectiveIntegration,
+    /// True when this member fell back to `Native` specifically because its own custom launch
+    /// arguments (`member.args`) introduced a competing browser/desktop integration (`T-1639` #4).
+    pub custom_args_browser_fallback: bool,
+    pub custom_args_computer_fallback: bool,
 }
 
 /// Options controlling how a member's standing role brief is built for a launch or live pane.
@@ -1396,6 +1401,13 @@ pub struct BoardRuntime {
     /// In-memory cache of the most recent local `HostCapabilitiesVerify` run (cleared on settings
     /// change, config/binary fingerprint drift, engine readiness change, or host restart).
     verified_capabilities: Mutex<Option<crate::capabilities::VerifiedCapabilitiesCache>>,
+    /// Monotonic in-memory incarnation token counter for live projects.
+    /// SQLite `projects.id` and `projects.slug` can both be reused after deletion and recreation;
+    /// this strictly monotonic token gives every project incarnation a unique runtime identity
+    /// for browser session boundaries and revocation (`m-5229`).
+    next_project_incarnation: std::sync::atomic::AtomicU64,
+    /// Maps live SQLite `project.id -> (project.created_at_ms, project_incarnation_token)`.
+    project_incarnations: Mutex<HashMap<i64, (u64, u64)>>,
 }
 
 /// A member's model as its launch passes it, its effort, and the model as its harness's list
@@ -1563,11 +1575,14 @@ impl BoardRuntime {
         let (changed, _) = broadcast::channel(64);
         // Every project the store holds opens paused: its members come back on the person's
         // word, each in its own conversation, and not by themselves for what is unread.
-        let paused: HashSet<i64> = board
-            .ledger()
-            .projects()
-            .map(|projects| projects.iter().map(|project| project.id).collect())
-            .unwrap_or_default();
+        let existing_projects = board.ledger().projects().unwrap_or_default();
+        let paused: HashSet<i64> = existing_projects.iter().map(|project| project.id).collect();
+        let mut initial_incarnations = HashMap::with_capacity(existing_projects.len());
+        let mut next_incarnation = 0u64;
+        for project in &existing_projects {
+            next_incarnation = next_incarnation.saturating_add(1);
+            initial_incarnations.insert(project.id, (project.created_at_ms, next_incarnation));
+        }
         // What an earlier run of the machine wrote down of the members' terminals names
         // nothing that runs now.
         let identities = Identities::read();
@@ -1608,6 +1623,8 @@ impl BoardRuntime {
             last_inbox_for_you: Mutex::new(HashMap::new()),
             launched_capabilities: Mutex::new(HashMap::new()),
             verified_capabilities: Mutex::new(None),
+            next_project_incarnation: std::sync::atomic::AtomicU64::new(next_incarnation),
+            project_incarnations: Mutex::new(initial_incarnations),
             closing: std::sync::atomic::AtomicBool::new(false),
             #[cfg(all(test, unix))]
             unconfirmed_ends: Mutex::new(Vec::new()),
@@ -1786,14 +1803,68 @@ impl BoardRuntime {
             .collect()
     }
 
-    /// Returns the effective `BrowserUse` integration recorded before `(member_id, task_id)`'s
-    /// live terminal spawned (or `None` when no live/launching run is registered for that key).
-    /// Drops `slots()` before locking `launched_capabilities` to preserve strict lock ordering.
-    pub(crate) fn caller_effective_browser(
+    /// Allocates and registers a fresh monotonic in-memory incarnation token for a newly created
+    /// `project` (called strictly on project creation in `ProjectStart`).
+    pub(crate) fn register_project_incarnation(&self, project: &Project) -> u64 {
+        let mut map = self.project_incarnations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let token = self.next_project_incarnation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        map.insert(project.id, (project.created_at_ms, token));
+        token
+    }
+
+    /// Looks up the live monotonic in-memory incarnation token for `project`, verifying against
+    /// the ledger under the incarnation map lock so a stale or retired `Project` snapshot can
+    /// NEVER reinsert a deleted incarnation into `project_incarnations` (`T-1660` #3).
+    pub(crate) fn lookup_live_project_incarnation(&self, project: &Project) -> Option<u64> {
+        let mut map = self.project_incarnations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(Some(live)) = self.board.ledger().project(project.id) else {
+            return None;
+        };
+        if live.created_at_ms != project.created_at_ms || live.slug != project.slug {
+            return None;
+        }
+        if let Some(&(created_at_ms, token)) = map.get(&project.id) {
+            if created_at_ms == project.created_at_ms {
+                return Some(token);
+            }
+        }
+        let token = self.next_project_incarnation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        map.insert(project.id, (project.created_at_ms, token));
+        Some(token)
+    }
+
+    /// Retires and returns the in-memory incarnation token for removed `project_id` so a recreated
+    /// project reusing the same SQLite `id`, `slug`, and even `created_at_ms` always gets a new
+    /// token (`m-5229`).
+    pub(crate) fn retire_project_incarnation(&self, project_id: i64) -> Option<u64> {
+        self.project_incarnations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&project_id)
+            .map(|(_, token)| token)
+    }
+
+    /// Returns `true` iff `project_id` still exists in the ledger AND still owns the exact
+    /// unretired `expected_token` incarnation.
+    pub(crate) fn is_project_incarnation_live(&self, project_id: i64, expected_token: u64) -> bool {
+        let map = self.project_incarnations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(Some(live_project)) = self.board.ledger().project(project_id) else {
+            return false;
+        };
+        map.get(&project_id).is_some_and(|&(created_at_ms, token)| {
+            created_at_ms == live_project.created_at_ms && token == expected_token
+        })
+    }
+
+    /// Returns the effective `BrowserUse` integration and `run_gen` recorded before
+    /// `(member_id, task_id)`'s live terminal spawned (or `None` when no live/launching run is
+    /// registered for that key). Drops `slots()` before locking `launched_capabilities` to
+    /// preserve strict lock ordering.
+    pub(crate) fn caller_effective_browser_with_run(
         &self,
         member_id: i64,
         task_id: Option<i64>,
-    ) -> Option<cf_proto::HarnessEffectiveIntegration> {
+    ) -> Option<(cf_proto::HarnessEffectiveIntegration, i64)> {
         let key = PaneKey { member: member_id, task: task_id };
         let is_live = self.slots().get(&key).is_some_and(|slot| slot.live.is_some() || slot.launching_dir.is_some());
         if !is_live {
@@ -1803,7 +1874,17 @@ impl BoardRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&key)
-            .map(|entry| entry.effective_browser)
+            .map(|entry| (entry.effective_browser, entry.run_gen))
+    }
+
+    /// Returns the effective `BrowserUse` integration recorded before `(member_id, task_id)`'s
+    /// live terminal spawned (or `None` when no live/launching run is registered for that key).
+    pub(crate) fn caller_effective_browser(
+        &self,
+        member_id: i64,
+        task_id: Option<i64>,
+    ) -> Option<cf_proto::HarnessEffectiveIntegration> {
+        self.caller_effective_browser_with_run(member_id, task_id).map(|(effective, _)| effective)
     }
 
     fn record_launched_capabilities(&self, key: PaneKey, launched: LaunchedCapabilities) {

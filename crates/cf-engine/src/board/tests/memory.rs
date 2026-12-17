@@ -744,7 +744,16 @@ fn non_blocking_checks_and_persisted_blind_isolation_across_dispatch_failover_an
             },
         )
         .unwrap();
-    assert_eq!(own_mem.handle, "M-2");
+    assert_eq!(own_mem.handle, "M-blind");
+    let chief_found = board
+        .memory_search(
+            &chief,
+            &project,
+            &MemorySearchQuery { query: Some("Own blind observation"), ..Default::default() },
+        )
+        .unwrap();
+    assert_eq!(chief_found.hits.len(), 1);
+    assert_eq!(chief_found.hits[0].record.handle, "M-2");
 
     let mut blind_maint_msgs = Vec::new();
     for seq in [1, 2, 99_999] {
@@ -789,10 +798,11 @@ fn non_blocking_checks_and_persisted_blind_isolation_across_dispatch_failover_an
     assert!(own_view.checks.is_empty());
     assert!(own_view.result.is_none());
     assert!(matches!(board.task_view_for_caller(&r1_scoped, &project, &t_work), Err(BoardError::NotAllowed(_))));
-    let blind_board = board.blind_board_view(&project, &r1_scoped, &board.reread(blind.id).unwrap(), 1).unwrap();
+    let blind_board = board.blind_board_view(&project, &r1_scoped, &board.reread(blind.id).unwrap()).unwrap();
     assert_eq!(blind_board.tasks.len(), 1);
     assert_eq!(blind_board.tasks[0].id, task_label(blind.id));
     assert!(blind_board.members.is_empty());
+    assert_eq!(blind_board.change, 0, "blind_board_view must neutralize host-wide change counter");
 
     // Coordinator DOES see `checks` on `task_view_for_caller`.
     let chief_view = board.task_view_for_caller(&chief, &project, &board.reread(blind.id).unwrap()).unwrap();

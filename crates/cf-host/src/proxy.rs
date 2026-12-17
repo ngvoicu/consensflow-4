@@ -24,6 +24,23 @@ use crate::wire::{self, Accepted, LineRead, Listener};
 /// How long the proxy waits for the local host to say who it is before it refuses.
 const LOCAL_HOST_HELLO_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// Browser auth and remote viewer mutations bind ownership to the upstream connection's `conn_id`.
+/// Because `LocalCliProxy` multiplexes local CLI clients over the desktop window's single shared
+/// `HostSession`, forwarding these mutations would let another local client hijack or disrupt the
+/// desktop UI's active sign-in browser/viewer (`T-1639` #2).
+fn refused_on_multiplexed_proxy(req: &HostRequest) -> bool {
+    matches!(
+        req,
+        HostRequest::BrowserAuthOpen { .. }
+            | HostRequest::BrowserAuthResume
+            | HostRequest::BrowserAuthStop
+            | HostRequest::BrowserAuthClear
+            | HostRequest::BrowserViewerStart { .. }
+            | HostRequest::BrowserViewerInput { .. }
+            | HostRequest::BrowserViewerStop { .. }
+    )
+}
+
 /// Serves a local authenticated proxy socket forwarding into one persistent [`HostSession`].
 pub struct LocalCliProxy {
     socket_path: PathBuf,
@@ -292,6 +309,18 @@ async fn handle_proxy_client(
             let res = HostResponse::Error {
                 code: HostErrorCode::HandshakeRequired.as_str().to_owned(),
                 message: "hello handshake is required as the first request".to_owned(),
+            };
+            if out_tx.send(WireFrame::Response { id, res }).await.is_err() {
+                break;
+            }
+            continue;
+        }
+
+        if refused_on_multiplexed_proxy(&req) {
+            let res = HostResponse::Error {
+                code: HostErrorCode::NotAllowed.as_str().to_owned(),
+                message: "browser authentication and viewer controls are not allowed over the multiplexed local CLI proxy; use the desktop app directly"
+                    .to_owned(),
             };
             if out_tx.send(WireFrame::Response { id, res }).await.is_err() {
                 break;

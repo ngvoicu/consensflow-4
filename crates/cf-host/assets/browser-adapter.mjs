@@ -657,14 +657,25 @@ async function handleInit(params) {
       params.profileDir,
       launchChromiumOptions({ viewport, colorScheme }),
     );
-    const existing = context.pages();
-    if (existing.length > 0) {
-      tabCounter += 1;
-      const tabRef = `tab-${tabCounter}`;
-      tabs.set(tabRef, existing[0]);
-      activeTabRef = tabRef;
-      attachPageListeners(tabRef, existing[0]);
+    // Clean session boundary: open one fresh blank page and close ALL preexisting/restored pages
+    // so previous projects' or manual sign-in tabs/URLs/DOM state are never inherited across
+    // holders while preserving saved cookies/auth state in `<browser_root>/host-profile`.
+    const preexisting = [...context.pages()];
+    const freshPage = await context.newPage();
+    for (const oldPage of preexisting) {
+      try {
+        if (!oldPage.isClosed?.()) {
+          await oldPage.close();
+        }
+      } catch {
+        // Ignore already-closed restored pages.
+      }
     }
+    tabCounter += 1;
+    const tabRef = `tab-${tabCounter}`;
+    tabs.set(tabRef, freshPage);
+    activeTabRef = tabRef;
+    attachPageListeners(tabRef, freshPage);
   } else {
     browser = await pw.chromium.launch(launchChromiumOptions());
     context = await browser.newContext({ viewport, colorScheme });

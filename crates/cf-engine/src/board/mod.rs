@@ -9,7 +9,7 @@ mod members;
 pub mod memory;
 pub use memory::{
     memory_record_view, normalize_search_text, tokenize_query, validate_memory_summary, MemorySaveInput,
-    MemorySearchQuery, MemorySearchResult,
+    MemorySearchQuery, MemorySearchResult, BLIND_MEMORY_HANDLE,
 };
 mod messages;
 mod projects;
@@ -602,8 +602,16 @@ impl Board {
     /// (`<pass>/<n>`): its calls are that task's ([`Member::scope`]), which must be a task its
     /// member holds open. The Chief's and a lead's terminal is its own, and no task's.
     pub fn caller(&self, pass: Option<&str>) -> Result<Caller, BoardError> {
+        self.caller_with_run_gen(pass).map(|(caller, _)| caller)
+    }
+
+    /// Like [`Board::caller`], also returning `Some(grant.run_gen)` when authenticated via a
+    /// revocable per-run terminal grant (`ARCH-02`) so off-turn handlers (such as browser calls)
+    /// bind strictly to the validated grant's run generation rather than re-sampling a restarted
+    /// member's generation (`T-1660` #3).
+    pub fn caller_with_run_gen(&self, pass: Option<&str>) -> Result<(Caller, Option<i64>), BoardError> {
         let Some(pass) = pass else {
-            return Ok(Caller::Person);
+            return Ok((Caller::Person, None));
         };
         let nobody = || BoardError::NotAllowed("no team member holds this pass".to_owned());
         // First check opaque revocable per-run grants issued for terminal launches (ARCH-02).
@@ -626,7 +634,7 @@ impl Board {
                 }
                 member.scope = Some(task_id);
             }
-            return Ok(Caller::Member(member));
+            return Ok((Caller::Member(member), Some(grant.run_gen)));
         }
         let (pass, task) = match pass.rsplit_once('/') {
             Some((pass, task)) => (pass, Some(task.parse::<i64>().map_err(|_| nobody())?)),
@@ -647,7 +655,7 @@ impl Board {
             }
             member.scope = Some(task_id);
         }
-        Ok(Caller::Member(member))
+        Ok((Caller::Member(member), None))
     }
 
     /// Resolves the effective task ID for a member mutation, enforcing strict task-terminal

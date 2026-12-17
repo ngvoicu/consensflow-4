@@ -580,11 +580,11 @@ pub(crate) fn persons_alone(req: &HostRequest) -> bool {
         | HostRequest::HostCapabilitiesGet
         | HostRequest::HostCapabilitiesSet { .. }
         | HostRequest::HostCapabilitiesVerify
-        | HostRequest::BrowserAuthStatus { .. }
+        | HostRequest::BrowserAuthStatus
         | HostRequest::BrowserAuthOpen { .. }
-        | HostRequest::BrowserAuthResume { .. }
-        | HostRequest::BrowserAuthStop { .. }
-        | HostRequest::BrowserAuthClear { .. }
+        | HostRequest::BrowserAuthResume
+        | HostRequest::BrowserAuthStop
+        | HostRequest::BrowserAuthClear
         | HostRequest::BrowserViewerStart { .. }
         | HostRequest::BrowserViewerInput { .. }
         | HostRequest::BrowserViewerStop { .. }
@@ -1417,20 +1417,20 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
                 });
                 continue;
             }
-            req @ (HostRequest::BrowserAuthStatus { .. }
+            req @ (HostRequest::BrowserAuthStatus
             | HostRequest::BrowserAuthOpen { .. }
-            | HostRequest::BrowserAuthResume { .. }
-            | HostRequest::BrowserAuthStop { .. }
-            | HostRequest::BrowserAuthClear { .. }
+            | HostRequest::BrowserAuthResume
+            | HostRequest::BrowserAuthStop
+            | HostRequest::BrowserAuthClear
             | HostRequest::BrowserViewerStart { .. }
             | HostRequest::BrowserViewerInput { .. }
             | HostRequest::BrowserViewerStop { .. }) => {
                 let needs_owner = matches!(
                     req,
                     HostRequest::BrowserAuthOpen { .. }
-                        | HostRequest::BrowserAuthResume { .. }
-                        | HostRequest::BrowserAuthStop { .. }
-                        | HostRequest::BrowserAuthClear { .. }
+                        | HostRequest::BrowserAuthResume
+                        | HostRequest::BrowserAuthStop
+                        | HostRequest::BrowserAuthClear
                         | HostRequest::BrowserViewerStart { .. }
                         | HostRequest::BrowserViewerInput { .. }
                         | HostRequest::BrowserViewerStop { .. }
@@ -1457,13 +1457,12 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
                     None
                 };
                 let browser = Arc::clone(&browser);
-                let board = board.clone();
                 let identity = Arc::clone(&identity);
                 let env = Arc::clone(&host_env);
                 let tx_clone = ctrl_tx.clone();
                 tokio::spawn(async move {
                     let res = tokio::task::spawn_blocking(move || {
-                        browser.handle_host_request(req, board.as_ref(), &identity, &env, viewer_owner)
+                        browser.handle_host_request(req, &identity, &env, viewer_owner)
                     })
                     .await
                     .unwrap_or_else(|e| HostResponse::Error {

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-// A project's CF4 browser in the window itself: the Browser button beside Specs on the top bar,
-// there only on a host that keeps CF4 browsers, and the dialog it opens over the shown project.
+// This host's shared CF4 browser in the window itself: the Browser button beside Specs on the
+// top bar, there only on a host that keeps a CF4 browser, and the host-scoped dialog it opens.
 // What the panel and the remote view do by themselves is told in `browserAuth.test.tsx`.
 
 import { act } from "react";
@@ -141,7 +141,7 @@ const boardOf = (project: ProjectView): BoardView => ({ project, members: [chief
 const BROWSER_HOST = ["browser-use", "host-capabilities"];
 
 /**
- * A host with two projects, each with a Chief at work and a CF4 browser of its own: opened, it
+ * A host with two projects, each with a Chief at work, and one host-shared CF4 browser: opened, it
  * waits for the owner's sign-in and offers its remote viewer, as a host with no screen does.
  * It says it has no screen when asked (`screen` says what it answers instead), counts each
  * terminal's attaches and detaches, and goes and comes back as the test says (`become`).
@@ -156,9 +156,7 @@ function windowHost(capabilities: string[] = BROWSER_HOST, screen: "headless" | 
   const sent: BrowserRequest[] = [];
   const attached: Record<string, number> = {};
   const detached: Record<string, number> = {};
-  const sessions = new Map<string, BrowserAuthSessionView>();
-  const sessionOf = (slug: string): BrowserAuthSessionView =>
-    sessions.get(slug) ?? { projectSlug: slug, state: "idle", interactiveViewerAvailable: false, viewerTokenActive: false, updatedAtMs: 1 };
+  let session: BrowserAuthSessionView = { state: "idle", interactiveViewerAvailable: false, viewerTokenActive: false, updatedAtMs: 1 };
   let viewers = 0;
 
   const request = async (req: HostRequest): Promise<HostResponse> => {
@@ -204,21 +202,21 @@ function windowHost(capabilities: string[] = BROWSER_HOST, screen: "headless" | 
             };
       case "browserViewerStart":
         viewers += 1;
-        return { kind: "browserViewer", session: { viewerId: `v-${viewers}`, projectSlug: req.project_slug, active: true, width: 1280, height: 800 } };
+        return { kind: "browserViewer", session: { viewerId: `v-${viewers}`, active: true, width: 1280, height: 800 } };
       case "browserViewerInput":
         return { kind: "browserViewerAck" };
       case "browserViewerStop":
         return { kind: "browserViewerStopped" };
       case "browserAuthOpen":
-        sessions.set(req.project_slug, { ...sessionOf(req.project_slug), state: "awaitingLogin", interactiveViewerAvailable: true });
+        session = { ...session, state: "awaitingLogin", interactiveViewerAvailable: true };
         break;
       case "browserAuthClear":
-        sessions.delete(req.project_slug);
+        session = { state: "idle", interactiveViewerAvailable: false, viewerTokenActive: false, updatedAtMs: session.updatedAtMs + 1 };
         break;
       default:
         break;
     }
-    return { kind: "browserAuth", session: sessionOf(req.project_slug) };
+    return { kind: "browserAuth", session };
   };
   const link: Link = {
     state: () => linkState,
@@ -278,7 +276,7 @@ const terminalOf = (page: ParentNode) => page.querySelector<HTMLElement>(".termi
 const projectCard = (page: ParentNode, slug: string) => page.querySelector<HTMLButtonElement>(`.project[data-slug="${slug}"] .project-select`);
 
 describe("the Browser button on the window's top bar", () => {
-  it("stands beside Specs on a host that keeps CF4 browsers, and opens the shown project's, signed in to through the remote viewer where the host has no screen", async () => {
+  it("stands beside Specs on a host that keeps a CF4 browser, and opens the host-shared browser signed in through the remote viewer where the host has no screen", async () => {
     const host = windowHost();
     const page = await mount(<App link={host.link} />);
     const words = barWords(page);
@@ -292,21 +290,21 @@ describe("the Browser button on the window's top bar", () => {
     const dialog = dialogOf(page);
     expect(dialog?.open).toBe(true);
     const title = dialog?.querySelector("h2");
-    expect(title?.textContent).toBe("Browser of Pantry");
+    expect(title?.textContent).toBe("CF4 browser");
     expect(dialog?.getAttribute("aria-labelledby")).toBe(title?.id);
-    // One read of the project's browser, and one of what the host is: it has no screen.
-    expect(host.of("browserAuthStatus")).toEqual([{ op: "browserAuthStatus", project_slug: "pantry" }]);
+    // One read of the host's browser, and one of what the host is: it has no screen.
+    expect(host.of("browserAuthStatus")).toEqual([{ op: "browserAuthStatus" }]);
     expect(host.of("hostCapabilitiesGet")).toHaveLength(1);
     expect(hostSaid(page)).toBe("Host: Local (no screen)");
     expect(page.querySelector(".browser-auth-state")?.textContent).toBe("Idle");
 
     // Opened, it waits for the owner, who signs in through the remote viewer. The window says what was done.
     await press(button(dialog, "Open CF4 browser"));
-    expect(host.of("browserAuthOpen")).toEqual([{ op: "browserAuthOpen", project_slug: "pantry" }]);
+    expect(host.of("browserAuthOpen")).toEqual([{ op: "browserAuthOpen" }]);
     expect(page.querySelector(".browser-auth-signin")?.textContent).toContain("Local has no screen: open the remote viewer and sign in there.");
     expect(page.querySelector(".status-text")?.textContent).toBe("CF4 browser opened on Local. Sign in, then resume the agent.");
     await press(button(dialog, "Open remote viewer"));
-    expect(host.of("browserViewerStart")).toEqual([{ op: "browserViewerStart", project_slug: "pantry" }]);
+    expect(host.of("browserViewerStart")).toEqual([{ op: "browserViewerStart" }]);
     expect(viewerOf(page)?.querySelector("h2")?.textContent).toBe("CF4 browser, remote view");
     expect(viewerOf(page)?.querySelector(".browser-host")?.textContent).toBe("Host: Local");
     // Still one read of each: nothing was asked a second time on the way.
@@ -341,7 +339,7 @@ describe("the Browser button on the window's top bar", () => {
       const page = await mount(<App link={host.link} />);
       await press(trigger(page));
       expect(host.of("hostCapabilitiesGet")).toHaveLength(asked);
-      expect(host.of("browserAuthStatus")).toEqual([{ op: "browserAuthStatus", project_slug: "pantry" }]);
+      expect(host.of("browserAuthStatus")).toEqual([{ op: "browserAuthStatus" }]);
       expect(hostSaid(page)).toBe("Host: Local");
       expect(page.querySelector(".browser-auth-state")?.textContent).toBe("Idle");
       expect(button(dialogOf(page), "Open CF4 browser")?.disabled).toBe(false);
@@ -351,14 +349,17 @@ describe("the Browser button on the window's top bar", () => {
     }
   });
 
-  it("is disabled while no project is shown", async () => {
+  it("stays enabled while connected even with no project shown (host-scoped like Settings)", async () => {
     const host = windowHost();
     const page = await mount(<App link={host.link} />);
     await host.remove("pantry");
     await host.remove("quill");
     expect(page.querySelector(".command-bar h1")?.textContent).toBe("No project");
-    expect(trigger(page)?.disabled).toBe(true);
+    expect(trigger(page)?.disabled).toBe(false);
     expect(button(page.querySelector(".command-bar"), "Specs")?.disabled).toBe(true);
+    await press(trigger(page));
+    expect(dialogOf(page)?.open).toBe(true);
+    expect(host.of("browserAuthStatus")).toEqual([{ op: "browserAuthStatus" }]);
   });
 });
 
@@ -397,9 +398,9 @@ describe("the CF4 browser's dialog over the window", () => {
       { op: "browserViewerStop", viewer_id: "v-2" },
     ]);
 
-    // Opened again it reads the browser again, and Escape closes it as the browser's own dialog does.
+    // Opened again it reads the host browser again, and Escape closes it as the browser's own dialog does.
     await press(trigger(page));
-    expect(host.of("browserAuthStatus").at(-1)).toEqual({ op: "browserAuthStatus", project_slug: "pantry" });
+    expect(host.of("browserAuthStatus").at(-1)).toEqual({ op: "browserAuthStatus" });
     expect(page.querySelector(".browser-auth-state")?.textContent).toBe("Awaiting sign-in");
     const dialog = dialogOf(page);
     await act(async () => {
@@ -418,36 +419,29 @@ describe("the CF4 browser's dialog over the window", () => {
     expect(host.detached).toEqual({});
   });
 
-  it("goes with its project, and shows another project's browser afresh", async () => {
+  it("shares one host CF4 browser across projects and stays open when a project is removed elsewhere", async () => {
     const host = windowHost();
     const page = await mount(<App link={host.link} />);
     await press(trigger(page));
-    // What is left on it for Pantry: a start page typed, and Clear asked about.
-    await fill(urlOf(page), "https://accounts.example.com/login");
-    await press(button(dialogOf(page), "Clear local profile"));
-    expect(page.querySelector(".browser-auth-confirm")).not.toBeNull();
+    await press(button(dialogOf(page), "Open CF4 browser"));
+    expect(host.of("browserAuthOpen")).toEqual([{ op: "browserAuthOpen" }]);
+    expect(page.querySelector(".browser-auth-state")?.textContent).toBe("Awaiting sign-in");
 
-    // Another project chosen: what was open on the first is shut.
+    // Switching projects closes the open modal; opening Browser from Quill shows the same host-shared session.
     await press(projectCard(page, "quill"));
     expect(page.querySelector(".command-bar h1")?.textContent).toBe("Quill");
     expect(dialogOf(page)).toBeNull();
-    expect(host.of("browserAuthStatus").map((one) => one.project_slug)).toEqual(["pantry"]);
 
     await press(trigger(page));
-    expect(dialogOf(page)?.querySelector("h2")?.textContent).toBe("Browser of Quill");
-    expect(host.of("browserAuthStatus").map((one) => one.project_slug)).toEqual(["pantry", "quill"]);
-    expect(urlOf(page)?.value).toBe("");
-    expect(page.querySelector(".browser-auth-confirm")).toBeNull();
-    // Opened for Quill, and nothing ever sent of Pantry's but its one read.
-    await press(button(dialogOf(page), "Open CF4 browser"));
-    expect(host.of("browserAuthOpen")).toEqual([{ op: "browserAuthOpen", project_slug: "quill" }]);
+    expect(dialogOf(page)?.querySelector("h2")?.textContent).toBe("CF4 browser");
+    expect(page.querySelector(".browser-auth-state")?.textContent).toBe("Awaiting sign-in");
+    expect(host.of("browserAuthStatus")).toEqual([{ op: "browserAuthStatus" }, { op: "browserAuthStatus" }]);
 
-    // Quill is removed elsewhere while its browser is shown: the dialog goes with it, and is
-    // not opened by itself over the project the window goes to.
+    // Quill is removed elsewhere while the owner is signing in: the host-scoped dialog stays open uninterrupted.
     await host.remove("quill");
     expect(page.querySelector(".command-bar h1")?.textContent).toBe("Pantry");
-    expect(dialogOf(page)).toBeNull();
-    expect(host.of("browserAuthStatus").map((one) => one.project_slug)).toEqual(["pantry", "quill"]);
+    expect(dialogOf(page)?.open).toBe(true);
+    expect(page.querySelector(".browser-auth-state")?.textContent).toBe("Awaiting sign-in");
   });
 
   it("starts afresh on a new connection to the host: read again, a viewer of the old one stopped, nothing typed kept", async () => {
@@ -464,16 +458,13 @@ describe("the CF4 browser's dialog over the window", () => {
     // The registry now tells of a new connection to the same machine.
     await show(<App link={host.link} machines={machinesAt(2)} />);
     expect(dialogOf(page)?.open).toBe(true);
-    expect(dialogOf(page)?.querySelector("h2")?.textContent).toBe("Browser of Pantry");
+    expect(dialogOf(page)?.querySelector("h2")?.textContent).toBe("CF4 browser");
     expect(viewerOf(page)).toBeNull();
     expect(host.of("browserViewerStop")).toEqual([{ op: "browserViewerStop", viewer_id: "v-1" }]);
     expect(urlOf(page)?.value).toBe("");
-    // Both read again over the new connection, and nothing but reads sent on the way. How many
-    // reads is not said: the window draws once with the old connection's board before that
-    // board is dropped, and the dialog drawn over it reads too.
+    // Both read again over the new connection, and nothing but reads sent on the way.
     expect(host.of("browserAuthStatus").length).toBeGreaterThan(read.browser);
     expect(host.of("hostCapabilitiesGet").length).toBeGreaterThan(read.screen);
-    expect(host.of("browserAuthStatus").every((one) => one.project_slug === "pantry")).toBe(true);
     expect(host.of("browserAuthOpen")).toHaveLength(1);
     expect(host.of("browserViewerStart")).toHaveLength(1);
     expect(hostSaid(page)).toBe("Host: Local (no screen)");

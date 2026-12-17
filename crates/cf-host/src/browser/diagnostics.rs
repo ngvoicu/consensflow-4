@@ -5,7 +5,7 @@
 //!   `InternalTraceMetrics`).
 //! - Strict `http://` / `https://` URL validation BEFORE spawning any process (rejecting
 //!   `file://`, `chrome://`, `javascript:`, `data:`, etc.).
-//! - Suspension during `BrowserAuthState::AwaitingLogin` on the target project, protected across
+//! - Suspension during host-wide `BrowserAuthState::AwaitingLogin`, protected across
 //!   `engine.start_in_env` by [`StartGate`] reservation fences so a concurrent `BrowserAuthOpen`
 //!   never lets a late-starting diagnostic execute during sign-in.
 //! - Standing authenticated profiles are NEVER exposed to diagnostics (always runs inside a fresh
@@ -20,7 +20,7 @@ use cf_base::env::Env;
 use cf_engine::BoardError;
 use cf_proto::{BrowserAuthState, BrowserDiagnosticKind, BrowserDiagnosticResult, BrowserTarget};
 
-use super::process::{ActiveDiagnosticRegistry, StartGate};
+use super::process::{ActiveDiagnosticRegistry, StartReservation};
 use super::sanitize::{sanitize_diagnostic_result, sanitize_error_message, validate_http_url};
 use super::{
     BrowserEngine, BrowserEngineError, BrowserLaunchMode, BrowserLaunchRequest, BrowserShutdownState,
@@ -35,7 +35,7 @@ pub const DIAG_CLOSE_DEADLINE_MS: u64 = 4_000;
 /// unclosed handles on `CleanupPending` / error so subsequent `Stop`/`Clear` retries!).
 struct DiagnosticSessionGuard<'a> {
     registry: &'a ActiveDiagnosticRegistry,
-    project_slug: String,
+    project_incarnation: u64,
     reg_id: String,
     session: Arc<dyn OwnedBrowserSession>,
     finished: bool,
@@ -46,12 +46,12 @@ impl<'a> DiagnosticSessionGuard<'a> {
         self.finished = true;
         match self.session.close(DIAG_CLOSE_DEADLINE_MS) {
             Ok(BrowserShutdownState::Closed | BrowserShutdownState::AlreadyClosed) => {
-                self.registry.unregister(&self.project_slug, &self.reg_id);
+                self.registry.unregister(&self.reg_id);
                 Ok(())
             }
             Ok(BrowserShutdownState::CleanupPending { detail }) => Err(detail),
             Err(BrowserEngineError::SessionClosed(_)) => {
-                self.registry.unregister(&self.project_slug, &self.reg_id);
+                self.registry.unregister(&self.reg_id);
                 Ok(())
             }
             Err(err) => Err(err.to_string()),
@@ -65,29 +65,39 @@ impl Drop for DiagnosticSessionGuard<'_> {
             match self.session.close(DIAG_CLOSE_DEADLINE_MS) {
                 Ok(BrowserShutdownState::Closed | BrowserShutdownState::AlreadyClosed)
                 | Err(BrowserEngineError::SessionClosed(_)) => {
-                    self.registry.unregister(&self.project_slug, &self.reg_id);
+                    self.registry.unregister(&self.reg_id);
                 }
                 Ok(BrowserShutdownState::CleanupPending { detail }) => {
-                    tracing::warn!(project = %self.project_slug, %detail, "diagnostic child cleanup pending on drop; handle retained");
+                    tracing::warn!(
+                        project_incarnation = self.project_incarnation,
+                        %detail,
+                        "diagnostic child cleanup pending on drop; handle retained"
+                    );
                 }
                 Err(err) => {
-                    tracing::warn!(project = %self.project_slug, error = %err, "diagnostic child close failed on drop; handle retained");
+                    tracing::warn!(
+                        project_incarnation = self.project_incarnation,
+                        error = %err,
+                        "diagnostic child close failed on drop; handle retained"
+                    );
                 }
             }
         }
     }
 }
 
-/// Validates inputs, enforces `AwaitingLogin` & isolated-only boundaries with [`StartGate`]
-/// pre-start reservation, runs one allowlisted diagnostic operation inside an ephemeral disposable
-/// session, verifies child teardown, and retains any unclosed handle on `CleanupPending`.
+/// Validates inputs, enforces host-wide `AwaitingLogin` & isolated-only boundaries with a
+/// caller-bound [`StartReservation`] acquired BEFORE probe/live validation, runs one allowlisted
+/// diagnostic operation inside an ephemeral disposable session, verifies child teardown, and
+/// retains any unclosed handle on `CleanupPending`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_diagnostic<F>(
+pub(crate) fn run_diagnostic<F, L>(
     engine: &dyn BrowserEngine,
     registry: &ActiveDiagnosticRegistry,
-    start_gate: &Arc<StartGate>,
+    reservation: StartReservation,
+    live_check: L,
     env: &Env,
-    project_slug: &str,
+    project_incarnation: u64,
     auth_state_fn: F,
     member_id: Option<i64>,
     task_id: Option<i64>,
@@ -98,11 +108,12 @@ pub(crate) fn run_diagnostic<F>(
 ) -> Result<BrowserDiagnosticResult, BoardError>
 where
     F: Fn() -> BrowserAuthState,
+    L: Fn() -> bool,
 {
-    // 1. Strict suspension during owner manual sign-in (`eval-bcu-04b`, `m-4556`).
+    // 1. Strict host-wide suspension during owner manual sign-in (`eval-bcu-04b`, `m-4556`, `m-5229`).
     if auth_state_fn() == BrowserAuthState::AwaitingLogin {
         return Err(BoardError::Refused(
-            "browser diagnostics are suspended on this project while the CF4 browser is open for manual sign-in"
+            "browser diagnostics are suspended on this host while the CF4 browser is open for manual sign-in"
                 .to_owned(),
         ));
     }
@@ -128,20 +139,23 @@ where
     }
     let allowed_kind = kind;
 
-    // 5. Reserve a StartGate slot BEFORE launching and re-check AwaitingLogin so a concurrent
-    //    `BrowserAuthOpen` or `Stop` fences this start cleanly.
-    let reservation = start_gate.reserve(project_slug, member_id, task_id);
+    // 5. Revalidate pre-acquired `StartReservation`, live run ownership, and `AwaitingLogin`
+    //    BEFORE launching any diagnostic child process (`T-1639` #3).
+    if !reservation.is_valid() || !live_check() {
+        return Err(BoardError::Refused(
+            "browser diagnostic was cancelled because the run was stopped before launch".to_owned(),
+        ));
+    }
     if auth_state_fn() == BrowserAuthState::AwaitingLogin {
         return Err(BoardError::Refused(
-            "browser diagnostics are suspended on this project while the CF4 browser is open for manual sign-in"
+            "browser diagnostics are suspended on this host while the CF4 browser is open for manual sign-in"
                 .to_owned(),
         ));
     }
 
     let launch = BrowserLaunchRequest {
         mode: BrowserLaunchMode::Disposable,
-        project_slug: project_slug.to_owned(),
-        session_key: format!("diag-{}", uuid::Uuid::new_v4().simple()),
+        session_key: format!("diag-p{project_incarnation}-{}", uuid::Uuid::new_v4().simple()),
         profile_dir: None,
         url: Some(validated_url.clone()),
     };
@@ -151,12 +165,12 @@ where
     // Publish into `registry` BEFORE checking the final `StartGate` fence and BEFORE dropping
     // `reservation` so any concurrent `BrowserAuthOpen`/`Stop`/`Clear` post-drain re-sweep ALWAYS
     // observes either an already-closed session or a live/retained handle in `registry`.
-    let reg_id = registry.register(project_slug, member_id, task_id, Arc::clone(&session));
-    if !reservation.is_valid() || auth_state_fn() == BrowserAuthState::AwaitingLogin {
+    let reg_id = registry.register(project_incarnation, member_id, task_id, Arc::clone(&session));
+    if !reservation.is_valid() || !live_check() || auth_state_fn() == BrowserAuthState::AwaitingLogin {
         match session.close(DIAG_CLOSE_DEADLINE_MS) {
             Ok(BrowserShutdownState::Closed | BrowserShutdownState::AlreadyClosed)
             | Err(BrowserEngineError::SessionClosed(_)) => {
-                registry.unregister(project_slug, &reg_id);
+                registry.unregister(&reg_id);
             }
             Ok(BrowserShutdownState::CleanupPending { .. }) | Err(_) => {
                 // Keep registered in `registry` so post-drain re-sweep catches CleanupPending!
@@ -164,7 +178,7 @@ where
         }
         drop(reservation);
         return Err(BoardError::Refused(
-            "browser diagnostic was cancelled because the project entered manual sign-in or was stopped while starting"
+            "browser diagnostic was cancelled because this host entered manual sign-in or the run was stopped while starting"
                 .to_owned(),
         ));
     }
@@ -174,7 +188,7 @@ where
 
     let guard = DiagnosticSessionGuard {
         registry,
-        project_slug: project_slug.to_owned(),
+        project_incarnation,
         reg_id,
         session: Arc::clone(&session),
         finished: false,
@@ -190,7 +204,7 @@ where
                 result.url = Some(validated_url);
             }
             if let Err(detail) = close_res {
-                tracing::warn!(project = %project_slug, %detail, "diagnostic child teardown incomplete");
+                tracing::warn!(project_incarnation, %detail, "diagnostic child teardown incomplete");
                 result.ok = false;
                 result.issues.push(format!("diagnostic child teardown incomplete (cleanup pending): {detail}"));
             }
@@ -199,7 +213,7 @@ where
         Err(err) => {
             let base = sanitize_error_message(&err.to_string());
             if let Err(detail) = close_res {
-                tracing::warn!(project = %project_slug, %detail, "diagnostic child teardown incomplete after error");
+                tracing::warn!(project_incarnation, %detail, "diagnostic child teardown incomplete after error");
                 Err(BoardError::Refused(sanitize_error_message(&format!(
                     "{base}; diagnostic child teardown incomplete (cleanup pending): {detail}"
                 ))))

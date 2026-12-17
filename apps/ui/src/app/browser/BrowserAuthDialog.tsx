@@ -31,15 +31,12 @@ function useHeadless(bridge: Bridge, canSay: boolean): boolean {
 }
 
 /**
- * The shown project's CF4 browser, in a dialog over the window: the panel that signs it in,
- * under the project's name. The panel is there at once, whatever the host has yet to say of
- * its screen. The window keys it by machine, connection and project, so another of any of
- * them starts it afresh.
+ * This host's shared CF4 browser, in a dialog over the window. The panel is there at once,
+ * whatever the host has yet to say of its screen. The window keys it by machine and connection,
+ * so another host or a fresh connection starts it afresh.
  */
 export function BrowserAuthDialog({
   bridge,
-  projectSlug,
-  projectName,
   hostLabel,
   supported,
   canCapabilities,
@@ -47,8 +44,6 @@ export function BrowserAuthDialog({
   onClose,
 }: {
   bridge: Bridge;
-  projectSlug: string;
-  projectName: string;
   /** "Local", or the remote machine's name. */
   hostLabel: string;
   /** Whether the host knows the CF4 browser. */
@@ -64,12 +59,12 @@ export function BrowserAuthDialog({
     <Dialog labelledBy={titleId} onClose={onClose}>
       <div className="browser-dialog">
         <header className="browser-dialog-head">
-          <h2 id={titleId}>Browser of {projectName}</h2>
+          <h2 id={titleId}>CF4 browser</h2>
           <button type="button" className="quiet-button" onClick={onClose}>
             Close
           </button>
         </header>
-        <BrowserAuthPanel bridge={bridge} projectSlug={projectSlug} hostLabel={hostLabel} isHeadless={isHeadless} supported={supported} onSaid={onSaid} />
+        <BrowserAuthPanel bridge={bridge} hostLabel={hostLabel} isHeadless={isHeadless} supported={supported} onSaid={onSaid} />
       </div>
     </Dialog>
   );

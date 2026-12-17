@@ -2,11 +2,10 @@
 import type { BrowserAuthState } from "./BrowserAuthState";
 
 /**
- * Owner-facing status snapshot of a project's authenticated CF4 browser handover session.
+ * Owner-facing status snapshot of the host-shared authenticated CF4 browser handover session.
+ *
+ * `same_user_notice` carries a plain-language boundary notice stating logins are shared across
+ * projects on this host and that other same-user processes could observe the profile or display
+ * (`m-4556`, `m-5229`).
  */
-export type BrowserAuthSessionView = { projectSlug: string, state: BrowserAuthState, 
-/**
- * Plain-language boundary notice when other same-user processes could observe the profile or
- * display (`m-4556`).
- */
-sameUserNotice?: string, interactiveViewerAvailable: boolean, viewerTokenActive: boolean, updatedAtMs: number, };
+export type BrowserAuthSessionView = { state: BrowserAuthState, sameUserNotice?: string, interactiveViewerAvailable: boolean, viewerTokenActive: boolean, updatedAtMs: number, };

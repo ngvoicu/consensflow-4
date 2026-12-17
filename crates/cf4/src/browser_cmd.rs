@@ -211,7 +211,7 @@ pub(crate) fn tool_schema() -> Value {
                 "target": {
                     "type": "string",
                     "enum": ["isolated", "authenticated"],
-                    "description": "Browser session target (default \"isolated\"). \"authenticated\" reuses the project's owner-signed-in session (not allowed for diagnose)"
+                    "description": "Browser session target (default \"isolated\"). \"authenticated\" reuses the host's owner-signed-in CF4 browser session (not allowed for diagnose)"
                 },
                 "url": {
                     "type": "string",

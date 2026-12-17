@@ -416,8 +416,7 @@ impl BoardRuntime {
             | BoardCall::RoleBrief
             | BoardCall::Show { .. }
             | BoardCall::NativeSpecGet { .. }
-            | BoardCall::BrowserRun { target: cf_proto::BrowserTarget::Isolated, .. }
-            | BoardCall::BrowserDiagnose { target: cf_proto::BrowserTarget::Isolated, .. } => Ok(Some(own_blind)),
+            | BoardCall::BrowserRun { target: cf_proto::BrowserTarget::Isolated, .. } => Ok(Some(own_blind)),
             BoardCall::TaskShow { task_id } | BoardCall::Ask { task_id, .. } => {
                 if !own_task_ok(task_id) {
                     return deny();
@@ -516,7 +515,7 @@ impl BoardRuntime {
             | BoardCall::MessageDecline { .. }
             | BoardCall::CounselCopy { .. }
             | BoardCall::BrowserRun { target: cf_proto::BrowserTarget::Authenticated, .. }
-            | BoardCall::BrowserDiagnose { target: cf_proto::BrowserTarget::Authenticated, .. }
+            | BoardCall::BrowserDiagnose { .. }
             | BoardCall::NativeSpecList { .. }
             | BoardCall::NativeSpecExport { .. }
             | BoardCall::NativeSpecCreate { .. }
@@ -819,6 +818,9 @@ impl BoardRuntime {
         if !is_explicit_task_read || !views::may_see_checks(&caller) {
             views::strip_checks_from_reply(&mut reply);
         }
+        if matches!(&caller, Caller::Member(member) if self.key_is_blind_task(self.key_of_caller(member).task)) {
+            views::mask_blind_reply(&mut reply);
+        }
         Ok(reply)
     }
 
@@ -839,13 +841,13 @@ impl BoardRuntime {
         // A plain terminal can also call during launch, before installation.
         // Wait for that turn before pinning the pane its Ask or Inbox came from.
         let auth = (bound.is_some() || guarded && pass.is_some()).then(lock_turn);
-        let mut caller = if let Some(scope) = bound {
-            Caller::Member(self.bound_caller(scope, pass)?)
+        let (mut caller, validated_run_gen) = if let Some(scope) = bound {
+            (Caller::Member(self.bound_caller(scope, pass)?), Some(scope.run_gen()))
         } else {
             if pass.is_some_and(|token| !token.starts_with(GRANT_PREFIX)) {
                 return Err(BoardError::NotAllowed("a team member calls with its terminal's pass".to_owned()));
             }
-            self.board.caller(pass)?
+            self.board.caller_with_run_gen(pass)?
         };
         let legacy = match (&caller, bound) {
             (Caller::Member(member), None) if guarded => {
@@ -903,7 +905,7 @@ impl BoardRuntime {
                     "this project is archived: browser tools cannot run on an archived project".to_owned(),
                 ));
             }
-            let reply = self.handle_browser_call(&caller, &in_project, call)?;
+            let reply = self.handle_browser_call(&caller, validated_run_gen, &in_project, call)?;
             return Ok((caller, reply));
         }
         let looks = only_looks(&call);
@@ -1212,6 +1214,7 @@ impl BoardRuntime {
                         )?;
                         project = updated;
                     }
+                    let _ = self.register_project_incarnation(&project);
                     self.touched_in_the_list(&project);
                     // Its Chief's and its leads' terminals are started now, for the person to
                     // brief them there: nothing has been written to them yet, and a terminal is
@@ -1945,6 +1948,14 @@ impl BoardRuntime {
                 }
                 let shown = self.project_shown(project, caller);
                 board.project_remove(caller, project)?;
+                // Retire the deleted project's monotonic in-memory incarnation token and stop/drain
+                // ONLY active disposable, controlled, or diagnostic sessions owned by that deleted
+                // project incarnation — preserving `<browser_root>/host-profile`, never
+                // interrupting another project's active holder, and never interrupting an owner's
+                // active `AwaitingLogin` manual browser / remote viewer (`m-5229`).
+                if let Some(incarnation) = self.retire_project_incarnation(project.id) {
+                    self.browser.invalidate_project_incarnation(incarnation);
+                }
                 self.set_paused(project.id, false);
                 // Clean up only the host's per-project launch directory — never `project.dir`.
                 let project_launches = self.cfg.launches_root.join(&project.slug);
@@ -3540,7 +3551,10 @@ impl BoardRuntime {
                 Ok(BoardReply::MemoryWithdrawn { withdrawn })
             }
             call @ (BoardCall::BrowserRun { .. } | BoardCall::BrowserDiagnose { .. }) => {
-                self.handle_browser_call(caller, project, call)
+                let run_gen = pass
+                    .and_then(|token| self.board.ledger().run_grant_lookup(token).ok().flatten())
+                    .map(|grant| grant.run_gen);
+                self.handle_browser_call(caller, run_gen, project, call)
             }
             call @ (BoardCall::NativeSpecList { .. }
             | BoardCall::NativeSpecGet { .. }

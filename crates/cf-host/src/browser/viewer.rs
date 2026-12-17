@@ -270,7 +270,7 @@ mod unix_impl {
     const MAX_RAW_RECT_BYTES: usize = 16 * 1024 * 1024;
     const MAX_SERVER_NAME_BYTES: usize = 64 * 1024;
 
-    struct ProjectDisplay {
+    struct HostDisplay {
         display_num: u16,
         display_env: String,
         sock_path: PathBuf,
@@ -279,7 +279,6 @@ mod unix_impl {
 
     struct ActiveViewer {
         viewer_id: String,
-        project_slug: String,
         owner_conn_id: u64,
         width: u16,
         height: u16,
@@ -306,38 +305,37 @@ mod unix_impl {
     pub struct ViewerManager {
         /// Serializes viewer start transitions so concurrent starts from two windows cannot race.
         start_lock: Mutex<()>,
-        displays: Mutex<HashMap<String, ProjectDisplay>>,
+        display: Mutex<Option<HostDisplay>>,
         viewers: Mutex<HashMap<String, Arc<ActiveViewer>>>,
         /// Unclosed `Xvnc` child handles whose `stop_tracked_child` returned `CleanupPending`,
-        /// retained so subsequent `stop_project` / `stop_all` / `drain_pending_cleanup` retries
-        /// without prematurely deleting the socket directory!
-        pending_cleanup: Mutex<HashMap<String, Vec<TrackedChild>>>,
+        /// retained so subsequent `stop_host` / `stop_all` / `drain_pending_cleanup` retries
+        /// without prematurely deleting the socket directory.
+        pending_cleanup: Mutex<Vec<TrackedChild>>,
     }
 
     impl ViewerManager {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
         /// Stops one `Xvnc` child via `stop_tracked_child` (which owns temp-dir deletion strictly
         /// when `identity_gone && tree_confirmed`). Retains the handle in `pending_cleanup` on
         /// `CleanupPending`.
-        fn stop_or_retain_display(&self, project_slug: &str, mut tracked: TrackedChild) -> Option<String> {
+        fn stop_or_retain_display(&self, mut tracked: TrackedChild) -> Option<String> {
             match stop_tracked_child(&mut tracked, false, XVNC_STOP_DEADLINE_MS) {
                 BrowserShutdownState::Closed | BrowserShutdownState::AlreadyClosed => None,
                 BrowserShutdownState::CleanupPending { detail } => {
-                    self.pending_cleanup
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .entry(project_slug.to_owned())
-                        .or_default()
-                        .push(tracked);
+                    self.pending_cleanup.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(tracked);
                     Some(detail)
                 }
             }
         }
 
-        /// Retries closing any `CleanupPending` `Xvnc` child handles retained for `project_slug`.
-        pub fn drain_pending_cleanup(&self, project_slug: &str) -> Option<String> {
+        /// Retries closing any `CleanupPending` `Xvnc` child handles retained on this host.
+        pub fn drain_pending_cleanup(&self) -> Option<String> {
             let pending = {
                 let mut guard = self.pending_cleanup.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.remove(project_slug).unwrap_or_default()
+                std::mem::take(&mut *guard)
             };
             if pending.is_empty() {
                 return None;
@@ -353,81 +351,71 @@ mod unix_impl {
                 }
             }
             if !still_pending.is_empty() {
-                self.pending_cleanup
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .entry(project_slug.to_owned())
-                    .or_default()
-                    .extend(still_pending);
+                self.pending_cleanup.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(still_pending);
             }
             detail_out
         }
 
-        /// Returns `true` if `project_slug` retains any `CleanupPending` `Xvnc` child handle.
-        pub fn has_pending_cleanup(&self, project_slug: &str) -> bool {
-            self.pending_cleanup
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(project_slug)
-                .is_some_and(|v| !v.is_empty())
+        /// Returns `true` if this host retains any `CleanupPending` `Xvnc` child handle.
+        pub fn has_pending_cleanup(&self) -> bool {
+            !self.pending_cleanup.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
         }
 
-        /// Returns the active `DISPLAY` string (e.g. `":90"`) if `project_slug` already has a
-        /// live private `Xvnc` display.
-        pub fn active_display_for_project(&self, project_slug: &str) -> Option<String> {
+        /// Returns the active `DISPLAY` string (e.g. `":90"`) if this host already has a live
+        /// private `Xvnc` display.
+        pub fn active_display(&self) -> Option<String> {
             let stale = {
-                let mut guard = self.displays.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let alive = guard.get_mut(project_slug).is_some_and(|d| matches!(d.tracked.child.try_wait(), Ok(None)));
+                let mut guard = self.display.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let alive = guard.as_mut().is_some_and(|d| matches!(d.tracked.child.try_wait(), Ok(None)));
                 if alive {
-                    return guard.get(project_slug).map(|d| d.display_env.clone());
+                    return guard.as_ref().map(|d| d.display_env.clone());
                 }
-                guard.remove(project_slug)
+                guard.take()
             };
             if let Some(stale) = stale {
-                let _ = self.stop_or_retain_display(project_slug, stale.tracked);
+                let _ = self.stop_or_retain_display(stale.tracked);
             }
             None
         }
 
-        /// Returns whether `project_slug` currently has an active interactive viewer session.
-        pub fn has_active_viewer_for_project(&self, project_slug: &str) -> bool {
+        /// Returns whether this host currently has an active interactive viewer session.
+        pub fn has_active_viewer(&self) -> bool {
             self.viewers
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .values()
-                .any(|v| v.project_slug == project_slug && !v.stop.load(Ordering::SeqCst))
+                .any(|v| !v.stop.load(Ordering::SeqCst))
         }
 
-        /// Ensures a private per-project `Xvnc` virtual display is running and returns its
+        /// Ensures this host's private `Xvnc` virtual display is running and returns its
         /// `(display_env, sock_path)`. Disables BOTH X11 TCP (`-nolisten tcp`) AND RFB TCP
         /// (`-rfbport -1`), exposing strictly a `0600` owner-only Unix domain socket.
-        pub fn ensure_project_display(
+        pub fn ensure_display(
             &self,
-            project_slug: &str,
             width: u16,
             height: u16,
             browser_root: &Path,
             env: &Env,
         ) -> Result<(String, PathBuf), (String, String)> {
-            if let Some(detail) = self.drain_pending_cleanup(project_slug) {
+            if let Some(detail) = self.drain_pending_cleanup() {
                 return Err((
                     "browser-cleanup-pending".to_owned(),
                     format!("previous Xvnc viewer display is still stopping: {detail}"),
                 ));
             }
             let stale = {
-                let mut guard = self.displays.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(existing) = guard.get_mut(project_slug) {
+                let mut guard = self.display.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(existing) = guard.as_mut() {
                     if matches!(existing.tracked.child.try_wait(), Ok(None)) && existing.sock_path.exists() {
                         return Ok((existing.display_env.clone(), existing.sock_path.clone()));
                     }
-                    guard.remove(project_slug)
+                    guard.take()
                 } else {
                     None
                 }
             };
             if let Some(stale) = stale {
-                if let Some(detail) = self.stop_or_retain_display(project_slug, stale.tracked) {
+                if let Some(detail) = self.stop_or_retain_display(stale.tracked) {
                     return Err((
                         "browser-cleanup-pending".to_owned(),
                         format!("stale Xvnc viewer display did not exit cleanly: {detail}"),
@@ -500,7 +488,7 @@ mod unix_impl {
                     break;
                 }
                 if let Ok(Some(status)) = tracked.child.try_wait() {
-                    let _ = self.stop_or_retain_display(project_slug, tracked);
+                    let _ = self.stop_or_retain_display(tracked);
                     return Err((
                         "viewer-start-failed".to_owned(),
                         format!("Xvnc exited before binding its private socket (status: {status})"),
@@ -509,7 +497,7 @@ mod unix_impl {
                 std::thread::sleep(Duration::from_millis(25));
             }
             if !ready {
-                let _ = self.stop_or_retain_display(project_slug, tracked);
+                let _ = self.stop_or_retain_display(tracked);
                 return Err((
                     "viewer-start-failed".to_owned(),
                     "timed out waiting for private Xvnc Unix socket".to_owned(),
@@ -521,22 +509,23 @@ mod unix_impl {
                 let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
             }
 
-            let mut guard = self.displays.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.insert(
-                project_slug.to_owned(),
-                ProjectDisplay { display_num, display_env: display_env.clone(), sock_path: sock_path.clone(), tracked },
-            );
+            let mut guard = self.display.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some(HostDisplay {
+                display_num,
+                display_env: display_env.clone(),
+                sock_path: sock_path.clone(),
+                tracked,
+            });
             Ok((display_env, sock_path))
         }
 
-        /// Starts an authenticated RFB 3.8 viewer for `project_slug`, streaming `image/png`
-        /// frames strictly to `owner.event_tx`.
+        /// Starts an authenticated host-level RFB 3.8 viewer, streaming `image/png` frames strictly
+        /// to `owner.event_tx`.
         ///
         /// NEVER silently evicts another `conn_id`'s active viewer (`viewer-busy`); only the SAME
         /// `conn_id` restarting its own viewer may replace it.
         pub fn start_viewer(
             &self,
-            project_slug: &str,
             cols: Option<u16>,
             rows: Option<u16>,
             browser_root: &Path,
@@ -545,25 +534,22 @@ mod unix_impl {
         ) -> Result<(BrowserViewerView, Vec<String>), (String, String)> {
             let _start_guard = self.start_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 
-            // Check whether another connection already owns an active viewer for this project!
+            // Check whether another connection already owns an active viewer on this host.
             {
                 let guard = self.viewers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if guard.values().any(|v| {
-                    v.project_slug == project_slug && !v.stop.load(Ordering::SeqCst) && v.owner_conn_id != owner.conn_id
-                }) {
+                if guard.values().any(|v| !v.stop.load(Ordering::SeqCst) && v.owner_conn_id != owner.conn_id) {
                     return Err((
                         "viewer-busy".to_owned(),
-                        "another window already holds the active remote viewer for this project; stop it first"
-                            .to_owned(),
+                        "another window already holds the active remote viewer on this host; stop it first".to_owned(),
                     ));
                 }
             }
 
             let (req_w, req_h) = clamp_dimensions(cols, rows);
-            let (_display, sock_path) = self.ensure_project_display(project_slug, req_w, req_h, browser_root, env)?;
+            let (_display, sock_path) = self.ensure_display(req_w, req_h, browser_root, env)?;
 
             // Replace only any prior viewer belonging to the SAME `owner.conn_id` (or already stopped).
-            let replaced_ids = self.detach_viewers_for_project(project_slug);
+            let replaced_ids = self.detach_all_viewers();
 
             let stream = connect_rfb_socket(&sock_path).map_err(|e| {
                 ("viewer-connect-failed".to_owned(), format!("failed to connect to private Xvnc RFB socket: {e}"))
@@ -598,7 +584,6 @@ mod unix_impl {
 
             let active = Arc::new(ActiveViewer {
                 viewer_id: viewer_id.clone(),
-                project_slug: project_slug.to_owned(),
                 owner_conn_id: owner.conn_id,
                 width: fb_w,
                 height: fb_h,
@@ -611,16 +596,7 @@ mod unix_impl {
 
             self.viewers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(viewer_id.clone(), active);
 
-            Ok((
-                BrowserViewerView {
-                    viewer_id,
-                    project_slug: project_slug.to_owned(),
-                    active: true,
-                    width: fb_w,
-                    height: fb_h,
-                },
-                replaced_ids,
-            ))
+            Ok((BrowserViewerView { viewer_id, active: true, width: fb_w, height: fb_h }, replaced_ids))
         }
 
         /// Forwards one owner input event to an active viewer after validating `owner_conn_id`.
@@ -770,47 +746,46 @@ mod unix_impl {
 
             if let Some(v) = active {
                 v.shutdown();
-                let _ = self.stop_display_for_project(&v.project_slug);
+                let _ = self.stop_display();
             }
             Ok(())
         }
 
-        /// Immediately tears down all viewers and the `Xvnc` display for `project_slug` (retrying
-        /// any previously retained `CleanupPending` `Xvnc` child handles as well). Returns
+        /// Immediately tears down all active viewers and the host `Xvnc` display (retrying any
+        /// previously retained `CleanupPending` `Xvnc` child handles as well). Returns
         /// `(stopped_viewer_ids, pending_cleanup_detail)`.
-        pub fn stop_project(&self, project_slug: &str) -> (Vec<String>, Option<String>) {
-            let removed = self.detach_viewers_for_project(project_slug);
-            let mut pending = self.drain_pending_cleanup(project_slug);
-            if let Some(detail) = self.stop_display_for_project(project_slug) {
+        pub fn stop_host(&self) -> (Vec<String>, Option<String>) {
+            let removed = self.detach_all_viewers();
+            let mut pending = self.drain_pending_cleanup();
+            if let Some(detail) = self.stop_display() {
                 pending.get_or_insert(detail);
             }
             (removed, pending)
         }
 
-        /// Tears down all viewers (and their displays) owned by `conn_id` on client disconnect.
-        /// Returns `(stopped_viewer_ids, affected_project_slugs)` so the caller can also tear down
-        /// the project's headless manual browser session.
-        pub fn stop_for_conn(&self, conn_id: u64) -> (Vec<String>, Vec<String>) {
+        /// Tears down all viewers (and the host display) owned by `conn_id` on client disconnect.
+        /// Returns `(stopped_viewer_ids, stopped_any)` so the caller can also tear down the host's
+        /// headless manual browser session.
+        pub fn stop_for_conn(&self, conn_id: u64) -> (Vec<String>, bool) {
             let matched: Vec<Arc<ActiveViewer>> = {
                 let mut guard = self.viewers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let ids: Vec<String> =
                     guard.iter().filter(|(_, v)| v.owner_conn_id == conn_id).map(|(id, _)| id.clone()).collect();
                 ids.into_iter().filter_map(|id| guard.remove(&id)).collect()
             };
+            let stopped_any = !matched.is_empty();
             let mut stopped_ids = Vec::with_capacity(matched.len());
-            let mut affected_projects = Vec::new();
             for v in matched {
                 stopped_ids.push(v.viewer_id.clone());
-                if !affected_projects.contains(&v.project_slug) {
-                    affected_projects.push(v.project_slug.clone());
-                }
                 v.shutdown();
-                let _ = self.stop_display_for_project(&v.project_slug);
             }
-            (stopped_ids, affected_projects)
+            if stopped_any {
+                let _ = self.stop_display();
+            }
+            (stopped_ids, stopped_any)
         }
 
-        /// Tears down every active viewer and every `Xvnc` display (called on host shutdown),
+        /// Tears down every active viewer and the host `Xvnc` display (called on host shutdown),
         /// retaining any `CleanupPending` handles rather than prematurely deleting socket dirs.
         pub fn stop_all(&self) -> usize {
             let viewers: Vec<Arc<ActiveViewer>> = {
@@ -821,30 +796,19 @@ mod unix_impl {
             for v in viewers {
                 v.shutdown();
             }
-            let pending_slugs: Vec<String> = {
-                let guard = self.pending_cleanup.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.keys().cloned().collect()
-            };
-            for slug in pending_slugs {
-                let _ = self.drain_pending_cleanup(&slug);
-            }
-            let displays: Vec<(String, ProjectDisplay)> = {
-                let mut guard = self.displays.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.drain().collect()
-            };
-            let display_count = displays.len();
-            for (slug, d) in displays {
-                let _ = self.stop_or_retain_display(&slug, d.tracked);
+            let _ = self.drain_pending_cleanup();
+            let display = self.display.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            let display_count = usize::from(display.is_some());
+            if let Some(d) = display {
+                let _ = self.stop_or_retain_display(d.tracked);
             }
             viewer_count.max(display_count)
         }
 
-        fn detach_viewers_for_project(&self, project_slug: &str) -> Vec<String> {
+        fn detach_all_viewers(&self) -> Vec<String> {
             let matched: Vec<Arc<ActiveViewer>> = {
                 let mut guard = self.viewers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let ids: Vec<String> =
-                    guard.iter().filter(|(_, v)| v.project_slug == project_slug).map(|(id, _)| id.clone()).collect();
-                ids.into_iter().filter_map(|id| guard.remove(&id)).collect()
+                guard.drain().map(|(_, v)| v).collect()
             };
             let mut ids = Vec::with_capacity(matched.len());
             for v in matched {
@@ -854,27 +818,19 @@ mod unix_impl {
             ids
         }
 
-        fn stop_display_for_project(&self, project_slug: &str) -> Option<String> {
-            let display = {
-                let mut guard = self.displays.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.remove(project_slug)
-            };
+        fn stop_display(&self) -> Option<String> {
+            let display = self.display.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
             match display {
-                Some(d) => self.stop_or_retain_display(project_slug, d.tracked),
+                Some(d) => self.stop_or_retain_display(d.tracked),
                 None => None,
             }
         }
 
         fn pick_free_display_num(&self) -> u16 {
-            let in_use: Vec<u16> = self
-                .displays
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .values()
-                .map(|d| d.display_num)
-                .collect();
+            let in_use =
+                self.display.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map(|d| d.display_num);
             for n in 90u16..=199u16 {
-                if in_use.contains(&n) {
+                if in_use == Some(n) {
                     continue;
                 }
                 let lock = PathBuf::from(format!("/tmp/.X{n}-lock"));
@@ -1222,17 +1178,20 @@ mod non_unix_impl {
     pub struct ViewerManager;
 
     impl ViewerManager {
-        pub fn active_display_for_project(&self, _project_slug: &str) -> Option<String> {
+        pub fn new() -> Self {
+            Self
+        }
+
+        pub fn active_display(&self) -> Option<String> {
             None
         }
 
-        pub fn has_active_viewer_for_project(&self, _project_slug: &str) -> bool {
+        pub fn has_active_viewer(&self) -> bool {
             false
         }
 
-        pub fn ensure_project_display(
+        pub fn ensure_display(
             &self,
-            _project_slug: &str,
             _width: u16,
             _height: u16,
             _browser_root: &Path,
@@ -1243,7 +1202,6 @@ mod non_unix_impl {
 
         pub fn start_viewer(
             &self,
-            _project_slug: &str,
             _cols: Option<u16>,
             _rows: Option<u16>,
             _browser_root: &Path,
@@ -1269,16 +1227,16 @@ mod non_unix_impl {
             Err(("viewer-not-found".to_owned(), "no active interactive browser viewer on this host".to_owned()))
         }
 
-        pub fn has_pending_cleanup(&self, _project_slug: &str) -> bool {
+        pub fn has_pending_cleanup(&self) -> bool {
             false
         }
 
-        pub fn stop_project(&self, _project_slug: &str) -> (Vec<String>, Option<String>) {
+        pub fn stop_host(&self) -> (Vec<String>, Option<String>) {
             (Vec::new(), None)
         }
 
-        pub fn stop_for_conn(&self, _conn_id: u64) -> (Vec<String>, Vec<String>) {
-            (Vec::new(), Vec::new())
+        pub fn stop_for_conn(&self, _conn_id: u64) -> (Vec<String>, bool) {
+            (Vec::new(), false)
         }
 
         pub fn stop_all(&self) -> usize {

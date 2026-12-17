@@ -413,38 +413,28 @@ pub enum HostRequest {
     /// Runs local zero-cost per-host capability verification probes (`BCU-07`).
     /// Person-only, additive on Protocol 24 (`"host-capabilities"`).
     HostCapabilitiesVerify,
-    /// Reads the authenticated CF4 browser handover session state for a project (`BCU-08`).
+    /// Reads the host-shared authenticated CF4 browser handover session state (`BCU-08`).
     /// Person-only, additive on Protocol 24 (`"browser-use"`).
-    BrowserAuthStatus {
-        project_slug: String,
-    },
-    /// Opens the CF4-managed persistent browser for manual owner sign-in (`BCU-08`).
+    BrowserAuthStatus,
+    /// Opens the host-shared CF4-managed persistent browser for manual owner sign-in (`BCU-08`).
     /// Person-only, additive on Protocol 24 (`"browser-use"`).
     BrowserAuthOpen {
-        project_slug: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         url: Option<String>,
     },
-    /// Confirms owner sign-in completion and resumes agent access to the saved session (`BCU-08`).
+    /// Confirms owner sign-in completion and resumes agent access to the host-shared session (`BCU-08`).
     /// Person-only, additive on Protocol 24 (`"browser-use"`).
-    BrowserAuthResume {
-        project_slug: String,
-    },
-    /// Immediately fences and stops active authenticated browser sessions for a project (`BCU-08`).
+    BrowserAuthResume,
+    /// Immediately fences and stops active authenticated browser sessions on this host (`BCU-08`).
     /// Person-only, additive on Protocol 24 (`"browser-use"`).
-    BrowserAuthStop {
-        project_slug: String,
-    },
-    /// Stops active sessions and wipes the project's local persistent browser profile (`BCU-08`).
+    BrowserAuthStop,
+    /// Stops active sessions and wipes the host-shared local persistent browser profile (`BCU-08`).
     /// Person-only, additive on Protocol 24 (`"browser-use"`).
-    BrowserAuthClear {
-        project_slug: String,
-    },
+    BrowserAuthClear,
     /// Starts an authenticated interactive viewer of a headless host's CF4 browser (`BCU-08`).
     /// Person-only, additive on Protocol 24 (`"browser-use"`).
     BrowserViewerStart {
-        project_slug: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         cols: Option<u16>,
@@ -841,12 +831,12 @@ mod tests {
             HostRequest::HostCapabilitiesGet,
             HostRequest::HostCapabilitiesSet { browser_use: Some(CapabilityMode::ConsensFlow), computer_use: None },
             HostRequest::HostCapabilitiesVerify,
-            HostRequest::BrowserAuthStatus { project_slug: "demo".into() },
-            HostRequest::BrowserAuthOpen { project_slug: "demo".into(), url: Some("https://example.test".into()) },
-            HostRequest::BrowserAuthResume { project_slug: "demo".into() },
-            HostRequest::BrowserAuthStop { project_slug: "demo".into() },
-            HostRequest::BrowserAuthClear { project_slug: "demo".into() },
-            HostRequest::BrowserViewerStart { project_slug: "demo".into(), cols: Some(1280), rows: Some(800) },
+            HostRequest::BrowserAuthStatus,
+            HostRequest::BrowserAuthOpen { url: Some("https://example.test".into()) },
+            HostRequest::BrowserAuthResume,
+            HostRequest::BrowserAuthStop,
+            HostRequest::BrowserAuthClear,
+            HostRequest::BrowserViewerStart { cols: Some(1280), rows: Some(800) },
             HostRequest::BrowserViewerInput {
                 viewer_id: "v-1".into(),
                 event: BrowserViewerInputEvent::MouseMove { x: 10, y: 20 },
@@ -871,7 +861,6 @@ mod tests {
             },
             HostResponse::BrowserAuth {
                 session: BrowserAuthSessionView {
-                    project_slug: "demo".into(),
                     state: BrowserAuthState::Idle,
                     same_user_notice: None,
                     interactive_viewer_available: false,
@@ -880,13 +869,7 @@ mod tests {
                 },
             },
             HostResponse::BrowserViewer {
-                session: BrowserViewerView {
-                    viewer_id: "v-1".into(),
-                    project_slug: "demo".into(),
-                    active: true,
-                    width: 1280,
-                    height: 800,
-                },
+                session: BrowserViewerView { viewer_id: "v-1".into(), active: true, width: 1280, height: 800 },
             },
             HostResponse::BrowserViewerAck,
             HostResponse::BrowserViewerStopped,

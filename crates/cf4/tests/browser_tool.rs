@@ -56,7 +56,7 @@ const UP_WITHIN: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RecordedCall {
-    Start { session_key: String, project_slug: String },
+    Start { session_key: String },
     Action(BrowserAction),
     Diagnose { kind: BrowserDiagnosticKind, url: Option<String> },
     Close,
@@ -269,10 +269,7 @@ impl BrowserEngine for RecordingEngine {
     }
 
     fn start(&self, launch: BrowserLaunchRequest) -> Result<Box<dyn OwnedBrowserSession>, BrowserEngineError> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(RecordedCall::Start { session_key: launch.session_key, project_slug: launch.project_slug });
+        self.calls.lock().unwrap().push(RecordedCall::Start { session_key: launch.session_key });
         Ok(Box::new(RecordingSession { calls: Arc::clone(&self.calls) }))
     }
 }

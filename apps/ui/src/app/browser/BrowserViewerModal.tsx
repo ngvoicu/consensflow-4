@@ -77,13 +77,11 @@ function keyKind(event: KeyboardEvent): "text" | "key" | null {
  */
 export function BrowserViewerModal({
   bridge,
-  projectSlug,
   hostLabel,
   onClose,
   onStopped,
 }: {
   bridge: Bridge;
-  projectSlug: string;
   /** "Local", or the remote machine's name. */
   hostLabel: string;
   onClose: () => void;
@@ -157,7 +155,7 @@ export function BrowserViewerModal({
     };
     const room = stage.current;
     const size = room && room.clientWidth > 0 && room.clientHeight > 0 ? { cols: within(room.clientWidth, SCREEN.width), rows: within(room.clientHeight, SCREEN.height) } : {};
-    void bridge.request({ op: "browserViewerStart", project_slug: projectSlug, ...size }).then((answer) => {
+    void bridge.request({ op: "browserViewerStart", ...size }).then((answer) => {
       if (answer.kind !== "browserViewer") {
         failed(answer.kind === "error" ? answer.message : `the host answered ${answer.kind}`);
         return;
@@ -189,7 +187,7 @@ export function BrowserViewerModal({
       stopViewer();
     };
     // `stop` and `stopViewer` reach the host through the same `bridge` this runs for.
-  }, [bridge, projectSlug]);
+  }, [bridge]);
 
   const running = phase !== "failed";
   // The keys go to the remote browser from the start, and to the way out when no viewer runs.

@@ -3150,10 +3150,12 @@ impl BoardRuntime {
             machine_label: format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
             launch_dir_has_percent: cf_harness::agy::hook_path_unsupported(&launch_dir, cfg!(windows)),
         };
-        let cap_plan = cf_harness::capabilities::plan_harness_capabilities(
+        let cap_plan = cf_harness::capabilities::plan_member_launch_capabilities(
             harness.id(),
             cap_settings,
             &cap_scan,
+            &own_args,
+            Some(&cwd),
             &cap_machine,
             &cap_engine,
             cap_surface.as_ref(),
@@ -3316,8 +3318,11 @@ impl BoardRuntime {
             LaunchedCapabilities {
                 harness: member.harness.clone(),
                 revision: cap_settings.revision,
+                run_gen,
                 effective_browser: cap_plan.launch.browser_effective,
                 effective_computer: cap_plan.launch.computer_effective,
+                custom_args_browser_fallback: cap_plan.browser_row.reason == "memberCustomArgsConflict",
+                custom_args_computer_fallback: cap_plan.computer_row.reason == "memberCustomArgsConflict",
             },
         );
         let mut programs = self.programs();
@@ -3840,31 +3845,51 @@ mod tests {
         let ledger = cf_ledger::Ledger::in_memory().unwrap();
         let clock = Arc::new(ManualClock::at(10_000));
         let project = ledger.project_add("demo", "Demo", &proj_dir.to_string_lossy(), 10_000).unwrap();
-        let add_member = |name: &str, role: MemberRole, harness: &str, tier: Option<cf_proto::Tier>| {
-            ledger
-                .member_add(
-                    &cf_ledger::NewMember {
-                        project_id: project.id,
-                        name,
-                        role,
-                        harness,
-                        model: None,
-                        effort: None,
-                        model_name: None,
-                        args: &[],
-                        pass: &format!("pass-{name}"),
-                        tier,
-                        roles: if tier.is_some() { std::slice::from_ref(&role) } else { &[] },
-                        backup_of: None,
-                    },
-                    10_000,
-                )
-                .unwrap()
-        };
-        let chief = add_member("chief", MemberRole::Chief, "codex", None);
-        let worker = add_member("w1", MemberRole::Worker, "agy", Some(cf_proto::Tier::Standard));
-        let counsel_mcp = add_member("counsel-mcp", MemberRole::Counsel, "codex", None);
-        let counsel_cli = add_member("counsel-cli", MemberRole::Counsel, "agy", None);
+        let add_member =
+            |name: &str, role: MemberRole, harness: &str, tier: Option<cf_proto::Tier>, args: &[String]| {
+                ledger
+                    .member_add(
+                        &cf_ledger::NewMember {
+                            project_id: project.id,
+                            name,
+                            role,
+                            harness,
+                            model: None,
+                            effort: None,
+                            model_name: None,
+                            args,
+                            pass: &format!("pass-{name}"),
+                            tier,
+                            roles: if tier.is_some() { std::slice::from_ref(&role) } else { &[] },
+                            backup_of: None,
+                        },
+                        10_000,
+                    )
+                    .unwrap()
+            };
+        let chief = add_member("chief", MemberRole::Chief, "codex", None, &[]);
+        let worker = add_member("w1", MemberRole::Worker, "agy", Some(cf_proto::Tier::Standard), &[]);
+        let counsel_mcp = add_member("counsel-mcp", MemberRole::Counsel, "codex", None, &[]);
+        let counsel_cli = add_member("counsel-cli", MemberRole::Counsel, "agy", None, &[]);
+        let codex_pw = add_member(
+            "lead-pw",
+            MemberRole::Lead,
+            "codex",
+            None,
+            &[
+                "-c".to_owned(),
+                "mcp_servers.pw.command=\"npx\"".to_owned(),
+                "-c".to_owned(),
+                "mcp_servers.pw.args=[\"@playwright/mcp\"]".to_owned(),
+            ],
+        );
+        let codex_gh = add_member(
+            "lead-gh",
+            MemberRole::Lead,
+            "codex",
+            None,
+            &["-c".to_owned(), "mcp_servers.github.command=\"github-mcp\"".to_owned()],
+        );
         let worker_task = ledger.task_add(project.id, "Check page", "Inspect it.", 10_000).unwrap();
         ledger.task_set_assignee(worker_task.id, Some(worker.id), 10_000).unwrap();
         ledger.task_set_state(worker_task.id, cf_proto::TaskState::Queued, 10_000).unwrap();
@@ -4000,6 +4025,285 @@ mod tests {
             );
             stop_pane(key, &pane_id);
         }
+
+        // 2d. Codex member with custom `-c mcp_servers.pw...` MUST fall back to `Native` for
+        //     that launch (zero dual browser controls: no `CF4_BROWSER_USE`, no `browser` tool,
+        //     and runtime `BrowserRun` refused), while benign `-c mcp_servers.github...` keeps
+        //     `ConsensFlow` cleanly (`T-1639` #4).
+        {
+            let key = PaneKey::own(codex_pw.id);
+            let (grant, pane_id, rec) = launch_member(&codex_pw, key);
+            assert!(
+                rec.agent_env.iter().all(|(k, _)| k != "CF4_BROWSER_USE"),
+                "Codex custom -c mcp_servers.pw must never receive CF4_BROWSER_USE: {:?}",
+                rec.agent_env
+            );
+            assert!(
+                rec.mcp_env.iter().all(|(k, _)| k != "CF4_BROWSER_USE"),
+                "Codex custom -c mcp_servers.pw mcp.env must never receive CF4_BROWSER_USE: {:?}",
+                rec.mcp_env
+            );
+            assert_eq!(wait_dump(rec.env_dump).await, "UNSET");
+            assert!(
+                !rec.role_brief.contains("- `browser` — ") && !rec.role_brief.contains("cf4 browser"),
+                "Codex custom -c mcp_servers.pw brief must not advertise CF4 browser:\n{}",
+                rec.role_brief
+            );
+            let live_brief = role_read_brief(&grant);
+            assert!(
+                !live_brief.contains("- `browser` — ") && !live_brief.contains("cf4 browser"),
+                "Codex custom -c mcp_servers.pw live brief must not advertise CF4 browser:\n{live_brief}"
+            );
+            assert_eq!(
+                rt.caller_effective_browser(codex_pw.id, None),
+                Some(cf_proto::HarnessEffectiveIntegration::Native)
+            );
+            let refused = rt.handle(
+                Some(&grant),
+                Some("demo"),
+                None,
+                None,
+                BoardCall::BrowserRun {
+                    target: cf_proto::BrowserTarget::Isolated,
+                    action: cf_proto::BrowserAction::Inspect,
+                },
+            );
+            assert!(
+                matches!(refused, Err(cf_engine::BoardError::Refused(_))),
+                "runtime BrowserRun must be refused when custom args forced Native fallback: {refused:?}"
+            );
+            stop_pane(key, &pane_id);
+        }
+        {
+            let key = PaneKey::own(codex_gh.id);
+            let (_grant, pane_id, rec) = launch_member(&codex_gh, key);
+            assert!(rec.agent_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
+            assert!(rec.mcp_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
+            assert_eq!(wait_dump(rec.env_dump).await, "consensflow");
+            assert!(rec.role_brief.contains("- `browser` — Control the host's CF4-managed browser"));
+            assert_eq!(
+                rt.caller_effective_browser(codex_gh.id, None),
+                Some(cf_proto::HarnessEffectiveIntegration::ConsensFlow)
+            );
+            stop_pane(key, &pane_id);
+        }
+
+        rt.closing();
+        rt.closed();
+    }
+
+    /// Regression for `T-1660` #3:
+    /// 1. A delayed browser call authenticated with an older standing member's `grant.run_gen`
+    ///    MUST be refused once that standing member restarts on a newer `run_gen` (never borrowing
+    ///    the restarted run's generation).
+    /// 2. `ProjectRemove` MUST retire `project_incarnation` cleanly without reinserting it, and
+    ///    any subsequent `lookup_live_project_incarnation(&removed_project)` MUST return `None`
+    ///    without mutating `project_incarnations`.
+    #[tokio::test]
+    async fn browser_delayed_old_run_gen_refused_and_removed_project_incarnation_never_reinserts() {
+        use crate::browser::{
+            BrowserEngine, BrowserEngineError, BrowserEngineProbe, BrowserLaunchRequest, BrowserService,
+            BrowserShutdownState, OwnedBrowserSession,
+        };
+        use cf_base::time::ManualClock;
+        use cf_harness::{
+            DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchSpec, MemberLaunch,
+            StatusSource,
+        };
+        use cf_proto::{BrowserAction, BrowserActionResult, BrowserTarget, CapabilityMode};
+
+        struct StubSession;
+        impl OwnedBrowserSession for StubSession {
+            fn perform(&self, _action: &BrowserAction) -> Result<BrowserActionResult, BrowserEngineError> {
+                Ok(BrowserActionResult {
+                    ok: true,
+                    target: BrowserTarget::Isolated,
+                    tab_ref: Some("tab-1".to_owned()),
+                    open_tabs: vec!["tab-1".to_owned()],
+                    url: Some("about:blank".to_owned()),
+                    title: Some("ok".to_owned()),
+                    observation: "ok".to_owned(),
+                    failure: None,
+                })
+            }
+            fn diagnose(
+                &self,
+                _kind: cf_proto::BrowserDiagnosticKind,
+                _url: Option<&str>,
+            ) -> Result<cf_proto::BrowserDiagnosticResult, BrowserEngineError> {
+                Err(BrowserEngineError::Unsupported("stub".to_owned()))
+            }
+            fn close(&self, _deadline_ms: u64) -> Result<BrowserShutdownState, BrowserEngineError> {
+                Ok(BrowserShutdownState::Closed)
+            }
+        }
+        struct ReadyStubEngine;
+        impl BrowserEngine for ReadyStubEngine {
+            fn probe(&self) -> BrowserEngineProbe {
+                BrowserEngineProbe {
+                    available: true,
+                    engine_name: "stub".to_owned(),
+                    browser_version: Some("1.0".to_owned()),
+                    detail: None,
+                }
+            }
+            fn start(&self, _launch: BrowserLaunchRequest) -> Result<Box<dyn OwnedBrowserSession>, BrowserEngineError> {
+                Ok(Box::new(StubSession))
+            }
+        }
+        struct SleepHarness;
+        impl Harness for SleepHarness {
+            fn id(&self) -> &'static str {
+                "claude"
+            }
+            fn meta(&self) -> HarnessMeta {
+                HarnessMeta {
+                    id: "claude",
+                    display_name: "Claude Code",
+                    program: "",
+                    capabilities: HarnessCapabilities { supports_mcp: true, ..Default::default() },
+                    install: InstallPaths::default(),
+                    asks_folder_trust: false,
+                    login_args: &[],
+                }
+            }
+            fn flags(&self) -> &'static [Flag] {
+                &[]
+            }
+            fn launch(&self, _: &MemberLaunch<'_>) -> LaunchSpec {
+                LaunchSpec {
+                    program: "/bin/sh".to_owned(),
+                    args: vec!["-c".to_owned(), "exec /bin/sleep 60".to_owned()],
+                    env: Vec::new(),
+                    files: Vec::new(),
+                    door: DeliveryDoor::TypedLine { enter_after_ms: 250 },
+                    status: StatusSource { settle_ms: 400, first_turn_within_ms: 0, passive_permission_block: None },
+                    briefed: true,
+                    conversation: Named::NotKept,
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let ledger_path = tmp.path().join("board.sqlite3");
+        let ledger = cf_ledger::Ledger::open(&ledger_path).unwrap();
+        let project = ledger.project_add("standing-demo", "Standing Demo", &repo.to_string_lossy(), 1000).unwrap();
+        let chief = ledger
+            .member_add(
+                &cf_ledger::NewMember {
+                    project_id: project.id,
+                    name: "chief",
+                    role: MemberRole::Chief,
+                    harness: "claude",
+                    model: None,
+                    effort: None,
+                    model_name: None,
+                    args: &[],
+                    pass: "legacy-chief-pass",
+                    tier: None,
+                    roles: &[],
+                    backup_of: None,
+                },
+                1000,
+            )
+            .unwrap();
+        let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref()), ("PATH", "/usr/bin:/bin")]);
+        let browser = Arc::new(
+            BrowserService::with_engine(Arc::new(ReadyStubEngine))
+                .with_env(env.clone())
+                .with_browser_root(tmp.path().join("browser")),
+        );
+        let cfg = BoardConfig {
+            ledger_path,
+            launches_root: tmp.path().join("launches"),
+            cf4: PathBuf::from("/usr/bin/true"),
+            env,
+            harnesses: vec![Arc::new(SleepHarness)],
+            leftovers: Leftovers::End,
+            #[cfg(feature = "fault-inject")]
+            crash_at: None,
+        };
+        let rt = BoardRuntime::open_with_browser(
+            ledger,
+            Arc::new(ManualClock::at(1000)),
+            cfg,
+            &tmp.path().join("host.sock"),
+            Arc::new(PaneRegistry::new()),
+            browser,
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        rt.host_capabilities_set(Some(CapabilityMode::ConsensFlow), Some(CapabilityMode::Native)).unwrap();
+
+        let key = PaneKey::own(chief.id);
+        let launch_chief = || {
+            let (live, _pane) = rt.try_start(&chief, key, None, &ConvCheck::Unchecked).unwrap();
+            let grant = live.grant.clone();
+            let pane_id = live.pane_id.clone();
+            let mut slots = rt.slots();
+            let slot = slots.entry(key).or_default();
+            slot.launching_dir = None;
+            slot.live = Some(live);
+            drop(slots);
+            let run_gen = rt.board.ledger().run_grant_lookup(&grant).unwrap().unwrap().run_gen;
+            (grant, pane_id, run_gen)
+        };
+
+        let (_grant1, pane1, run_gen1) = launch_chief();
+        rt.panes.kill(&pane1);
+        rt.slots().remove(&key);
+        rt.clear_launched_capabilities(key);
+
+        let (_grant2, pane2, run_gen2) = launch_chief();
+        assert!(run_gen2 > run_gen1);
+
+        // 1. Delayed call bound to `run_gen1` MUST be refused and NEVER borrow `run_gen2`!
+        let chief_caller = Caller::Member(chief.clone());
+        let stale_err = rt
+            .handle_browser_call(
+                &chief_caller,
+                Some(run_gen1),
+                &project,
+                BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::Inspect },
+            )
+            .expect_err("delayed call with old standing run_gen must be refused after restart");
+        assert!(
+            matches!(stale_err, cf_engine::BoardError::Refused(ref msg) if msg.contains("previous terminal run is gone")),
+            "{stale_err:?}"
+        );
+
+        // Call bound to live `run_gen2` succeeds cleanly!
+        let fresh_ok = rt
+            .handle_browser_call(
+                &chief_caller,
+                Some(run_gen2),
+                &project,
+                BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::Inspect },
+            )
+            .unwrap();
+        assert!(matches!(fresh_ok, BoardReply::BrowserAction { result } if result.ok));
+
+        // 2. Remove project -> incarnation is retired (NOT reinserted by `in_the_list`!), and a
+        //    stale `lookup_live_project_incarnation(&project)` returns `None` without reinserting!
+        let inc_before = rt.lookup_live_project_incarnation(&project).expect("live project has incarnation");
+        assert!(rt.is_project_incarnation_live(project.id, inc_before));
+
+        rt.panes.kill(&pane2);
+        let removed = rt.handle(None, Some(&project.slug), None, None, BoardCall::ProjectRemove).unwrap();
+        assert!(matches!(removed, BoardReply::ProjectRemoved { .. }));
+
+        assert!(!rt.is_project_incarnation_live(project.id, inc_before), "ProjectRemove must retire incarnation");
+        assert_eq!(
+            rt.lookup_live_project_incarnation(&project),
+            None,
+            "stale lookup after ProjectRemove must return None and never reinsert"
+        );
+        assert!(
+            !rt.project_incarnations.lock().unwrap().contains_key(&project.id),
+            "ProjectRemove + stale lookup must leave project_incarnations empty for removed project"
+        );
 
         rt.closing();
         rt.closed();

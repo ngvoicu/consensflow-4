@@ -16,16 +16,16 @@ const STATES: Record<BrowserAuthState, string> = {
 };
 
 /** Exactly what ConsensFlow holds back while the owner signs in. */
-const PAUSED = "CF4 automation, captures, tracing, and diagnostics are paused while you sign in.";
+const PAUSED = "Authenticated CF4 automation, captures, tracing, and diagnostics are paused while you sign in (isolated sessions stay available).";
 
-/** Said where the host sends no notice of its own: what is paused, and what is not promised. */
+/** Said where the host sends no notice of its own: host-shared scope, what is paused, and what is not promised. */
 const sameUserNotice = (hostLabel: string) =>
-  `While you sign in, ConsensFlow pauses its browser automation, captures, tracing and diagnostics for this project. This is not operating-system isolation: other programs running as your user on ${hostLabel} could still read the browser's profile or see its window.`;
+  `Saved logins in the CF4 browser are shared across projects on ${hostLabel}. While you sign in, ConsensFlow pauses authenticated browser automation, captures, tracing, and diagnostics on this host (isolated disposable sessions stay available). This is not operating-system isolation: other programs running as your user on ${hostLabel} could still read the browser's profile or see its window.`;
 
 type AuthRequest = Extract<HostRequest, { op: "browserAuthStatus" | "browserAuthOpen" | "browserAuthResume" | "browserAuthStop" | "browserAuthClear" }>;
 type Act = "read" | "open" | "resume" | "stop" | "clear";
 
-/** One request about the project's CF4 browser: the session the host answers all five with, or why there is none. */
+/** One request about this host's CF4 browser: the session the host answers all five with, or why there is none. */
 async function tell(bridge: Bridge, request: AuthRequest): Promise<{ ok: true; session: BrowserAuthSessionView } | { ok: false; why: string }> {
   try {
     const answer = await bridge.request(request);
@@ -39,28 +39,28 @@ async function tell(bridge: Bridge, request: AuthRequest): Promise<{ ok: true; s
 }
 
 /**
- * One project's CF4 browser: the browser ConsensFlow keeps on a host for that project, with a
- * profile of its own, in which the owner signs in by hand and agents then work signed in.
+ * This host's shared CF4 browser: a single persistent profile kept on the host (separate from the
+ * owner's personal Chrome) in which the owner signs in by hand and projects on the host share
+ * saved logins with one active agent at a time.
  *
  * It says which host it acts on and what state the browser is in, opens it for sign-in, hands
- * it back to the agents (Resume agent), stops it, and clears its saved profile, asked twice.
- * While the owner signs in it says what ConsensFlow pauses, and it always says, in the host's
- * words or its own, that this is no isolation from the owner's other programs. On a host with
- * no screen the sign-in happens in a remote viewer opened from here.
+ * it back to agents (Resume agent), stops it, and clears its saved profile, asked twice.
+ * While the owner signs in it says what ConsensFlow pauses and that saved logins are shared
+ * across projects on this host, and it always says, in the host's words or its own, that this is
+ * no isolation from the owner's other programs. On a host with no screen the sign-in happens in a
+ * remote viewer opened from here.
  *
- * It stands alone: it reads the browser's state itself, and needs only the bridge, the project
- * and the host's name.
+ * It stands alone: it reads the host browser's state itself, and needs only the bridge and the
+ * host's name.
  */
 export function BrowserAuthPanel({
   bridge,
-  projectSlug,
   hostLabel,
   isHeadless = false,
   supported = true,
   onSaid,
 }: {
   bridge: Bridge;
-  projectSlug: string;
   /** "Local", or the remote machine's name. */
   hostLabel: string;
   /** The host has no screen of its own. */
@@ -80,8 +80,8 @@ export function BrowserAuthPanel({
   const [viewing, setViewing] = useState(false);
   const clearButton = useRef<HTMLButtonElement>(null);
   const viewerButton = useRef<HTMLButtonElement>(null);
-  /** The project this panel shows now: an answer about another, or to a panel that has gone, is dropped. */
-  const shown = useRef<string | null>(null);
+  /** The bridge this panel shows now: an answer from a prior bridge, or to a panel that has gone, is dropped. */
+  const activeBridge = useRef<Bridge | null>(null);
   /** How many times the host was asked to do something: `refresh` yields to whatever was asked after it. */
   const asked = useRef(0);
 
@@ -91,7 +91,7 @@ export function BrowserAuthPanel({
     setProblem(null);
     setConfirming(false);
     const answer = await tell(bridge, request);
-    if (shown.current !== request.project_slug) {
+    if (activeBridge.current !== bridge) {
       return;
     }
     setBusy(null);
@@ -107,28 +107,28 @@ export function BrowserAuthPanel({
       onSaid?.(done);
     }
   };
-  const read = () => run("read", { op: "browserAuthStatus", project_slug: projectSlug });
+  const read = () => run("read", { op: "browserAuthStatus" });
   /** Reads the state again without holding the panel, as after the viewer stopped: nothing waits for it. */
   const refresh = async () => {
     const turn = asked.current;
-    const answer = await tell(bridge, { op: "browserAuthStatus", project_slug: projectSlug });
-    if (answer.ok && shown.current === projectSlug && asked.current === turn) {
+    const answer = await tell(bridge, { op: "browserAuthStatus" });
+    if (answer.ok && activeBridge.current === bridge && asked.current === turn) {
       setSession(answer.session);
     }
   };
 
   useEffect(() => {
-    shown.current = projectSlug;
+    activeBridge.current = bridge;
     setSession(null);
     setViewing(false);
     if (supported) {
       void read();
     }
     return () => {
-      shown.current = null;
+      activeBridge.current = null;
     };
-    // `read` asks through the same `bridge`, about the same project, this runs for.
-  }, [bridge, projectSlug, supported]);
+    // `read` asks through the same `bridge` this runs for.
+  }, [bridge, supported]);
 
   // The keyboard goes back to what opened the viewer, once the viewer is gone from the page.
   const viewed = useRef(false);
@@ -159,7 +159,11 @@ export function BrowserAuthPanel({
   const running = awaiting || state === "authenticated" || state === "expired" || session?.viewerTokenActive === true;
   const start = url.trim();
   const open = () =>
-    void run("open", { op: "browserAuthOpen", project_slug: projectSlug, ...(start === "" ? {} : { url: start }) }, `CF4 browser opened on ${hostLabel}. Sign in, then resume the agent.`);
+    void run(
+      "open",
+      { op: "browserAuthOpen", ...(start === "" ? {} : { url: start }) },
+      `CF4 browser opened on ${hostLabel}. Sign in, then resume the agent.`,
+    );
 
   return (
     <section className="browser-auth" aria-labelledby={titleId} aria-busy={busy !== null ? "true" : undefined}>
@@ -179,8 +183,7 @@ export function BrowserAuthPanel({
         </button>
       </header>
       <p className="dialog-help">
-        A browser ConsensFlow keeps on {hostLabel} for this project alone, with its own saved profile. You sign in yourself, and the agents of this
-        project then work signed in, with no further prompts.
+        A single CF4 browser profile on {hostLabel}, separate from your personal Chrome. You sign in yourself, and saved logins are shared across projects on this host (one active agent at a time, with a fresh session boundary between projects).
       </p>
 
       <p className="browser-auth-notice">
@@ -197,10 +200,15 @@ export function BrowserAuthPanel({
               : isHeadless
                 ? `${hostLabel} has no screen and no interactive remote viewer (Xvnc) is available yet. Install tigervnc-standalone-server on ${hostLabel}; ConsensFlow never silently redirects sign-in to your laptop.`
                 : `Sign in in the browser window on ${hostLabel}.`}{" "}
-            When you are done, resume the agent.
+            Saved logins are shared across projects on {hostLabel}. When you are done, resume the agent.
           </p>
           <div className="browser-auth-actions">
-            <button type="button" className="primary-button" disabled={!idle} onClick={() => void run("resume", { op: "browserAuthResume", project_slug: projectSlug }, "Sign-in handed back: agents resume with the saved CF4 browser session.")}>
+            <button
+              type="button"
+              className="primary-button"
+              disabled={!idle}
+              onClick={() => void run("resume", { op: "browserAuthResume" }, "Sign-in handed back: agents resume with the saved CF4 browser session.")}
+            >
               {busy === "resume" ? "Resuming…" : "Resume agent"}
             </button>
             {session?.interactiveViewerAvailable ? (
@@ -216,12 +224,12 @@ export function BrowserAuthPanel({
         </p>
       ) : state === "authenticated" ? (
         <p className="browser-auth-line" data-tone="ok">
-          Signed in. Agents of this project reuse the saved session for as long as each site allows.
+          Signed in. Saved logins are shared across projects on {hostLabel} for as long as each site allows.
         </p>
       ) : state === "stopped" ? (
         <p className="browser-auth-line">Not running. The saved profile is kept on {hostLabel}.</p>
       ) : state === "idle" ? (
-        <p className="browser-auth-line">Not opened yet for this project.</p>
+        <p className="browser-auth-line">Not opened yet on {hostLabel}.</p>
       ) : problem === null ? (
         <p className="browser-auth-line" role="status">
           Reading the CF4 browser's state on {hostLabel}…
@@ -267,12 +275,12 @@ export function BrowserAuthPanel({
           className="quiet-button"
           disabled={!idle || !running}
           title="Stops the browser and any viewer. The saved profile is kept."
-          onClick={() => void run("stop", { op: "browserAuthStop", project_slug: projectSlug }, `CF4 browser stopped on ${hostLabel}. The saved profile is kept.`)}
+          onClick={() => void run("stop", { op: "browserAuthStop" }, `CF4 browser stopped on ${hostLabel}. The saved profile is kept.`)}
         >
           {busy === "stop" ? "Stopping…" : "Stop"}
         </button>
         <button ref={clearButton} type="button" className="danger-button" disabled={!idle || confirming} onClick={() => setConfirming(true)}>
-          {busy === "clear" ? "Clearing…" : "Clear local profile"}
+          {busy === "clear" ? "Clearing…" : "Clear saved profile"}
         </button>
       </div>
       {confirming ? (
@@ -290,7 +298,7 @@ export function BrowserAuthPanel({
           }}
         >
           <span>
-            Delete this project's saved CF4 browser profile on {hostLabel}? The browser is stopped and every sign-in kept in it is lost.
+            Delete the saved CF4 browser profile on {hostLabel}? The browser is stopped and saved sign-ins are removed for all projects on this host.
           </span>
           <button
             type="button"
@@ -306,7 +314,7 @@ export function BrowserAuthPanel({
           <button
             type="button"
             className="danger-button"
-            onClick={() => void run("clear", { op: "browserAuthClear", project_slug: projectSlug }, `CF4 browser profile cleared on ${hostLabel}.`)}
+            onClick={() => void run("clear", { op: "browserAuthClear" }, `CF4 browser profile cleared on ${hostLabel}.`)}
           >
             Delete profile
           </button>
@@ -316,7 +324,6 @@ export function BrowserAuthPanel({
       {viewing ? (
         <BrowserViewerModal
           bridge={bridge}
-          projectSlug={projectSlug}
           hostLabel={hostLabel}
           onClose={() => setViewing(false)}
           // The viewer's stop may have changed what the host holds.
