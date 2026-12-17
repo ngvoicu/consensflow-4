@@ -17,7 +17,6 @@ import type { Bridge } from "../host/bridge";
 import type { HostIdentityInfo, Link, LinkState } from "../host/link";
 import type { MachineProfile, MachinesApi, MachinesState } from "../host/machines";
 import { App } from "./App";
-import { formatLocalTime } from "./boardMessages";
 import { AppSettingsDialog } from "./dialogs/AppSettingsDialog";
 import {
   builtInByKey,
@@ -94,14 +93,6 @@ const hostWith = (...capabilities: string[]): HostIdentityInfo => ({
 const NEW_HOST = hostWith("fs-browse", "global-rules");
 const OLD_HOST = hostWith("fs-browse");
 
-/** The host's own words for what it refuses of the Architect / Advisor rules (`cf-engine`). */
-const CONFLICT_EDIT_REFUSED =
-  "existing `architect` and legacy `advisor` global rules conflict on this host; resolve the conflict first before editing or clearing `architect` rules";
-const CONFLICT_STALE = "the Architect / Advisor global rules conflict changed since it was read; reload Global Rules and try again";
-const CONFLICT_NONE = "no unresolved Architect / Advisor global rules conflict exists";
-/** When the host of these tests resolves a conflict. */
-const RESOLVED_AT = Date.UTC(2026, 11, 17, 9, 30);
-
 /**
  * A host that keeps global rules as the real one does (a patch on what it holds, empty blocks
  * left out) and specs defaults as the real one does (all three settings at each save). It can
@@ -109,11 +100,8 @@ const RESOLVED_AT = Date.UTC(2026, 11, 17, 9, 30);
  * client meanwhile (`specs`, `put`). Given `builtIn`, it tells its own built-in instructions with
  * the rules, at a read and at a save, as a host that has them does; without, it leaves them out.
  *
- * What it holds may name `advisor`, as a ledger from before the roles were one does. It tells
- * the Architect / Advisor rules as the real host does: under `architect` alone, an Advisor text
- * kept alone with its origin, and two that differ as a conflict with neither among the rules.
- * While they conflict it refuses a save that names `architect`, whole; it resolves the pair it
- * is given the token of, keeps both originals from then on, and refuses any other.
+ * Given `archive`, it also tells the backup of earlier Architect / Advisor rules that a one-time
+ * legacy transition left on the host (`architectArchive`): on the wire, and no part of the window.
  */
 function rulesHost(
   start: GlobalRules,
@@ -121,29 +109,13 @@ function rulesHost(
 ) {
   const calls: BoardCall[] = [];
   let rules = start;
-  let archive = opts.archive ?? null;
   const blockMaxBytes = opts.blockMaxBytes ?? 2500;
-  const kept = (role: "architect" | "advisor") => rules.roles.find((one) => one.role === role)?.text;
-  const others = () => rules.roles.filter((one) => one.role !== "architect" && one.role !== "advisor");
-  /** Stands for one pair of texts, and holds no part of either. */
-  const tokenOf = (architect: string, advisor: string) =>
-    `pair-${[...`${architect.length}:${architect}:${advisor}`].reduce((sum, char) => (sum * 31 + (char.codePointAt(0) ?? 0)) >>> 0, 7).toString(16)}`;
-  const view = (): GlobalRulesView => {
-    const [architect, advisor] = [kept("architect"), kept("advisor")];
-    const conflict = architect !== undefined && advisor !== undefined && architect !== advisor;
-    const one = conflict ? undefined : (architect ?? advisor);
-    return {
-      rules: { all: rules.all, roles: [...others(), ...(one === undefined ? [] : [{ role: "architect" as const, text: one }])] },
-      blockMaxBytes,
-      ...(opts.builtIn ? { builtIn: opts.builtIn } : {}),
-      ...(architect === undefined && advisor !== undefined ? { architectOrigin: "advisor" as const } : {}),
-      ...(conflict
-        ? { architectConflict: { architect, architectBytes: utf8Bytes(architect), advisor, advisorBytes: utf8Bytes(advisor), token: tokenOf(architect, advisor) } }
-        : {}),
-      ...(archive ? { architectArchive: archive } : {}),
-    };
-  };
-  const refused = (message: string): HostResponse => ({ kind: "error", code: "refused", message });
+  const view = (): GlobalRulesView => ({
+    rules,
+    blockMaxBytes,
+    ...(opts.builtIn ? { builtIn: opts.builtIn } : {}),
+    ...(opts.archive ? { architectArchive: opts.archive } : {}),
+  });
   const told = (): HostResponse => ({ kind: "board", reply: { reply: "globalRules", settings: view(), ...(opts.notified ? { notified: opts.notified } : {}) } });
   let specs: AppSpecs = { on: false, folder: null, variant: null };
   let refuseReads = opts.refuseReads ?? 0;
@@ -176,26 +148,9 @@ function rulesHost(
       return { kind: "board", reply: { reply: "globalRules", settings: view() } };
     }
     if (call.call === "globalRulesSet") {
-      const namesArchitect = (call.roles ?? []).some((one) => one.role === "architect");
-      if (namesArchitect && view().architectConflict) return refused(CONFLICT_EDIT_REFUSED);
       const roles = new Map(rules.roles.map((one) => [one.role, one.text]));
       for (const one of call.roles ?? []) roles.set(one.role, one.text);
-      // The Architect / Advisor block saved by its own name: an Advisor text kept apart goes with it.
-      if (namesArchitect) roles.delete("advisor");
       rules = { all: call.all ?? rules.all, roles: [...roles].filter(([, text]) => text !== "").map(([role, text]) => ({ role, text })) };
-      return told();
-    }
-    if (call.call === "globalRulesResolve") {
-      const conflict = view().architectConflict;
-      if (!conflict) return refused(CONFLICT_NONE);
-      if (call.expected_token !== conflict.token) return refused(CONFLICT_STALE);
-      const choice = call.choice;
-      if (choice.kind === "replace" && utf8Bytes(normalizeRules(choice.text)) > blockMaxBytes) {
-        return refused(`Rules for architect: the block is over ${blockMaxBytes} bytes`);
-      }
-      const next = { keepArchitect: conflict.architect, keepAdvisor: conflict.advisor, replace: choice.kind === "replace" ? normalizeRules(choice.text) : "", clear: "" }[choice.kind];
-      archive = { resolvedAtMs: RESOLVED_AT, architect: conflict.architect, advisor: conflict.advisor };
-      rules = { all: rules.all, roles: [...others(), ...(next === "" ? [] : [{ role: "architect" as const, text: next }])] };
       return told();
     }
     if (call.call === "specsGet") return specsAnswer();
@@ -212,13 +167,6 @@ function rulesHost(
     request,
     calls,
     sets: () => calls.filter((call) => call.call === "globalRulesSet"),
-    resolves: () => calls.filter((call) => call.call === "globalRulesResolve"),
-    /** What the host tells of its rules now, as a read would. */
-    view,
-    /** Another client changes what the host holds for one role, or takes it out with "". */
-    put: (role: GlobalRules["roles"][number]["role"], text: string) => {
-      rules = { all: rules.all, roles: [...rules.roles.filter((one) => one.role !== role), ...(text === "" ? [] : [{ role, text }])] };
-    },
     reads: () => calls.filter((call) => call.call === "globalRulesGet").length,
     /** The calls of one kind sent so far. */
     sent: (kind: BoardCall["call"]) => calls.filter((call) => call.call === kind),
@@ -453,16 +401,6 @@ describe("the recommended rules, as approved", () => {
     });
     // Once all differing drafts are staged, nothing differs anymore.
     expect(recommendedDiff(saved, { ...drafts, ...diff.drafts })).toEqual({ drafts: {}, empty: [], replacing: [] });
-  });
-
-  it("leaves a block out where told to: the one an unresolved conflict stands in for is neither filled nor replaced", () => {
-    const skipped = recommendedDiff(noRules(), {}, "architect");
-    expect(skipped.empty).toEqual(TEN.filter((key) => key !== "architect"));
-    expect(skipped.replacing).toEqual([]);
-    expect("architect" in skipped.drafts).toBe(false);
-    // With text typed there too: it is not counted as one to replace.
-    expect(recommendedDiff(noRules(), { architect: "Mine." }, "architect").replacing).toEqual([]);
-    expect(recommendedDiff(noRules(), { architect: "Mine." }).replacing).toEqual(["architect"]);
   });
 });
 
@@ -1764,473 +1702,196 @@ describe("Software Engineering Best Practices, above the blocks", () => {
   });
 });
 
-// Architect and Advisor are one role: one block for both, wherever the host's rules come from.
-const ARCH = "Design for the long run.\nKeep modules small.";
-const ADV = "Weigh three options first — 比較する.";
+// [OE-09] Architect and Advisor are one role with one ordinary block: typed in, staged, put back,
+// cleared and saved as every other is, with nothing said of how its rules were kept before.
 const ROLE = "Architect / Advisor";
-const banner = (page: ParentNode) => page.querySelector<HTMLElement>(".rules-conflict-banner");
-const resolver = (page: ParentNode) => page.querySelector<HTMLElement>(".rules-conflict");
-const original = (page: ParentNode, whose: "architect" | "advisor") => page.querySelector<HTMLElement>(`.rules-original[data-original="${whose}"]`);
-const pick = (page: ParentNode, label: string) =>
-  [...page.querySelectorAll<HTMLLabelElement>(".rules-conflict-pick")].find((one) => one.querySelector(".rules-conflict-pick-label")?.textContent === label)?.querySelector<HTMLInputElement>("input");
-const resolveButton = (page: ParentNode) => resolver(page)?.querySelector<HTMLButtonElement>(".rules-editor-foot button");
-const replacementArea = (page: ParentNode) => page.querySelector<HTMLTextAreaElement>(".rules-replacement");
-const clearConfirm = (page: ParentNode) => resolver(page)?.querySelector<HTMLElement>(".rules-recommend-confirm") ?? null;
-const archiveToggle = (page: ParentNode) => page.querySelector<HTMLButtonElement>('button[aria-label="Earlier Architect and Advisor rules, kept read-only"]');
-const archivePanel = (page: ParentNode) => page.querySelector<HTMLElement>(".rules-archive");
-const conflicted = (more: GlobalRules["roles"] = [], opts: Parameters<typeof rulesHost>[1] = {}) =>
-  rulesHost({ all: "", roles: [{ role: "architect", text: ARCH }, { role: "advisor", text: ADV }, ...more] }, opts);
-async function typeReplacement(page: ParentNode, text: string): Promise<void> {
-  const area = replacementArea(page);
-  expect(area).not.toBeNull();
-  await act(async () => {
-    if (area) {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(area, text);
-      area.dispatchEvent(new Event("input", { bubbles: true }));
-    }
-  });
-}
+const ARCH = "Design for the long run.\nWeigh three options first — 比較する.";
+/** Earlier rules a one-time legacy transition left on the host: sent with the rules, and never shown. */
+const EARLIER: RoleRulesArchive = { resolvedAtMs: Date.UTC(2026, 11, 17, 9, 30), architect: "Earlier Architect text, kept apart.", advisor: "Earlier Advisor text, kept apart." };
+/** Built-in instructions for the role and for one beside it, to see both blocks drawn the same. */
+const ROLE_BUILT_IN: GlobalRules = {
+  all: "",
+  roles: [
+    { role: "architect", text: "You are an architect / advisor (**@<name>**).\n\n## Your role\n- Weigh the options, then design." },
+    { role: "reviewer", text: "You are a reviewer (**@<name>**)." },
+  ],
+};
+const rulesPanel = (page: ParentNode) => page.querySelector<HTMLElement>("#settings-panel-rules");
+/** What a block's editor pane is made of, in order: every part by tag, class and role, and no word of its text. */
+const paneShape = (page: ParentNode) =>
+  [...(page.querySelector(".rules-editor")?.querySelectorAll("*") ?? [])].map(
+    (one) => `${one.tagName.toLowerCase()}.${one.getAttribute("class") ?? ""}${one.hasAttribute("role") ? `[${one.getAttribute("role")}]` : ""}`,
+  );
+/** What a block's line in the list is made of. */
+const entryShape = (page: ParentNode, key: string) => [...(entry(page, key)?.children ?? [])].map((one) => one.className);
+/** The presses in a part of the page, by their words. */
+const buttonsIn = (part: ParentNode | null) => [...(part?.querySelectorAll("button") ?? [])].map((one) => one.textContent?.trim());
+/** The kinds of call the host was sent, each once. */
+const kindsSent = (host: ReturnType<typeof rulesHost>) => [...new Set(host.calls.map((call) => call.call))];
 
-describe("Architect / Advisor rules: one block, whichever word the host keeps them under", () => {
-  it("shows an Advisor text kept alone in the one block, says whose it is, and keeps it under the role once that block is saved", async () => {
-    const host = rulesHost({ all: "", roles: [{ role: "advisor", text: ADV }, { role: "chief", text: "C" }] });
+describe("[OE-09] Architect / Advisor rules: one ordinary block", () => {
+  it("is typed in, put back, cleared and saved as every other role's block is", async () => {
+    const host = rulesHost({ all: "", roles: [{ role: "architect", text: ARCH }, { role: "reviewer", text: "R" }] }, { notified: ["pantry/@chief"] });
     const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
-    // No block, tab or preset of an Advisor's own; nothing to resolve.
+    // One block for the role, said in the list as any filled block is; none of an Advisor's own.
     expect(entry(page, "advisor")).toBeNull();
-    expect(banner(page)).toBeNull();
-    expect(keysWith(page, "filled")).toEqual(["chief", "architect"]);
-    expect(entry(page, "architect")?.getAttribute("aria-label")).toBe(`${ROLE}: filled, ${utf8Bytes(ADV)} B of 2,500 B`);
+    expect(utf8Bytes(ARCH)).toBeGreaterThan(ARCH.length);
+    expect(entry(page, "architect")?.getAttribute("aria-label")).toBe(`${ROLE}: filled, ${utf8Bytes(ARCH)} B of 2,500 B`);
+    expect(entryShape(page, "architect")).toEqual(entryShape(page, "reviewer"));
+
     await press(entry(page, "architect"));
-    expect(resolver(page)).toBeNull();
-    expect(editor(page)?.value).toBe(ADV);
+    expect(page.querySelector("#rules-editor-title")?.textContent).toBe(ROLE);
     expect(editor(page)?.getAttribute("aria-label")).toBe(`Rules for ${ROLE}`);
-    const origin = page.querySelector<HTMLElement>(".rules-origin");
-    expect(origin?.getAttribute("role")).toBe("note");
-    expect(origin?.textContent).toBe(
-      `From AdvisorThese are the rules you wrote for the Advisor. Architect and Advisor are one role now, so every ${ROLE} is given them. They are kept under ${ROLE} once you change this block and save it.`,
-    );
-    expect(origin?.querySelector("button, input, select, textarea")).toBeNull();
-    // Read, and not an edit: nothing is unsaved, and nothing was sent.
-    expect(keysWith(page, "dirty")).toEqual([]);
-    expect(button(page, "Save")?.disabled).toBe(true);
-
-    // A save of another block leaves the Advisor text where the host keeps it.
-    await press(entry(page, "chief"));
-    await type(page, "C2");
-    await press(button(page, "Save"));
-    expect(host.sets()).toEqual([{ call: "globalRulesSet", roles: [{ role: "chief", text: "C2" }] }]);
-    expect(host.rules().roles).toContainEqual({ role: "advisor", text: ADV });
-    await press(entry(page, "architect"));
-    expect(page.querySelector(".rules-origin")).not.toBeNull();
-
-    // This block changed and saved: sent under `architect`, and from then on the role's own.
-    await type(page, `${ADV}\nAnd say which you would pick.`);
-    await press(button(page, "Save"));
-    expect(host.sets().at(-1)).toEqual({ call: "globalRulesSet", roles: [{ role: "architect", text: `${ADV}\nAnd say which you would pick.` }] });
-    expect(host.rules().roles.map((one) => one.role).sort()).toEqual(["architect", "chief"]);
-    expect(page.querySelector(".rules-origin")).toBeNull();
-    expect(editor(page)?.value).toBe(`${ADV}\nAnd say which you would pick.`);
-  });
-
-  it("says a conflict first on the page and in the list, and shows both originals with their sizes, read-only, with nothing chosen", async () => {
-    const host = conflicted([{ role: "chief", text: "C" }]);
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
-    // Said at the top whichever block is shown, with the one press that shows it.
-    expect(banner(page)?.getAttribute("role")).toBe("alert");
-    expect(banner(page)?.textContent).toBe(
-      `${ROLE} rules need your choice. This host holds different rules for Architect and for Advisor, which are one role now. New ${ROLE} tasks wait until you choose which to keep.Review`,
-    );
-    expect(banner(page)?.compareDocumentPosition(recommend(page)!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-    const inList = entry(page, "architect");
-    expect(inList?.dataset.conflict).toBe("true");
-    expect(inList?.getAttribute("aria-label")).toBe(`${ROLE}: Architect and Advisor rules conflict, needs your choice`);
-    expect(inList?.querySelector(".rules-entry-conflict")?.textContent).toBe("conflict");
-    // Neither original is the block's text until one is chosen: it is not filled, edited or counted.
-    expect(keysWith(page, "filled")).toEqual(["chief"]);
-    expect(keysWith(page, "dirty")).toEqual([]);
-    expect(resolver(page)).toBeNull();
-
-    await press(button(banner(page)!, "Review"));
-    expect(inList?.getAttribute("aria-current")).toBe("true");
-    expect(button(banner(page)!, "Review")).toBeUndefined();
-    const panel = resolver(page)!;
-    expect(panel.querySelector("h3")?.textContent).toBe(`${ROLE} Conflict`);
-    // Both originals, character for character, each with its size in bytes; reached by keyboard, and typed in by nothing.
-    for (const [whose, title, text] of [["architect", "Architect rules", ARCH], ["advisor", "Advisor rules", ADV]] as const) {
-      const one = original(page, whose)!;
-      expect(one.querySelector(".rules-original-head")?.textContent).toBe(`${title} ${utf8Bytes(text)} B`);
-      const body = one.querySelector<HTMLElement>(".rules-original-text")!;
-      expect(body.textContent).toBe(text);
-      expect(body.getAttribute("role")).toBe("region");
-      expect(body.getAttribute("aria-label")).toBe(`${title}, read-only, ${utf8Bytes(text)} B`);
-      expect(body.tabIndex).toBe(0);
-      expect(one.querySelector("textarea, input, button, [contenteditable]")).toBeNull();
-    }
-    expect(utf8Bytes(ADV)).toBeGreaterThan(ADV.length);
-    expect(panel.querySelector("textarea")).toBeNull();
-
-    // The four choices, by their names, in one group; none made for the person.
-    const picks = [...panel.querySelectorAll(".rules-conflict-pick")];
-    expect(panel.querySelector("fieldset.rules-conflict-picks legend")?.textContent).toBe("Resolve as");
-    expect(picks.map((one) => one.querySelector(".rules-conflict-pick-label")?.textContent)).toEqual([
-      "Keep Architect rules",
-      "Keep Advisor rules",
-      "Write replacement text",
-      `Clear ${ROLE} rules`,
-    ]);
-    const radios = picks.map((one) => one.querySelector<HTMLInputElement>("input")!);
-    expect(radios.every((one) => one.type === "radio" && !one.checked)).toBe(true);
-    expect(new Set(radios.map((one) => one.name)).size).toBe(1);
-    expect(resolveButton(page)?.textContent).toBe("Resolve conflict");
-    expect(resolveButton(page)?.disabled).toBe(true);
-    expect(panel.querySelector(".rules-editor-foot .dialog-note")?.textContent).toBe("Nothing is chosen for you: pick one of the four.");
-    // The press keeps a row of its own under the texts and choices, which alone scroll.
-    expect(panel.querySelector(".rules-editor")?.contains(resolveButton(page) ?? null)).toBe(false);
-    expect(host.calls).toEqual([{ call: "globalRulesGet" }]);
-  });
-
-  it("keeps every other block editable and saved while the conflict stands", async () => {
-    const host = conflicted([{ role: "chief", text: "C" }]);
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
-    await press(entry(page, "chief"));
+    expect(editor(page)?.value).toBe(ARCH);
     expect(editor(page)?.disabled).toBe(false);
-    await type(page, "C, edited");
-    await press(entry(page, "all"));
-    await type(page, "For everyone.");
-    expect(keysWith(page, "dirty")).toEqual(["all", "chief"]);
-    expect(button(page, "Save")?.disabled).toBe(false);
-    await press(button(page, "Save"));
-    // Sent without a word of the Architect / Advisor block, and so not refused.
-    expect(host.sets()).toEqual([{ call: "globalRulesSet", all: "For everyone.", roles: [{ role: "chief", text: "C, edited" }] }]);
-    expect(page.querySelector(".rules-saved")?.textContent).toContain("Saved 2 blocks.");
-    expect(page.querySelector(".dialog-refusal")).toBeNull();
-    // The conflict is as it was, on the page and on the host.
-    expect(banner(page)).not.toBeNull();
-    expect(entry(page, "architect")?.dataset.conflict).toBe("true");
-    expect(host.rules().roles).toEqual(expect.arrayContaining([{ role: "architect", text: ARCH }, { role: "advisor", text: ADV }]));
-    expect(host.resolves()).toEqual([]);
-  });
+    // Read, and not an edit.
+    expect(keysWith(page, "dirty")).toEqual([]);
+    expect(button(page, "Save")?.disabled).toBe(true);
 
-  it.each([
-    ["Keep Architect rules", { kind: "keepArchitect" }, ARCH, `Resolved: every ${ROLE} is given the Architect rules.`],
-    ["Keep Advisor rules", { kind: "keepAdvisor" }, ADV, `Resolved: every ${ROLE} is given the Advisor rules.`],
-  ] as const)("resolves with %s: sent for the pair shown, and the block is that text from then on", async (label, choice, text, said) => {
-    const host = conflicted([], { notified: ["pantry/@chief"] });
-    const token = host.view().architectConflict!.token;
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
-    // A draft elsewhere, to see that resolving is no Save and loses none.
-    await press(entry(page, "chief"));
-    await type(page, "C, typed");
-    await press(entry(page, "architect"));
-    await press(pick(page, label));
-    expect(resolveButton(page)?.textContent).toBe(label);
-    expect(resolveButton(page)?.disabled).toBe(false);
-    await press(resolveButton(page));
-    expect(host.resolves()).toEqual([{ call: "globalRulesResolve", choice, expected_token: token }]);
-    expect(host.sets()).toEqual([]);
-    // Resolved: no banner, no mark, and the block's own editor on the text kept.
-    expect(banner(page)).toBeNull();
-    expect(resolver(page)).toBeNull();
-    expect(entry(page, "architect")?.dataset.conflict).toBeUndefined();
-    expect(entry(page, "architect")?.dataset.filled).toBe("true");
-    expect(editor(page)?.value).toBe(text);
-    expect(host.rules().roles).toEqual([{ role: "architect", text }]);
-    const status = page.querySelector(".rules-saved");
-    expect(status?.getAttribute("role")).toBe("status");
-    expect(status?.textContent).toBe(`${said} Told to re-read their role brief: pantry/@chief`);
-    // What was typed in another block is still typed, and still to be saved.
-    expect(keysWith(page, "dirty")).toEqual(["chief"]);
-    expect(await textIn(page, "chief")).toBe("C, typed");
-    expect(button(page, "Save")?.disabled).toBe(false);
-  });
-
-  it("resolves with a replacement text held to the host's limit, never empty, and sent as the host will keep it", async () => {
-    const host = conflicted();
-    const token = host.view().architectConflict!.token;
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
-    await press(entry(page, "architect"));
-    expect(replacementArea(page)).toBeNull();
-    await press(pick(page, "Write replacement text"));
-    const area = replacementArea(page)!;
-    expect(area.getAttribute("aria-label")).toBe(`Replacement rules for ${ROLE}`);
-    // Empty: nothing to send, and the way to no rules is said.
-    expect(resolveButton(page)?.disabled).toBe(true);
-    expect(resolver(page)?.querySelector(".rules-editor-foot .dialog-note")?.textContent).toBe(
-      `Write the replacement text first. To give the role no rules, choose Clear ${ROLE} rules.`,
-    );
-    await typeReplacement(page, "  \n");
-    expect(resolveButton(page)?.disabled).toBe(true);
-
-    // One byte over 2,500: said, marked, and not sent.
-    await typeReplacement(page, "é".repeat(1250) + "x");
-    expect(page.querySelector(".rules-replacement-meter .rules-meter-count")?.textContent).toBe("2,501 B of 2,500 B");
-    expect(area.getAttribute("aria-invalid")).toBe("true");
-    const over = resolver(page)?.querySelector<HTMLElement>(".rules-editor-foot .dialog-refusal");
-    expect(over?.getAttribute("role")).toBe("alert");
-    expect(over?.textContent).toBe("2,501 B is 1 B over the limit of 2,500 B. Shorten the replacement to resolve.");
-    expect(area.getAttribute("aria-describedby")).toBe(over?.id);
-    expect(resolveButton(page)?.disabled).toBe(true);
-    // Typed and not sent, it is counted and asked about at a close like any edit, and Save has no part in it.
+    // Typed in, then put back as saved.
+    await type(page, `${ARCH}\nAnd say which you would pick.`);
+    expect(keysWith(page, "dirty")).toEqual(["architect"]);
     expect(rulesTab(page)?.textContent).toBe("Global rules1 unsaved");
-    expect(page.querySelector(".settings-foot-status .dialog-note")?.textContent).toBe(`A replacement for ${ROLE} is written and not sent yet.`);
-    expect(button(page, "Save")?.disabled).toBe(true);
-
-    // Exactly at the limit it goes; here a shorter one, sent as the host keeps a block: its edges trimmed, its line ends `\n`.
-    await typeReplacement(page, "é".repeat(1250));
-    expect(area.getAttribute("aria-invalid")).toBeNull();
-    expect(resolveButton(page)?.disabled).toBe(false);
-    await typeReplacement(page, "\n\nOne text for both.\r\nWeigh, then design.  \n\n");
-    await press(resolveButton(page));
-    expect(host.resolves()).toEqual([
-      { call: "globalRulesResolve", choice: { kind: "replace", text: "One text for both.\nWeigh, then design." }, expected_token: token },
-    ]);
-    expect(host.rules().roles).toEqual([{ role: "architect", text: "One text for both.\nWeigh, then design." }]);
-    expect(resolver(page)).toBeNull();
-    expect(editor(page)?.value).toBe("One text for both.\nWeigh, then design.");
-    expect(page.querySelector(".rules-saved")?.textContent).toBe(
-      `Resolved: every ${ROLE} is given your replacement text. No running Chief, Lead or Counsel needed a note.`,
-    );
-    expect(rulesTab(page)?.textContent).toBe("Global rules");
-  });
-
-  it("clears only after it is asked about once more, and Esc or Cancel there closes the question alone", async () => {
-    const host = conflicted();
-    const token = host.view().architectConflict!.token;
-    let closed = 0;
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => (closed += 1)} />);
-    await press(entry(page, "architect"));
-    await press(pick(page, `Clear ${ROLE} rules`));
-    expect(resolveButton(page)?.textContent).toBe(`Clear ${ROLE} rules`);
-    expect(resolveButton(page)?.classList.contains("danger-button")).toBe(true);
-    await press(resolveButton(page));
-    // Asked, in the dialog, and nothing sent.
-    expect(clearConfirm(page)?.getAttribute("role")).toBe("alert");
-    expect(clearConfirm(page)?.textContent).toBe(
-      `Clear the ${ROLE} rules? The role has no rules of its own until you write some. Both texts stay readable here, and neither is put back by itself.CancelClear rules`,
-    );
-    expect(host.resolves()).toEqual([]);
-    await press(button(clearConfirm(page)!, "Cancel"));
-    expect(clearConfirm(page)).toBeNull();
-    expect(document.activeElement).toBe(resolveButton(page));
-    await press(resolveButton(page));
-    await act(async () => {
-      clearConfirm(page)?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
-    });
-    expect(clearConfirm(page)).toBeNull();
-    expect(closed).toBe(0);
-    // Another choice picked takes the question back with it.
-    await press(resolveButton(page));
-    await press(pick(page, "Keep Advisor rules"));
-    expect(clearConfirm(page)).toBeNull();
-    expect(host.resolves()).toEqual([]);
-
-    await press(pick(page, `Clear ${ROLE} rules`));
-    await press(resolveButton(page));
-    await press(button(clearConfirm(page)!, "Clear rules"));
-    expect(host.resolves()).toEqual([{ call: "globalRulesResolve", choice: { kind: "clear" }, expected_token: token }]);
-    expect(host.rules().roles).toEqual([]);
-    // Cleared: the block is empty and stays so; both originals are kept to read, and are no text of it.
-    expect(resolver(page)).toBeNull();
-    expect(editor(page)?.value).toBe("");
-    expect(entry(page, "architect")?.dataset.filled).toBeUndefined();
+    await press(button(page, "Revert to saved"));
+    expect(editor(page)?.value).toBe(ARCH);
     expect(keysWith(page, "dirty")).toEqual([]);
-    expect(page.querySelector(".rules-saved")?.textContent).toContain(`Resolved: the ${ROLE} rules are cleared.`);
-    expect(archiveToggle(page)).not.toBeNull();
-    expect(host.sets()).toEqual([]);
+
+    // Cleared and saved: an empty text under the role's own name, and no other block named.
+    await press(button(page, "Clear block"));
+    expect(editor(page)?.value).toBe("");
+    expect(page.querySelector(".rules-editor-foot .dialog-note")?.textContent).toBe("Empty: saving clears this block on the host.");
+    await press(button(page, "Save"));
+    expect(host.sets()).toEqual([{ call: "globalRulesSet", roles: [{ role: "architect", text: "" }] }]);
+    expect(page.querySelector(".rules-saved")?.textContent).toBe("Saved 1 block. Told to re-read their role brief: pantry/@chief");
+    expect(entry(page, "architect")?.getAttribute("aria-label")).toBe(`${ROLE}: empty`);
+    expect(host.rules().roles).toEqual([{ role: "reviewer", text: "R" }]);
+
+    // Written anew and saved, as the host will keep it.
+    await type(page, "  Weigh, then design.\r\n");
+    await press(button(page, "Save"));
+    expect(host.sets().at(-1)).toEqual({ call: "globalRulesSet", roles: [{ role: "architect", text: "Weigh, then design." }] });
+    expect(editor(page)?.value).toBe("Weigh, then design.");
+    expect(sizeOf(page, "architect")).toBe("19 / 2,500");
+    expect(kindsSent(host)).toEqual(["globalRulesGet", "globalRulesSet"]);
   });
 
-  it("is refused in the host's words when the pair changed elsewhere, keeps what was typed, and resolves the pair read again", async () => {
-    const host = conflicted([{ role: "chief", text: "C" }]);
-    const first = host.view().architectConflict!.token;
-    let closed = 0;
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => (closed += 1)} />);
-    await press(entry(page, "chief"));
-    await type(page, "C, typed");
-    await press(entry(page, "architect"));
-    await press(pick(page, "Write replacement text"));
-    await typeReplacement(page, "Mine.");
-    // Another window changes the Advisor text before this one resolves.
-    host.put("advisor", "Changed elsewhere.");
-    await press(pick(page, "Keep Advisor rules"));
-    await press(resolveButton(page));
-    expect(host.resolves()).toEqual([{ call: "globalRulesResolve", choice: { kind: "keepAdvisor" }, expected_token: first }]);
-    const refusal = resolver(page)?.querySelector<HTMLElement>(".rules-conflict-refused .dialog-refusal");
-    expect(refusal?.getAttribute("role")).toBe("alert");
-    expect(refusal?.textContent).toBe(`Not resolved: ${CONFLICT_STALE}`);
-    // Nothing is resolved, here or on the host, and nothing typed is lost.
-    expect(banner(page)).not.toBeNull();
-    expect(host.rules().roles).toEqual(expect.arrayContaining([{ role: "architect", text: ARCH }, { role: "advisor", text: "Changed elsewhere." }]));
-    expect(original(page, "advisor")?.querySelector(".rules-original-text")?.textContent).toBe(ADV);
-    expect(keysWith(page, "dirty")).toEqual(["chief"]);
-    // A refusal is not closed over: the dialog stays for it.
-    await press(button(page, "Close"));
-    expect(closed).toBe(0);
-    await press(button(page, "Keep editing"));
-
-    await press(button(resolver(page)!, "Read the rules again"));
-    await settle();
-    expect(host.reads()).toBe(2);
-    expect(resolver(page)?.querySelector(".rules-conflict-refused")).toBeNull();
-    expect(original(page, "advisor")?.querySelector(".rules-original-text")?.textContent).toBe("Changed elsewhere.");
-    expect(original(page, "advisor")?.querySelector(".rules-original-head")?.textContent).toBe("Advisor rules 18 B");
-    expect(await textIn(page, "chief")).toBe("C, typed");
-    await press(entry(page, "architect"));
-    await press(pick(page, "Write replacement text"));
-    expect(replacementArea(page)?.value).toBe("Mine.");
-    // The pair now shown is the pair resolved.
-    const second = host.view().architectConflict!.token;
-    expect(second).not.toBe(first);
-    await press(pick(page, "Keep Advisor rules"));
-    await press(resolveButton(page));
-    expect(host.resolves().at(-1)).toEqual({ call: "globalRulesResolve", choice: { kind: "keepAdvisor" }, expected_token: second });
-    expect(host.rules().roles).toEqual(expect.arrayContaining([{ role: "architect", text: "Changed elsewhere." }]));
-    expect(banner(page)).toBeNull();
-  });
-
-  it("says so when the conflict was already resolved elsewhere, and shows the rules as they are on reading again", async () => {
-    const host = conflicted();
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
-    await press(entry(page, "architect"));
-    host.put("advisor", "");
-    await press(pick(page, "Keep Architect rules"));
-    await press(resolveButton(page));
-    expect(resolver(page)?.querySelector(".rules-conflict-refused .dialog-refusal")?.textContent).toBe(`Not resolved: ${CONFLICT_NONE}`);
-    await press(button(resolver(page)!, "Read the rules again"));
-    await settle();
-    expect(banner(page)).toBeNull();
-    expect(resolver(page)).toBeNull();
-    expect(await textIn(page, "architect")).toBe(ARCH);
-  });
-
-  it("is never filled, replaced or dismissed by Use recommended rules, nor by the Save after it", async () => {
-    const host = conflicted([{ role: "chief", text: "C, saved" }]);
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
-    // Said before the press: nine other blocks, and this one left as it is.
-    expect(recommend(page)?.querySelector(".rules-recommend-state")?.textContent).toBe(
-      `Fills 8 empty fields and replaces 1 field with different text.Leaves ${ROLE} as it is, until its conflict is resolved.`,
-    );
+  it("is filled and replaced by Use recommended rules as every other block is, and saved by the one Save", async () => {
+    // Nothing held: it is one of the ten filled at a press.
+    const empty = rulesHost({ all: "", roles: [] });
+    let page = await mount(<AppSettingsDialog key="empty" bridge={empty.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
+    expect(recommendSays(page)).toBe("Fills 10 empty fields.");
     await press(useRecommended(page));
-    expect(recommendConfirm(page)?.textContent).toContain("Replace existing text in Chief and fill 8 empty fields with recommended rules?");
-    await press(button(page, "Replace"));
-    const rest = TEN.filter((key) => key !== "architect");
-    expect(keysWith(page, "dirty")).toEqual(rest);
-    expect(useRecommended(page)?.disabled).toBe(true);
-    // The conflict is where it was: both originals shown, nothing chosen, nothing sent.
-    expect(banner(page)).not.toBeNull();
-    expect(entry(page, "architect")?.dataset.conflict).toBe("true");
-    await press(entry(page, "architect"));
-    expect(original(page, "architect")?.querySelector(".rules-original-text")?.textContent).toBe(ARCH);
-    expect(original(page, "advisor")?.querySelector(".rules-original-text")?.textContent).toBe(ADV);
-    expect([...resolver(page)!.querySelectorAll<HTMLInputElement>("input[type=radio]")].some((one) => one.checked)).toBe(false);
-    expect(host.calls).toEqual([{ call: "globalRulesGet" }]);
-
+    expect(keysWith(page, "dirty")).toEqual([...TEN]);
+    expect(await textIn(page, "architect")).toBe(APPROVED.architect);
     await press(button(page, "Save"));
-    expect(host.sets()).toEqual([
-      { call: "globalRulesSet", all: APPROVED.all, roles: approvedRoles("chief", "counsel", "lead", "worker", "frontend", "reviewer", "tester", "designer") },
-    ]);
-    expect(page.querySelector(".rules-saved")?.textContent).toContain("Saved 9 blocks.");
-    expect(host.resolves()).toEqual([]);
-    expect(host.rules().roles).toEqual(expect.arrayContaining([{ role: "architect", text: ARCH }, { role: "advisor", text: ADV }]));
-    expect(host.view().architectConflict).toBeDefined();
-    expect(banner(page)).not.toBeNull();
-    expect(resolver(page)).not.toBeNull();
-    // With all the rest as recommended there is nothing more to use: the block in conflict is not offered.
-    expect(useRecommended(page)?.disabled).toBe(true);
-  });
-
-  it("waits for a resolve already sent before it closes, with nothing else to press meanwhile", async () => {
-    const host = conflicted();
-    let closed = 0;
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => (closed += 1)} />);
-    await press(entry(page, "all"));
-    await type(page, "For everyone.");
-    await press(entry(page, "architect"));
-    await press(pick(page, "Keep Architect rules"));
-    const answer = host.hold("globalRulesResolve");
-    await press(resolveButton(page));
-    expect(resolveButton(page)?.textContent).toBe("Resolving…");
-    expect(resolveButton(page)?.disabled).toBe(true);
-    expect(resolver(page)?.querySelector<HTMLFieldSetElement>("fieldset.rules-conflict-picks")?.disabled).toBe(true);
-    // The one Save keeps its name, and waits: one call to the host at a time.
-    expect(button(page, "Save")?.disabled).toBe(true);
-    expect(useRecommended(page)?.disabled).toBe(true);
-    await press(button(page, "Close"));
-    expect(closed).toBe(0);
-    expect(button(page, "Discard and close")).toBeUndefined();
-    await act(async () => {
-      answer();
-    });
-    await settle();
-    // Resolved; the block typed in before is still unsaved, and is asked about.
-    expect(host.rules().roles).toEqual([{ role: "architect", text: ARCH }]);
-    expect(closed).toBe(0);
-    expect(page.querySelector(".settings-leave")?.textContent).toContain("1 global rules block is edited and not saved.");
-  });
-});
-
-describe("the earlier Architect and Advisor rules, after their conflict was resolved", () => {
-  const ARCHIVE: RoleRulesArchive = { resolvedAtMs: RESOLVED_AT, architect: ARCH, advisor: ADV };
-
-  it("are folded above the block's editor, and open on both originals with when they were resolved, read-only", async () => {
-    const host = rulesHost({ all: "", roles: [{ role: "architect", text: "Kept." }] }, { archive: ARCHIVE });
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
-    // The block's alone: no other block shows them.
-    expect(archiveToggle(page)).toBeNull();
-    await press(entry(page, "architect"));
-    const toggle = archiveToggle(page)!;
-    expect(toggle.textContent).toBe("Earlier Architect and Advisor rules");
-    expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    expect(toggle.getAttribute("aria-controls")).toBe(archivePanel(page)?.id);
-    expect(archivePanel(page)?.hidden).toBe(true);
-    expect(archivePanel(page)?.textContent).toBe("");
-    expect(editor(page)?.value).toBe("Kept.");
-
-    await press(toggle);
-    expect(toggle.getAttribute("aria-expanded")).toBe("true");
-    const panel = archivePanel(page)!;
-    expect(panel.hidden).toBe(false);
-    expect(panel.querySelector(".rules-builtin-note")?.textContent).toBe(
-      `Read-onlyKept as they were when their conflict was resolved on ${formatLocalTime(RESOLVED_AT)}. Neither is in use, and neither is put back by itself.`,
-    );
-    expect(panel.querySelector("time")?.getAttribute("datetime")).toBe(new Date(RESOLVED_AT).toISOString());
-    for (const [whose, title, text] of [["architect", "Architect rules", ARCH], ["advisor", "Advisor rules", ADV]] as const) {
-      const one = panel.querySelector<HTMLElement>(`.rules-original[data-original="${whose}"]`)!;
-      expect(one.querySelector(".rules-original-head")?.textContent).toBe(`${title} ${utf8Bytes(text)} B`);
-      expect(one.querySelector(".rules-original-text")?.textContent).toBe(text);
-      expect(one.querySelector<HTMLElement>(".rules-original-text")?.tabIndex).toBe(0);
-    }
-    // To read: nothing in it is typed in, chosen or pressed, and none of it is a draft.
-    expect(panel.querySelector("textarea, input, select, button, [contenteditable]")).toBeNull();
-    expect(keysWith(page, "dirty")).toEqual([]);
-    expect(editor(page)?.value).toBe("Kept.");
-    expect(page.querySelector(".rules-meter-count")?.textContent).toBe("5 / 2,500 B");
-    await press(toggle);
-    expect(archivePanel(page)?.hidden).toBe(true);
-    expect(host.calls).toEqual([{ call: "globalRulesGet" }]);
-  });
-
-  it("are never put back in use after a clear: the block stays empty through reads, edits of other blocks and saves", async () => {
-    const host = rulesHost({ all: "", roles: [] }, { archive: ARCHIVE });
-    let page = await mount(<AppSettingsDialog key="one" bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
-    expect(banner(page)).toBeNull();
-    expect(keysWith(page, "filled")).toEqual([]);
-    await press(entry(page, "architect"));
-    expect(editor(page)?.value).toBe("");
-    expect(archiveToggle(page)).not.toBeNull();
-    await press(entry(page, "chief"));
-    await type(page, "C");
-    await press(button(page, "Save"));
-    expect(host.sets()).toEqual([{ call: "globalRulesSet", roles: [{ role: "chief", text: "C" }] }]);
-    expect(host.rules().roles).toEqual([{ role: "chief", text: "C" }]);
-    // Opened again: empty still, with the originals still there to read.
+    expect(empty.sets()).toEqual([{ call: "globalRulesSet", all: APPROVED.all, roles: NINE_ROLES }]);
+    expect(empty.rules().roles).toContainEqual({ role: "architect", text: APPROVED.architect });
     act(() => root?.unmount());
     root = null;
     document.body.replaceChildren();
-    page = await mount(<AppSettingsDialog key="two" bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
-    expect(keysWith(page, "filled")).toEqual(["chief"]);
-    expect(await textIn(page, "architect")).toBe("");
-    await press(archiveToggle(page));
-    expect(archivePanel(page)?.querySelector('.rules-original[data-original="architect"] .rules-original-text')?.textContent).toBe(ARCH);
+
+    // A text of the person's own in it, with every other block as recommended: asked about by its name, then replaced.
+    const others = approvedRoles("chief", "counsel", "lead", "worker", "frontend", "reviewer", "tester", "designer");
+    const own = rulesHost({ all: APPROVED.all, roles: [...others, { role: "architect", text: "Mine." }] });
+    page = await mount(<AppSettingsDialog key="own" bridge={own.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
+    expect(recommendSays(page)).toBe("Replaces 1 field with different text.");
+    await press(useRecommended(page));
+    expect(recommendConfirm(page)?.textContent).toBe(
+      `Replace existing text in ${ROLE} with recommended rules? Changes stay as drafts until you Save.CancelReplace`,
+    );
+    expect(own.sets()).toEqual([]);
+    await press(button(page, "Replace"));
+    expect(keysWith(page, "dirty")).toEqual(["architect"]);
+    expect(await textIn(page, "architect")).toBe(APPROVED.architect);
+    // A draft like any typed: put back as saved, staged again, and saved.
+    await press(button(page, "Revert to saved"));
+    expect(editor(page)?.value).toBe("Mine.");
+    await press(useRecommended(page));
+    await press(button(page, "Replace"));
+    await press(button(page, "Save"));
+    expect(own.sets()).toEqual([{ call: "globalRulesSet", roles: [{ role: "architect", text: APPROVED.architect }] }]);
+    expect(recommendSays(page)).toBe(ALREADY_RECOMMENDED);
+    expect(useRecommended(page)?.disabled).toBe(true);
+  });
+
+  it("is drawn as any other block, with no chooser, origin or earlier text, also where the host sends a backup of earlier rules", async () => {
+    const rules: GlobalRules = { all: "", roles: [{ role: "architect", text: ARCH }, { role: "reviewer", text: "R" }] };
+    const shapes: Record<string, { architect: string[]; reviewer: string[] }> = {};
+    for (const [name, archive] of [["plain", undefined], ["backup", EARLIER]] as const) {
+      const host = rulesHost(rules, { builtIn: ROLE_BUILT_IN, ...(archive ? { archive } : {}) });
+      const page = await mount(<AppSettingsDialog key={name} bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
+      // The list: ten blocks, each line made of the same parts, and nothing on the page above them but the offer.
+      expect([...page.querySelectorAll<HTMLElement>(".rules-entry")].map((one) => one.dataset.key)).toEqual([...TEN]);
+      expect(entryShape(page, "architect")).toEqual(entryShape(page, "reviewer"));
+      expect(rulesPanel(page)?.querySelector(".settings-panel")?.firstElementChild).toBe(recommend(page));
+
+      // Whichever block is shown: nothing to choose between, nothing dated, nothing said aloud, and no word of the earlier texts.
+      for (const key of TEN) {
+        await press(entry(page, key));
+        expect(rulesPanel(page)?.querySelector('input, fieldset, time, [role="alert"], [role="note"]'), key).toBeNull();
+        expect(page.textContent, key).not.toContain(EARLIER.architect);
+        expect(page.textContent, key).not.toContain(EARLIER.advisor);
+      }
+
+      // Its pane: the one editor, and above it one disclosure alone, the built-in instructions.
+      await press(entry(page, "reviewer"));
+      const reviewer = paneShape(page);
+      await press(entry(page, "architect"));
+      const architect = paneShape(page);
+      shapes[name] = { architect, reviewer };
+      expect(architect).toEqual(reviewer);
+      expect(page.querySelectorAll(".rules-editor textarea").length).toBe(1);
+      const folds = [...page.querySelectorAll<HTMLButtonElement>(".rules-editor button[aria-expanded]")];
+      expect(folds.map((one) => one.getAttribute("aria-label"))).toEqual([`Built-in instructions for ${ROLE}`]);
+      expect(buttonsIn(page.querySelector(".rules-editor"))).toEqual(["Built-in instructions", "Clear block"]);
+      await press(folds[0]);
+      expect(builtInText(page)?.textContent).toBe(ROLE_BUILT_IN.roles[0]?.text);
+      expect(builtInText(page)?.getAttribute("aria-label")).toBe(`Built-in instructions for ${ROLE}, read-only`);
+      expect(page.textContent).not.toContain(EARLIER.architect);
+      await press(folds[0]);
+
+      // Edited and saved with the backup on the wire: the block's own text, under its own name.
+      await type(page, "Weigh, then design.");
+      await press(button(page, "Save"));
+      expect(host.sets()).toEqual([{ call: "globalRulesSet", roles: [{ role: "architect", text: "Weigh, then design." }] }]);
+      expect(page.querySelector(".rules-saved")?.textContent).toBe("Saved 1 block. No running Chief, Lead or Counsel needed a note.");
+      expect(paneShape(page)).toEqual(architect);
+      expect(page.textContent).not.toContain(EARLIER.advisor);
+      expect(kindsSent(host)).toEqual(["globalRulesGet", "globalRulesSet"]);
+      act(() => root?.unmount());
+      root = null;
+      document.body.replaceChildren();
+    }
+    // The backup changes nothing drawn.
+    expect(shapes.backup).toEqual(shapes.plain);
+  });
+
+  it("leaves every other block as it was: each is saved alone, and none moves with it", async () => {
+    const start: GlobalRules = { all: "For all.", roles: TEN.filter((key) => key !== "all").map((role) => ({ role, text: `For ${role}.` })) };
+    const host = rulesHost(start, { archive: EARLIER });
+    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
+    expect(keysWith(page, "filled")).toEqual([...TEN]);
+    const rest = TEN.filter((key) => key !== "architect");
+
+    // The role's block saved: no other is sent, and each reads as before.
+    await press(entry(page, "architect"));
+    await type(page, "Weigh, then design.");
+    expect(keysWith(page, "dirty")).toEqual(["architect"]);
+    await press(button(page, "Save"));
+    expect(host.sets()).toEqual([{ call: "globalRulesSet", roles: [{ role: "architect", text: "Weigh, then design." }] }]);
+    for (const key of rest) {
+      expect(await textIn(page, key), key).toBe(`For ${key}.`);
+    }
+    expect(host.rules().all).toBe("For all.");
+    expect(host.rules().roles.filter((one) => one.role !== "architect")).toEqual(start.roles.filter((one) => one.role !== "architect"));
+
+    // Another block saved: the role's is not sent with it, and stays as saved.
+    await press(entry(page, "reviewer"));
+    await type(page, "Review it twice.");
+    await press(button(page, "Save"));
+    expect(host.sets().at(-1)).toEqual({ call: "globalRulesSet", roles: [{ role: "reviewer", text: "Review it twice." }] });
+    expect(await textIn(page, "architect")).toBe("Weigh, then design.");
+    expect(keysWith(page, "dirty")).toEqual([]);
   });
 });
 

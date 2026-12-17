@@ -162,9 +162,6 @@ impl Board {
         route: &Route,
         blind: bool,
     ) -> Result<(Option<Member>, Option<Member>), BoardError> {
-        if route.role.effective() == MemberRole::Architect && self.has_architect_rules_conflict()? {
-            return Ok((None, None));
-        }
         let holders = self.holders(project_id, route.role, route.tier)?;
         let mut fallback_backup = None;
         let mut blocked_runner = None;
@@ -263,8 +260,6 @@ impl Board {
 
         // 2. Routed tasks waiting for a slot that currently resolves to `primary`.
         if let Some(runner) = self.slot_runner(&primary)? {
-            let architect_conflict =
-                primary.role.effective() == MemberRole::Architect && self.has_architect_rules_conflict()?;
             for task in self.ledger.waiting_for_a_slot(primary.project_id)? {
                 if Some(task.id) == but || !self.ledger.task_dependencies_unfinished(task.id)?.is_empty() {
                     continue;
@@ -273,11 +268,6 @@ impl Board {
                     continue;
                 }
                 let Some(was) = task.route else { continue };
-                // Hold unassigned waiting Architect / Advisor routes in place while a global rules
-                // conflict is unresolved (preserving FIFO and `needs`).
-                if architect_conflict && was.role.effective() == MemberRole::Architect {
-                    continue;
-                }
                 let route = self.route_for(primary.project_id, was.role, was.asked.or(was.tier))?;
                 let holds_route = self
                     .holders(primary.project_id, route.role, route.tier)?
@@ -317,12 +307,8 @@ impl Board {
     /// Re-evaluates routes on all waiting routed tasks and dispatches at most one FIFO task
     /// to every free taking slot in `project_id` (`A2-01`).
     pub(super) fn dispatch_all_free_slots(&self, project_id: i64) -> Result<(), BoardError> {
-        let architect_conflict = self.has_architect_rules_conflict()?;
         for task in self.ledger.waiting_for_a_slot(project_id)? {
             let Some(was) = task.route else { continue };
-            if architect_conflict && was.role.effective() == MemberRole::Architect {
-                continue;
-            }
             let route = self.route_for(project_id, was.role, was.asked.or(was.tier))?;
             if route != was {
                 self.ledger.task_set_route(task.id, Some(route))?;

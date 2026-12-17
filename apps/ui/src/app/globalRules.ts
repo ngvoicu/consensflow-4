@@ -1,21 +1,14 @@
 // The person's global rules as the Settings dialog holds them: ten blocks (one for all roles,
 // one for each role a person can pick), what the host keeps of each, and what the person has
-// typed since. The Architect / Advisor role has one block: rules a host still keeps apart for
-// `advisor` reach it through that block (`GlobalRulesView.architectOrigin`), or, where they
-// differ from the `architect` ones, as a conflict the person resolves (`architectConflict`).
+// typed since. Architect / Advisor is one role with one block, kept under `architect`.
 
 import type { BoardCall } from "../bindings/BoardCall";
 import type { GlobalRules } from "../bindings/GlobalRules";
 import type { RoleRules } from "../bindings/RoleRules";
-import type { RoleRulesConflict } from "../bindings/RoleRulesConflict";
-import type { RulesConflictChoice } from "../bindings/RulesConflictChoice";
 import { isSelectableRole, type SelectableMemberRole } from "./roles";
 
 /** One rules block: the one shared by all roles, or a role's own. */
 export type RuleKey = "all" | SelectableMemberRole;
-
-/** The one block an unresolved Architect / Advisor conflict stands in for: not typed in, staged or saved until it is resolved. */
-export const CONFLICT_KEY: RuleKey = "architect";
 
 export interface RuleEntry {
   key: RuleKey;
@@ -62,10 +55,7 @@ export function noRules(): RulesByKey {
   return out;
 }
 
-/**
- * The host's rules by block. The host names only the roles that hold text, and gives the
- * Architect / Advisor rules under `architect` alone: none while the two original texts conflict.
- */
+/** The host's rules by block. The host names only the roles that hold text. */
 export function rulesByKey(rules: GlobalRules): RulesByKey {
   const out = noRules();
   out.all = rules.all;
@@ -217,8 +207,7 @@ export const RECOMMENDED_RULES: Readonly<RulesByKey> = {
 /**
  * What a press of "Use recommended rules" would change now: every block whose normalized text
  * differs from `RECOMMENDED_RULES`, split into those currently empty and those holding text
- * that would be overwritten (saved on the host or typed as a draft). A block in `skip` is left
- * as it is: the one an unresolved conflict stands in for reads as empty and is not to be filled.
+ * that would be overwritten (saved on the host or typed as a draft).
  */
 export interface RecommendedDiff {
   drafts: Partial<RulesByKey>;
@@ -226,14 +215,11 @@ export interface RecommendedDiff {
   replacing: RuleKey[];
 }
 
-export function recommendedDiff(saved: RulesByKey, drafts: Partial<RulesByKey>, skip: RuleKey | null = null): RecommendedDiff {
+export function recommendedDiff(saved: RulesByKey, drafts: Partial<RulesByKey>): RecommendedDiff {
   const next: Partial<RulesByKey> = {};
   const empty: RuleKey[] = [];
   const replacing: RuleKey[] = [];
   for (const { key } of RULE_ENTRIES) {
-    if (key === skip) {
-      continue;
-    }
     const draft = drafts[key];
     const current = draft === undefined ? saved[key] : normalizeRules(draft);
     const target = RECOMMENDED_RULES[key];
@@ -256,23 +242,4 @@ export function recommendedDiff(saved: RulesByKey, drafts: Partial<RulesByKey>, 
  */
 export function recommendedDrafts(saved: RulesByKey, drafts: Partial<RulesByKey>): Partial<RulesByKey> {
   return recommendedDiff(saved, drafts).drafts;
-}
-
-/** How an Architect / Advisor rules conflict is resolved: one original kept, a text written in their place, or none. */
-export type ConflictPick = RulesConflictChoice["kind"];
-
-export type RulesResolveCall = Extract<BoardCall, { call: "globalRulesResolve" }>;
-
-/**
- * The call that resolves `conflict` as picked, for the pair of texts the person was shown (its
- * `token`: the host refuses the call when either has changed since). `replacement` is sent as
- * the host will keep it, and only with "replace"; `null` where that text is empty (which would
- * clear the rules, and is "clear"'s to ask) or over `maxBytes`.
- */
-export function rulesResolveCall(conflict: RoleRulesConflict, pick: ConflictPick, replacement: string, maxBytes: number): RulesResolveCall | null {
-  if (pick !== "replace") {
-    return { call: "globalRulesResolve", choice: { kind: pick }, expected_token: conflict.token };
-  }
-  const { kept, filled, over } = blockState("", replacement, maxBytes);
-  return filled && !over ? { call: "globalRulesResolve", choice: { kind: "replace", text: kept }, expected_token: conflict.token } : null;
 }

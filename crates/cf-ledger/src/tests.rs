@@ -3615,178 +3615,386 @@ fn legacy_advisor_rows_reopen_without_rewrite_and_pool_in_slots_and_holds() {
 }
 
 #[test]
-fn global_rules_a2_origin_identical_conflict_patch_and_atomic_resolve() {
-    use cf_proto::{RoleRulesArchive, RulesConflictChoice, GLOBAL_RULES_BLOCK_MAX_BYTES};
+fn global_rules_oe09_one_time_transition_archive_and_idempotent_reopen() {
+    use cf_proto::RoleRulesArchive;
 
-    // Standard SHA-256 test vector ("abc").
-    assert_eq!(crate::projects::sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-
-    let ledger = Ledger::in_memory().unwrap();
-    let put_raw = |json: &str| {
-        ledger
-            .exec(
+    let reopen_with = |seed_json: &str| -> (tempfile::TempDir, std::path::PathBuf, Ledger) {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        {
+            let conn = Connection::open(&path).unwrap();
+            let _ = Ledger::open(&path).unwrap();
+            conn.execute(
                 "INSERT INTO app_settings (key, value) VALUES ('global_rules', ?1)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [json],
+                [seed_json],
             )
             .unwrap();
+        }
+        let ledger = Ledger::open(&path).unwrap();
+        (tmp, path, ledger)
+    };
+    let raw_string = |ledger: &Ledger| -> String {
+        ledger
+            .one("SELECT value FROM app_settings WHERE key = 'global_rules'", [], |row| Ok(Ok(row.get(0)?)))
+            .unwrap()
+            .expect("global_rules row")
     };
 
-    // 1. Unset / unset -> empty.
-    assert_eq!(ledger.global_rules_state().unwrap(), GlobalRulesState::default());
-
-    // 2. Identical nonempty -> 1 block, no conflict, no origin, no disk write.
-    let identical_json = r#"{"v":1,"roles":{"architect":"Compare options.","advisor":"Compare options."}}"#;
-    put_raw(identical_json);
-    let state = ledger.global_rules_state().unwrap();
-    assert_eq!(state.architect_origin, None);
-    assert_eq!(state.architect_conflict, None);
-    assert_eq!(state.rules.for_role(MemberRole::Architect), ("", "Compare options."));
-    assert_eq!(state.for_stored_role(MemberRole::Advisor), ("", "Compare options."));
-    assert_eq!(stored_global_rules(&ledger), serde_json::from_str::<serde_json::Value>(identical_json).unwrap());
-
-    // 3. Sole nonempty legacy `advisor` -> applies to `architect` with origin = Some(Advisor), no disk write.
-    let sole_adv_json = r#"{"v":2,"extra":true,"roles":{"advisor":"Stay read-only.","wizard":"Cast."}}"#;
-    put_raw(sole_adv_json);
-    let state = ledger.global_rules_state().unwrap();
-    assert_eq!(state.architect_origin, Some(MemberRole::Advisor));
-    assert_eq!(state.architect_conflict, None);
-    assert_eq!(state.rules.for_role(MemberRole::Architect), ("", "Stay read-only."));
-    assert_eq!(state.for_stored_role(MemberRole::Architect), ("", "Stay read-only."));
-    assert_eq!(state.for_stored_role(MemberRole::Advisor), ("", "Stay read-only."));
-    assert_eq!(stored_global_rules(&ledger), serde_json::from_str::<serde_json::Value>(sole_adv_json).unwrap());
-
-    // Patching `all` leaves sole legacy `advisor` untouched.
-    let after_all = ledger.global_rules_patch_state(Some("Be brief."), &[]).unwrap();
-    assert_eq!(after_all.architect_origin, Some(MemberRole::Advisor));
-    assert_eq!(stored_global_rules(&ledger)["roles"]["advisor"], serde_json::json!("Stay read-only."));
-
-    // Explicit patch of `architect` (set) writes active `architect` and removes active `advisor`, keeping unknown fields.
-    let after_set = ledger.global_rules_patch_state(None, &[role_rules(MemberRole::Architect, "Unified.")]).unwrap();
-    assert_eq!(after_set.architect_origin, None);
-    assert_eq!(after_set.rules.for_role(MemberRole::Architect), ("Be brief.", "Unified."));
-    assert_eq!(
-        stored_global_rules(&ledger),
-        serde_json::json!({"v": 2, "extra": true, "all": "Be brief.", "roles": {"architect": "Unified.", "wizard": "Cast."}})
-    );
-
-    // Explicit clear on sole legacy `advisor` removes active `advisor` too.
-    put_raw(sole_adv_json);
-    let after_clear = ledger.global_rules_patch_state(None, &[role_rules(MemberRole::Architect, "")]).unwrap();
-    assert_eq!(after_clear.architect_origin, None);
-    assert_eq!(after_clear.rules.for_role(MemberRole::Architect), ("", ""));
-    assert_eq!(stored_global_rules(&ledger), serde_json::json!({"v": 2, "extra": true, "roles": {"wizard": "Cast."}}));
-
-    // 4. Differing nonempty -> conflict preserved untouched; unrelated roles & `all` editable; `architect` refused.
-    let arch_2500 = "a".repeat(GLOBAL_RULES_BLOCK_MAX_BYTES);
-    let adv_2500 = "b".repeat(GLOBAL_RULES_BLOCK_MAX_BYTES);
-    let conflict_val = serde_json::json!({
-        "v": 2,
-        "keep_me": {"nested": [1, 2]},
-        "all": "Shared.",
-        "roles": {
-            "architect": arch_2500,
-            "advisor": adv_2500,
-            "worker": "Write code.",
-            "future_role": "Stay."
+    // 1. Actual v4.0.0-alpha.33 stock default pair (architect + advisor) on layout 44 upgrade -> 45:
+    //    active architect starts empty, advisor removed, both backed up once in archive,
+    //    other roles and unknown JSON keys preserved, reopen is an idempotent NO-OP.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        let stock_arch = "Design cohesive modules with clear boundaries and minimal coupling. Favor extensible designs grounded in actual requirements. Avoid premature abstractions.";
+        let stock_adv = "Consider existing solutions before proposing new ones. Evaluate alternatives against simplicity, effectiveness, maintainability and long-term cost.";
+        let seed = serde_json::json!({
+            "v": 1,
+            "extra": {"keep": [1, 2]},
+            "all": "Answer in English.",
+            "roles": {
+                "architect": stock_arch,
+                "advisor": stock_adv,
+                "worker": "Run tests.",
+                "reviewer": "Cite lines.",
+                "future_role": "Stay."
+            }
+        });
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(concat!(include_str!("../layouts/44.sql"), "PRAGMA user_version = 44;")).unwrap();
+            conn.execute("INSERT INTO app_settings (key, value) VALUES ('global_rules', ?1)", [seed.to_string()])
+                .unwrap();
         }
-    });
-    put_raw(&conflict_val.to_string());
-    let state = ledger.global_rules_state().unwrap();
-    let conflict = state.architect_conflict.clone().expect("conflict expected");
-    assert_eq!(conflict.architect, arch_2500);
-    assert_eq!(conflict.architect_bytes, 2500);
-    assert_eq!(conflict.advisor, adv_2500);
-    assert_eq!(conflict.advisor_bytes, 2500);
-    assert_eq!(conflict.token.len(), 64);
-    // Effective rules omit `architect` during conflict (never last-wins or concatenated).
-    assert_eq!(state.rules.for_role(MemberRole::Architect), ("Shared.", ""));
-    // Raw stored-role lookup keeps each running primary on its own original block!
-    assert_eq!(state.for_stored_role(MemberRole::Architect), ("Shared.", arch_2500.as_str()));
-    assert_eq!(state.for_stored_role(MemberRole::Advisor), ("Shared.", adv_2500.as_str()));
-    assert_eq!(state.for_stored_role(MemberRole::Worker), ("Shared.", "Write code."));
-    assert_eq!(stored_global_rules(&ledger), conflict_val);
+        let ledger = Ledger::open(&path).unwrap();
+        let state = ledger.global_rules_state().unwrap();
+        assert_eq!(state.rules.for_role(MemberRole::Architect), ("Answer in English.", ""));
+        assert_eq!(state.rules.for_role(MemberRole::Advisor), ("Answer in English.", ""));
+        assert_eq!(state.rules.for_role(MemberRole::Worker), ("Answer in English.", "Run tests."));
+        assert_eq!(state.rules.for_role(MemberRole::Reviewer), ("Answer in English.", "Cite lines."));
+        let archive = state.architect_archive.clone().expect("archive written once");
+        assert!(archive.resolved_at_ms > 0, "expected real epoch ms timestamp");
+        assert_eq!(archive.architect, stock_arch);
+        assert_eq!(archive.advisor, stock_adv);
+        let raw_once = stored_global_rules(&ledger);
+        assert_eq!(raw_once["v"], serde_json::json!(1));
+        assert_eq!(raw_once["extra"], serde_json::json!({"keep": [1, 2]}));
+        assert_eq!(raw_once["roles"]["future_role"], serde_json::json!("Stay."));
+        assert!(raw_once["roles"].get("architect").is_none());
+        assert!(raw_once["roles"].get("advisor").is_none());
+        assert_eq!(raw_once["architect_merge_archive"]["v"], serde_json::json!(1));
+        let raw_str_once = raw_string(&ledger);
+        drop(ledger);
 
-    // Editing `architect` (set or clear) is refused atomically without modifying `all` or anything else.
-    assert!(matches!(
-        ledger.global_rules_patch_state(Some("Nope."), &[role_rules(MemberRole::Architect, "New.")]),
-        Err(LedgerError::RulesConflict)
-    ));
-    assert!(matches!(
-        ledger.global_rules_patch_state(None, &[role_rules(MemberRole::Architect, "")]),
-        Err(LedgerError::RulesConflict)
-    ));
-    assert_eq!(stored_global_rules(&ledger), conflict_val);
+        // Reopen is an idempotent NO-OP (exact same JSON string & resolved_at_ms).
+        let reopened = Ledger::open(&path).unwrap();
+        assert_eq!(raw_string(&reopened), raw_str_once);
+        assert_eq!(reopened.global_rules_state().unwrap(), state);
+    }
 
-    // Unrelated roles and `all` stay editable during conflict!
-    let updated =
-        ledger.global_rules_patch_state(Some("Shared v2."), &[role_rules(MemberRole::Worker, "Run tests.")]).unwrap();
-    assert_eq!(updated.architect_conflict.as_ref().map(|c| &c.token), Some(&conflict.token));
-    assert_eq!(updated.rules.for_role(MemberRole::Worker), ("Shared v2.", "Run tests."));
+    // 2. alpha.33 custom pair & unresolved alpha.34 conflict on layout 45 ->
+    //    active architect empty, advisor removed, both backed up once;
+    //    post-transition save / "Use recommended rules" / clear + reopen never reapplies old text
+    //    and keeps the archive intact.
+    {
+        let seed = r#"{"v":1,"all":"Be concise.","roles":{"architect":"Custom arch.","advisor":"Custom adv."}}"#;
+        let (_tmp, path, ledger) = reopen_with(seed);
+        let state = ledger.global_rules_state().unwrap();
+        assert_eq!(state.rules.for_role(MemberRole::Architect), ("Be concise.", ""));
+        let archive = state.architect_archive.clone().expect("archive");
+        assert_eq!((archive.architect.as_str(), archive.advisor.as_str()), ("Custom arch.", "Custom adv."));
+        assert!(stored_global_rules(&ledger).get("roles").is_none(), "empty roles object removed");
 
-    // Stale token & oversize Replace rejected without modification.
-    let before_resolve = stored_global_rules(&ledger);
-    assert!(matches!(
-        ledger.global_rules_resolve(&RulesConflictChoice::KeepArchitect, "wrong-token", 9_000),
-        Err(LedgerError::RulesConflictStale)
-    ));
-    assert!(matches!(
-        ledger.global_rules_resolve(
-            &RulesConflictChoice::Replace { text: "x".repeat(GLOBAL_RULES_BLOCK_MAX_BYTES + 1) },
-            &conflict.token,
-            9_000,
-        ),
-        Err(LedgerError::RulesBlockTooLarge(_))
-    ));
-    assert_eq!(stored_global_rules(&ledger), before_resolve);
+        // Save new unified architect rules (e.g. "Use recommended rules") and reopen -> preserved.
+        let saved = ledger
+            .global_rules_patch_state(None, &[role_rules(MemberRole::Architect, "Recommended unified rules.")])
+            .unwrap();
+        assert_eq!(saved.rules.for_role(MemberRole::Architect), ("Be concise.", "Recommended unified rules."));
+        assert_eq!(saved.architect_archive, Some(archive.clone()));
+        drop(ledger);
 
-    // Resolve with KeepAdvisor -> writes archive + chosen active architect, removes advisor, preserves unknowns.
-    let resolved = ledger.global_rules_resolve(&RulesConflictChoice::KeepAdvisor, &conflict.token, 12_345).unwrap();
-    assert_eq!(resolved.architect_conflict, None);
-    assert_eq!(resolved.architect_origin, None);
-    assert_eq!(resolved.rules.for_role(MemberRole::Architect), ("Shared v2.", adv_2500.as_str()));
-    assert_eq!(
-        resolved.architect_archive,
-        Some(RoleRulesArchive { resolved_at_ms: 12_345, architect: arch_2500.clone(), advisor: adv_2500.clone() })
-    );
-    let raw_after = stored_global_rules(&ledger);
-    assert_eq!(raw_after["v"], serde_json::json!(2));
-    assert_eq!(raw_after["keep_me"], serde_json::json!({"nested": [1, 2]}));
-    assert_eq!(raw_after["roles"]["future_role"], serde_json::json!("Stay."));
-    assert!(raw_after["roles"].get("advisor").is_none());
-    assert_eq!(raw_after["roles"]["architect"], serde_json::json!(adv_2500));
-    assert_eq!(raw_after["architect_merge_archive"]["v"], serde_json::json!(1));
-    assert_eq!(raw_after["architect_merge_archive"]["resolved_at_ms"], serde_json::json!(12_345));
+        let reopened = Ledger::open(&path).unwrap();
+        let after_save_reopen = reopened.global_rules_state().unwrap();
+        assert_eq!(after_save_reopen, saved);
 
-    // Already-resolved conflict cannot be resolved again.
-    assert!(matches!(
-        ledger.global_rules_resolve(&RulesConflictChoice::KeepArchitect, &conflict.token, 12_346),
-        Err(LedgerError::RulesConflictNotActive)
-    ));
+        // Clear architect rules and reopen -> stays empty (no automatic reapplication), archive kept.
+        let cleared = reopened.global_rules_patch_state(None, &[role_rules(MemberRole::Architect, "")]).unwrap();
+        assert_eq!(cleared.rules.for_role(MemberRole::Architect), ("Be concise.", ""));
+        assert_eq!(cleared.architect_archive, Some(archive));
+        drop(reopened);
 
-    // Also test KeepArchitect, Replace, and Clear (verifying archive never reactivates after Clear).
-    for (choice, want_arch) in [
-        (RulesConflictChoice::KeepArchitect, Some("Arch.")),
-        (RulesConflictChoice::Replace { text: "  Combined.\r\n ".to_owned() }, Some("Combined.")),
-        (RulesConflictChoice::Clear, None),
-    ] {
-        put_raw(r#"{"v":1,"roles":{"architect":"Arch.","advisor":"Adv."}}"#);
-        let tok = ledger.global_rules_state().unwrap().architect_conflict.unwrap().token;
-        let out = ledger.global_rules_resolve(&choice, &tok, 55_000).unwrap();
-        assert_eq!(out.architect_conflict, None);
-        assert_eq!(out.architect_origin, None);
-        assert_eq!(out.rules.for_role(MemberRole::Architect), ("", want_arch.unwrap_or("")));
+        let reopened_cleared = Ledger::open(&path).unwrap();
+        assert_eq!(reopened_cleared.global_rules_state().unwrap(), cleared);
+    }
+
+    // 3. Legacy advisor-only -> active architect empty, advisor removed, archive has architect: "".
+    {
+        let seed = r#"{"v":1,"roles":{"advisor":"Advise only."}}"#;
+        let (_tmp, path, ledger) = reopen_with(seed);
+        let state = ledger.global_rules_state().unwrap();
+        assert_eq!(state.rules.for_role(MemberRole::Architect), ("", ""));
+        let archive = state.architect_archive.clone().expect("archive");
+        assert_eq!((archive.architect.as_str(), archive.advisor.as_str()), ("", "Advise only."));
+        assert!(stored_global_rules(&ledger).get("roles").is_none());
+        let after_once = raw_string(&ledger);
+        drop(ledger);
+        assert_eq!(raw_string(&Ledger::open(&path).unwrap()), after_once);
+    }
+
+    // 4. Already-resolved alpha.34 with unified architect + existing archive -> preserved untouched.
+    {
+        let seed = r#"{"v":1,"architect_merge_archive":{"v":1,"resolved_at_ms":12345,"architect":"Old A","advisor":"Old B"},"roles":{"architect":"Unified choice."}}"#;
+        let (_tmp, _path, ledger) = reopen_with(seed);
+        assert_eq!(raw_string(&ledger), seed);
+        let state = ledger.global_rules_state().unwrap();
+        assert_eq!(state.rules.for_role(MemberRole::Architect), ("", "Unified choice."));
         assert_eq!(
-            out.architect_archive,
-            Some(RoleRulesArchive {
-                resolved_at_ms: 55_000,
-                architect: "Arch.".to_owned(),
-                advisor: "Adv.".to_owned()
-            })
+            state.architect_archive,
+            Some(RoleRulesArchive { resolved_at_ms: 12_345, architect: "Old A".into(), advisor: "Old B".into() })
         );
-        // Subsequent fresh read never reactivates the archived blocks.
-        let reread = ledger.global_rules_state().unwrap();
-        assert_eq!(reread, out);
+    }
+
+    // 5. Already-resolved alpha.34 with explicit Clear (no architect, existing archive) -> preserved untouched.
+    {
+        let seed =
+            r#"{"v":1,"architect_merge_archive":{"v":1,"resolved_at_ms":12345,"architect":"Old A","advisor":"Old B"}}"#;
+        let (_tmp, _path, ledger) = reopen_with(seed);
+        assert_eq!(raw_string(&ledger), seed);
+        let state = ledger.global_rules_state().unwrap();
+        assert_eq!(state.rules.for_role(MemberRole::Architect), ("", ""));
+        assert_eq!(
+            state.architect_archive,
+            Some(RoleRulesArchive { resolved_at_ms: 12_345, architect: "Old A".into(), advisor: "Old B".into() })
+        );
+    }
+
+    // 6. Ambiguous lone roles.architect (no advisor, no archive) -> preserved untouched.
+    {
+        let seed = r#"{"v":1,"roles":{"architect":"Lone architect rule."}}"#;
+        let (_tmp, _path, ledger) = reopen_with(seed);
+        assert_eq!(raw_string(&ledger), seed);
+        let state = ledger.global_rules_state().unwrap();
+        assert_eq!(state.rules.for_role(MemberRole::Architect), ("", "Lone architect rule."));
+        assert_eq!(state.architect_archive, None);
+    }
+
+    // 7. Empty "advisor": "" alongside nonempty roles.architect -> cleans up only empty "advisor",
+    //    preserving nonempty roles.architect and any existing archive; lone empty "advisor": "" removes "roles".
+    {
+        let seed = r#"{"v":1,"architect_merge_archive":{"v":1,"resolved_at_ms":77,"architect":"A","advisor":"B"},"roles":{"architect":"Keep me.","advisor":""}}"#;
+        let (_tmp, _path, ledger) = reopen_with(seed);
+        let state = ledger.global_rules_state().unwrap();
+        assert_eq!(state.rules.for_role(MemberRole::Architect), ("", "Keep me."));
+        assert_eq!(
+            state.architect_archive,
+            Some(RoleRulesArchive { resolved_at_ms: 77, architect: "A".into(), advisor: "B".into() })
+        );
+        let raw = stored_global_rules(&ledger);
+        assert!(raw["roles"].get("advisor").is_none());
+        assert_eq!(raw["roles"]["architect"], serde_json::json!("Keep me."));
+
+        let sole_empty_adv = r#"{"v":1,"roles":{"advisor":""}}"#;
+        let (_tmp2, _path2, ledger2) = reopen_with(sole_empty_adv);
+        assert_eq!(stored_global_rules(&ledger2), serde_json::json!({"v": 1}));
+        assert_eq!(ledger2.global_rules_state().unwrap().architect_archive, None);
+    }
+
+    // 8a. Existing v1 archive that ALREADY covers the incoming active texts -> reused directly
+    //     with no duplicate backup key added, while clearing legacy active architect/advisor.
+    {
+        let archive_json = r#"{"v":1,"resolved_at_ms":100,"architect":"Arch.","advisor":"Adv."}"#;
+        let seed = format!(
+            r#"{{"v":1,"architect_merge_archive":{archive_json},"roles":{{"architect":"Arch.","advisor":"Adv.","worker":"Code."}}}}"#
+        );
+        let (_tmp, path, ledger) = reopen_with(&seed);
+        let raw = stored_global_rules(&ledger);
+        assert_eq!(raw["architect_merge_archive"], serde_json::from_str::<serde_json::Value>(archive_json).unwrap());
+        assert!(raw.get("architect_transition_backup").is_none());
+        assert!(raw["roles"].get("architect").is_none());
+        assert!(raw["roles"].get("advisor").is_none());
+        assert_eq!(
+            ledger.global_rules_state().unwrap().architect_archive,
+            Some(RoleRulesArchive { resolved_at_ms: 100, architect: "Arch.".into(), advisor: "Adv.".into() })
+        );
+        drop(ledger);
+        assert_eq!(
+            Ledger::open(&path).unwrap().global_rules_state().unwrap().architect_archive,
+            Some(RoleRulesArchive { resolved_at_ms: 100, architect: "Arch.".into(), advisor: "Adv.".into() })
+        );
+    }
+
+    // 8b. Existing architect_merge_archive that does NOT cover incoming active texts (different v1,
+    //     v2, or non-object) + legacy advisor -> existing backup preserved verbatim AND uncovered
+    //     active texts retained in `architect_transition_backup`, recoverable across reopen, save,
+    //     and clear.
+    for (archive_json, expect_orig_a, expect_orig_b) in [
+        (r#"{"v":1,"resolved_at_ms":100,"architect":"Original A","advisor":"Original B"}"#, true, true),
+        (r#"{"v":2,"resolved_at_ms":200,"architect":"Future A","advisor":"Future B","extra":true}"#, false, false),
+        (r#"["unexpected"]"#, false, false),
+    ] {
+        let seed = format!(
+            r#"{{"v":1,"architect_merge_archive":{archive_json},"roles":{{"architect":"Arch.","advisor":"Adv.","worker":"Code."}}}}"#
+        );
+        let (_tmp, path, ledger) = reopen_with(&seed);
+        let raw = stored_global_rules(&ledger);
+        assert_eq!(
+            raw["architect_merge_archive"],
+            serde_json::from_str::<serde_json::Value>(archive_json).unwrap(),
+            "{archive_json}"
+        );
+        assert!(raw["roles"].get("architect").is_none(), "{archive_json}");
+        assert!(raw["roles"].get("advisor").is_none(), "{archive_json}");
+        assert_eq!(raw["roles"]["worker"], serde_json::json!("Code."), "{archive_json}");
+        assert_eq!(raw["architect_transition_backup"]["architect"], serde_json::json!("Arch."), "{archive_json}");
+        assert_eq!(raw["architect_transition_backup"]["advisor"], serde_json::json!("Adv."), "{archive_json}");
+
+        let check_recoverable = |store: &Ledger, phase: &str| {
+            let archive = store
+                .global_rules_state()
+                .unwrap()
+                .architect_archive
+                .unwrap_or_else(|| panic!("{archive_json} ({phase}): archive must be readable"));
+            assert!(archive.architect.contains("Arch."), "{archive_json} ({phase}): {archive:?}");
+            assert!(archive.advisor.contains("Adv."), "{archive_json} ({phase}): {archive:?}");
+            if expect_orig_a {
+                assert!(archive.architect.contains("Original A"), "{archive_json} ({phase}): {archive:?}");
+            }
+            if expect_orig_b {
+                assert!(archive.advisor.contains("Original B"), "{archive_json} ({phase}): {archive:?}");
+            }
+        };
+        check_recoverable(&ledger, "initial");
+
+        // Reopen, save a new unified architect rule, reopen, clear it, and reopen: every distinct
+        // backup block remains recoverable and the original `architect_merge_archive` stays verbatim.
+        drop(ledger);
+        let reopened = Ledger::open(&path).unwrap();
+        check_recoverable(&reopened, "reopened");
+        reopened.global_rules_patch_state(None, &[role_rules(MemberRole::Architect, "Fresh unified.")]).unwrap();
+        check_recoverable(&reopened, "after save");
+        reopened.global_rules_patch_state(None, &[role_rules(MemberRole::Architect, "")]).unwrap();
+        drop(reopened);
+        let final_store = Ledger::open(&path).unwrap();
+        check_recoverable(&final_store, "after clear + reopen");
+        assert_eq!(
+            stored_global_rules(&final_store)["architect_merge_archive"],
+            serde_json::from_str::<serde_json::Value>(archive_json).unwrap(),
+            "{archive_json} (final)"
+        );
+    }
+
+    // 8c. Whole-block comparison never treats a Markdown horizontal rule (`---`) as a storage
+    //     delimiter: an existing archive with `"Check privacy.\n\n---\n\nReview dependencies."`
+    //     plus active `"Check privacy."` or `"Review dependencies."` MUST preserve the exact
+    //     standalone active block separately across reopen/save/clear and produce distinct stored
+    //     outputs for the two inputs.
+    {
+        let existing_hr = "Check privacy.\n\n---\n\nReview dependencies.";
+        let seed_a = serde_json::json!({
+            "v": 1,
+            "architect_merge_archive": {
+                "v": 1,
+                "resolved_at_ms": 100,
+                "architect": existing_hr,
+                "advisor": "Advise."
+            },
+            "roles": {
+                "architect": "Check privacy.",
+                "advisor": "Advise."
+            }
+        });
+        let seed_b = serde_json::json!({
+            "v": 1,
+            "architect_merge_archive": {
+                "v": 1,
+                "resolved_at_ms": 100,
+                "architect": existing_hr,
+                "advisor": "Advise."
+            },
+            "roles": {
+                "architect": "Review dependencies.",
+                "advisor": "Advise."
+            }
+        });
+        let (_tmp_a, path_a, ledger_a) = reopen_with(&seed_a.to_string());
+        let (_tmp_b, path_b, ledger_b) = reopen_with(&seed_b.to_string());
+        let raw_a = stored_global_rules(&ledger_a);
+        let raw_b = stored_global_rules(&ledger_b);
+        assert_eq!(raw_a["architect_merge_archive"]["architect"], serde_json::json!(existing_hr));
+        assert_eq!(raw_b["architect_merge_archive"]["architect"], serde_json::json!(existing_hr));
+        assert_eq!(raw_a["architect_transition_backup"]["architect"], serde_json::json!("Check privacy."));
+        assert_eq!(raw_b["architect_transition_backup"]["architect"], serde_json::json!("Review dependencies."));
+        assert_ne!(
+            raw_a["architect_transition_backup"]["architect"], raw_b["architect_transition_backup"]["architect"],
+            "distinct standalone blocks must produce distinct stored backup records"
+        );
+        // Reopen, save, clear, and reopen: both stored blocks remain intact and readable.
+        ledger_a.global_rules_patch_state(None, &[role_rules(MemberRole::Architect, "New A.")]).unwrap();
+        ledger_a.global_rules_patch_state(None, &[role_rules(MemberRole::Architect, "")]).unwrap();
+        drop(ledger_a);
+        let reopened_a = Ledger::open(&path_a).unwrap();
+        let final_raw_a = stored_global_rules(&reopened_a);
+        assert_eq!(final_raw_a["architect_merge_archive"]["architect"], serde_json::json!(existing_hr));
+        assert_eq!(final_raw_a["architect_transition_backup"]["architect"], serde_json::json!("Check privacy."));
+        let view_a = reopened_a.global_rules_state().unwrap().architect_archive.unwrap();
+        assert!(view_a.architect.contains(existing_hr) && view_a.architect.ends_with("Check privacy."));
+        drop(ledger_b);
+        let reopened_b = Ledger::open(&path_b).unwrap();
+        assert_eq!(
+            stored_global_rules(&reopened_b)["architect_transition_backup"]["architect"],
+            serde_json::json!("Review dependencies.")
+        );
+    }
+
+    // 8d. Unrecognized existing `architect_transition_backup` (e.g. v2 or array) alongside a
+    //     differing `architect_merge_archive` is preserved verbatim while incoming active text is
+    //     retained cleanly in `architect_transition_backups` and remains readable.
+    for existing_secondary in [r#"{"v":2,"keep":true}"#, r#"["custom"]"#] {
+        let seed = format!(
+            r#"{{"v":1,"architect_merge_archive":{{"v":1,"resolved_at_ms":100,"architect":"Orig A","advisor":"Orig B"}},"architect_transition_backup":{existing_secondary},"roles":{{"architect":"Incoming A","advisor":"Incoming B"}}}}"#
+        );
+        let (_tmp, path, ledger) = reopen_with(&seed);
+        let raw = stored_global_rules(&ledger);
+        assert_eq!(
+            raw["architect_transition_backup"],
+            serde_json::from_str::<serde_json::Value>(existing_secondary).unwrap(),
+            "{existing_secondary}: must not overwrite unrecognized secondary backup"
+        );
+        assert_eq!(raw["architect_transition_backups"][0]["architect"], serde_json::json!("Incoming A"));
+        assert_eq!(raw["architect_transition_backups"][0]["advisor"], serde_json::json!("Incoming B"));
+        assert!(raw.get("roles").is_none());
+        drop(ledger);
+        let reopened = Ledger::open(&path).unwrap();
+        let archive = reopened.global_rules_state().unwrap().architect_archive.unwrap();
+        assert!(archive.architect.contains("Orig A") && archive.architect.contains("Incoming A"));
+        assert!(archive.advisor.contains("Orig B") && archive.advisor.contains("Incoming B"));
+    }
+
+    // 9. Invalid UTF-8 TEXT (`CAST(x'FF' AS TEXT)`) and raw BLOB (`x'7B7D'`) in
+    //    `app_settings['global_rules']` must NEVER brick host startup (`Ledger::open`); both are
+    //    skipped unchanged on open and reopen.
+    for (label, insert_sql, expected_bytes) in [
+        (
+            "invalid utf8 text",
+            "INSERT INTO app_settings (key, value) VALUES ('global_rules', CAST(x'FF' AS TEXT))",
+            vec![0xFFu8],
+        ),
+        ("raw blob", "INSERT INTO app_settings (key, value) VALUES ('global_rules', x'7B7D')", vec![0x7Bu8, 0x7D]),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        drop(Ledger::open(&path).unwrap());
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(insert_sql, []).unwrap();
+        }
+        let reopened = Ledger::open(&path).unwrap_or_else(|e| panic!("{label}: open must succeed: {e}"));
+        let raw_bytes: Vec<u8> = reopened
+            .conn()
+            .query_row("SELECT CAST(value AS BLOB) FROM app_settings WHERE key = 'global_rules'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(raw_bytes, expected_bytes, "{label}: stored value must remain untouched");
     }
 }
 
@@ -3922,140 +4130,98 @@ fn legacy_layout_44_mixed_store_reopens_every_row_and_state_as_written() {
     assert_eq!(store.operation_receipt_get("person", "op-old").unwrap().unwrap().reply_json, receipt);
 }
 
-/// `T-1479` A2: shapes of the stored rules this build does not write are read without a conflict
-/// that is not there, and left as they are: a resolve finds nothing to resolve, and a patch that
-/// would have to overwrite them is refused with the row unchanged.
+/// `[OE-09]`: malformed JSON and unexpected JSON shapes never fail database open during startup
+/// transition, never fall back from `roles.advisor` to `roles.architect`, hide empty/non-v1
+/// archives, and guard against overwriting non-string blocks on patch.
 #[test]
-fn global_rules_unusual_shapes_are_read_without_a_conflict_and_left_as_they_are() {
-    use cf_proto::RulesConflictChoice;
-
-    let ledger = Ledger::in_memory().unwrap();
-    let put_raw = |json: &str| {
-        ledger
-            .exec(
+fn global_rules_unusual_and_malformed_shapes_open_cleanly_and_guard_writes() {
+    let reopen_raw = |raw_val: &str| -> (tempfile::TempDir, Ledger) {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        {
+            let _ = Ledger::open(&path).unwrap();
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
                 "INSERT INTO app_settings (key, value) VALUES ('global_rules', ?1)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [json],
+                [raw_val],
             )
             .unwrap();
+        }
+        let ledger = Ledger::open(&path).unwrap();
+        (tmp, ledger)
     };
-    let resolve = || ledger.global_rules_resolve(&RulesConflictChoice::KeepArchitect, "any", 9);
-    let raw = || stored_global_rules(&ledger);
-
-    // An `advisor` block that is not text, or empty, is no block: `architect` stands alone.
-    for advisor in [r#"5"#, r#"{"text":"Adv."}"#, r#""""#] {
-        let json = format!(r#"{{"v":1,"roles":{{"architect":"Arch.","advisor":{advisor}}}}}"#);
-        put_raw(&json);
-        let state = ledger.global_rules_state().unwrap();
-        assert_eq!((state.architect_conflict, state.architect_origin), (None, None), "{advisor}");
-        assert_eq!(state.rules.for_role(MemberRole::Architect), ("", "Arch."), "{advisor}");
-        assert!(matches!(resolve(), Err(LedgerError::RulesConflictNotActive)), "{advisor}");
-        assert_eq!(raw(), serde_json::from_str::<serde_json::Value>(&json).unwrap(), "{advisor}");
-    }
-
-    // An archive of another version is not shown, and is kept through a patch.
-    let json = r#"{"v":1,"architect_merge_archive":{"v":2,"resolved_at_ms":1,"architect":"A","advisor":"B"}}"#;
-    put_raw(json);
-    assert_eq!(ledger.global_rules_state().unwrap().architect_archive, None);
-    ledger.global_rules_patch_state(Some("Be brief."), &[]).unwrap();
-    assert_eq!(raw()["architect_merge_archive"]["v"], serde_json::json!(2));
-
-    // `roles` that are not an object hold no block; a role patch is refused, and the row stays.
-    for json in [r#"{"v":1,"roles":"architect"}"#, r#"{"v":1,"roles":["architect","advisor"]}"#] {
-        put_raw(json);
-        assert_eq!(ledger.global_rules_state().unwrap().rules.for_role(MemberRole::Architect), ("", ""));
-        assert!(matches!(resolve(), Err(LedgerError::RulesConflictNotActive)), "{json}");
-        let refused =
-            ledger.global_rules_patch_state(None, &[role_rules(MemberRole::Worker, "Run tests.")]).unwrap_err();
-        assert!(refused.to_string().contains("left as it is"), "{refused}");
-        assert_eq!(raw(), serde_json::from_str::<serde_json::Value>(json).unwrap());
-    }
-
-    // Stored rules that are not an object at all: nothing to resolve, nothing patched.
-    put_raw("[1,2]");
-    assert_eq!(ledger.global_rules_state().unwrap().architect_conflict, None);
-    assert!(matches!(resolve(), Err(LedgerError::RulesConflictNotActive)));
-    assert!(ledger.global_rules_patch_state(Some("x"), &[]).is_err());
-    assert_eq!(raw(), serde_json::json!([1, 2]));
-}
-
-/// `T-1488`: Authoritative ledger guards refuse:
-/// 1. `RulesConflictChoice::Replace` whose normalized text is empty (requiring explicit `Clear`).
-/// 2. Patching `architect` when `roles.architect` or `roles.advisor` is a non-string JSON value,
-///    preserving the exact raw JSON string untouched.
-/// 3. Resolving a conflict when `architect_merge_archive` already exists (v1, v2, or non-object),
-///    preserving the exact raw JSON string untouched.
-#[test]
-fn global_rules_refuses_empty_replace_non_string_architect_and_preexisting_archive_without_mutation() {
-    use cf_proto::RulesConflictChoice;
-
-    let ledger = Ledger::in_memory().unwrap();
-    let put_raw = |json: &str| {
-        ledger
-            .exec(
-                "INSERT INTO app_settings (key, value) VALUES ('global_rules', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [json],
-            )
-            .unwrap();
-    };
-    let raw_string = || -> String {
+    let raw_string = |ledger: &Ledger| -> String {
         ledger
             .one("SELECT value FROM app_settings WHERE key = 'global_rules'", [], |row| Ok(Ok(row.get(0)?)))
             .unwrap()
             .expect("global_rules row")
     };
 
-    // 1. Empty / whitespace / control-only `Replace` is refused without touching raw JSON.
-    let conflict_json = r#"{"v":1,"roles":{"architect":"Arch rule.","advisor":"Adv rule."}}"#;
-    put_raw(conflict_json);
-    let token = ledger.global_rules_state().unwrap().architect_conflict.unwrap().token;
-    for blank in ["", "   \r\n\t\u{0}  ", "\u{0007}\u{001b}"] {
-        let err = ledger
-            .global_rules_resolve(&RulesConflictChoice::Replace { text: blank.to_owned() }, &token, 5_000)
-            .unwrap_err();
-        assert!(matches!(err, LedgerError::RulesReplaceEmpty), "{blank:?}: {err:?}");
-        assert_eq!(raw_string(), conflict_json, "{blank:?}");
+    // Malformed JSON and non-object / non-string shapes open cleanly with zero corruption.
+    for untouched in [
+        "not valid json {{{",
+        "[1,2]",
+        r#"{"v":1,"roles":"architect"}"#,
+        r#"{"v":1,"roles":["architect","advisor"]}"#,
+        r#"{"v":1,"roles":{"architect":"Arch.","advisor":5}}"#,
+        r#"{"v":1,"roles":{"architect":"Arch.","advisor":{"text":"Adv."}}}"#,
+        r#"{"v":1,"roles":{"architect":{"bad":1},"advisor":"Stay read-only."}}"#,
+    ] {
+        let (_tmp, ledger) = reopen_raw(untouched);
+        assert_eq!(raw_string(&ledger), untouched, "{untouched}");
     }
 
-    // 2a. Non-string `roles.architect` alongside valid `roles.advisor`: editing or clearing
-    // `architect` (even together with `all`) is refused, leaving raw JSON byte-for-byte untouched.
-    let bad_arch_json = r#"{"v":1,"roles":{"architect":{"bad":1},"advisor":"Stay read-only.","worker":"Run tests."}}"#;
-    put_raw(bad_arch_json);
+    // Even if `roles.advisor` is present directly in memory without reopen, `global_rules_state`
+    // has ZERO fallback from `advisor` to `architect`.
+    let ledger = Ledger::in_memory().unwrap();
+    let put_raw = |json: &str| {
+        ledger
+            .exec(
+                "INSERT INTO app_settings (key, value) VALUES ('global_rules', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [json],
+            )
+            .unwrap();
+    };
+    put_raw(r#"{"v":1,"roles":{"advisor":"Legacy only."}}"#);
+    assert_eq!(ledger.global_rules_state().unwrap().rules.for_role(MemberRole::Architect), ("", ""));
+
+    // Archive with v != 1 or both blocks empty is omitted from `architect_archive`, yet kept on patch.
+    for archive_json in [
+        r#"{"v":2,"resolved_at_ms":1,"architect":"A","advisor":"B"}"#,
+        r#"{"v":1,"resolved_at_ms":1,"architect":"","advisor":""}"#,
+    ] {
+        let json = format!(r#"{{"v":1,"architect_merge_archive":{archive_json}}}"#);
+        put_raw(&json);
+        assert_eq!(ledger.global_rules_state().unwrap().architect_archive, None, "{archive_json}");
+        ledger.global_rules_patch_state(Some("Be brief."), &[]).unwrap();
+        assert_eq!(
+            stored_global_rules(&ledger)["architect_merge_archive"],
+            serde_json::from_str::<serde_json::Value>(archive_json).unwrap(),
+            "{archive_json}"
+        );
+    }
+
+    // Non-string `roles.architect` or `all` is refused with `RulesRepairRequired` without mutation;
+    // unrelated roles still save cleanly.
+    let bad_arch = r#"{"v":1,"roles":{"architect":{"bad":1},"worker":"Run tests."}}"#;
+    put_raw(bad_arch);
     for (all, arch_text) in [(None, "Unified."), (None, ""), (Some("Be brief."), "Unified.")] {
         let err = ledger.global_rules_patch_state(all, &[role_rules(MemberRole::Architect, arch_text)]).unwrap_err();
         assert!(matches!(err, LedgerError::RulesRepairRequired(_)), "{err:?}");
-        assert_eq!(raw_string(), bad_arch_json);
+        assert_eq!(raw_string(&ledger), bad_arch);
     }
-    // Unrelated edits (`all` / `worker`) still succeed and preserve both `architect` and `advisor`.
     ledger.global_rules_patch_state(Some("Shared."), &[role_rules(MemberRole::Worker, "Check tests.")]).unwrap();
-    let after_unrelated = stored_global_rules(&ledger);
-    assert_eq!(after_unrelated["roles"]["architect"], serde_json::json!({"bad": 1}));
-    assert_eq!(after_unrelated["roles"]["advisor"], serde_json::json!("Stay read-only."));
+    assert_eq!(stored_global_rules(&ledger)["roles"]["architect"], serde_json::json!({"bad": 1}));
 
-    // 2b. Non-string `roles.advisor` alongside valid `roles.architect`: editing `architect` is
-    // refused, leaving raw JSON byte-for-byte untouched.
-    let bad_adv_json = r#"{"v":1,"roles":{"architect":"Arch rule.","advisor":{"bad":1}}}"#;
-    put_raw(bad_adv_json);
-    let err = ledger.global_rules_patch_state(None, &[role_rules(MemberRole::Architect, "Updated.")]).unwrap_err();
-    assert!(matches!(err, LedgerError::RulesRepairRequired(_)), "{err:?}");
-    assert_eq!(raw_string(), bad_adv_json);
-
-    // 3. Conflict coexisting with a preexisting `architect_merge_archive` (v1, v2, or non-object):
-    // `global_rules_resolve` refuses without overwriting or mutating the raw JSON.
-    for archive in [
-        r#"{"v":1,"resolved_at_ms":100,"architect":"Old A","advisor":"Old B"}"#,
-        r#"{"v":2,"resolved_at_ms":200,"architect":"Future A","advisor":"Future B","extra":true}"#,
-        r#"["unexpected"]"#,
-    ] {
-        let json = format!(
-            r#"{{"v":1,"architect_merge_archive":{archive},"roles":{{"architect":"Arch.","advisor":"Adv."}}}}"#
-        );
-        put_raw(&json);
-        let tok = ledger.global_rules_state().unwrap().architect_conflict.unwrap().token;
-        let err = ledger.global_rules_resolve(&RulesConflictChoice::KeepArchitect, &tok, 9_999).unwrap_err();
-        assert!(matches!(err, LedgerError::RulesRepairRequired(_)), "{archive}: {err:?}");
-        assert_eq!(raw_string(), json, "{archive}");
+    // Non-object `roles` or root refuses patch and leaves row untouched.
+    for json in [r#"{"v":1,"roles":"architect"}"#, "[1,2]"] {
+        put_raw(json);
+        let err =
+            ledger.global_rules_patch_state(Some("x"), &[role_rules(MemberRole::Worker, "Run tests.")]).unwrap_err();
+        assert!(err.to_string().contains("left as it is"), "{err}");
+        assert_eq!(raw_string(&ledger), json);
     }
 }
 

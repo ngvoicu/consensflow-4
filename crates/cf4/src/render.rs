@@ -689,9 +689,6 @@ fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView], reader
                             waits.push(format!("empty {} slot", route_slot_label(route)));
                         }
                     }
-                    cf_proto::SlotWait::RulesConflict => {
-                        waits.push("waits for an Architect / Advisor rules conflict to be resolved".to_owned());
-                    }
                 }
             } else if !members.is_empty() {
                 let slot_holder = match (&task.assignee, &task.routed) {
@@ -783,10 +780,6 @@ fn route_line(task: &TaskView, now_ms: u64) -> Option<String> {
             ),
             Some(cf_proto::SlotWait::Empty) => format!(
                 "It waits for the {slot} slot: no team member holds this slot yet. It goes to the slot's member as soon as one is added."
-            ),
-            // Never the rules' text: the person reads both blocks with `cf4 rules`.
-            Some(cf_proto::SlotWait::RulesConflict) => format!(
-                "It waits for the {slot} slot until this host's Architect / Advisor rules conflict is resolved (cf4 rules)."
             ),
             None => match task.needs.as_deref().filter(|needs| !needs.is_empty()) {
                 Some(needs) => format!("It waits on {}, then goes to the {slot} slot.", needs.join(", ")),
@@ -1196,9 +1189,8 @@ const ARCHITECT_RULES: RulesBlock = RulesBlock::Role(MemberRole::Architect);
 
 /// `cf4 --json rules show <all|role>`: that block alone, as the host's reply names its parts:
 /// `{"block": "<all|role>", "text": "…", "blockMaxBytes": 2500}`, the text empty when none is set.
-/// The Architect / Advisor's also names, where there is one, the old advisor block it reads
-/// (`architectOrigin`), the conflict to resolve (`architectConflict`) and what a resolve kept
-/// (`architectArchive`), as the host's reply names them.
+/// The Architect / Advisor's also names, where present, its read-only backup (`architectArchive`),
+/// as the host's reply names it.
 pub fn global_rules_block_json(view: &GlobalRulesView, block: RulesBlock) -> String {
     let mut one = serde_json::json!({
         "block": block.word(),
@@ -1207,55 +1199,27 @@ pub fn global_rules_block_json(view: &GlobalRulesView, block: RulesBlock) -> Str
     });
     if block == ARCHITECT_RULES {
         let whole = serde_json::to_value(view).unwrap_or_default();
-        for key in ["architectOrigin", "architectConflict", "architectArchive"] {
-            if let Some(value) = whole.get(key) {
-                one[key] = value.clone();
-            }
+        if let Some(value) = whole.get("architectArchive") {
+            one["architectArchive"] = value.clone();
         }
     }
     serde_json::to_string_pretty(&one).unwrap_or_default() + "\n"
 }
 
-/// What the Architect / Advisor's rules are beside their block: the old advisor block they
-/// read until the next save, a conflict to resolve with both blocks as they were and the commands
-/// that resolve it, and both blocks as a resolve kept them. Empty when there is none of it.
+/// Read-only backup of previous Architect / Advisor rules kept outside active rules, when present.
 fn architect_rules_notes(view: &GlobalRulesView) -> String {
-    let mut out = String::new();
-    if view.architect_origin == Some(MemberRole::Advisor) {
-        out.push_str(
-            "\nThe architect (Architect / Advisor) block is the old advisor block, read as it was: \
-             cf4 rules set architect or cf4 rules clear architect saves it as architect's.\n",
-        );
+    let Some(archive) = &view.architect_archive else {
+        return String::new();
+    };
+    if archive.architect.is_empty() && archive.advisor.is_empty() {
+        return String::new();
     }
-    if let Some(conflict) = &view.architect_conflict {
-        let token = &conflict.token;
-        let _ = write!(
-            out,
-            "\nArchitect / Advisor conflict to resolve: this host's architect and old advisor blocks differ. Until \
-             you choose, new Architect / Advisor tasks are refused and those in line for the role wait; a member \
-             already on such work reads its own block as it was.\n\
-             \narchitect, as it was · {} bytes\n{}\n\
-             \nadvisor, as it was · {} bytes\n{}\n\
-             \nResolve it with one of:\n\
-             \x20 cf4 rules resolve --keep-architect --token {token}\n\
-             \x20 cf4 rules resolve --keep-advisor --token {token}\n\
-             \x20 cf4 rules resolve --replace \"<text>\" --token {token}\n\
-             \x20 cf4 rules resolve --clear --token {token}\n\
-             Both blocks as they were stay readable here.\n",
-            conflict.architect_bytes, conflict.architect, conflict.advisor_bytes, conflict.advisor,
-        );
+    let mut out = String::from("\nSaved backup of previous Architect / Advisor rules (read-only, inactive):\n");
+    if !archive.architect.is_empty() {
+        let _ = write!(out, "\narchitect, as it was · {} bytes\n{}\n", archive.architect.len(), archive.architect);
     }
-    if let Some(archive) = &view.architect_archive {
-        let _ = write!(
-            out,
-            "\nKept when the Architect / Advisor conflict was resolved, read-only:\n\
-             \narchitect, as it was · {} bytes\n{}\n\
-             \nadvisor, as it was · {} bytes\n{}\n",
-            archive.architect.len(),
-            archive.architect,
-            archive.advisor.len(),
-            archive.advisor,
-        );
+    if !archive.advisor.is_empty() {
+        let _ = write!(out, "\nadvisor, as it was · {} bytes\n{}\n", archive.advisor.len(), archive.advisor);
     }
     out
 }
@@ -1274,10 +1238,6 @@ pub fn global_rules(view: &GlobalRulesView, only: Option<RulesBlock>) -> String 
                 text.len()
             );
         }
-        // Mid-conflict the block is set by a resolve alone.
-        if view.architect_conflict.is_some() && block == ARCHITECT_RULES {
-            return format!("No global rules given for {} now.\n{notes}", rules_label(block));
-        }
         return format!(
             "No global rules set for {} (a block holds at most {most} bytes).\nSet them with: cf4 rules set {} \"<text>\"\n{notes}",
             rules_label(block),
@@ -1285,7 +1245,7 @@ pub fn global_rules(view: &GlobalRulesView, only: Option<RulesBlock>) -> String 
         );
     }
     let notes = architect_rules_notes(view);
-    if rules.is_empty() && view.architect_conflict.is_none() {
+    if rules.is_empty() {
         return format!(
             "No global rules set on this host (a block holds at most {most} bytes).\nSet one with: cf4 rules set <all|role> \"<text>\"\n{notes}"
         );
@@ -1302,25 +1262,6 @@ pub fn global_rules(view: &GlobalRulesView, only: Option<RulesBlock>) -> String 
         }
     }
     out.push_str(&notes);
-    out
-}
-
-/// What `cf4 rules resolve` did: the Architect / Advisor's block as the host keeps it now, and
-/// who was told.
-fn global_rules_resolved(view: &GlobalRulesView, notified: &[String]) -> String {
-    let text = ARCHITECT_RULES.text_in(&view.rules);
-    let mut out = if text.is_empty() {
-        format!("Architect / Advisor conflict resolved: {} has no block now.\n", rules_label(ARCHITECT_RULES))
-    } else {
-        format!(
-            "Architect / Advisor conflict resolved: {} · {} of {} bytes\n{text}\n",
-            rules_label(ARCHITECT_RULES),
-            text.len(),
-            view.block_max_bytes
-        )
-    };
-    out.push_str("Both blocks as they were are kept, read-only: cf4 rules show architect\n");
-    out.push_str(&rules_told(notified));
     out
 }
 
@@ -1491,9 +1432,6 @@ fn reply_at(
             if RulesBlock::set_by(call).is_some() =>
         {
             global_rules_set(settings, RulesBlock::set_by(call).unwrap_or(RulesBlock::All), notified)
-        }
-        (BoardCall::GlobalRulesResolve { .. }, BoardReply::GlobalRules { settings, notified }) => {
-            global_rules_resolved(settings, notified)
         }
         // Told to a task nobody has read yet: it went into its brief, read with the task.
         (BoardCall::Say { .. }, BoardReply::Task { task }) => {
@@ -3827,8 +3765,6 @@ mod tests {
             rules: cf_proto::GlobalRules { all: all.to_owned(), roles },
             block_max_bytes: 2500,
             built_in: None,
-            architect_origin: None,
-            architect_conflict: None,
             architect_archive: None,
         }
     }
@@ -3887,98 +3823,59 @@ mod tests {
         );
     }
 
-    /// The Architect / Advisor's rules (`T-1479`): the old advisor block it reads until the next
-    /// save; a conflict between both blocks, with both whole, their sizes, the token and every
-    /// command that resolves it, also where no other rules are set; and both blocks as a resolve
-    /// kept them. Mid-conflict, `rules show architect` does not offer `rules set`.
+    /// `[OE-09]`: the Architect / Advisor read-only backup is shown with neutral wording for
+    /// whichever of `architect`/`advisor` is non-empty, both when active rules are empty and when
+    /// set, included in `--json rules show architect`, and omitted for other roles.
     #[test]
-    fn the_architect_advisor_rules_say_their_origin_conflict_and_archive() {
+    fn the_architect_advisor_rules_archive_is_shown_cleanly_only_for_non_empty_blocks() {
         let architect = RulesBlock::Role(MemberRole::Architect);
-        let sole = GlobalRulesView {
-            architect_origin: Some(MemberRole::Advisor),
-            ..rules_view("", &[(MemberRole::Architect, "Stay read-only.")])
-        };
-        let shown = global_rules(&sole, None);
-        assert!(shown.contains("\narchitect (Architect / Advisor) · 15 bytes\nStay read-only.\n"), "{shown}");
-        assert!(shown.contains("is the old advisor block, read as it was"), "{shown}");
-        assert!(shown.contains("cf4 rules set architect or cf4 rules clear architect saves it"), "{shown}");
-        assert!(!shown.contains("cf4 rules resolve"), "{shown}");
-        let one = global_rules(&sole, Some(architect));
-        assert!(one.starts_with("Global rules for architect (Architect / Advisor) · 15 of 2500 bytes\n"), "{one}");
-        assert!(one.contains("the old advisor block"), "{one}");
-        // Any other block says nothing of it.
-        assert!(!global_rules(&sole, Some(RulesBlock::All)).contains("advisor"));
-
-        let conflict = cf_proto::RoleRulesConflict {
-            architect: "Write specs.".to_owned(),
-            architect_bytes: 12,
-            advisor: "Never edit — é".to_owned(),
-            advisor_bytes: 17,
-            token: "tok-9f".to_owned(),
-        };
-        let torn = GlobalRulesView { architect_conflict: Some(conflict), ..rules_view("", &[]) };
-        let shown = global_rules(&torn, None);
-        assert!(!shown.starts_with("No global rules set"), "{shown}");
-        for said in [
-            "this host's architect and old advisor blocks differ",
-            "new Architect / Advisor tasks are refused and those in line for the role wait",
-            "\narchitect, as it was · 12 bytes\nWrite specs.\n",
-            "\nadvisor, as it was · 17 bytes\nNever edit — é\n",
-            "\n  cf4 rules resolve --keep-architect --token tok-9f\n",
-            "\n  cf4 rules resolve --keep-advisor --token tok-9f\n",
-            "\n  cf4 rules resolve --replace \"<text>\" --token tok-9f\n",
-            "\n  cf4 rules resolve --clear --token tok-9f\n",
-        ] {
-            assert!(shown.contains(said), "{said:?} in {shown}");
-        }
-        let one = global_rules(&torn, Some(architect));
-        assert!(one.starts_with("No global rules given for architect (Architect / Advisor) now.\n"), "{one}");
-        assert!(one.contains("--keep-advisor --token tok-9f") && !one.contains("cf4 rules set"), "{one}");
-        let json: serde_json::Value = serde_json::from_str(&global_rules_block_json(&torn, architect)).unwrap();
-        assert_eq!(json["architectConflict"]["token"], "tok-9f");
-        assert_eq!(json["architectConflict"]["advisorBytes"], 17);
-        let worker: serde_json::Value =
-            serde_json::from_str(&global_rules_block_json(&torn, RulesBlock::Role(MemberRole::Worker))).unwrap();
-        assert!(worker.get("architectConflict").is_none(), "{worker}");
-
-        // Resolved: the block kept, both originals read-only, and who was told.
-        let archive = cf_proto::RoleRulesArchive {
+        let both = cf_proto::RoleRulesArchive {
             resolved_at_ms: 9,
             architect: "Write specs.".to_owned(),
             advisor: "Never edit — é".to_owned(),
         };
-        let resolved = GlobalRulesView {
-            architect_archive: Some(archive),
+        let empty_with_archive = GlobalRulesView { architect_archive: Some(both.clone()), ..rules_view("", &[]) };
+        let shown = global_rules(&empty_with_archive, None);
+        assert!(shown.starts_with("No global rules set on this host"), "{shown}");
+        assert!(shown.contains("Saved backup of previous Architect / Advisor rules (read-only, inactive):"), "{shown}");
+        assert!(shown.contains("\narchitect, as it was · 12 bytes\nWrite specs.\n"), "{shown}");
+        assert!(shown.contains("\nadvisor, as it was · 17 bytes\nNever edit — é\n"), "{shown}");
+        assert!(!shown.contains("conflict") && !shown.contains("cf4 rules resolve"), "{shown}");
+
+        let one = global_rules(&empty_with_archive, Some(architect));
+        assert!(one.contains("Set them with: cf4 rules set architect"), "{one}");
+        assert!(one.contains("Saved backup of previous Architect / Advisor rules (read-only, inactive):"), "{one}");
+        assert!(!global_rules(&empty_with_archive, Some(RulesBlock::All)).contains("Saved backup"));
+
+        let json: serde_json::Value =
+            serde_json::from_str(&global_rules_block_json(&empty_with_archive, architect)).unwrap();
+        assert_eq!(json["architectArchive"]["architect"], "Write specs.");
+        assert_eq!(json["architectArchive"]["advisor"], "Never edit — é");
+        let worker: serde_json::Value =
+            serde_json::from_str(&global_rules_block_json(&empty_with_archive, RulesBlock::Role(MemberRole::Worker)))
+                .unwrap();
+        assert!(worker.get("architectArchive").is_none(), "{worker}");
+
+        // Legacy advisor-only archive prints only the non-empty advisor block.
+        let adv_only = cf_proto::RoleRulesArchive {
+            resolved_at_ms: 10,
+            architect: String::new(),
+            advisor: "Advise only.".to_owned(),
+        };
+        let view_adv_only = GlobalRulesView {
+            architect_archive: Some(adv_only),
             ..rules_view("", &[(MemberRole::Architect, "Unified.")])
         };
-        let shown = global_rules(&resolved, None);
-        assert!(shown.contains("Kept when the Architect / Advisor conflict was resolved, read-only:"), "{shown}");
-        assert!(shown.contains("\nadvisor, as it was · 17 bytes\nNever edit — é\n"), "{shown}");
-        assert!(!shown.contains("cf4 rules resolve"), "{shown}");
-        let call = BoardCall::GlobalRulesResolve {
-            choice: cf_proto::RulesConflictChoice::Replace { text: "Unified.".to_owned() },
-            expected_token: "tok-9f".to_owned(),
-        };
-        let told = BoardReply::GlobalRules { settings: resolved.clone(), notified: vec!["shop/@chief".to_owned()] };
-        assert_eq!(
-            reply_for_call(Channel::Cli, None, &call, &told),
-            "Architect / Advisor conflict resolved: architect (Architect / Advisor) · 8 of 2500 bytes\nUnified.\n\
-             Both blocks as they were are kept, read-only: cf4 rules show architect\n\
-             Told to read their role brief again: shop/@chief.\n"
-        );
-        let cleared = BoardReply::GlobalRules {
-            settings: GlobalRulesView { rules: cf_proto::GlobalRules::default(), ..resolved },
-            notified: Vec::new(),
-        };
-        let said = reply_for_call(Channel::Cli, None, &call, &cleared);
-        assert!(said.starts_with("Architect / Advisor conflict resolved: architect (Architect / Advisor) has no block"));
+        let shown_adv = global_rules(&view_adv_only, Some(architect));
+        assert!(shown_adv.contains("Global rules for architect (Architect / Advisor) · 8 of 2500 bytes\nUnified.\n"));
+        assert!(shown_adv.contains("\nadvisor, as it was · 12 bytes\nAdvise only.\n"), "{shown_adv}");
+        assert!(!shown_adv.contains("architect, as it was"), "{shown_adv}");
     }
 
     /// A seat or a task given before `advisor` became part of the Architect / Advisor reads as
-    /// `architect`, what it was given as beside it, never as a role of its own; a task held for
-    /// the rules conflict says so and nothing of the rules.
+    /// `architect`, with what it was given as beside it, never as a role of its own.
     #[test]
-    fn a_seat_and_a_task_given_as_advisor_read_as_architect_and_a_conflict_wait_is_said() {
+    fn a_seat_and_a_task_given_as_advisor_read_as_architect_with_provenance() {
         let legacy = MemberView { stored_role: Some(MemberRole::Advisor), ..plain("ad1", MemberRole::Architect) };
         let route = RouteView {
             role: MemberRole::Architect,
@@ -3986,14 +3883,14 @@ mod tests {
             asked: None,
             stored_role: Some(MemberRole::Advisor),
         };
-        let held = TaskView {
+        let lined = TaskView {
             id: "T-2".to_owned(),
             title: "Compare".to_owned(),
             state: TaskState::Lined,
             assignee: None,
             assignee_role: None,
             routed: Some(route),
-            slot_wait: Some(cf_proto::SlotWait::RulesConflict),
+            slot_wait: Some(cf_proto::SlotWait::Empty),
             parent_feature_id: None,
             needs: None,
             result: None,
@@ -4001,7 +3898,7 @@ mod tests {
         };
         let view = BoardView {
             members: vec![plain("chief", MemberRole::Chief), legacy, plain("ar1", MemberRole::Architect)],
-            tasks: vec![held.clone()],
+            tasks: vec![lined.clone()],
             ..a_board()
         };
         for reader in [None, Some(MemberRole::Chief)] {
@@ -4009,19 +3906,18 @@ mod tests {
             assert!(text.contains("  ad1  standard architect (added as advisor)  "), "{text}");
             assert!(text.contains("  ar1  standard architect  "), "{text}");
             assert!(!text.contains("standard advisor"), "{text}");
-            assert!(text.contains("(waits for an Architect / Advisor rules conflict to be resolved)"), "{text}");
         }
-        let shown = reply(&BoardReply::Task { task: held.clone() });
+        let shown = reply(&BoardReply::Task { task: lined.clone() });
         assert!(
             shown.contains(
-                "It waits for the standard architect slot until this host's Architect / Advisor rules conflict is \
-                 resolved (cf4 rules). It was given as advisor, now part of architect."
+                "It waits for the standard architect slot: no team member holds this slot yet. \
+                 It goes to the slot's member as soon as one is added. It was given as advisor, now part of architect."
             ),
             "{shown}"
         );
         // Given to a member: the route says who took it, and what it was given as.
         let given = reply(&BoardReply::Task {
-            task: TaskView { state: TaskState::Working, assignee: Some("ad1".to_owned()), slot_wait: None, ..held },
+            task: TaskView { state: TaskState::Working, assignee: Some("ad1".to_owned()), slot_wait: None, ..lined },
         });
         assert!(
             given.contains(

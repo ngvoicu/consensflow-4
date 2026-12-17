@@ -8,4 +8,4 @@ export type SlotWait = { "reason": "empty" } | { "reason": "stopped", member: st
  * Milliseconds since epoch when the earliest of those cooldowns (the one that frees
  * the slot next) expires.
  */
-until_ms?: number, } | { "reason": "rulesConflict" };
+until_ms?: number, };

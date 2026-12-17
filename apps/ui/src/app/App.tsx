@@ -867,7 +867,6 @@ export function App({
             onChanged={refresh}
             onOpenTask={(id) => setOpenTask(id)}
             onOpenTeamInbox={(taskId) => setDialog({ kind: "teamInbox", taskId })}
-            onOpenGlobalRules={() => setDialog({ kind: "appSettings", section: "rules" })}
           />
         ) : null}
         {said ? (

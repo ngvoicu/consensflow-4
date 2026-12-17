@@ -102,18 +102,8 @@ pub enum LedgerError {
     ReceiptMismatch,
     #[error("this operation is already reserved or final")]
     ReceiptExists,
-    #[error("architect and legacy advisor global rules conflict; resolve the conflict before editing architect rules")]
-    RulesConflict,
-    #[error("no unresolved Architect / Advisor global rules conflict exists")]
-    RulesConflictNotActive,
-    #[error("the Architect / Advisor global rules conflict changed since it was read; reload and try again")]
-    RulesConflictStale,
-    #[error("replacement architect rules cannot be empty; choose Clear to remove the architect rules block")]
-    RulesReplaceEmpty,
     #[error("{0}")]
     RulesRepairRequired(String),
-    #[error("{0}")]
-    RulesBlockTooLarge(String),
     #[error("memory {0} does not belong to this project")]
     MemoryCrossProject(&'static str),
     #[error("this memory record has already been superseded")]

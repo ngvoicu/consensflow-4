@@ -9,7 +9,7 @@ pub use crate::memory::{
     MemoryVerdict,
 };
 use crate::osc7501::Osc7501Record;
-use crate::rules::{GlobalRulesView, RoleRules, RulesConflictChoice};
+use crate::rules::{GlobalRulesView, RoleRules};
 use crate::specs::{EffectiveSpecs, SpecVariant, SpecsFileView, SpecsOverride, SpecsSettingsView, SpecsTreeView};
 
 /// The name a message carries when it comes from, or goes to, the person.
@@ -1075,9 +1075,6 @@ pub enum SlotWait {
         #[ts(optional, type = "number")]
         until_ms: Option<u64>,
     },
-    /// Unassigned waiting Architect / Advisor route held until the person resolves the host's
-    /// conflicting `architect` and legacy `advisor` global rules blocks.
-    RulesConflict,
 }
 
 /// The role and tier a task was given by.
@@ -1637,15 +1634,6 @@ pub enum BoardCall {
         #[ts(as = "Option<Vec<RoleRules>>", optional)]
         roles: Vec<RoleRules>,
     },
-    /// Explicitly resolves an unresolved Architect / Advisor global rules conflict on this host:
-    /// verifies the conflict still matches `expected_token`, archives both originals inside the
-    /// same settings JSON, writes the chosen active `architect` block (or clears it), removes the
-    /// active legacy `advisor` key, notifies affected standing seats, and re-evaluates held slots
-    /// across active projects. Project-less. The person's alone.
-    GlobalRulesResolve {
-        choice: RulesConflictChoice,
-        expected_token: String,
-    },
     /// Marks one open question in the person's Inbox read without answering it. The person's alone.
     QuestionDismiss {
         message_id: String,
@@ -1767,7 +1755,6 @@ impl BoardCall {
             | Self::SpecsSet { .. }
             | Self::ProjectSpecsSet { .. }
             | Self::GlobalRulesSet { .. }
-            | Self::GlobalRulesResolve { .. }
             | Self::MemberAdd { .. }
             | Self::MemberChange { .. }
             | Self::MemberSwitch { .. }
@@ -1860,7 +1847,6 @@ impl BoardCall {
             | Self::SpecsSet { .. }
             | Self::ProjectSpecsSet { .. }
             | Self::GlobalRulesSet { .. }
-            | Self::GlobalRulesResolve { .. }
             | Self::MemberAdd { .. }
             | Self::MemberChange { .. }
             | Self::MemberSwitch { .. }
@@ -2291,10 +2277,6 @@ mod tests {
         // No serde(alias): `"advisor"` stays `Advisor` on wire so callers reject retired input explicitly.
         assert_eq!(serde_json::from_str::<MemberRole>("\"advisor\"").unwrap(), MemberRole::Advisor);
         assert_eq!(serde_json::to_string(&MemberRole::Advisor).unwrap(), "\"advisor\"");
-        // SlotWait::RulesConflict wire round-trip.
-        let conflict_wait = serde_json::json!({ "reason": "rulesConflict" });
-        assert_eq!(serde_json::to_value(SlotWait::RulesConflict).unwrap(), conflict_wait);
-        assert_eq!(serde_json::from_value::<SlotWait>(conflict_wait).unwrap(), SlotWait::RulesConflict);
     }
 
     /// One call of every kind [`BoardCall`] has; a test below fails when a kind is missing.
@@ -2414,7 +2396,6 @@ mod tests {
             BoardCall::SpecsFile { path: s() },
             BoardCall::GlobalRulesGet,
             BoardCall::GlobalRulesSet { all: Some(s()), roles: Vec::new() },
-            BoardCall::GlobalRulesResolve { choice: RulesConflictChoice::Clear, expected_token: s() },
             BoardCall::QuestionDismiss { message_id: s() },
             BoardCall::MessageApprove { message_id: s(), body: None, reviewed: None },
             BoardCall::MessageRevise { message_id: s(), body: s() },
@@ -2792,8 +2773,6 @@ mod tests {
             rules: GlobalRules { all: "Be brief.".to_owned(), roles: Vec::new() },
             block_max_bytes: GLOBAL_RULES_BLOCK_MAX_BYTES as u32,
             built_in: None,
-            architect_origin: None,
-            architect_conflict: None,
             architect_archive: None,
         };
         let reply = BoardReply::GlobalRules { settings: settings.clone(), notified: Vec::new() };

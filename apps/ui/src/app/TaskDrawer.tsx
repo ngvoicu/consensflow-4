@@ -16,7 +16,7 @@ import { Icon, OutcomeBadge, Problem } from "./parts";
 import { roleName, ROUTED_AS_ADVISOR_TIP, routedAs } from "./projectForms";
 import { takesTasks } from "./roles";
 import {
-  acceptedAs, columnOf, coverageWords, harnessName, heldByRulesConflict, heldNeeds, restingSlotWords, RULES_CONFLICT_DETAIL, satisfiesNeed, shortfall,
+  acceptedAs, columnOf, coverageWords, harnessName, heldNeeds, restingSlotWords, satisfiesNeed, shortfall,
   stateWords, taskRefusalWords, taskTerminals,
 } from "./words";
 
@@ -60,7 +60,6 @@ export function TaskDrawer({
   onChanged,
   onOpenTask,
   onOpenTeamInbox,
-  onOpenGlobalRules,
 }: {
   bridge: Bridge;
   board: BoardView;
@@ -73,8 +72,6 @@ export function TaskDrawer({
   onOpenTask?: ((taskId: string) => void) | undefined;
   /** Opens the Team inbox narrowed to this task. */
   onOpenTeamInbox?: ((taskId: string) => void) | undefined;
-  /** Opens Settings on Global rules, where a rules conflict that holds this task is resolved. */
-  onOpenGlobalRules?: (() => void) | undefined;
 }) {
   const project = board.project.slug;
   const [busy, setBusy] = useState(false);
@@ -307,19 +304,6 @@ export function TaskDrawer({
             ) : null}
             {task.state === "lined" && task.slotWait?.reason === "resting" ? <RestingSlot task={task} board={board} /> : null}
           </p>
-          {heldByRulesConflict(task) ? (
-            <p className="drawer-held" data-wait="rulesConflict">
-              {RULES_CONFLICT_DETAIL}
-              {onOpenGlobalRules ? (
-                <>
-                  {" "}
-                  <button type="button" className="link-button" onClick={onOpenGlobalRules}>
-                    Open Global rules
-                  </button>
-                </>
-              ) : null}
-            </p>
-          ) : null}
           {held.length > 0 ? (
             <p className="drawer-held">
               Cannot start while it needs {held.join(", ")}: edit its needs with <code>cf4 task edit {task.id} --needs</code>, or cancel it.

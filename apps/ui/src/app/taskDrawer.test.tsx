@@ -303,37 +303,6 @@ describe("a task's outcome in the drawer (TO-03)", () => {
     });
   });
 
-  it("says a task held by the Architect / Advisor rules conflict is held, with the way to Global rules, and nothing once it is given out", () => {
-    const held = task("T-4", "lined", { assignee: null, routed: { role: "architect", tier: "standard", asked: null }, slotWait: { reason: "rulesConflict" } });
-    let opened = 0;
-    const page = mount(
-      <TaskDrawer bridge={makeHost([]).bridge} board={makeBoard([held])} task={held} onOpenGlobalRules={() => (opened += 1)} onClose={() => undefined} onChanged={() => undefined} />,
-    );
-    const line = page.querySelector<HTMLElement>(".drawer-held[data-wait='rulesConflict']")!;
-    expect(line.textContent).toBe(
-      "Held in line: the Architect / Advisor global rules on this host conflict. Choose which to keep in Settings → Global rules, and this task is given out. Open Global rules",
-    );
-    // The one press takes the person to where it is resolved.
-    act(() => button(line, "Open Global rules")?.click());
-    expect(opened).toBe(1);
-    act(() => root?.unmount());
-
-    // Where nothing can open Settings, the words stand without a press.
-    const plain = mount(<TaskDrawer bridge={makeHost([]).bridge} board={makeBoard([held])} task={held} onClose={() => undefined} onChanged={() => undefined} />);
-    expect(plain.querySelector(".drawer-held")?.textContent).toBe(
-      "Held in line: the Architect / Advisor global rules on this host conflict. Choose which to keep in Settings → Global rules, and this task is given out.",
-    );
-    expect(plain.querySelector(".drawer-held button")).toBeNull();
-    act(() => root?.unmount());
-
-    // Given out, or waiting for another reason, the drawer says nothing of it.
-    for (const other of [{ ...held, state: "working" as const, assignee: "w1" }, { ...held, slotWait: { reason: "empty" as const } }]) {
-      const quiet = mount(<TaskDrawer bridge={makeHost([]).bridge} board={makeBoard([other])} task={other} onClose={() => undefined} onChanged={() => undefined} />);
-      expect(quiet.querySelector(".drawer-held")).toBeNull();
-      act(() => root?.unmount());
-    }
-  });
-
   it("says which needs hold a task before dispatch, as the host named them, and nothing once it is over", () => {
     const prerequisites = [task("T-1", "finished", { outcome: "partial" }), task("T-2", "checked", { outcome: "blocked" }), task("T-3", "cancelled")];
     const lined = task("T-4", "lined", {

@@ -22,7 +22,7 @@ import { PROJECT_ACTS, type ProjectAct, type ProjectActs, useProjectActs } from 
 import { effectiveRole, outlivesTasks } from "./roles";
 import {
   asTerminal, boardLinkLabels, cardNeeds, columnOf, COLUMNS, heldBesideLink, heldOnResume, inHand, limitPlain, limitWords, linkNeedsAttention,
-  memberLine, memberNow, movingWords, restartPending, runsNow, satisfiesNeed, shortfall, slotWaitCardWords, stateWords, taskAge, taskRefusalWords,
+  memberLine, memberNow, movingWords, restartPending, restingCardWords, runsNow, satisfiesNeed, shortfall, stateWords, taskAge, taskRefusalWords,
   taskTerminals, taskTerminalSlots, type TerminalSlot, terminalTitle, unsaid,
 } from "./words";
 import { HIRED_AS_ADVISOR_TIP, hiredAs, roleName } from "./projectForms";
@@ -1086,7 +1086,7 @@ function CellsOf({ cells, cards, who, holder, actions }: { cells: Cells; cards: 
                       task={task}
                       byId={cards.byId}
                       holder={holder}
-                      slotWait={slotWaitCardWords(task, cards.members, cards.nowMs)}
+                      slotWait={restingCardWords(task, cards.members, cards.nowMs)}
                       nowMs={cards.nowMs}
                       onOpen={() => actions.onOpenTask(task)}
                     />
@@ -1132,7 +1132,7 @@ export function hasTerminal(holder: MemberView, task: TaskView): boolean {
  */
 export function TaskCard({ task, byId, holder, slotWait, nowMs, onOpen }: {
   task: TaskView; byId?: TasksById; holder?: MemberView | null | undefined;
-  /** What holds its slot while it waits in line (`slotWaitCardWords`). */
+  /** What holds its slot while it waits in line (`restingCardWords`). */
   slotWait?: string | null;
   nowMs: number; onOpen: () => void;
 }) {

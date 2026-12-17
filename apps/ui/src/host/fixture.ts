@@ -10,8 +10,6 @@ import type { HostResponse } from "../bindings/HostResponse";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageView } from "../bindings/MessageView";
 import type { ProjectView } from "../bindings/ProjectView";
-import type { RulesConflictChoice } from "../bindings/RulesConflictChoice";
-import type { TaskView } from "../bindings/TaskView";
 import claudeUrl from "../terminal/replays/claude.bin?url";
 import codexUrl from "../terminal/replays/codex.bin?url";
 import piUrl from "../terminal/replays/pi.bin?url";
@@ -53,8 +51,7 @@ const BOARD: BoardView = {
   ],
   tasks: [
     { id: "T-7", title: "Expiry reminders by email", brief: "Send at 08:00 in each household's own time zone, the day before an item expires.", state: "backlog", assignee: null, result: null, changedAtMs: minutesAgo(3 * 24 * 60 + 130), checked: null, routed: null },
-    // Held in line while the made-up host's Architect / Advisor rules conflict: resolved in Settings, it is given out.
-    { id: "T-8", title: "Compare ways to sync lists offline", brief: "Weigh a local queue against a CRDT, and recommend one.", state: "lined", assignee: null, result: null, changedAtMs: minutesAgo(18), checked: null, routed: { role: "architect", tier: "complex", asked: null }, slotWait: { reason: "rulesConflict" } },
+    { id: "T-8", title: "Compare ways to sync lists offline", brief: "Weigh a local queue against a CRDT, and recommend one.", state: "lined", assignee: null, result: null, changedAtMs: minutesAgo(18), checked: null, routed: { role: "architect", tier: "complex", asked: null } },
     { id: "T-6", title: "Store each household's time zone", brief: "Add households.time_zone (an IANA name) and fill it at sign-up.", state: "queued", assignee: "w3", result: null, changedAtMs: minutesAgo(47), checked: null, routed: null },
     { id: "T-4", title: "Shopping list page: add, check off, clear done", brief: "The page beside the pantry page, against the list API.", state: "working", assignee: "w1", result: null, changedAtMs: minutesAgo(72), checked: null, routed: null },
     { id: "T-5", title: "Quantities with decimals round to whole numbers", brief: "Find where the page formats quantities and fix it.", state: "done", assignee: "w2", result: "Formatting keeps one decimal; 3 tests added.", changedAtMs: minutesAgo(9), checked: null, routed: null },
@@ -119,18 +116,17 @@ const PROJECTS: ProjectView[] = [
   { slug: "attic", name: "attic", dir: "/Users/demo/projects/attic", description: null, paused: true, archived: true },
 ];
 
-/**
- * The made-up global rules, as a host from before Architect and Advisor were one role keeps
- * them: a text for each, which Settings asks the person to resolve.
- */
-const RULES = { all: "- Favor simplicity, clarity and maintainability.", roles: [{ role: "worker" as const, text: "Use meaningful names and straightforward control flow." }] };
-const ARCHITECT_RULES = "Design cohesive modules with clear boundaries.\nWrite the contract before the first line of code.";
-const ADVISOR_RULES = "Compare at least two options, and say what each costs.\nRecommend one, and say why.";
-const RULES_TOKEN = "made-up";
-const bytesOf = (text: string) => new TextEncoder().encode(text).length;
-
-/** A task as it is once what held it in line is gone. */
-const released = ({ slotWait: _, ...task }: TaskView): TaskView => task;
+/** The made-up global rules, as the host tells them: read in Settings, and never changed in the preview. */
+const RULES_VIEW: GlobalRulesView = {
+  rules: {
+    all: "- Favor simplicity, clarity and maintainability.",
+    roles: [
+      { role: "worker", text: "Use meaningful names and straightforward control flow." },
+      { role: "architect", text: "Compare at least two options, and say what each costs.\nDesign cohesive modules with clear boundaries." },
+    ],
+  },
+  blockMaxBytes: 2500,
+};
 
 /** A member of a project that is not at work: no terminal, for the reason the host gives. */
 const atRest = (member: MemberView, project: ProjectView): MemberView => ({
@@ -157,46 +153,13 @@ class FixtureLink implements Link {
   private nextMessageSeq = LOG.length;
   private projects = PROJECTS.map((one) => ({ ...one }));
   private change = BOARD.change;
-  /** How the made-up rules conflict was resolved in this preview, and when; `null` while it stands. */
-  private resolved: { text: string; atMs: number } | null = null;
 
   /** The board of a made-up project: the recorded one while it is at work, and its team at rest otherwise. */
   private boardOf(project: ProjectView): BoardView {
     const atWork = project.slug === BOARD.project.slug && !project.paused;
-    // A task the rules conflict held in line waits for its member alone once the conflict is resolved.
-    const tasks = this.resolved ? BOARD.tasks.map((task) => (task.slotWait?.reason === "rulesConflict" ? released(task) : task)) : BOARD.tasks;
     return atWork
-      ? { ...BOARD, tasks, project, change: this.change }
-      : { ...BOARD, project, change: this.change, unreadForYou: 0, tasks: project.slug === BOARD.project.slug ? tasks : [], members: BOARD.members.map((member) => atRest(member, project)) };
-  }
-
-  /** The made-up rules as the host tells them: the two texts in conflict, or the one chosen with both kept to read. */
-  private rulesView(): GlobalRulesView {
-    if (!this.resolved) {
-      const architectConflict = { architect: ARCHITECT_RULES, architectBytes: bytesOf(ARCHITECT_RULES), advisor: ADVISOR_RULES, advisorBytes: bytesOf(ADVISOR_RULES), token: RULES_TOKEN };
-      return { rules: RULES, blockMaxBytes: 2500, architectConflict };
-    }
-    const chosen = this.resolved.text === "" ? [] : [{ role: "architect" as const, text: this.resolved.text }];
-    return {
-      rules: { all: RULES.all, roles: [...RULES.roles, ...chosen] },
-      blockMaxBytes: 2500,
-      architectArchive: { resolvedAtMs: this.resolved.atMs, architect: ARCHITECT_RULES, advisor: ADVISOR_RULES },
-    };
-  }
-
-  /** Resolves the made-up conflict as the host does, and lets the task it held go. */
-  private resolveRules(choice: RulesConflictChoice): HostResponse {
-    if (this.resolved) {
-      return { kind: "error", code: "refused", message: "no unresolved Architect / Advisor global rules conflict exists" };
-    }
-    const text = { keepArchitect: ARCHITECT_RULES, keepAdvisor: ADVISOR_RULES, replace: choice.kind === "replace" ? choice.text : "", clear: "" }[choice.kind];
-    this.resolved = { text, atMs: Date.now() };
-    this.change += 1;
-    const event: HostEvent = { event: "boardChanged", project: BOARD.project.slug, change: this.change, listed: false };
-    queueMicrotask(() => {
-      for (const listener of this.listeners) listener(event);
-    });
-    return { kind: "board", reply: { reply: "globalRules", settings: this.rulesView() } };
+      ? { ...BOARD, project, change: this.change }
+      : { ...BOARD, project, change: this.change, unreadForYou: 0, tasks: project.slug === BOARD.project.slug ? BOARD.tasks : [], members: BOARD.members.map((member) => atRest(member, project)) };
   }
 
   /** Changes a made-up project and says so, as the host does: the list and its board are asked for again. */
@@ -287,9 +250,7 @@ class FixtureLink implements Link {
             return project ? { kind: "board", reply: { reply: "projectRestored", project } } : NO_PROJECT;
           }
           case "globalRulesGet":
-            return { kind: "board", reply: { reply: "globalRules", settings: this.rulesView() } };
-          case "globalRulesResolve":
-            return this.resolveRules(request.call.choice);
+            return { kind: "board", reply: { reply: "globalRules", settings: RULES_VIEW } };
           case "inbox":
             return {
               kind: "board",

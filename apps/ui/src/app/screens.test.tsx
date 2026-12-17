@@ -121,11 +121,10 @@ describe("the board", () => {
       member("ad1", { role: "advisor" }),
       member("ad2", { role: "architect", storedRole: "advisor", tier: "light" }),
     ];
-    const held = { slotWait: { reason: "rulesConflict" } } as const;
     const tasks = [
-      task(1, "lined", null, { routed: { role: "architect", tier: "standard", asked: null }, ...held }),
-      task(2, "lined", null, { routed: { role: "advisor", tier: "standard", asked: null }, ...held }),
-      task(3, "lined", null, { routed: { role: "architect", tier: "light", asked: null, storedRole: "advisor" }, ...held }),
+      task(1, "lined", null, { routed: { role: "architect", tier: "standard", asked: null } }),
+      task(2, "lined", null, { routed: { role: "advisor", tier: "standard", asked: null } }),
+      task(3, "lined", null, { routed: { role: "architect", tier: "light", asked: null, storedRole: "advisor" } }),
       task(4, "working", "ad1"),
     ];
     const page = drawn(<BoardPage bridge={bridge} board={board(team, tasks)} actions={actions()} />);
@@ -148,16 +147,9 @@ describe("the board", () => {
     expect(text(line.querySelector(".row-name"))).toBe("Standard architects / advisors queue");
     expect(texts(page, "tbody[data-group='architect'] tr.shared-queue .card-number")).toEqual(["T-1", "T-2"]);
     expect(text(page.querySelector("tr[data-member='ad2'] .card[data-state='lined'] .card-number"))).toBe("T-3");
-    // Each says it is held, and by what, in the same words; the rules themselves are nowhere on the board.
-    const waiting = [...page.querySelectorAll("tbody[data-group='architect'] .card[data-state='lined']")];
-    expect(waiting).toHaveLength(3);
-    for (const card of waiting) {
-      expect(text(card.querySelector(".card-resting"))).toBe("Held · Architect / Advisor rules conflict");
-    }
-    // Where it waits is said by the role's own word, a route kept as advisor too; the hold is the line under it.
-    expect(texts(page, "tbody[data-group='architect'] tr.shared-queue .card-mark")).toEqual(Array(2).fill("Queued for standard architectHeld · Architect / Advisor rules conflict"));
-    // A task under way is not held by it.
-    expect(page.querySelector("tr[data-member='ad1'] .card[data-state='working'] .card-resting")).toBeNull();
+    // Where it waits is said by the role's own word, a route kept as advisor too, and nothing holds it back.
+    expect(texts(page, "tbody[data-group='architect'] tr.shared-queue .card-mark")).toEqual(Array(2).fill("Queued for standard architect"));
+    expect(page.querySelector("tbody[data-group='architect'] .card-resting")).toBeNull();
   });
 
   it("puts a task nobody holds on the Chief's row, and each worker's tasks in its own row's columns", () => {

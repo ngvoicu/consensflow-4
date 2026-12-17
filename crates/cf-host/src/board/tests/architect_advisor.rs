@@ -1,13 +1,13 @@
-//! The single Architect / Advisor role through the host (`T-1479`;
-//! `.specs/orchestration-efficiency/audit-oe-01-02.md` §A.3): the retired `advisor` word refused
-//! on every direct frame with nothing made, while a reply saved with it replays; a layout-44
-//! store of both old roles reopened with every seat, state, hold and route word as it was; and
-//! differing `architect` / `advisor` rules held apart, never leaked, and resolved by each of the
-//! four choices, held work then given out in its order.
+//! The single Architect / Advisor role through the host (`T-1479`, `[OE-09]`): the retired
+//! `advisor` word refused on every direct frame with nothing made, while a reply saved with it
+//! replays; a layout-44 store of both old roles reopened with every seat, state, hold and route
+//! word as it was; and legacy `architect` / `advisor` global rules transitioned once on startup so
+//! active `architect` starts empty, old text stays backed up in `architect_archive`, and waiting
+//! work dispatches immediately without manual conflict resolution.
 
 use cf_ledger::{HeldWhy, NewMember, Party, Refusal, RefusalCoverage, RefusalKind, Route};
 use cf_proto::board::{parse_label, task_label, MemberSpec};
-use cf_proto::{RoleRules, RulesConflictChoice, SlotWait, TaskState, GLOBAL_RULES_BLOCK_MAX_BYTES};
+use cf_proto::{RoleRules, TaskState, GLOBAL_RULES_BLOCK_MAX_BYTES};
 use serde_json::json;
 
 use super::*;
@@ -412,26 +412,16 @@ async fn architect_advisor_layout_44_store_of_both_old_roles_reopens_whole() {
     assert_eq!(refusals_now, refusals_left);
 }
 
-/// Differing `architect` and `advisor` blocks of the most a block holds, each with a marker:
-/// read whole by the person alone; edits of `architect` and new Architect / Advisor work refused
-/// with words that hold neither; no reply to the Chief or the person outside the rules holds
-/// either; work in line for the role held in its order with its needs. Stale, oversize and
-/// repeated resolves change nothing; each of the four choices resolves it, and the first gives
-/// the held work out in line order, the rest staying where their needs or the slot keep them.
+/// `[OE-09]`: Reopening a host store that previously held differing `architect` and legacy
+/// `advisor` blocks transitions active `roles.architect` to empty while preserving both originals
+/// once in `architect_archive` (readable by the person alone, never leaked to members); waiting
+/// legacy routes and new Architect / Advisor tasks dispatch immediately without any manual
+/// conflict resolution; and saving/clearing `roles.architect` persists idempotently across restart
+/// with zero automatic reapplication.
 #[tokio::test]
-async fn architect_advisor_rules_conflict_is_held_unleaked_and_resolved_by_each_choice() {
+async fn architect_advisor_legacy_rules_transition_dispatches_immediately_and_persists_ordinarily() {
     let tmp = tempfile::tempdir().unwrap();
-    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
-    let p = project_with_chief(&rt, tmp.path(), "p");
-    let chief = rt.board.ledger().chief(p.id).unwrap().unwrap();
-    rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, NOW).unwrap();
-    let ar1 = seat(&rt, &p, "ar1", MemberRole::Architect, Tier::Complex, None);
-    let ad1 = seat(&rt, &p, "ad1", MemberRole::Advisor, Tier::Standard, None);
-    let running = task_as_left(&rt, &p, "Running", advisor_route(Tier::Standard), Some(ad1.id), TaskState::Working);
-    let first = task_as_left(&rt, &p, "First in line", advisor_route(Tier::Complex), None, TaskState::Lined);
-    let second = task_as_left(&rt, &p, "Second in line", advisor_route(Tier::Complex), None, TaskState::Lined);
-    let needing = task_as_left(&rt, &p, "Needs running", advisor_route(Tier::Complex), None, TaskState::Lined);
-    rt.board.ledger().task_dependencies_add(needing, &[running]).unwrap();
+    let clock = Arc::new(ManualClock::at(NOW));
 
     let block = |marker: &str, fill: &str| {
         let text = format!("{marker} {}", fill.repeat(GLOBAL_RULES_BLOCK_MAX_BYTES));
@@ -439,58 +429,73 @@ async fn architect_advisor_rules_conflict_is_held_unleaked_and_resolved_by_each_
     };
     let (arch, adv) = (block("ARCH-PRIVATE-7f3", "a"), block("ADV-PRIVATE-9c1", "b"));
     let leaks = |said: &str| ["ARCH-PRIVATE-7f3", "ADV-PRIVATE-9c1"].iter().any(|marker| said.contains(marker));
-    let conflict_of = |arch: &str, adv: &str| {
-        rt.board
-            .ledger()
-            .global_rules_patch_state(
-                None,
-                &[
-                    RoleRules { role: MemberRole::Architect, text: arch.to_owned() },
-                    RoleRules { role: MemberRole::Advisor, text: adv.to_owned() },
-                ],
-            )
-            .unwrap()
-            .architect_conflict
-            .unwrap()
-            .token
+
+    let (project_id, chief_id, ar1_id, first, second, needing) = {
+        let (rt, db) = file_runtime_at(tmp.path(), Arc::clone(&clock));
+        let p = project_with_chief(&rt, tmp.path(), "p");
+        let chief = rt.board.ledger().chief(p.id).unwrap().unwrap();
+        let ar1 = seat(&rt, &p, "ar1", MemberRole::Architect, Tier::Complex, None);
+        let ad1 = seat(&rt, &p, "ad1", MemberRole::Advisor, Tier::Standard, None);
+        let running = task_as_left(&rt, &p, "Running", advisor_route(Tier::Standard), Some(ad1.id), TaskState::Working);
+        let first = task_as_left(&rt, &p, "First in line", advisor_route(Tier::Complex), None, TaskState::Lined);
+        let second = task_as_left(&rt, &p, "Second in line", advisor_route(Tier::Complex), None, TaskState::Lined);
+        let needing = task_as_left(&rt, &p, "Needs running", advisor_route(Tier::Complex), None, TaskState::Lined);
+        rt.board.ledger().task_dependencies_add(needing, &[running]).unwrap();
+
+        let legacy_json = json!({
+            "v": 1,
+            "all": "Be concise.",
+            "roles": {
+                "architect": arch,
+                "advisor": adv,
+                "worker": "Run tests."
+            }
+        })
+        .to_string();
+        let sql = rusqlite::Connection::open(&db).unwrap();
+        sql.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('global_rules', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [legacy_json],
+        )
+        .unwrap();
+        (p.id, chief.id, ar1.id, first, second, needing)
     };
-    let token = conflict_of(&arch, &adv);
+
+    // Reopen host -> one-time transition clears active `architect` & `advisor`, backs up once.
+    let (rt, _db) = file_runtime_at(tmp.path(), Arc::clone(&clock));
+    rt.board.ledger().run_grant_issue("rg-chief", chief_id, None, 2, NOW).unwrap();
     let get = |pass: Option<&str>| rt.handle(pass, None, None, None, BoardCall::GlobalRulesGet);
 
-    // The person reads both whole; a member reads neither.
-    let BoardReply::GlobalRules { settings, .. } = get(None).unwrap() else { panic!("expected the rules") };
-    let conflict = settings.architect_conflict.clone().unwrap();
-    assert_eq!((conflict.architect.as_str(), conflict.architect_bytes), (arch.as_str(), 2_500));
-    assert_eq!((conflict.advisor.as_str(), conflict.advisor_bytes), (adv.as_str(), 2_500));
-    assert_eq!(settings.rules.for_role(MemberRole::Architect), ("", ""));
+    // Person reads empty active architect + read-only archive; member is refused with no leak.
+    let BoardReply::GlobalRules { settings, .. } = get(None).unwrap() else { panic!("expected GlobalRules") };
+    assert_eq!(settings.rules.for_role(MemberRole::Architect), ("Be concise.", ""));
+    assert_eq!(settings.rules.for_role(MemberRole::Worker), ("Be concise.", "Run tests."));
+    let archive = settings.architect_archive.clone().expect("legacy archive");
+    assert_eq!((archive.architect.as_str(), archive.advisor.as_str()), (arch.as_str(), adv.as_str()));
     let members_get = get(Some("rg-chief")).unwrap_err();
     assert!(matches!(members_get, BoardError::NotAllowed(_)) && !leaks(&members_get.to_string()), "{members_get}");
 
-    // Edits of `architect` and new work for the role are refused in words that hold neither block;
-    // another role's block is still edited.
-    let state = || rt.board.ledger().global_rules_state().unwrap();
-    let before = state();
-    let edit = |text: &str| BoardCall::GlobalRulesSet {
-        all: None,
-        roles: vec![RoleRules { role: MemberRole::Architect, text: text.to_owned() }],
-    };
-    for (n, call) in [edit("Mine."), edit("")].into_iter().enumerate() {
-        let refused = rt.handle(None, None, None, Some(&format!("op-edit-{n}")), call).unwrap_err();
-        assert_eq!(refused.to_string(), cf_engine::ARCHITECT_RULES_CONFLICT_EDIT_REFUSAL);
+    // Board view never leaks private archive text to Chief or person.
+    for pass in [None, Some("rg-chief")] {
+        let reply = rt.handle(pass, Some("p"), None, None, BoardCall::Show { tasks: None }).unwrap();
+        assert!(!leaks(&serde_json::to_string(&reply).unwrap()), "{pass:?}");
     }
-    assert_eq!(state(), before);
-    let worker = BoardCall::GlobalRulesSet {
-        all: None,
-        roles: vec![RoleRules { role: MemberRole::Worker, text: "Run the tests.".to_owned() }],
-    };
-    let BoardReply::GlobalRules { settings, .. } = rt.handle(None, None, None, Some("op-worker"), worker).unwrap()
-    else {
-        panic!("expected the rules");
-    };
-    assert_eq!(settings.architect_conflict.map(|c| c.token), Some(token.clone()));
-    let tasks_before = rt.board.ledger().tasks(p.id).unwrap().len();
-    let new_task = |assignee: Option<&str>, tier| BoardCall::TaskNew {
-        title: "New".to_owned(),
+
+    // Waiting legacy `advisor` route dispatches immediately to `ar1` without any manual resolution;
+    // second stays lined behind busy `ar1` and `needing` still waits on its need.
+    assert!(rt.board.give_project_in_line(project_id).unwrap());
+    let given = rt.board.ledger().task(first).unwrap().unwrap();
+    assert_eq!((given.state, given.assignee), (TaskState::Queued, Some(ar1_id)));
+    assert_eq!(given.route, advisor_route(Tier::Complex));
+    for waiting in [second, needing] {
+        let task = rt.board.ledger().task(waiting).unwrap().unwrap();
+        assert_eq!((task.state, task.assignee), (TaskState::Lined, None));
+    }
+
+    // New routed and named Architect / Advisor tasks succeed immediately.
+    let new_task = |title: &str, assignee: Option<&str>, tier| BoardCall::TaskNew {
+        title: title.to_owned(),
         brief: "Compare.".to_owned(),
         assignee: assignee.map(str::to_owned),
         tier,
@@ -501,109 +506,46 @@ async fn architect_advisor_rules_conflict_is_held_unleaked_and_resolved_by_each_
         checks: None,
         blind: false,
     };
-    for (n, call) in [new_task(None, Some(Tier::Complex)), new_task(Some("ad1"), None)].into_iter().enumerate() {
-        let refused = rt.handle(None, Some("p"), None, Some(&format!("op-new-{n}")), call).unwrap_err();
-        assert_eq!(refused.to_string(), cf_engine::ARCHITECT_RULES_CONFLICT_TASK_REFUSAL);
-    }
-    assert_eq!(rt.board.ledger().tasks(p.id).unwrap().len(), tasks_before);
+    assert!(rt.handle(None, Some("p"), None, Some("op-new-r"), new_task("Routed", None, Some(Tier::Complex))).is_ok());
+    assert!(rt.handle(None, Some("p"), None, Some("op-new-n"), new_task("Named", Some("ad1"), None)).is_ok());
 
-    // The boards hold neither block; the work in line waits for the conflict, in its order, and
-    // the one with a need still waits on its need first.
-    for pass in [None, Some("rg-chief")] {
-        let reply = rt.handle(pass, Some("p"), None, None, BoardCall::Show { tasks: None }).unwrap();
-        assert!(!leaks(&serde_json::to_string(&reply).unwrap()), "{pass:?}");
-        let BoardReply::Board { board } = reply else { panic!("expected the board") };
-        let shown = |title: &str| board.tasks.iter().find(|task| task.title == title).unwrap();
-        for title in ["First in line", "Second in line"] {
-            let task = shown(title);
-            assert_eq!((task.state, task.slot_wait.as_ref()), (TaskState::Lined, Some(&SlotWait::RulesConflict)));
-        }
-        let needing = shown("Needs running");
-        assert_eq!((needing.state, needing.slot_wait.as_ref()), (TaskState::Lined, None));
-        assert_eq!(needing.needs, Some(vec![task_label(running)]));
-    }
-    assert!(!rt.board.give_project_in_line(p.id).unwrap());
-
-    // Stale, oversize and member resolves change nothing.
-    let resolve = |choice, token: &str| BoardCall::GlobalRulesResolve { choice, expected_token: token.to_owned() };
-    let oversize = RulesConflictChoice::Replace { text: "x".repeat(GLOBAL_RULES_BLOCK_MAX_BYTES + 1) };
-    let before = state();
-    for (n, (pass, call)) in [
-        (None, resolve(RulesConflictChoice::KeepArchitect, "stale")),
-        (None, resolve(oversize, &token)),
-        (Some("rg-chief"), resolve(RulesConflictChoice::Clear, &token)),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let refused = rt.handle(pass, None, None, Some(&format!("op-bad-{n}")), call).unwrap_err();
-        assert!(!leaks(&refused.to_string()), "{refused}");
-    }
-    assert_eq!(state(), before);
-    assert_eq!(rt.board.ledger().task(first).unwrap().unwrap().state, TaskState::Lined);
-
-    // Kept: the architect block; the first in line goes to the free seat, the second waits for
-    // it, and the one with a need waits on its need. A second resolve finds none to resolve.
-    let BoardReply::GlobalRules { settings, .. } =
-        rt.handle(None, None, None, Some("op-keep"), resolve(RulesConflictChoice::KeepArchitect, &token)).unwrap()
-    else {
-        panic!("expected the rules");
+    // Saving and clearing `architect` via `GlobalRulesSet` behaves identically to every other role
+    // and survives restart with zero automatic reapplication and the archive preserved intact.
+    let set_arch = |text: &str| BoardCall::GlobalRulesSet {
+        all: None,
+        roles: vec![RoleRules { role: MemberRole::Architect, text: text.to_owned() }],
     };
-    assert_eq!(settings.architect_conflict, None);
-    assert_eq!(settings.rules.for_role(MemberRole::Architect).1, arch);
-    let archive = settings.architect_archive.unwrap();
-    assert_eq!((archive.architect.as_str(), archive.advisor.as_str()), (arch.as_str(), adv.as_str()));
-    let ledger = rt.board.ledger();
-    let given = ledger.task(first).unwrap().unwrap();
-    assert_eq!((given.state, given.assignee), (TaskState::Queued, Some(ar1.id)));
-    assert_eq!(given.route, advisor_route(Tier::Complex));
-    for waiting in [second, needing] {
-        let task = ledger.task(waiting).unwrap().unwrap();
-        assert_eq!((task.state, task.assignee), (TaskState::Lined, None));
-    }
-    let again = rt.handle(None, None, None, Some("op-again"), resolve(RulesConflictChoice::KeepArchitect, &token));
-    assert!(again.unwrap_err().to_string().contains("no unresolved"));
+    let BoardReply::GlobalRules { settings: saved, .. } =
+        rt.handle(None, None, None, Some("op-save"), set_arch("Unified rules.")).unwrap()
+    else {
+        panic!("expected GlobalRules");
+    };
+    assert_eq!(saved.rules.for_role(MemberRole::Architect), ("Be concise.", "Unified rules."));
+    assert_eq!(saved.architect_archive, Some(archive.clone()));
+    drop(rt);
 
-    // Each other choice, on a conflict of its own.
-    for (n, (choice, kept)) in [
-        (RulesConflictChoice::KeepAdvisor, "Advise only."),
-        (RulesConflictChoice::Replace { text: "  One for both.\r\n".to_owned() }, "One for both."),
-        (RulesConflictChoice::Clear, ""),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let fresh_tmp = tempfile::tempdir().unwrap();
-        let fresh_rt = make_runtime(fresh_tmp.path(), Arc::new(ManualClock::at(NOW)));
-        let token = fresh_rt
-            .board
-            .ledger()
-            .global_rules_patch_state(
-                None,
-                &[
-                    RoleRules { role: MemberRole::Architect, text: "Design first.".to_owned() },
-                    RoleRules { role: MemberRole::Advisor, text: "Advise only.".to_owned() },
-                ],
-            )
-            .unwrap()
-            .architect_conflict
-            .unwrap()
-            .token;
-        let BoardReply::GlobalRules { settings, .. } =
-            fresh_rt.handle(None, None, None, Some(&format!("op-choice-{n}")), resolve(choice, &token)).unwrap()
-        else {
-            panic!("expected the rules");
-        };
-        assert_eq!((settings.architect_conflict, settings.rules.for_role(MemberRole::Architect).1), (None, kept));
-        let archive = settings.architect_archive.unwrap();
-        assert_eq!((archive.architect.as_str(), archive.advisor.as_str()), ("Design first.", "Advise only."));
-        // Read again: what was archived is never given again.
-        let BoardReply::GlobalRules { settings: read, .. } =
-            fresh_rt.handle(None, None, None, None, BoardCall::GlobalRulesGet).unwrap()
-        else {
-            panic!("expected the rules");
-        };
-        assert_eq!((read.architect_conflict, read.architect_origin), (None, None));
-        assert_eq!(read.rules.for_role(MemberRole::Architect).1, kept);
-    }
+    let (rt_restarted, _db) = file_runtime_at(tmp.path(), Arc::clone(&clock));
+    let BoardReply::GlobalRules { settings: after_save_restart, .. } =
+        rt_restarted.handle(None, None, None, None, BoardCall::GlobalRulesGet).unwrap()
+    else {
+        panic!("expected GlobalRules");
+    };
+    assert_eq!(after_save_restart, saved);
+
+    let BoardReply::GlobalRules { settings: cleared, .. } =
+        rt_restarted.handle(None, None, None, Some("op-clear"), set_arch("")).unwrap()
+    else {
+        panic!("expected GlobalRules");
+    };
+    assert_eq!(cleared.rules.for_role(MemberRole::Architect), ("Be concise.", ""));
+    assert_eq!(cleared.architect_archive, Some(archive));
+    drop(rt_restarted);
+
+    let (rt_restarted_again, _db) = file_runtime_at(tmp.path(), Arc::clone(&clock));
+    let BoardReply::GlobalRules { settings: after_clear_restart, .. } =
+        rt_restarted_again.handle(None, None, None, None, BoardCall::GlobalRulesGet).unwrap()
+    else {
+        panic!("expected GlobalRules");
+    };
+    assert_eq!(after_clear_restart, cleared);
 }

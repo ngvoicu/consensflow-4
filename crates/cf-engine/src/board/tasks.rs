@@ -550,12 +550,6 @@ impl Board {
                     ));
                 }
             }
-            if target.as_ref().is_some_and(|m| m.role.effective() == MemberRole::Architect)
-                || role.is_some_and(|r| r.effective() == MemberRole::Architect)
-            {
-                self.lead(caller, project, "give out a task")?;
-                self.refuse_if_architect_rules_conflict()?;
-            }
             let parent = self.feature_for(caller, opts.for_feature)?;
             let same = self.ledger.tasks(project.id)?.into_iter().find(|task| {
                 task.title == title.trim()
@@ -695,9 +689,6 @@ impl Board {
                 if let Some(wanted) = role.filter(|wanted| wanted.effective() != route.role.effective()) {
                     return refused(format!("{prev_label} waits for the {waits_for}, not a {}", wanted.name()));
                 }
-                if route.role.effective() == MemberRole::Architect {
-                    self.refuse_if_architect_rules_conflict()?;
-                }
                 // The same task asked for again (a retry): the one already in line after it stands.
                 let giver = match caller {
                     Caller::Member(member) => Some(member.id),
@@ -755,9 +746,6 @@ impl Board {
                         wanted.name()
                     ));
                 }
-            }
-            if member.role.effective() == MemberRole::Architect {
-                self.refuse_if_architect_rules_conflict()?;
             }
             let next_opts = TaskNewOptions { needs: &all_needs, ..opts };
             self.task_new_given_continuing(
@@ -833,9 +821,6 @@ impl Board {
         }
         if !role.holds_work() {
             return refused(format!("a task cannot be given by role to a {}", role.name()));
-        }
-        if role.effective() == MemberRole::Architect {
-            self.refuse_if_architect_rules_conflict()?;
         }
         if role == MemberRole::Lead {
             match caller {
@@ -1227,17 +1212,6 @@ impl Board {
             // A role that takes tasks.
             _ => {}
         }
-        // Refuse assigning or reassigning a task into the combined Architect / Advisor role while
-        // global rules conflict; tasks already assigned to Architect / Advisor stay allowed.
-        let already_architect = task
-            .assignee
-            .map(|id| self.ledger.member(id))
-            .transpose()?
-            .flatten()
-            .is_some_and(|current| current.role.effective() == MemberRole::Architect);
-        if !already_architect && member.role.effective() == MemberRole::Architect {
-            self.refuse_if_architect_rules_conflict()?;
-        }
         // Moved to the line it is in already: it keeps its place.
         if task.state == TaskState::Lined && task.assignee == Some(member.id) {
             return refused(format!(
@@ -1451,9 +1425,6 @@ impl Board {
                 return refused(format!("a task cannot be given to a {}", role.name()));
             }
             _ => {}
-        }
-        if holder.role.effective() != MemberRole::Architect && to.role.effective() == MemberRole::Architect {
-            self.refuse_if_architect_rules_conflict()?;
         }
         Ok((task, holder, to, sole))
     }

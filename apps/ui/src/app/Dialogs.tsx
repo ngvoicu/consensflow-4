@@ -9,7 +9,7 @@ import { type ApprovalReviews, PendingApprovalStrip, TaskCard } from "./Board";
 import { useCardsNow } from "./hooks";
 import { LinkifiedText } from "./markdown";
 import { Dialog } from "./parts";
-import { slotWaitCardWords } from "./words";
+import { restingCardWords } from "./words";
 
 /**
  * InboxRead holds the one read, including messages marked read by opening the Inbox.
@@ -262,7 +262,7 @@ export function StackDialog({ title, tasks, members = [], onOpen, onClose }: {
               <TaskCard
                 task={task}
                 holder={task.state === "waiting" ? members.find((one) => one.name === task.assignee) : undefined}
-                slotWait={slotWaitCardWords(task, members, nowMs)}
+                slotWait={restingCardWords(task, members, nowMs)}
                 nowMs={nowMs}
                 onOpen={() => onOpen(task)}
               />

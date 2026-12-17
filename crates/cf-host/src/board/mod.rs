@@ -2121,21 +2121,6 @@ impl BoardRuntime {
         (brief, placed)
     }
 
-    /// Resolves the primary member's raw stored role for looking up role rules during an
-    /// unresolved Architect / Advisor global rules conflict (for a backup, its primary's stored
-    /// role so running primary + backup pairs keep consistent rules).
-    fn rules_source_role(&self, member: &Member, canonical_role: MemberRole) -> MemberRole {
-        if canonical_role != MemberRole::Architect {
-            return canonical_role;
-        }
-        match member.backup_of {
-            Some(primary_id) => {
-                self.board.ledger().member(primary_id).ok().flatten().map_or(member.role, |primary| primary.role)
-            }
-            None => member.role,
-        }
-    }
-
     /// [`Self::role_brief_for`], and whether the global rules could be read for it.
     fn role_brief_read(
         &self,
@@ -2157,17 +2142,14 @@ impl BoardRuntime {
             None => base,
         };
         // A row that cannot be read leaves the rules out: a member is never kept from starting.
-        // A valid Architect / Advisor conflict is never a read error: it resolves from the
-        // primary's stored role so already-assigned work keeps its original rules block.
-        let (state, rules_read) = match self.board.ledger().global_rules_state() {
-            Ok(state) => (state, true),
+        let (rules, rules_read) = match self.board.ledger().global_rules() {
+            Ok(rules) => (rules, true),
             Err(why) => {
                 warn_err("global_rules", Err::<(), _>(why));
-                (cf_ledger::GlobalRulesState::default(), false)
+                (cf_proto::GlobalRules::default(), false)
             }
         };
-        let rules_role = self.rules_source_role(member, canonical);
-        let (all, own) = state.for_stored_role(rules_role);
+        let (all, own) = rules.for_role(canonical);
         (text::with_global_rules(brief, canonical, all, own), placed, rules_read)
     }
 

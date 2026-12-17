@@ -903,105 +903,95 @@ async fn a_brief_built_without_rules_that_could_not_be_read_is_given_anew_once_t
 }
 
 #[tokio::test]
-async fn architect_advisor_conflict_briefs_views_receipt_replay_and_resolve_dispatch() {
+async fn architect_advisor_unified_briefs_views_receipt_replay_and_transition() {
     use cf_ledger::{NewMember, Route};
-    use cf_proto::{RulesConflictChoice, SlotWait, Tier};
+    use cf_proto::Tier;
 
     let tmp = tempfile::tempdir().unwrap();
-    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
-    let active_p = project_of(&rt, tmp.path(), "active");
-    let paused_p = project_of(&rt, tmp.path(), "paused");
-    rt.set_paused(paused_p.id, true);
+    let clock = Arc::new(ManualClock::at(10_000));
 
-    let chief = member_on(&rt, &active_p, "chief", MemberRole::Chief, "mock", None, None);
-    let ar1 = member_on(&rt, &active_p, "ar1", MemberRole::Architect, "mock", None, None);
-    // Seed legacy Advisor primary directly in ledger + add a NEW backup (stored role `architect`, backup_of = ad1.id).
-    let ad1 = rt
-        .board
-        .ledger()
-        .member_add(
-            &NewMember {
-                project_id: active_p.id,
-                name: "ad1",
-                role: MemberRole::Advisor,
-                harness: "mock",
-                model: None,
-                effort: None,
-                model_name: None,
-                args: &[],
-                pass: "p-ad1",
-                tier: Some(Tier::Standard),
-                roles: &[MemberRole::Advisor],
-                backup_of: None,
-            },
-            10_000,
+    let (active_p_id, chief_id, ar1_id, ar1_backup_id, ad1_id, ad1_backup_id, active_wait_id) = {
+        let (rt, db) = file_runtime_at(tmp.path(), Arc::clone(&clock));
+        let active_p = project_of(&rt, tmp.path(), "active");
+        let chief = member_on(&rt, &active_p, "chief", MemberRole::Chief, "mock", None, None);
+        let ar1 = member_on(&rt, &active_p, "ar1", MemberRole::Architect, "mock", None, None);
+        let ad1 = rt
+            .board
+            .ledger()
+            .member_add(
+                &NewMember {
+                    project_id: active_p.id,
+                    name: "ad1",
+                    role: MemberRole::Advisor,
+                    harness: "mock",
+                    model: None,
+                    effort: None,
+                    model_name: None,
+                    args: &[],
+                    pass: "p-ad1",
+                    tier: Some(Tier::Standard),
+                    roles: &[MemberRole::Advisor],
+                    backup_of: None,
+                },
+                10_000,
+            )
+            .unwrap();
+        let ad1_backup = rt
+            .board
+            .member_backup(
+                &cf_engine::Caller::Person,
+                &active_p,
+                "ad1",
+                Some("ad1-b"),
+                &cf_engine::Runs { harness: "mock", model: None, effort: None, model_name: None, args: &[] },
+                "p-ad1-b",
+            )
+            .unwrap();
+        assert_eq!(ad1_backup.role, MemberRole::Architect);
+        assert_eq!(ad1_backup.backup_of, Some(ad1.id));
+        let ar1_backup = rt
+            .board
+            .member_backup(
+                &cf_engine::Caller::Person,
+                &active_p,
+                "ar1",
+                Some("ar1-b"),
+                &cf_engine::Runs { harness: "mock", model: None, effort: None, model_name: None, args: &[] },
+                "p-ar1-b",
+            )
+            .unwrap();
+
+        let active_wait = rt.board.ledger().task_add(active_p.id, "Active wait", "B", 10_000).unwrap();
+        rt.board
+            .ledger()
+            .task_set_route(
+                active_wait.id,
+                Some(Route { role: MemberRole::Advisor, tier: Some(Tier::Standard), asked: None }),
+            )
+            .unwrap();
+        rt.board.ledger().task_line_up(active_wait.id, 10_000).unwrap();
+
+        // Seed pre-OE-09 legacy architect + advisor global rules before reopen.
+        let sql = rusqlite::Connection::open(&db).unwrap();
+        sql.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('global_rules', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [r#"{"v":1,"all":"Shared rule.","roles":{"architect":"OLD_ARCH_RULE","advisor":"OLD_ADV_RULE"}}"#],
         )
         .unwrap();
-    let ad1_backup = rt
-        .board
-        .member_backup(
-            &cf_engine::Caller::Person,
-            &active_p,
-            "ad1",
-            Some("ad1-b"),
-            &cf_engine::Runs { harness: "mock", model: None, effort: None, model_name: None, args: &[] },
-            "p-ad1-b",
-        )
-        .unwrap();
-    assert_eq!(ad1_backup.role, MemberRole::Architect);
-    assert_eq!(ad1_backup.backup_of, Some(ad1.id));
+        (active_p.id, chief.id, ar1.id, ar1_backup.id, ad1.id, ad1_backup.id, active_wait.id)
+    };
 
-    let ar1_backup = rt
-        .board
-        .member_backup(
-            &cf_engine::Caller::Person,
-            &active_p,
-            "ar1",
-            Some("ar1-b"),
-            &cf_engine::Runs { harness: "mock", model: None, effort: None, model_name: None, args: &[] },
-            "p-ar1-b",
-        )
-        .unwrap();
+    // Reopen -> one-time transition clears active architect & advisor, keeps archive & shared rule.
+    let (rt, _db) = file_runtime_at(tmp.path(), Arc::clone(&clock));
+    rt.board.ledger().run_grant_issue("rg-chief", chief_id, None, 2, 10_000).unwrap();
+    let active_p = rt.board.ledger().project(active_p_id).unwrap().unwrap();
+    let ar1 = rt.board.ledger().member(ar1_id).unwrap().unwrap();
+    let ar1_backup = rt.board.ledger().member(ar1_backup_id).unwrap().unwrap();
+    let ad1 = rt.board.ledger().member(ad1_id).unwrap().unwrap();
+    let ad1_backup = rt.board.ledger().member(ad1_backup_id).unwrap().unwrap();
 
-    // Also add an Architect in `paused_p`.
-    let _paused_ar = member_on(&rt, &paused_p, "ar-paused", MemberRole::Architect, "mock", None, None);
-
-    // Seed waiting legacy `advisor` route in active_p and paused_p.
-    let active_wait = rt.board.ledger().task_add(active_p.id, "Active wait", "B", 10_000).unwrap();
-    rt.board
-        .ledger()
-        .task_set_route(
-            active_wait.id,
-            Some(Route { role: MemberRole::Advisor, tier: Some(Tier::Standard), asked: None }),
-        )
-        .unwrap();
-    rt.board.ledger().task_line_up(active_wait.id, 10_000).unwrap();
-
-    let paused_wait = rt.board.ledger().task_add(paused_p.id, "Paused wait", "B", 10_000).unwrap();
-    rt.board
-        .ledger()
-        .task_set_route(
-            paused_wait.id,
-            Some(Route { role: MemberRole::Advisor, tier: Some(Tier::Standard), asked: None }),
-        )
-        .unwrap();
-    rt.board.ledger().task_line_up(paused_wait.id, 10_000).unwrap();
-
-    // Seed conflicting rules directly in ledger.
-    let state = rt
-        .board
-        .ledger()
-        .global_rules_patch_state(
-            Some("Shared rule."),
-            &[
-                RoleRules { role: MemberRole::Architect, text: "ARCH_ONLY_RULE".to_owned() },
-                RoleRules { role: MemberRole::Advisor, text: "ADV_ONLY_RULE".to_owned() },
-            ],
-        )
-        .unwrap();
-    let token = state.architect_conflict.clone().unwrap().token;
-
-    // 1. Historical receipt with `MemberRole::Advisor` still replays cleanly BEFORE retired-role rejection,
+    // 1. Historical receipt with `MemberRole::Advisor` replays cleanly BEFORE retired-role rejection,
     //    while a fresh call with `MemberRole::Advisor` is refused!
     let legacy_call = BoardCall::MemberAdd {
         name: "legacy-ad".to_owned(),
@@ -1020,13 +1010,11 @@ async fn architect_advisor_conflict_briefs_views_receipt_replay_and_resolve_disp
     rt.board.ledger().operation_receipt_put("person", "op-legacy-advisor", &digest, &stored_reply, 9_000).unwrap();
     let replayed = rt.handle(None, Some("active"), None, Some("op-legacy-advisor"), legacy_call.clone()).unwrap();
     assert!(matches!(replayed, BoardReply::Member { member } if member.name == "ad1"));
-    // Fresh op_id with retired Advisor is refused pointing to architect!
     let fresh_err = rt.handle(None, Some("active"), None, Some("op-new-advisor"), legacy_call).unwrap_err().to_string();
     assert!(fresh_err.contains("advisor") && fresh_err.contains("architect"), "{fresh_err}");
 
     // 2. Live `BoardCall::Show` projects MemberView & RouteView with `stored_role: Some(Advisor)` and
-    //    passes `SlotWait::RulesConflict` cleanly through `scope_reply` for non-diagnostic callers (Chief).
-    rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, 10_000).unwrap();
+    //    no conflict wait.
     let BoardReply::Board { board } =
         rt.handle(Some("rg-chief"), Some("active"), None, None, BoardCall::Show { tasks: None }).unwrap()
     else {
@@ -1039,76 +1027,68 @@ async fn architect_advisor_conflict_briefs_views_receipt_replay_and_resolve_disp
     assert_eq!(ar1_view.role, MemberRole::Architect);
     assert_eq!(ar1_view.stored_role, None);
     let wait_view = board.tasks.iter().find(|t| t.title == "Active wait").unwrap();
-    assert_eq!(wait_view.slot_wait, Some(SlotWait::RulesConflict));
+    assert_eq!(wait_view.slot_wait, None);
     assert_eq!(wait_view.routed.unwrap().role, MemberRole::Architect);
     assert_eq!(wait_view.routed.unwrap().stored_role, Some(MemberRole::Advisor));
 
-    // 3. During unresolved conflict, role briefs resolve from the PRIMARY's stored role (even for its backup!).
+    // 3. Right after transition, BOTH `architect` and legacy `advisor` seats (and backups) receive
+    //    the shared `all` rule and NO stale old role-specific block.
     let held = rt.roles_held(active_p.id);
     assert!(held.contains(&MemberRole::Architect) && !held.contains(&MemberRole::Advisor));
-    let (ar_brief, _, ar_ok) =
-        rt.role_brief_read(&active_p, &ar1, rt.role_in(&ar1, None), &held, text::Channel::Cli, false);
-    let (ar_b_brief, _, ar_b_ok) =
-        rt.role_brief_read(&active_p, &ar1_backup, rt.role_in(&ar1_backup, None), &held, text::Channel::Cli, false);
-    let (ad_brief, _, ad_ok) =
-        rt.role_brief_read(&active_p, &ad1, rt.role_in(&ad1, None), &held, text::Channel::Cli, false);
-    let (ad_b_brief, _, ad_b_ok) =
-        rt.role_brief_read(&active_p, &ad1_backup, rt.role_in(&ad1_backup, None), &held, text::Channel::Cli, false);
-    assert!(ar_ok && ar_b_ok && ad_ok && ad_b_ok, "valid conflict must never be a rules read error");
-    assert!(ar_brief.contains("ARCH_ONLY_RULE") && !ar_brief.contains("ADV_ONLY_RULE"));
-    assert!(ar_b_brief.contains("ARCH_ONLY_RULE") && !ar_b_brief.contains("ADV_ONLY_RULE"));
-    assert!(ad_brief.contains("ADV_ONLY_RULE") && !ad_brief.contains("ARCH_ONLY_RULE"));
-    assert!(ad_b_brief.contains("ADV_ONLY_RULE") && !ad_b_brief.contains("ARCH_ONLY_RULE"));
+    for member in [&ar1, &ar1_backup, &ad1, &ad1_backup] {
+        let (brief, _, ok) =
+            rt.role_brief_read(&active_p, member, rt.role_in(member, None), &held, text::Channel::Cli, false);
+        assert!(ok, "{}", member.name);
+        assert!(brief.contains("Shared rule."), "{}", member.name);
+        assert!(!brief.contains("OLD_ARCH_RULE") && !brief.contains("OLD_ADV_RULE"), "{}", member.name);
+    }
 
-    // 4. GlobalRulesResolve is person-only!
-    let resolve_call =
-        BoardCall::GlobalRulesResolve { choice: RulesConflictChoice::KeepAdvisor, expected_token: token.clone() };
-    assert!(matches!(
-        rt.handle(Some("rg-chief"), None, None, Some("op-agent-resolve"), resolve_call.clone()),
-        Err(BoardError::NotAllowed(_))
-    ));
-
-    // 5. Person resolves conflict via durable op_id -> dispatches active_p's waiting task, leaves paused_p waiting!
-    let BoardReply::GlobalRules { settings, .. } =
-        rt.handle(None, None, None, Some("op-resolve"), resolve_call.clone()).unwrap()
+    // 4. Once the person saves unified Architect / Advisor rules via `GlobalRulesSet`, BOTH
+    //    `architect` and legacy `advisor` seats (and backups) receive the exact same unified block!
+    let BoardReply::GlobalRules { settings, .. } = rt
+        .handle(
+            None,
+            None,
+            None,
+            Some("op-set-unified"),
+            BoardCall::GlobalRulesSet {
+                all: None,
+                roles: vec![RoleRules { role: MemberRole::Architect, text: "UNIFIED_ARCH_ADV_RULE".to_owned() }],
+            },
+        )
+        .unwrap()
     else {
         panic!("expected GlobalRules");
     };
-    assert_eq!(settings.architect_conflict, None);
+    assert_eq!(settings.rules.for_role(MemberRole::Architect), ("Shared rule.", "UNIFIED_ARCH_ADV_RULE"));
     assert!(settings.architect_archive.is_some());
-    assert_eq!(settings.rules.for_role(MemberRole::Architect), ("Shared rule.", "ADV_ONLY_RULE"));
-    // Active non-paused project dispatched `active_wait`!
-    let active_after = rt.board.ledger().task(active_wait.id).unwrap().unwrap();
+    for member in [&ar1, &ar1_backup, &ad1, &ad1_backup] {
+        let (brief, _, ok) =
+            rt.role_brief_read(&active_p, member, rt.role_in(member, None), &held, text::Channel::Cli, false);
+        assert!(ok, "{}", member.name);
+        assert!(brief.contains("Shared rule.") && brief.contains("UNIFIED_ARCH_ADV_RULE"), "{}", member.name);
+    }
+
+    // Waiting legacy `advisor` route dispatches immediately to an available seat.
+    assert!(rt.board.give_project_in_line(active_p.id).unwrap());
+    let active_after = rt.board.ledger().task(active_wait_id).unwrap().unwrap();
     assert_eq!(active_after.state, cf_proto::TaskState::Queued);
     assert!(active_after.assignee.is_some());
-    // Paused project remained untouched!
-    let paused_after = rt.board.ledger().task(paused_wait.id).unwrap().unwrap();
-    assert_eq!(paused_after.state, cf_proto::TaskState::Lined);
-    assert_eq!(paused_after.assignee, None);
-
-    // Replaying the same `op_id` returns the saved receipt without failing as already-resolved!
-    let replayed = rt.handle(None, None, None, Some("op-resolve"), resolve_call).unwrap();
-    assert!(matches!(replayed, BoardReply::GlobalRules { settings, .. } if settings.architect_conflict.is_none()));
 }
 
-/// `T-1488` Blocker #3, Important #4, and Important #5:
-/// - Direct wire `GlobalRulesResolve { choice: Replace { text: " \r\n\t\u{0} " } }` is refused,
-///   leaving raw JSON untouched and waiting routes held.
-/// - Closed (paused) and archived projects stay undispatched across conflict resolution AND across
-///   periodic `deliver()` / expired-cooldown sweeps, then dispatch and start cleanly on
-///   `ProjectResume` (and `ProjectRestore -> ProjectResume`).
-/// - Historical saved `BoardReply::GlobalRules` receipts containing `advisor` in `rules` and
-///   `builtIn` replay byte-identically by `op_id`, while a fresh `GlobalRulesSet` with `advisor`
-///   is still refused.
+/// Closed (paused) and archived projects stay undispatched across periodic `deliver()` /
+/// expired-cooldown sweeps, then dispatch and start cleanly on `ProjectResume` (and
+/// `ProjectRestore -> ProjectResume`); and historical saved `BoardReply::GlobalRules` receipts
+/// containing `advisor` in `rules` and `builtIn` replay byte-identically by `op_id`, while a fresh
+/// `GlobalRulesSet` with `advisor` is still refused.
 #[tokio::test]
-async fn conflict_empty_replace_closed_archived_resume_and_historical_global_rules_receipt() {
+async fn closed_archived_resume_and_historical_global_rules_receipt() {
     use cf_ledger::Route;
-    use cf_proto::{GlobalRules, GlobalRulesView, RulesConflictChoice, TaskState, Tier};
+    use cf_proto::{GlobalRules, GlobalRulesView, TaskState, Tier};
 
     let tmp = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::at(10_000));
-    let (rt, db) = file_runtime_at(tmp.path(), Arc::clone(&clock));
-    let sql = rusqlite::Connection::open(&db).unwrap();
+    let (rt, _db) = file_runtime_at(tmp.path(), Arc::clone(&clock));
 
     let paused_p = project_of(&rt, tmp.path(), "paused");
     let archived_p = project_of(&rt, tmp.path(), "archived");
@@ -1138,46 +1118,7 @@ async fn conflict_empty_replace_closed_archived_resume_and_historical_global_rul
     rt.board.record_cooldown(paused_ar.id, 10_500, "rate limit").unwrap();
     rt.board.record_cooldown(archived_ar.id, 10_500, "rate limit").unwrap();
 
-    // Seed conflicting rules directly in SQLite.
-    let raw_before = r#"{"v":1,"roles":{"architect":"ARCH_RULE","advisor":"ADV_RULE"}}"#;
-    sql.execute(
-        "INSERT INTO app_settings (key, value) VALUES ('global_rules', ?1)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        [raw_before],
-    )
-    .unwrap();
-    let token = rt.board.ledger().global_rules_state().unwrap().architect_conflict.unwrap().token;
-
-    // 1. Blocker #3: direct wire `Replace` with whitespace/control-only text is refused cleanly.
-    let blank_err = rt
-        .handle(
-            None,
-            None,
-            None,
-            Some("op-blank-replace"),
-            BoardCall::GlobalRulesResolve {
-                choice: RulesConflictChoice::Replace { text: " \r\n\t\u{0} ".to_owned() },
-                expected_token: token.clone(),
-            },
-        )
-        .unwrap_err();
-    assert!(matches!(&blank_err, BoardError::Refused(why) if why.contains("Clear")), "{blank_err:?}");
-    let raw_after_blank: String =
-        sql.query_row("SELECT value FROM app_settings WHERE key = 'global_rules'", [], |row| row.get(0)).unwrap();
-    assert_eq!(raw_after_blank, raw_before);
-    assert_eq!(rt.board.ledger().task(paused_wait.id).unwrap().unwrap().state, TaskState::Lined);
-    assert_eq!(rt.board.ledger().task(archived_wait.id).unwrap().unwrap().state, TaskState::Lined);
-
-    // 2. Resolve the conflict while both projects are closed/archived; advance clock past cooldown
-    //    expiry and force a `deliver()` pass -> 0 dispatches while paused or archived!
-    rt.handle(
-        None,
-        None,
-        None,
-        Some("op-resolve-valid"),
-        BoardCall::GlobalRulesResolve { choice: RulesConflictChoice::KeepAdvisor, expected_token: token },
-    )
-    .unwrap();
+    // 1. Advance clock past cooldown expiry and force a `deliver()` pass -> 0 dispatches while paused or archived!
     clock.advance(1_000);
     *rt.rest_ends_at.lock().unwrap() = Some(EpochMs::from_raw(10_500));
     rt.deliver();
@@ -1186,7 +1127,7 @@ async fn conflict_empty_replace_closed_archived_resume_and_historical_global_rul
         assert_eq!((task.state, task.assignee), (TaskState::Lined, None), "{label} leaked dispatch during deliver");
     }
 
-    // 3. `ProjectResume` on `paused_p` dispatches `paused_wait` and starts `ar-paused` cleanly!
+    // 2. `ProjectResume` on `paused_p` dispatches `paused_wait` and starts `ar-paused` cleanly!
     let BoardReply::ProjectResumed { started, .. } =
         rt.handle(None, Some("paused"), None, None, BoardCall::ProjectResume).unwrap()
     else {
@@ -1200,7 +1141,7 @@ async fn conflict_empty_replace_closed_archived_resume_and_historical_global_rul
         "expected live pane for ar-paused on resumed task"
     );
 
-    // 4. `ProjectRestore` on `archived_p` keeps it closed (0 dispatch even across `deliver()`),
+    // 3. `ProjectRestore` on `archived_p` keeps it closed (0 dispatch even across `deliver()`),
     //    then `ProjectResume` dispatches `archived_wait` and starts `ar-archived` cleanly!
     rt.handle(None, Some("archived"), None, None, BoardCall::ProjectRestore).unwrap();
     *rt.rest_ends_at.lock().unwrap() = Some(EpochMs::from_raw(0));
@@ -1223,9 +1164,8 @@ async fn conflict_empty_replace_closed_archived_resume_and_historical_global_rul
         "expected live pane for ar-archived on resumed task"
     );
 
-    // 5. Important #5: historical `GlobalRulesSet` receipt containing `advisor` in both `rules`
-    //    and `builtIn` replays byte-identically on `op_id`, while a fresh `GlobalRulesSet` with
-    //    `advisor` is still refused!
+    // 4. Historical `GlobalRulesSet` receipt containing `advisor` in both `rules` and `builtIn`
+    //    replays byte-identically on `op_id`, while a fresh `GlobalRulesSet` with `advisor` is refused!
     let legacy_set = BoardCall::GlobalRulesSet {
         all: Some("Be concise.".to_owned()),
         roles: vec![
@@ -1250,8 +1190,6 @@ async fn conflict_empty_replace_closed_archived_resume_and_historical_global_rul
                     RoleRules { role: MemberRole::Advisor, text: "Built-in adv.".to_owned() },
                 ],
             }),
-            architect_origin: None,
-            architect_conflict: None,
             architect_archive: None,
         },
         notified: Vec::new(),
@@ -1268,4 +1206,43 @@ async fn conflict_empty_replace_closed_archived_resume_and_historical_global_rul
 
     let fresh_err = rt.handle(None, None, None, Some("op-fresh-advisor-rules"), legacy_set).unwrap_err().to_string();
     assert!(fresh_err.contains("advisor") && fresh_err.contains("architect"), "{fresh_err}");
+
+    // 5. Historical `alpha.34` `TaskEdit` receipt whose stored `task.slotWait` held the removed
+    //    `rulesConflict` reason replays cleanly via receipt-only normalization (stripping the
+    //    obsolete `slotWait` without reviving `SlotWait::RulesConflict` on the wire).
+    let edit_call = BoardCall::TaskEdit {
+        task_id: "T-99".to_owned(),
+        brief: Some("Updated brief.".to_owned()),
+        needs: None,
+        checks: None,
+    };
+    let legacy_edit_json = serde_json::json!({
+        "reply": "task",
+        "task": {
+            "id": "T-99",
+            "title": "Design review",
+            "brief": "Updated brief.",
+            "state": "lined",
+            "assignee": null,
+            "result": null,
+            "changedAtMs": 1_000,
+            "checked": null,
+            "routed": { "role": "architect", "tier": "complex", "asked": null },
+            "slotWait": { "reason": "rulesConflict" }
+        }
+    })
+    .to_string();
+    let edit_digest = dispatch::request_digest(Some("paused"), &edit_call);
+    rt.board
+        .ledger()
+        .operation_receipt_put("person", "op-legacy-rules-conflict-receipt", &edit_digest, &legacy_edit_json, 9_600)
+        .unwrap();
+    let replayed_edit =
+        rt.handle(None, Some("paused"), None, Some("op-legacy-rules-conflict-receipt"), edit_call).unwrap();
+    let BoardReply::Task { task: replayed_task } = replayed_edit else {
+        panic!("expected BoardReply::Task, got {replayed_edit:?}");
+    };
+    assert_eq!(replayed_task.id, "T-99");
+    assert_eq!(replayed_task.brief, "Updated brief.");
+    assert_eq!(replayed_task.slot_wait, None, "obsolete rulesConflict wait must normalize to None on receipt replay");
 }

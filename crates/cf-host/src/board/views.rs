@@ -758,7 +758,6 @@ fn scope_slot_wait(wait: cf_proto::SlotWait) -> cf_proto::SlotWait {
         SlotWait::Stopped { member } => SlotWait::Stopped { member },
         SlotWait::Busy { member, holding } => SlotWait::Busy { member, holding },
         SlotWait::Resting { member, until_ms: _ } => SlotWait::Resting { member, until_ms: None },
-        SlotWait::RulesConflict => SlotWait::RulesConflict,
     }
 }
 

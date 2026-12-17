@@ -20,7 +20,6 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
             | BoardCall::SpecsSet { .. }
             | BoardCall::ProjectSpecsSet { .. }
             | BoardCall::GlobalRulesSet { .. }
-            | BoardCall::GlobalRulesResolve { .. }
             | BoardCall::MemberChange { .. }
             | BoardCall::MemberTier { .. }
             | BoardCall::MemberBackup { .. }
@@ -121,8 +120,7 @@ fn format_history_filter_summary(
 }
 
 /// The global rules as the window and `cf4 rules` are given them, with the cap on each block,
-/// the board's own built-in prompts, and any legacy Architect / Advisor origin, conflict, or
-/// read-only archive.
+/// the board's own built-in prompts, and any read-only Architect / Advisor rules backup.
 fn global_rules_view(state: cf_ledger::GlobalRulesState) -> cf_proto::GlobalRulesView {
     let block_max_bytes = u32::try_from(cf_proto::GLOBAL_RULES_BLOCK_MAX_BYTES).unwrap_or(u32::MAX);
     let built_in = Some(cf_engine::text::built_in_role_prompts());
@@ -130,8 +128,6 @@ fn global_rules_view(state: cf_ledger::GlobalRulesState) -> cf_proto::GlobalRule
         rules: state.rules,
         block_max_bytes,
         built_in,
-        architect_origin: state.architect_origin,
-        architect_conflict: state.architect_conflict,
         architect_archive: state.architect_archive,
     }
 }
@@ -240,10 +236,6 @@ struct Changes {
     /// Runs a held task's start took back, its hold not ended with it: ended off the turn, each
     /// alone, and settled with the turn again (`QM-06`).
     held_taken: Vec<super::held_recovery::HeldTaken>,
-    /// Projects whose watchers/delivery loop should be notified after a `GlobalRulesResolve`
-    /// commits: `(project, wake_delivery)` where `wake_delivery` is true when free slots dispatched
-    /// held tasks in an active non-paused, non-archived project.
-    resolved_projects: Vec<(Project, bool)>,
     briefs: BriefChanges,
     /// The role brief this call answers was built without the global rules, which could not be
     /// read ([`LivePane::rules_owed`]).
@@ -448,7 +440,6 @@ impl BoardRuntime {
             | BoardCall::SpecsFile { .. }
             | BoardCall::GlobalRulesGet
             | BoardCall::GlobalRulesSet { .. }
-            | BoardCall::GlobalRulesResolve { .. }
             | BoardCall::ProjectStart { .. }
             | BoardCall::ProjectRename { .. }
             | BoardCall::ProjectDescribe { .. }
@@ -488,6 +479,59 @@ impl BoardRuntime {
 
     // Calls
 
+    /// Decodes a persisted `operation_receipts.reply_json` into [`BoardReply`].
+    ///
+    /// For backward compatibility with pre-`[OE-09]` (`alpha.34`) receipts whose nested `task`
+    /// recorded the now-removed `slotWait: { "reason": "rulesConflict" }`, strips only that
+    /// obsolete `slotWait` marker during receipt replay without reviving `SlotWait::RulesConflict`
+    /// on the live wire protocol.
+    fn decode_receipt_reply(raw: &str) -> Result<BoardReply, serde_json::Error> {
+        let first_err = match serde_json::from_str::<BoardReply>(raw) {
+            Ok(reply) => return Ok(reply),
+            Err(err) => err,
+        };
+        let Ok(mut val) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return Err(first_err);
+        };
+        let strip_obsolete_wait = |task: &mut serde_json::Map<String, serde_json::Value>| -> bool {
+            let is_rules_conflict = task
+                .get("slotWait")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|w| w.get("reason"))
+                .and_then(serde_json::Value::as_str)
+                == Some("rulesConflict");
+            if is_rules_conflict {
+                task.remove("slotWait");
+                true
+            } else {
+                false
+            }
+        };
+        let mut normalized = false;
+        if let Some(obj) = val.as_object_mut() {
+            if let Some(task) = obj.get_mut("task").and_then(serde_json::Value::as_object_mut) {
+                normalized |= strip_obsolete_wait(task);
+            }
+            if let Some(tasks) = obj
+                .get_mut("board")
+                .and_then(serde_json::Value::as_object_mut)
+                .and_then(|b| b.get_mut("tasks"))
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for entry in tasks {
+                    if let Some(task) = entry.as_object_mut() {
+                        normalized |= strip_obsolete_wait(task);
+                    }
+                }
+            }
+        }
+        if normalized {
+            serde_json::from_value(val).map_err(|_| first_err)
+        } else {
+            Err(first_err)
+        }
+    }
+
     pub(super) fn replay_receipt(
         &self,
         scope: &str,
@@ -505,7 +549,7 @@ impl BoardRuntime {
         if receipt.pending_stage.is_some() {
             return Err(still_under_way(op_id));
         }
-        let reply: BoardReply = serde_json::from_str(&receipt.reply_json)
+        let reply = Self::decode_receipt_reply(&receipt.reply_json)
             .map_err(|e| BoardError::Refused(format!("corrupt operation receipt for {op_id:?}: {e}")))?;
         Ok(Some(reply))
     }
@@ -780,11 +824,6 @@ impl BoardRuntime {
         // refuse any member before checking terminal slots or recording a session.
         if matches!(call, BoardCall::CounselCopy { .. }) && caller != Caller::Person {
             return Err(BoardError::NotAllowed("only the user may send a copy to Counsel".to_owned()));
-        }
-        // Global rules resolution is strictly the person's alone: refuse any member before checking
-        // terminal slots or recording a session.
-        if matches!(call, BoardCall::GlobalRulesResolve { .. }) && caller != Caller::Person {
-            return Err(BoardError::NotAllowed("only the person may resolve the global rules conflict".to_owned()));
         }
         let looks = only_looks(&call);
         let is_explicit_task_read = matches!(call, BoardCall::Show { .. } | BoardCall::TaskShow { .. });
@@ -1192,24 +1231,6 @@ impl BoardRuntime {
                         self.notify_global_rules_changed(&before.rules, &after.rules, &mut changes.briefs)?;
                     Ok(BoardReply::GlobalRules { settings: global_rules_view(after), notified })
                 }
-                BoardCall::GlobalRulesResolve { choice, expected_token } => {
-                    let before = self.board.ledger().global_rules_state().unwrap_or_default();
-                    let after = self.board.global_rules_resolve(&caller, &choice, &expected_token)?;
-                    let notified =
-                        self.notify_global_rules_changed(&before.rules, &after.rules, &mut changes.briefs)?;
-                    for project in self.board.ledger().projects()? {
-                        if project.archived {
-                            continue;
-                        }
-                        let gave = if self.is_paused(project.id) {
-                            false
-                        } else {
-                            self.board.give_project_in_line(project.id)?
-                        };
-                        changes.resolved_projects.push((project, gave));
-                    }
-                    Ok(BoardReply::GlobalRules { settings: global_rules_view(after), notified })
-                }
                 other => {
                     let named = project.map(str::to_owned);
                     let project = self.project_for(&caller, named.as_deref())?;
@@ -1502,13 +1523,6 @@ impl BoardRuntime {
         }
         if let Some(project) = changes.touched_after_commit {
             self.touched(&project);
-        }
-        for (project, gave) in changes.resolved_projects {
-            if gave {
-                self.touched(&project);
-            } else {
-                self.tell_watchers(&project, false);
-            }
         }
         self.briefs_changed(changes.briefs);
         // A held task the committed message woke starts again now, under the same turn and off
@@ -1813,8 +1827,7 @@ impl BoardRuntime {
             | BoardCall::SpecsGet
             | BoardCall::SpecsSet { .. }
             | BoardCall::GlobalRulesGet
-            | BoardCall::GlobalRulesSet { .. }
-            | BoardCall::GlobalRulesResolve { .. } => Err(refused("this call is not about one project")),
+            | BoardCall::GlobalRulesSet { .. } => Err(refused("this call is not about one project")),
             BoardCall::ProjectRename { name } => Ok(BoardReply::ProjectRenamed {
                 project: self.project_shown(&board.project_rename(caller, project, &name)?, caller),
                 was: project.name.clone(),
@@ -2453,9 +2466,8 @@ impl BoardRuntime {
                         project.name
                     )));
                 }
-                // Routes freed while this project was closed (for instance after resolving a
-                // global rules conflict or after a cooldown expired) dispatch now so eligible
-                // slots start immediately on resume.
+                // Routes freed while this project was closed (for instance after a cooldown
+                // expired) dispatch now so eligible slots start immediately on resume.
                 board.give_project_in_line(project.id)?;
                 self.set_paused(project.id, false);
                 let mut members = board.ledger().members(project.id)?;

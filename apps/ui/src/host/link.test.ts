@@ -238,7 +238,7 @@ describe("the window's connection to the host", () => {
       { call: "memberTier", name: "w1", tier: "light" },
       { call: "messageApprove", message_id: "m-1" },
       { call: "questionDismiss", message_id: "m-2" },
-      { call: "globalRulesResolve", choice: { kind: "keepArchitect" }, expected_token: "tok-1" },
+      { call: "globalRulesSet", all: "Be brief." },
       { call: "inbox" },
       { call: "show" },
       { call: "logPage", limit: 10 },

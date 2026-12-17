@@ -1659,52 +1659,62 @@ fn member_mcp_never_person() {
 }
 
 #[test]
-fn the_architect_advisor_rules_conflict_is_shown_resolved_and_kept_through_cf4() {
-    // `T-1479` A2 end to end: differing `architect` and old `advisor` blocks, as an earlier build
-    // left them, read whole by the person with how to resolve them; never by a member; an edit of
-    // `architect` and a stale token are refused; resolved once, both stay readable, read-only.
+fn the_architect_advisor_legacy_rules_transition_and_backup_work_through_cf4() {
+    // `[OE-09]` end to end: legacy `architect` + `advisor` rules transition once on host open so
+    // active `architect` starts empty, both originals remain readable as a read-only backup via
+    // `cf4 rules` / `cf4 --json rules` (never readable by members), `cf4 rules set/clear architect`
+    // works immediately like any other role, and `cf4 rules resolve` is gone.
     use cf_proto::{MemberRole, RoleRules};
 
-    let scene = Scene::new(Door::TypedLine);
+    let mut scene = Scene::new(Door::TypedLine);
     scene.member_tiered("ar1", "architect", "standard", &[]);
     let block = |role, text: &str| RoleRules { role, text: text.to_owned() };
-    let conflict = store_of(&scene)
+    store_of(&scene)
         .global_rules_patch_state(
             None,
             &[block(MemberRole::Architect, "Design first."), block(MemberRole::Advisor, "Advise only.")],
         )
-        .unwrap()
-        .architect_conflict
         .unwrap();
-    let token = conflict.token;
+
+    // Restart host so `Ledger::prepared` runs the one-time legacy transition atomically.
+    scene.host.stop();
+    scene.host = Host::start(
+        &scene.root,
+        Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing },
+    );
 
     let shown = scene.cf4(&["rules"]);
-    for said in [
-        "Architect / Advisor conflict to resolve",
-        "Design first.",
-        "Advise only.",
-        &format!("cf4 rules resolve --keep-advisor --token {token}"),
-    ] {
+    assert!(shown.starts_with("No global rules set on this host"), "{shown}");
+    for said in
+        ["Saved backup of previous Architect / Advisor rules (read-only, inactive):", "Design first.", "Advise only."]
+    {
         assert!(shown.contains(said), "{said}: {shown}");
     }
+    assert!(!shown.contains("conflict") && !shown.contains("cf4 rules resolve"), "{shown}");
+
+    let json: serde_json::Value = serde_json::from_str(&scene.cf4(&["--json", "rules"])).unwrap();
+    assert_eq!(json["settings"]["architectArchive"]["architect"], "Design first.");
+    assert_eq!(json["settings"]["architectArchive"]["advisor"], "Advise only.");
+
+    // Members cannot read global rules and receive zero leaked archive text.
     let (ok, out, err) = scene.cf4_as_raw("ar1", &["rules"]);
     assert!(!ok && out.is_empty() && !err.contains("Design first.") && !err.contains("Advise only."), "{err}");
-    let edit = scene.cf4_fails(&["rules", "set", "architect", "Mine."]);
-    assert!(!edit.contains("Design first.") && !edit.contains("Advise only."), "{edit}");
-    let stale = scene.cf4_fails(&["rules", "resolve", "--keep-architect", "--token", "stale"]);
-    assert!(!stale.contains("Design first."), "{stale}");
-    assert_eq!(scene.cf4(&["rules"]), shown, "nothing changed");
 
-    let resolved = scene.cf4(&["rules", "resolve", "--keep-advisor", "--token", &token]);
-    assert!(
-        resolved.starts_with("Architect / Advisor conflict resolved: architect (Architect / Advisor)"),
-        "{resolved}"
-    );
-    assert!(resolved.contains("Advise only.") && resolved.contains("cf4 rules show architect"), "{resolved}");
-    let after = scene.cf4(&["rules", "show", "architect"]);
-    assert!(!after.contains("conflict to resolve"), "{after}");
-    assert!(after.contains("Kept when the Architect / Advisor conflict was resolved, read-only:"), "{after}");
-    assert!(after.contains("Design first.") && after.contains("Advise only."), "{after}");
-    let again = scene.cf4_fails(&["rules", "resolve", "--keep-architect", "--token", &token]);
-    assert!(!again.is_empty(), "a second resolve is refused");
+    // `cf4 rules set architect` and `cf4 rules clear architect` work immediately while preserving backup.
+    let saved = scene.cf4(&["rules", "set", "architect", "Unified architect guidance."]);
+    assert!(saved.contains("Global rules for architect (Architect / Advisor) set"), "{saved}");
+    let after_set = scene.cf4(&["rules", "show", "architect"]);
+    assert!(after_set.contains("Unified architect guidance."), "{after_set}");
+    assert!(after_set.contains("Saved backup of previous Architect / Advisor rules (read-only, inactive):"));
+    assert!(after_set.contains("Design first.") && after_set.contains("Advise only."));
+
+    let cleared = scene.cf4(&["rules", "clear", "architect"]);
+    assert!(cleared.contains("Global rules for architect (Architect / Advisor) cleared."), "{cleared}");
+    let after_clear = scene.cf4(&["rules", "show", "architect"]);
+    assert!(after_clear.contains("No global rules set for architect"), "{after_clear}");
+    assert!(after_clear.contains("Design first.") && after_clear.contains("Advise only."));
+
+    // Removed subcommand is rejected cleanly.
+    let gone = scene.cf4_fails(&["rules", "resolve", "--keep-architect", "--token", "tok"]);
+    assert!(!gone.is_empty());
 }

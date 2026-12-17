@@ -185,12 +185,6 @@ You only, from a terminal of your own
                                       set one block; a running Chief, lead or Counsel is told to
                                       read its brief again. Keep secrets and tokens out of it
   cf4 rules clear <all|role>          take one block away
-  cf4 rules resolve (--keep-architect | --keep-advisor | --replace (\"<text>\"|-|--file <path>) | --clear)
-               --token <token>        settle an Architect / Advisor rules conflict that cf4 rules
-                                      shows (its architect and old advisor blocks differ): keep
-                                      one, replace both, or clear both; the token is the one
-                                      cf4 rules shows, so a conflict changed since is refused.
-                                      Both originals stay readable in cf4 rules
   cf4 task delete <T-n>               delete one finished, checked, or cancelled task from the board
   cf4 task delete-finished            delete all finished, checked, or cancelled tasks from the board
   cf4 message approve <m-n> [--reviewed <revision>] [\"<edited text>\"|-|--file <path>]
@@ -575,12 +569,6 @@ fn shape_of(verb: &[&str]) -> Shape {
         ["message", "approve"] => Shape { values: &["--file", "--reviewed"], text_from: Some(3), ..Shape::default() },
         ["message", "decline" | "revise"] => Shape { values: &["--file"], text_from: Some(3), ..Shape::default() },
         ["rules", "set"] => Shape { values: &["--file"], text_from: Some(3), ..Shape::default() },
-        ["rules", "resolve"] => Shape {
-            values: &["--file", "--token"],
-            switches: &["--keep-architect", "--keep-advisor", "--replace", "--clear"],
-            text_from: Some(2),
-            ..Shape::default()
-        },
         ["specs", "set"] => {
             Shape { values: &["--folder", "--variant"], switches: &["--on", "--off"], ..Shape::default() }
         }
@@ -608,19 +596,6 @@ fn role_of(word: Option<String>) -> Result<MemberRole, String> {
             format!("a team member's role is chief, lead, counsel, {}, not {word}", MemberRole::taking_words())
         }),
     }
-}
-
-/// What `cf4 rules resolve --replace` sends: the text normalized as the host keeps it, and
-/// refused here as the host refuses it. An empty one would clear both blocks, which is
-/// `--clear`'s to say.
-pub(crate) fn replacement_rules(raw: &str) -> Result<String, String> {
-    let text = cf_proto::check_rules_block(raw).map_err(|why| format!("Rules for architect: {why}"))?;
-    if text.is_empty() {
-        return Err("the replacement rules' text is empty after trimming; to clear both blocks use: cf4 rules \
-                    resolve --clear --token <token>"
-            .to_owned());
-    }
-    Ok(text)
 }
 
 /// A work tier as it is written.
@@ -1386,49 +1361,6 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             no_more(&all, 3, &written)?;
             let block = RulesBlock::from_word(one(&all, 2, "whose rules (all or a role)")?)?;
             Command::Call(block.set(String::new()))
-        }
-        // One way to settle the conflict, and the token of the conflict it settles: the one
-        // `cf4 rules` showed, so that a conflict changed since is refused, not settled unread.
-        ["rules", "resolve"] => {
-            let file = line.option("--file");
-            let token = line.option("--token");
-            let chosen: Vec<&str> = ["--keep-architect", "--keep-advisor", "--replace", "--clear"]
-                .into_iter()
-                .filter(|choice| line.switch(choice))
-                .collect();
-            let [choice] = chosen.as_slice() else {
-                return Err("say how to resolve the conflict, once: --keep-architect, --keep-advisor, --replace \
-                            \"<text>\" or --clear"
-                    .to_owned());
-            };
-            let choice = if *choice == "--replace" {
-                let (before, after_text) = (words.get(2..).unwrap_or(&[]), after.as_slice());
-                let (text, src) = parse_text_or_source(before, after_text, file, "the replacement rules' text", false)?;
-                // Piped or from a file, it is checked once it is read (`apply_text_source`).
-                let text = match src {
-                    Some(_) => text,
-                    None if before.is_empty() && after_text.is_empty() => {
-                        return Err("the replacement rules' text is missing".to_owned());
-                    }
-                    None => replacement_rules(&text)?,
-                };
-                text_source = src;
-                cf_proto::RulesConflictChoice::Replace { text }
-            } else {
-                if file.is_some() {
-                    return Err("--file gives the text of --replace alone".to_owned());
-                }
-                no_more(&all, 2, &written)?;
-                match *choice {
-                    "--keep-architect" => cf_proto::RulesConflictChoice::KeepArchitect,
-                    "--keep-advisor" => cf_proto::RulesConflictChoice::KeepAdvisor,
-                    _ => cf_proto::RulesConflictChoice::Clear,
-                }
-            };
-            let expected_token = token
-                .filter(|token| !token.trim().is_empty())
-                .ok_or("say which conflict you resolve: --token <token>, as cf4 rules shows it with both blocks")?;
-            Command::Call(BoardCall::GlobalRulesResolve { choice, expected_token })
         }
         ["project", "add"] => {
             // One optional folder before `--`; what comes after `--` are the Chief harness's own
@@ -2824,58 +2756,15 @@ mod tests {
         assert!(USAGE.contains("counsel (your read-only advisor; up to 3)"));
     }
 
-    /// `cf4 rules resolve`: one way to settle the Architect / Advisor rules conflict, with the token
-    /// `cf4 rules` showed it under. A replacement is normalized and checked as `rules set` checks
-    /// a block; piped or from a file, once it is read.
+    /// `[OE-09]`: `cf4 rules resolve` is removed; rules commands stay person-only (never exposed as
+    /// member MCP tools), and USAGE omits `rules resolve`.
     #[test]
-    fn rules_resolve_takes_one_choice_and_the_token_of_the_conflict_it_settles() {
-        use cf_proto::RulesConflictChoice::{Clear, KeepAdvisor, KeepArchitect, Replace};
-        let resolve = |choice| BoardCall::GlobalRulesResolve { choice, expected_token: "tok-1".to_owned() };
-        assert_eq!(call(&["rules", "resolve", "--keep-architect", "--token", "tok-1"]), resolve(KeepArchitect));
-        assert_eq!(call(&["rules", "resolve", "--token=tok-1", "--keep-advisor"]), resolve(KeepAdvisor));
-        assert_eq!(call(&["rules", "resolve", "--clear", "--token", "tok-1"]), resolve(Clear));
-        let replaced = |text: &str| resolve(Replace { text: text.to_owned() });
-        assert_eq!(
-            call(&["rules", "resolve", "--replace", "  Compare", "options.\r\n", "--token", "tok-1"]),
-            replaced("Compare options.")
-        );
-        assert_eq!(
-            call(&["rules", "resolve", "--replace", "--token", "tok-1", "--", "--json", "stays", "text"]),
-            replaced("--json stays text")
-        );
-        let piped = parsed(&["rules", "resolve", "--replace", "-", "--token", "tok-1"]).unwrap();
-        assert_eq!((piped.command, piped.text_source), (Command::Call(replaced("")), Some(TextSource::Stdin)));
-        let file = parsed(&["rules", "resolve", "--replace", "--file", "r.md", "--token", "tok-1"]).unwrap();
-        assert_eq!(file.text_source, Some(TextSource::File(PathBuf::from("r.md"))));
-        // The person's alone, as every rules command: no member is given a tool for it.
-        assert!(BoardCall::GlobalRulesResolve { choice: Clear, expected_token: String::new() }.is_durable_mutation());
+    fn rules_resolve_is_removed_and_no_member_has_rules_tools() {
+        assert!(parsed(&["rules", "resolve", "--keep-architect", "--token", "tok-1"]).is_err());
+        assert!(!USAGE.contains("cf4 rules resolve"));
         for role in MemberRole::STORED_ALL {
             assert!(!crate::catalog::tool_names_for(role).iter().any(|tool| tool.contains("rules")), "{role:?}");
         }
-        let one_choice = "say how to resolve the conflict, once";
-        for (line, said) in [
-            (&["rules", "resolve", "--token", "tok-1"][..], one_choice),
-            (&["rules", "resolve", "--keep-architect", "--clear", "--token", "tok-1"], one_choice),
-            (&["rules", "resolve", "--keep-architect"], "--token <token>, as cf4 rules shows it"),
-            (&["rules", "resolve", "--clear", "--token", " "], "--token <token>, as cf4 rules shows it"),
-            (&["rules", "resolve", "--replace", "--token", "tok-1"], "the replacement rules' text is missing"),
-            (&["rules", "resolve", "--replace", " \t ", "--token", "tok-1"], "to clear both blocks use"),
-            (&["rules", "resolve", "--keep-advisor", "now", "--token", "tok-1"], "takes nothing more"),
-            (
-                &["rules", "resolve", "--clear", "--file", "r.md", "--token", "tok-1"],
-                "--file gives the text of --replace",
-            ),
-            (&["rules", "resolve", "--keep-everything", "--token", "tok-1"], "is not an option of cf4 rules resolve"),
-        ] {
-            let refused = parsed(line).unwrap_err();
-            assert!(refused.contains(said), "{line:?}: {refused}");
-        }
-        let over = format!(" {} ", "x".repeat(2_501));
-        assert_eq!(
-            parsed(&["rules", "resolve", "--replace", &over, "--token", "tok-1"]).unwrap_err(),
-            "Rules for architect: A rules block may hold at most 2500 bytes (UTF-8); this one holds 2501."
-        );
-        assert!(USAGE.contains("cf4 rules resolve (--keep-architect | --keep-advisor | --replace"));
     }
 
     /// Rules written inline go as the host keeps them, and are refused here as it refuses them:

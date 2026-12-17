@@ -70,9 +70,8 @@ export function AppSettingsDialog({
   }
 
   const rules = useGlobalRules(bridge, supported);
-  const unsaved = rules.unsaved;
-  // A resolve of an Architect / Advisor rules conflict is waited for, and holds the dialog open when refused, as a save is.
-  const rulesSave: SaveState = rules.busy ? "saving" : rules.refusal !== null || rules.resolveRefusal !== null ? "refused" : "idle";
+  const unsaved = rules.dirty.length;
+  const rulesSave: SaveState = rules.busy ? "saving" : rules.refusal !== null ? "refused" : "idle";
   const [specsSave, setSpecsSave] = useState<SaveState>("idle");
   const saveOf = (id: SettingsSection) => (id === "rules" ? rulesSave : specsSave);
   const saving = SECTIONS.filter((one) => saveOf(one.id) === "saving");

@@ -81,8 +81,12 @@ use crate::osc7501::Osc7501Record;
 // - `"task-checks"`: optional non-blocking `checks` on `TaskNew` / `TaskEdit` / `TaskView` (left out
 //   when absent/empty) and persisted blind-review isolation `blind` on `TaskNew` / `TaskView` (left
 //   out when false).
-pub const PROTOCOL_VERSION: u32 = 23;
-pub const MIN_PROTOCOL_VERSION: u32 = 23;
+// 24: `[OE-09]` simplified Architect / Advisor global rules: removed `BoardCall::GlobalRulesResolve`,
+// `SlotWait::RulesConflict`, `RoleRulesConflict`, `RulesConflictChoice`, and
+// `GlobalRulesView::{architect_origin, architect_conflict}` (keeping read-only
+// `GlobalRulesView::architect_archive` outside active rules).
+pub const PROTOCOL_VERSION: u32 = 24;
+pub const MIN_PROTOCOL_VERSION: u32 = 24;
 /// Only send `MemberMcpBind` and `MemberMcpReady` to a host advertising this capability.
 pub const MEMBER_MCP_CAPABILITY: &str = "member-mcp";
 /// Only send `BoardCall::ProjectArchive` and `BoardCall::ProjectRestore` to a host advertising
@@ -626,15 +630,15 @@ mod tests {
     fn member_mcp_wire_round_trips() {
         use serde_json::{from_value, json, to_value};
 
-        // A v23 Hello that names no capabilities negotiates, but grants no member MCP capability.
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (23, 23));
+        // A v24 Hello that names no capabilities negotiates, but grants no member MCP capability.
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (24, 24));
         assert_eq!(MEMBER_MCP_CAPABILITY, "member-mcp");
-        let hello = json!({"kind":"hello", "protocol_version":23, "host_version":"4", "host_pid":1});
+        let hello = json!({"kind":"hello", "protocol_version":24, "host_version":"4", "host_pid":1});
         assert!(matches!(
             from_value::<HostResponse>(hello).unwrap(),
             HostResponse::Hello { min_protocol, max_protocol, capabilities, .. }
                 if capabilities.is_empty()
-                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(23)
+                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(24)
         ));
 
         let empty = HostRequest::MemberMcpBind { member: None, role: None, prior: None };

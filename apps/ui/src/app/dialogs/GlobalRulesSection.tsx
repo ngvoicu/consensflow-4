@@ -1,7 +1,5 @@
 import { Fragment, type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { GlobalRulesView } from "../../bindings/GlobalRulesView";
-import type { RoleRulesArchive } from "../../bindings/RoleRulesArchive";
-import type { RoleRulesConflict } from "../../bindings/RoleRulesConflict";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import {
@@ -9,9 +7,6 @@ import {
   blockState,
   builtInByKey,
   bytesWords,
-  CONFLICT_KEY,
-  type ConflictPick,
-  normalizeRules,
   noRules,
   recommendedDiff,
   RULE_ENTRIES,
@@ -19,21 +14,13 @@ import {
   type RuleKey,
   type RulesByKey,
   rulesByKey,
-  rulesResolveCall,
   rulesSetCall,
 } from "../globalRules";
 import { Icon, ICONS } from "../parts";
-import { resolvedWords, RulesArchive, RulesConflictPanel } from "./RulesConflict";
 
 /** What the last save did: how many blocks it changed, and who was told to read their brief again. */
 interface Saved {
   blocks: number;
-  notified: string[];
-}
-
-/** What the last resolve of an Architect / Advisor conflict did, and who was told to read their brief again. */
-interface Resolved {
-  pick: ConflictPick;
   notified: string[];
 }
 
@@ -63,32 +50,11 @@ export interface RulesModel {
   states: Record<RuleKey, BlockState>;
   dirty: RuleKey[];
   over: RuleKey[];
-  /** A save or a resolve is sent and not answered. */
+  /** A save is sent and not answered. */
   busy: boolean;
   /** Why the last save was refused. */
   refusal: string | null;
   saved: Saved | null;
-  /** The Architect / Advisor block holds the host's legacy Advisor rules, not yet kept under its own name. */
-  fromAdvisor: boolean;
-  /**
-   * The host holds different Architect and Advisor rules: until the person resolves them, the
-   * Architect / Advisor block (`CONFLICT_KEY`) is not typed in, staged or saved.
-   */
-  conflict: RoleRulesConflict | null;
-  /** Both original texts, kept read-only since a conflict was resolved. */
-  archive: RoleRulesArchive | null;
-  /** The replacement text typed for a conflict: kept here like a draft, and sent only by `resolve`. */
-  replacement: string;
-  setReplacement: (text: string) => void;
-  /** The call sent and not answered is a resolve. */
-  resolving: boolean;
-  /** Why the last resolve was refused. */
-  resolveRefusal: string | null;
-  resolved: Resolved | null;
-  /** Resolves the conflict as picked, for the pair of texts shown. The drafts of other blocks stay as they are. */
-  resolve: (pick: ConflictPick) => Promise<void>;
-  /** What closing would lose: the blocks edited and not saved, and a replacement typed and not sent. */
-  unsaved: number;
   /** Empty blocks that "Use recommended rules" would fill now. */
   recommendedEmpty: RuleKey[];
   /** Non-empty blocks whose text differs from "Use recommended rules" and would be replaced. */
@@ -114,13 +80,6 @@ export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
   const [saved, setSaved] = useState<Saved | null>(null);
-  const [fromAdvisor, setFromAdvisor] = useState(false);
-  const [conflict, setConflict] = useState<RoleRulesConflict | null>(null);
-  const [archive, setArchive] = useState<RoleRulesArchive | null>(null);
-  const [replacement, setReplacement] = useState("");
-  const [resolving, setResolving] = useState(false);
-  const [resolveRefusal, setResolveRefusal] = useState<string | null>(null);
-  const [resolved, setResolved] = useState<Resolved | null>(null);
   const [appliedRecommended, setAppliedRecommended] = useState<AppliedRecommended | null>(null);
   const [asked, setAsked] = useState(0);
   const here = useRef(true);
@@ -131,15 +90,11 @@ export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
     };
   }, []);
 
-  // The host's rules as it gave them, at a read, a save or a resolve: its own text from there
-  // on, with whose the Architect / Advisor block is, a conflict still open and the originals kept.
+  // The host's rules as it gave them, at a read or a save: its own text from there on.
   const hold = useCallback((settings: GlobalRulesView) => {
     setKept(rulesByKey(settings.rules));
     setMaxBytes(settings.blockMaxBytes);
     setBuiltIn(builtInByKey(settings.builtIn));
-    setFromAdvisor(settings.architectOrigin === "advisor");
-    setConflict(settings.architectConflict ?? null);
-    setArchive(settings.architectArchive ?? null);
     setAppliedRecommended(null);
   }, []);
 
@@ -157,11 +112,6 @@ export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
       }
       if (answer.ok && answer.reply.reply === "globalRules") {
         hold(answer.reply.settings);
-        if (answer.reply.settings.architectConflict) {
-          // A conflict found at this read stands in for the block: what was typed there is not kept as its draft.
-          setDrafts(({ [CONFLICT_KEY]: _dropped, ...rest }) => rest);
-        }
-        setResolveRefusal(null);
         setPhase("ready");
       } else {
         setProblem(answer.ok ? `the host answered ${answer.reply.reply}` : answer.why);
@@ -173,7 +123,6 @@ export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
     };
   }, [bridge, supported, asked, hold]);
 
-  const locked = conflict ? CONFLICT_KEY : null;
   const states = useMemo(() => {
     const out = {} as Record<RuleKey, BlockState>;
     for (const { key } of RULE_ENTRIES) {
@@ -183,21 +132,14 @@ export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
   }, [kept, drafts, maxBytes]);
   const dirty = useMemo(() => RULE_ENTRIES.filter(({ key }) => states[key].dirty).map(({ key }) => key), [states]);
   const over = useMemo(() => RULE_ENTRIES.filter(({ key }) => states[key].over).map(({ key }) => key), [states]);
-  const recommended = useMemo(() => recommendedDiff(kept, drafts, locked), [kept, drafts, locked]);
+  const recommended = useMemo(() => recommendedDiff(kept, drafts), [kept, drafts]);
 
-  const edit = useCallback(
-    (key: RuleKey, text: string) => {
-      if (key === locked) {
-        return;
-      }
-      setDrafts((was) => ({ ...was, [key]: text }));
-      setSaved(null);
-      setResolved(null);
-      setRefusal(null);
-      setAppliedRecommended(null);
-    },
-    [locked],
-  );
+  const edit = useCallback((key: RuleKey, text: string) => {
+    setDrafts((was) => ({ ...was, [key]: text }));
+    setSaved(null);
+    setRefusal(null);
+    setAppliedRecommended(null);
+  }, []);
   const revert = useCallback((key: RuleKey) => {
     setDrafts((was) => {
       if (!(key in was)) {
@@ -234,7 +176,6 @@ export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
     setDrafts(nextDrafts);
     setAppliedRecommended({ empty: emptyCount, replaced: replaceCount, unsaved: appliedUnsaved });
     setSaved(null);
-    setResolved(null);
     setRefusal(null);
   };
 
@@ -246,9 +187,7 @@ export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
     const blocks = (call.all === undefined ? 0 : 1) + (call.roles?.length ?? 0);
     setBusy(true);
     setRefusal(null);
-    setResolveRefusal(null);
     setSaved(null);
-    setResolved(null);
     const answer = await ask(bridge, null, call);
     if (!here.current) {
       return;
@@ -268,37 +207,6 @@ export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
     setSaved({ blocks, notified: answer.reply.notified ?? [] });
   };
 
-  const resolve = async (pick: ConflictPick) => {
-    const call = conflict && rulesResolveCall(conflict, pick, replacement, maxBytes);
-    if (phase !== "ready" || busy || !call) {
-      return;
-    }
-    setBusy(true);
-    setResolving(true);
-    setRefusal(null);
-    setResolveRefusal(null);
-    setSaved(null);
-    setResolved(null);
-    const answer = await ask(bridge, null, call);
-    if (!here.current) {
-      return;
-    }
-    setBusy(false);
-    setResolving(false);
-    if (!answer.ok) {
-      setResolveRefusal(answer.why);
-      return;
-    }
-    if (answer.reply.reply !== "globalRules") {
-      setResolveRefusal(`the host answered ${answer.reply.reply}`);
-      return;
-    }
-    // Its own act, apart from Save: what is typed in the other blocks stays typed.
-    hold(answer.reply.settings);
-    setReplacement("");
-    setResolved({ pick, notified: answer.reply.notified ?? [] });
-  };
-
   return {
     phase,
     problem,
@@ -310,16 +218,6 @@ export function useGlobalRules(bridge: Bridge, supported: boolean): RulesModel {
     busy,
     refusal,
     saved,
-    fromAdvisor,
-    conflict,
-    archive,
-    replacement,
-    setReplacement,
-    resolving,
-    resolveRefusal,
-    resolved,
-    resolve,
-    unsaved: dirty.length + (conflict !== null && normalizeRules(replacement) !== "" ? 1 : 0),
     recommendedEmpty: recommended.empty,
     recommendedReplacing: recommended.replacing,
     appliedRecommended,
@@ -375,7 +273,7 @@ function confirmWords(empty: RuleKey[], replacing: RuleKey[]): string {
   return `${replacePart}${emptyPart} with recommended rules? Changes stay as drafts until you Save.`;
 }
 
-/** Who a save or a resolve told to read their role brief again, each as the board names it. */
+/** Who a save told to read their role brief again, each as the board names it. */
 function Notified({ seats }: { seats: readonly string[] }) {
   return seats.length > 0 ? (
     <>
@@ -422,11 +320,6 @@ function BuiltInLines({ text }: { text: string }) {
  * differing blocks are empty it stages at once; when any existing text would be replaced it asks
  * inline first. Nothing is filled unasked, and what it stages is shown in the list and saved, or
  * not, by the one Save. Its heading, its help and its label are read here and are no part of any block.
- *
- * While the host holds different Architect and Advisor rules, the Architect / Advisor block is
- * that conflict (`RulesConflictPanel`): said at the top of the page, marked in the list, and
- * resolved by the person's own choice alone. Neither Save nor "Use recommended rules" touches
- * it, and every other block is edited and saved as ever.
  */
 export function GlobalRulesSection({
   model,
@@ -472,14 +365,12 @@ export function GlobalRulesSection({
   }
 
   const ready = model.phase === "ready";
-  const conflict = ready ? model.conflict : null;
   const state = model.states[picked];
   const label = labelOf(picked);
   const max = model.maxBytes;
   const builtIn = model.builtIn[picked];
   const tone = state.over ? "over" : state.bytes > max * 0.9 ? "near" : "ok";
   const canSave = ready && connected && !model.busy && model.dirty.length > 0 && model.over.length === 0;
-  const saveSent = model.busy && !model.resolving;
   const hasRecommendedDiff = model.recommendedEmpty.length + model.recommendedReplacing.length > 0;
   const confirmingRecommend = confirmRecommend && ready && !model.busy && model.recommendedReplacing.length > 0;
 
@@ -510,19 +401,6 @@ export function GlobalRulesSection({
         }
       }}
     >
-      {conflict ? (
-        <div className="rules-conflict-banner" role="alert">
-          <span>
-            <strong>{labelOf(CONFLICT_KEY)} rules need your choice.</strong> This host holds different rules for Architect and for Advisor, which are
-            one role now. New {labelOf(CONFLICT_KEY)} tasks wait until you choose which to keep.
-          </span>
-          {picked === CONFLICT_KEY ? null : (
-            <button type="button" className="quiet-button" onClick={() => setPicked(CONFLICT_KEY)}>
-              Review
-            </button>
-          )}
-        </div>
-      ) : null}
       <section className="rules-recommend" aria-labelledby="rules-recommend-title">
         <h3 id="rules-recommend-title">Software Engineering Best Practices</h3>
         <p className="dialog-help" id="rules-recommend-help">
@@ -536,7 +414,6 @@ export function GlobalRulesSection({
           {ready && model.appliedRecommended === null ? (
             <p className="dialog-note">{offerWords(model.recommendedEmpty.length, model.recommendedReplacing.length)}</p>
           ) : null}
-          {conflict ? <p className="dialog-note">Leaves {labelOf(CONFLICT_KEY)} as it is, until its conflict is resolved.</p> : null}
         </div>
         <button
           ref={recommendButton}
@@ -600,12 +477,9 @@ export function GlobalRulesSection({
               <ul>
                 {group.entries.map((entry) => {
                   const one = model.states[entry.key];
-                  const inConflict = conflict !== null && entry.key === CONFLICT_KEY;
-                  const said = !ready
-                    ? entry.label
-                    : inConflict
-                      ? `${entry.label}: Architect and Advisor rules conflict, needs your choice`
-                      : `${entry.label}: ${one.filled ? `filled, ${bytesWords(one.bytes)} of ${bytesWords(max)}` : "empty"}${one.over ? ", over the limit" : ""}${one.dirty ? ", edited, not saved" : ""}`;
+                  const said = ready
+                    ? `${entry.label}: ${one.filled ? `filled, ${bytesWords(one.bytes)} of ${bytesWords(max)}` : "empty"}${one.over ? ", over the limit" : ""}${one.dirty ? ", edited, not saved" : ""}`
+                    : entry.label;
                   return (
                     <li key={entry.key}>
                       <button
@@ -615,7 +489,6 @@ export function GlobalRulesSection({
                         data-filled={ready && one.filled ? "true" : undefined}
                         data-over={ready && one.over ? "true" : undefined}
                         data-dirty={ready && one.dirty ? "true" : undefined}
-                        data-conflict={inConflict ? "true" : undefined}
                         aria-current={entry.key === picked ? "true" : undefined}
                         aria-label={said}
                         title={said}
@@ -625,9 +498,7 @@ export function GlobalRulesSection({
                         <span className="rules-entry-dot" aria-hidden="true" />
                         <span className="rules-entry-label">{entry.label}</span>
                         {ready && one.dirty ? <span className="rules-entry-edited">edited</span> : null}
-                        {inConflict ? (
-                          <span className="rules-entry-conflict">conflict</span>
-                        ) : ready ? (
+                        {ready ? (
                           <span className="rules-entry-bytes">
                             {one.filled ? (
                               <>
@@ -662,8 +533,6 @@ export function GlobalRulesSection({
               Try again
             </button>
           </div>
-        ) : conflict && picked === CONFLICT_KEY ? (
-          <RulesConflictPanel model={model} conflict={conflict} connected={connected} />
         ) : (
           <section className="rules-editor" aria-labelledby="rules-editor-title">
             <header className="rules-editor-head">
@@ -720,14 +589,6 @@ export function GlobalRulesSection({
                   ) : null}
                 </div>
               </>
-            ) : null}
-            {picked === CONFLICT_KEY && model.archive ? <RulesArchive archive={model.archive} /> : null}
-            {picked === CONFLICT_KEY && model.fromAdvisor ? (
-              <p className="rules-origin" role="note">
-                <span className="rules-builtin-tag">From Advisor</span>
-                These are the rules you wrote for the Advisor. Architect and Advisor are one role now, so every {label} is given them. They are kept
-                under {label} once you change this block and save it.
-              </p>
             ) : null}
             <textarea
               key={picked}
@@ -795,11 +656,6 @@ export function GlobalRulesSection({
               Not connected to the host.{model.dirty.length > 0 ? " What you typed is kept here until it is back." : " Nothing can be saved until it is back."}
             </p>
           ) : null}
-          {model.resolved ? (
-            <div className="rules-saved" role="status">
-              <strong>{resolvedWords(model.resolved.pick)}</strong> <Notified seats={model.resolved.notified} />
-            </div>
-          ) : null}
           {model.saved && model.dirty.length === 0 ? (
             <div className="rules-saved" role="status">
               <strong>
@@ -807,20 +663,15 @@ export function GlobalRulesSection({
               </strong>{" "}
               <Notified seats={model.saved.notified} />
             </div>
-          ) : ready && model.over.length === 0 && !model.refusal && !(model.resolved && model.dirty.length === 0) ? (
-            <p className="dialog-note" data-unsaved={model.unsaved > 0 ? "true" : undefined}>
-              {model.dirty.length > 0
-                ? `${model.dirty.length} ${model.dirty.length === 1 ? "block" : "blocks"} edited, not saved yet.`
-                : model.unsaved > 0
-                  ? // Typed for the conflict, which Save does not send: said here, where a close would lose it.
-                    `A replacement for ${labelOf(CONFLICT_KEY)} is written and not sent yet.`
-                  : "No unsaved changes."}
+          ) : ready && model.over.length === 0 && !model.refusal ? (
+            <p className="dialog-note" data-unsaved={model.dirty.length > 0 ? "true" : undefined}>
+              {model.dirty.length > 0 ? `${model.dirty.length} ${model.dirty.length === 1 ? "block" : "blocks"} edited, not saved yet.` : "No unsaved changes."}
             </p>
           ) : null}
         </div>
         <div className="settings-foot-actions">
           <button type="button" className="primary-button" title="Save every edited block (Ctrl/⌘ S)" disabled={!canSave} onClick={() => void model.save()}>
-            {saveSent ? "Saving…" : "Save"}
+            {model.busy ? "Saving…" : "Save"}
           </button>
         </div>
       </footer>

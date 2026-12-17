@@ -180,16 +180,9 @@ fn slot_wait_from(
     all_tasks: &[Task],
     resting: &HashMap<i64, u64>,
     moved_by_hand: bool,
-    architect_rules_conflict: bool,
 ) -> Option<SlotWait> {
     if task.state != TaskState::Lined {
         return None;
-    }
-    if architect_rules_conflict
-        && task.assignee.is_none()
-        && task.route.is_some_and(|route| route.role.effective() == cf_proto::MemberRole::Architect)
-    {
-        return Some(SlotWait::RulesConflict);
     }
     let holders: Vec<&Member> = match (task.assignee, task.route) {
         (Some(id), _) => active_members.iter().copied().filter(|m| m.id == id).collect(),
@@ -440,8 +433,7 @@ impl Board {
                 let active_refs: Vec<&Member> = active.iter().collect();
                 let resting = self.resting(&active_refs)?;
                 let moved_by_hand = task.assignee.is_some() && self.held_move_waits_for_its_member(task)?;
-                let architect_rules_conflict = self.has_architect_rules_conflict()?;
-                slot_wait_from(task, &active_refs, all_tasks, &resting, moved_by_hand, architect_rules_conflict)
+                slot_wait_from(task, &active_refs, all_tasks, &resting, moved_by_hand)
             }
         } else {
             None
@@ -571,7 +563,6 @@ impl Board {
         active_sorted.sort_by_key(|m| m.id);
         let resting = self.resting(&active_sorted)?;
         let answers_queued = self.answers_queued(tasks)?;
-        let architect_rules_conflict = self.has_architect_rules_conflict()?;
         // The tasks any refused attempt names, read once per member; which attempt a task shows
         // is then the ledger's one rule ([`cf_ledger::Ledger::task_refusal`]).
         let mut refused: HashSet<i64> = HashSet::new();
@@ -613,7 +604,7 @@ impl Board {
                 let moved_by_hand = task.assignee.is_some()
                     && refused.contains(&task.id)
                     && self.held_move_waits_for_its_member(task)?;
-                slot_wait_from(task, &active_sorted, tasks, &resting, moved_by_hand, architect_rules_conflict)
+                slot_wait_from(task, &active_sorted, tasks, &resting, moved_by_hand)
             };
             let refusal = if refused.contains(&task.id) {
                 self.ledger.task_refusal(task.id)?.map(|fact| task_refusal_shown(&fact, name)).transpose()?

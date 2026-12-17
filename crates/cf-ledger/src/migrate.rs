@@ -226,6 +226,7 @@ impl Ledger {
              UPDATE operation_receipts SET state = 'final', reply_json = interrupted_json,
                 interrupted_json = NULL, stage_id = NULL WHERE stage_id IS NOT NULL AND state = 'pending';",
         )?;
+        crate::projects::transition_legacy_architect_advisor_rules(&tx)?;
         tx.commit()?;
         Ok(Self { host_open, held: ReentrantMutex::new(Held { conn, tx_depth: Cell::new(0) }) })
     }

@@ -665,24 +665,9 @@ function restingMembers(task: TaskView, members: readonly MemberView[], nowMs: n
 }
 
 /**
- * A routed task the host holds in line while this host's Architect / Advisor global rules conflict
- * (`SlotWait::RulesConflict`): no member's doing, and the person's to end in Settings. What is
- * said names the conflict and where it is resolved, never a word of the rules.
+ * What holds a waiting task's slot, as its card says it under its mark: the members the board pauses.
+ * The queue label already names an explicit assignee. A routed wait names each member, one to a line.
  */
-export const heldByRulesConflict = (task: TaskView): boolean => task.state === "lined" && task.slotWait?.reason === "rulesConflict";
-
-/** On its card. */
-export const RULES_CONFLICT_CARD = "Held · Architect / Advisor rules conflict";
-/** In its drawer, in full. */
-export const RULES_CONFLICT_DETAIL =
-  "Held in line: the Architect / Advisor global rules on this host conflict. Choose which to keep in Settings → Global rules, and this task is given out.";
-
-/** What holds a waiting task's slot, as its card says it under its mark: the rules conflict, or the members the board pauses. */
-export function slotWaitCardWords(task: TaskView, members: readonly MemberView[], nowMs: number): string | null {
-  return heldByRulesConflict(task) ? RULES_CONFLICT_CARD : restingCardWords(task, members, nowMs);
-}
-
-/** The queue label already names an explicit assignee. A routed wait names each member, one to a line. */
 export function restingCardWords(task: TaskView, members: readonly MemberView[], nowMs: number): string | null {
   if (task.state !== "lined" || task.slotWait?.reason !== "resting") return null;
   const lines = restingMembers(task, members, nowMs).map(({ name, heading }) => (name === task.assignee ? heading : `@${name} · ${heading}`));

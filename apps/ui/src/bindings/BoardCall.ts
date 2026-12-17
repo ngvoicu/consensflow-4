@@ -10,7 +10,6 @@ import type { MemoryLimitation } from "./MemoryLimitation";
 import type { MemoryTopic } from "./MemoryTopic";
 import type { MemoryVerdict } from "./MemoryVerdict";
 import type { RoleRules } from "./RoleRules";
-import type { RulesConflictChoice } from "./RulesConflictChoice";
 import type { SpecVariant } from "./SpecVariant";
 import type { SpecsOverride } from "./SpecsOverride";
 import type { TaskOutcome } from "./TaskOutcome";
@@ -163,7 +162,7 @@ all?: string,
 /**
  * Blocks for single roles, each role at most once; a role left out stays as it is.
  */
-roles?: Array<RoleRules>, } | { "call": "globalRulesResolve", choice: RulesConflictChoice, expected_token: string, } | { "call": "questionDismiss", message_id: string, } | { "call": "messageApprove", message_id: string, body?: string, 
+roles?: Array<RoleRules>, } | { "call": "questionDismiss", message_id: string, } | { "call": "messageApprove", message_id: string, body?: string, 
 /**
  * The revision of the draft the person reviewed ([`MessageView::revision`]); left out,
  * the draft as first written. Approval of any other revision is refused, and nothing is

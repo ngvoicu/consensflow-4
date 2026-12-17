@@ -29,8 +29,7 @@ pub use memory::{
 pub use models::{Freshness, ModelChoice, ModelListing};
 pub use osc7501::{BlockedKind, Osc7501Record, ProgramState};
 pub use rules::{
-    check_rules_block, GlobalRules, GlobalRulesView, RoleRules, RoleRulesArchive, RoleRulesConflict,
-    RulesConflictChoice, GLOBAL_RULES_BLOCK_MAX_BYTES,
+    check_rules_block, GlobalRules, GlobalRulesView, RoleRules, RoleRulesArchive, GLOBAL_RULES_BLOCK_MAX_BYTES,
 };
 pub use specs::{
     check_specs_folder, AppSpecs, BundledSpecVariant, BundledSpecmint, EffectiveSpecs, SpecEntry, SpecVariant,
