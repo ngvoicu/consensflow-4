@@ -121,7 +121,7 @@ fn file_runtime(tmp: &Path) -> (Arc<BoardRuntime>, PathBuf) {
 }
 
 /// As [`file_runtime`], on the board's clock `clock`.
-fn file_runtime_at(tmp: &Path, clock: Arc<ManualClock>) -> (Arc<BoardRuntime>, PathBuf) {
+pub(super) fn file_runtime_at(tmp: &Path, clock: Arc<ManualClock>) -> (Arc<BoardRuntime>, PathBuf) {
     let db = tmp.join("board.sqlite3");
     let cfg = BoardConfig {
         ledger_path: db.clone(),

@@ -55,6 +55,7 @@ impl Scene {
             host_env,
             panes: Arc::new(PaneRegistry::new()),
             leases: Arc::new(DesktopLeaseManager::new()),
+            browser: Arc::clone(team.rt.browser()),
             board: Some(team.rt.clone()),
             shutdown_tx: watch::channel(false).0,
         });

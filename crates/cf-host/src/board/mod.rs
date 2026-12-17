@@ -45,6 +45,7 @@ mod manual;
 mod member_link;
 mod recovery;
 mod shared_folder;
+mod specs;
 mod views;
 use views::{hidden_from, Viewer};
 mod watchers;
@@ -1293,6 +1294,7 @@ pub struct BoardRuntime {
     cfg: BoardConfig,
     socket_path: PathBuf,
     panes: Arc<PaneRegistry>,
+    browser: Arc<crate::browser::BrowserService>,
     harnesses: HashMap<&'static str, Arc<dyn Harness>>,
     /// Only outstanding copies own the standing conversation's retirement details.
     pending_copies: said::Copies,
@@ -1465,20 +1467,49 @@ impl BoardRuntime {
         cfg: BoardConfig,
         socket_path: &Path,
         panes: Arc<PaneRegistry>,
+        browser: Arc<crate::browser::BrowserService>,
         rt: tokio::runtime::Handle,
     ) -> Result<Arc<Self>, BoardError> {
         let ledger = Ledger::open(&cfg.ledger_path)?;
-        Self::open_with(ledger, Arc::new(SystemClock), cfg, socket_path, panes, rt)
+        Self::open_with_browser(ledger, Arc::new(SystemClock), cfg, socket_path, panes, browser, rt)
     }
 
-    /// Opens a `BoardRuntime` with an explicit `Ledger` and `Clock` (used by `open` and by fast
-    /// in-memory unit tests with `ManualClock`, `ARCH-23`).
+    /// Returns the shared host [`crate::browser::BrowserService`] held by this runtime.
+    pub fn browser(&self) -> &Arc<crate::browser::BrowserService> {
+        &self.browser
+    }
+
+    /// Opens a `BoardRuntime` with an explicit `Ledger` and `Clock` (used by fast in-memory unit
+    /// tests with `ManualClock`, `ARCH-23`).
+    #[cfg(test)]
     pub(crate) fn open_with(
         ledger: Ledger,
         clock: Arc<dyn cf_base::time::Clock>,
         cfg: BoardConfig,
         socket_path: &Path,
         panes: Arc<PaneRegistry>,
+        rt: tokio::runtime::Handle,
+    ) -> Result<Arc<Self>, BoardError> {
+        Self::open_with_browser(
+            ledger,
+            clock,
+            cfg,
+            socket_path,
+            panes,
+            Arc::new(crate::browser::BrowserService::new()),
+            rt,
+        )
+    }
+
+    /// Opens a `BoardRuntime` with an explicit `Ledger`, `Clock`, and shared
+    /// [`crate::browser::BrowserService`].
+    pub(crate) fn open_with_browser(
+        ledger: Ledger,
+        clock: Arc<dyn cf_base::time::Clock>,
+        cfg: BoardConfig,
+        socket_path: &Path,
+        panes: Arc<PaneRegistry>,
+        browser: Arc<crate::browser::BrowserService>,
         rt: tokio::runtime::Handle,
     ) -> Result<Arc<Self>, BoardError> {
         let harnesses: HashMap<&'static str, Arc<dyn Harness>> =
@@ -1522,6 +1553,7 @@ impl BoardRuntime {
             cfg,
             socket_path: socket_path.to_path_buf(),
             panes,
+            browser,
             harnesses,
             pending_copies: said::Copies::default(),
             terminals: Mutex::new(HashMap::new()),
@@ -1664,6 +1696,20 @@ impl BoardRuntime {
         } else {
             all.remove(&project_id);
         }
+    }
+
+    /// Reads persisted per-host Browser Use / Computer Use settings (`app_settings['host_capabilities']`).
+    pub(crate) fn host_capabilities_get(&self) -> Result<cf_proto::HostCapabilitiesSettings, BoardError> {
+        Ok(self.board.ledger().host_capabilities()?)
+    }
+
+    /// Atomically updates persisted per-host Browser Use / Computer Use settings.
+    pub(crate) fn host_capabilities_set(
+        &self,
+        browser_use: Option<cf_proto::CapabilityMode>,
+        computer_use: Option<cf_proto::CapabilityMode>,
+    ) -> Result<cf_proto::HostCapabilitiesSettings, BoardError> {
+        Ok(self.board.ledger().host_capabilities_set(browser_use, computer_use)?)
     }
 
     /// What a restart of this host would cut, across all its projects (`UPD-17`). Every live

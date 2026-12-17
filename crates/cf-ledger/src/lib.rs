@@ -13,6 +13,7 @@ use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 use rusqlite::{Connection, OptionalExtension, Row};
 use thiserror::Error;
 
+mod capabilities;
 mod members;
 mod memory;
 mod messages;
@@ -24,6 +25,7 @@ mod refusals;
 mod reminders;
 mod said;
 mod schema;
+mod specs;
 mod tasks;
 #[cfg(test)]
 mod tests;
@@ -35,6 +37,10 @@ pub use receipts::{project_incarnation_receipt_scope, Reservation};
 pub use refusals::{BackupHold, HeldWhy, Refusal, RefusalCoverage, RefusalKind, StopProtection, StopRun};
 pub use reminders::{Reminder, ReminderSet};
 pub use schema::SCHEMA_VERSION;
+pub use specs::{
+    decode_spec_milestones, encode_spec_milestones, NeutralCriterion, NeutralSpec, NewProjectSpec, ProjectSpec,
+    SpecCriterion, SpecCriterionInputRow, UpdateProjectSpec,
+};
 pub use tasks::{HandoffOutcome, HandoffRequest, HandoffRun};
 
 use schema::Raw;
@@ -112,6 +118,10 @@ pub enum LedgerError {
     TaskCheckCrossProject,
     #[error("a task cannot check itself")]
     TaskCheckSelfReference,
+    #[error("a spec with this slug already exists in this project")]
+    SpecSlugExists,
+    #[error("spec {0} does not belong to this project")]
+    SpecCrossProject(&'static str),
     #[error("the board's store failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("the board's store file operation failed: {0}")]

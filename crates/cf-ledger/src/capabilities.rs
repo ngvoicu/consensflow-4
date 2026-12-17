@@ -1,0 +1,151 @@
+//! Per-host capability settings persisted in `app_settings['host_capabilities']` (`BCU-07`).
+//!
+//! Reads use safe `ValueRef` decoding (defaulting to `Native` / `revision: 0` on missing, non-text,
+//! or malformed values so host startup never fails). Writes patch atomically, preserve unknown JSON
+//! fields semantically via `serde_json::Map`, refuse to clobber malformed/non-text rows with a
+//! fixed no-echo error, and bump `revision` only when `browser_use` or `computer_use` actually
+//! changes.
+
+use cf_proto::{CapabilityMode, HostCapabilitiesSettings};
+use rusqlite::types::ValueRef;
+use rusqlite::{params, OptionalExtension as _};
+use serde_json::{Map, Value};
+
+use crate::{Ledger, LedgerError};
+
+const KEY: &str = "host_capabilities";
+
+enum StoredRow {
+    Missing,
+    Text(String),
+    NonText,
+}
+
+fn read_raw_row(conn: &rusqlite::Connection) -> Result<StoredRow, LedgerError> {
+    let found = conn
+        .prepare_cached("SELECT value FROM app_settings WHERE key = ?1")?
+        .query_row([KEY], |row| {
+            let cell = match row.get_ref(0)? {
+                ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
+                    Ok(text) => StoredRow::Text(text.to_owned()),
+                    Err(_) => StoredRow::NonText,
+                },
+                _ => StoredRow::NonText,
+            };
+            Ok(cell)
+        })
+        .optional()?;
+    Ok(found.unwrap_or(StoredRow::Missing))
+}
+
+fn parse_mode_lenient(obj: &Map<String, Value>, field: &str) -> CapabilityMode {
+    obj.get(field).and_then(Value::as_str).and_then(CapabilityMode::from_word).unwrap_or_default()
+}
+
+fn parse_mode_strict(obj: &Map<String, Value>, field: &str) -> Result<CapabilityMode, LedgerError> {
+    match obj.get(field) {
+        None => Ok(CapabilityMode::default()),
+        Some(Value::String(word)) => CapabilityMode::from_word(word).ok_or_else(|| {
+            LedgerError::Unknown(format!(
+                "app_settings.{KEY} has an invalid {field} mode (expected \"native\" or \"consensflow\"); repair the row before editing"
+            ))
+        }),
+        Some(_) => Err(LedgerError::Unknown(format!(
+            "app_settings.{KEY} has a non-string {field} mode (expected \"native\" or \"consensflow\"); repair the row before editing"
+        ))),
+    }
+}
+
+fn parse_revision_strict(obj: &Map<String, Value>) -> Result<u64, LedgerError> {
+    match obj.get("revision") {
+        None => Ok(0),
+        Some(val) => val.as_u64().ok_or_else(|| {
+            LedgerError::Unknown(format!(
+                "app_settings.{KEY} has a malformed revision field; repair the row before editing"
+            ))
+        }),
+    }
+}
+
+impl Ledger {
+    /// Reads the host-wide Browser Use / Computer Use settings from
+    /// `app_settings['host_capabilities']`. Defaults to `{ Native, Native, revision: 0 }` when the
+    /// row is missing, non-text, or malformed.
+    pub fn host_capabilities(&self) -> Result<HostCapabilitiesSettings, LedgerError> {
+        let conn = self.conn();
+        let StoredRow::Text(raw) = read_raw_row(&conn)? else {
+            return Ok(HostCapabilitiesSettings::default());
+        };
+        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw) else {
+            return Ok(HostCapabilitiesSettings::default());
+        };
+        Ok(HostCapabilitiesSettings {
+            browser_use: parse_mode_lenient(&obj, "browserUse"),
+            computer_use: parse_mode_lenient(&obj, "computerUse"),
+            revision: obj.get("revision").and_then(Value::as_u64).unwrap_or(0),
+        })
+    }
+
+    /// Atomically updates `browser_use` and/or `computer_use` in
+    /// `app_settings['host_capabilities']`, preserving unknown JSON fields semantically via
+    /// `serde_json::Map` and bumping `revision` ONLY when at least one mode actually changes.
+    /// Refuses to overwrite a malformed or non-text stored row without echoing raw stored values.
+    pub fn host_capabilities_set(
+        &self,
+        browser_use: Option<CapabilityMode>,
+        computer_use: Option<CapabilityMode>,
+    ) -> Result<HostCapabilitiesSettings, LedgerError> {
+        self.atomic(|| {
+            let conn = self.conn();
+            let (mut stored, existed) = match read_raw_row(&conn)? {
+                StoredRow::Missing => (Map::from_iter([("v".to_owned(), Value::from(1))]), false),
+                StoredRow::NonText => {
+                    return Err(LedgerError::Unknown(format!(
+                        "app_settings.{KEY} is not UTF-8 text; repair the row before editing"
+                    )));
+                }
+                StoredRow::Text(raw) => match serde_json::from_str::<Value>(&raw) {
+                    Ok(Value::Object(obj)) => (obj, true),
+                    Ok(_) => {
+                        return Err(LedgerError::Unknown(format!(
+                            "app_settings.{KEY} is not a JSON object; repair the row before editing"
+                        )));
+                    }
+                    Err(_) => {
+                        return Err(LedgerError::Unknown(format!(
+                            "app_settings.{KEY} contains invalid JSON; repair the row before editing"
+                        )));
+                    }
+                },
+            };
+
+            let current_browser = parse_mode_strict(&stored, "browserUse")?;
+            let current_computer = parse_mode_strict(&stored, "computerUse")?;
+            let current_revision = parse_revision_strict(&stored)?;
+
+            let next_browser = browser_use.unwrap_or(current_browser);
+            let next_computer = computer_use.unwrap_or(current_computer);
+            let changed = next_browser != current_browser || next_computer != current_computer;
+            let next_revision = if changed { current_revision.saturating_add(1) } else { current_revision };
+
+            if changed || !existed {
+                stored.entry("v".to_owned()).or_insert_with(|| Value::from(1));
+                stored.insert("browserUse".to_owned(), Value::from(next_browser.word()));
+                stored.insert("computerUse".to_owned(), Value::from(next_computer.word()));
+                stored.insert("revision".to_owned(), Value::from(next_revision));
+                let json = Value::Object(stored).to_string();
+                conn.prepare_cached(
+                    "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                )?
+                .execute(params![KEY, json])?;
+            }
+
+            Ok(HostCapabilitiesSettings {
+                browser_use: next_browser,
+                computer_use: next_computer,
+                revision: next_revision,
+            })
+        })
+    }
+}

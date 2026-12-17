@@ -1,4 +1,5 @@
 pub mod board;
+pub mod capabilities;
 pub mod host;
 pub mod lease;
 pub mod memory;
@@ -14,10 +15,16 @@ pub use board::{
     PendingSwitchView, ProjectView, RouteView, SlotWait, SwitchStart, TaskOutcome, TaskRefusalView, TaskState,
     TaskView, TerminalView, Tier, Withheld,
 };
+pub use capabilities::{
+    BrowserAction, BrowserActionResult, BrowserAuthSessionView, BrowserAuthState, BrowserDiagnosticKind,
+    BrowserDiagnosticResult, BrowserFailureDiagnostics, BrowserTarget, BrowserViewerInputEvent, BrowserViewerView,
+    CapabilityKind, CapabilityMode, HarnessCapabilityRow, HarnessCapabilityState, HarnessEffectiveIntegration,
+    HostCapabilitiesSettings, HostCapabilitiesView,
+};
 pub use host::{
     negotiate_protocol, FsEntry, FsRoot, HostErrorCode, HostEvent, HostRequest, HostResponse, PaneSummary, SessionMode,
-    UpdateBlocker, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROJECT_MEMORY_CAPABILITY, PROTOCOL_VERSION,
-    REPLAY_CHUNK_BYTES, TASK_CHECKS_CAPABILITY,
+    UpdateBlocker, BROWSER_USE_CAPABILITY, HOST_CAPABILITIES_CAPABILITY, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
+    NATIVE_SPECS_CAPABILITY, PROJECT_MEMORY_CAPABILITY, PROTOCOL_VERSION, REPLAY_CHUNK_BYTES, TASK_CHECKS_CAPABILITY,
 };
 pub use lease::{DesktopLeaseHolder, DesktopLeaseSnapshot, DesktopLeaseWaiter};
 pub use memory::{
@@ -32,6 +39,9 @@ pub use rules::{
     check_rules_block, GlobalRules, GlobalRulesView, RoleRules, RoleRulesArchive, GLOBAL_RULES_BLOCK_MAX_BYTES,
 };
 pub use specs::{
-    check_specs_folder, AppSpecs, BundledSpecVariant, BundledSpecmint, EffectiveSpecs, SpecEntry, SpecVariant,
-    SpecsFileView, SpecsOverride, SpecsSettingsView, SpecsTreeView, DEFAULT_SPECS_FOLDER,
+    check_native_spec_slug, check_specs_folder, AppSpecs, BundledSpecVariant, BundledSpecmint, EffectiveSpecs,
+    NativeSpecPriority, NativeSpecStatus, NativeSpecSummary, NativeSpecView, SpecCriterionInput, SpecCriterionView,
+    SpecEntry, SpecExportBundle, SpecExportFile, SpecLinkedMemoryView, SpecLinkedTaskView, SpecMilestoneView,
+    SpecProgressView, SpecVariant, SpecsFileView, SpecsOverride, SpecsSettingsView, SpecsTreeView,
+    DEFAULT_SPECS_FOLDER, MAX_NATIVE_SPEC_SLUG_LEN,
 };

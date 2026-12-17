@@ -294,6 +294,320 @@ pub struct SpecsFileView {
     pub truncated: bool,
 }
 
+/// Maximum length of a native spec slug in ASCII bytes (`a-z0-9-`).
+pub const MAX_NATIVE_SPEC_SLUG_LEN: usize = 80;
+
+/// Lifecycle status of a host-stored Native Spec (`[NS-01]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum NativeSpecStatus {
+    #[default]
+    Active,
+    Paused,
+    Completed,
+    Archived,
+}
+
+impl NativeSpecStatus {
+    pub const ALL: [Self; 4] = [Self::Active, Self::Paused, Self::Completed, Self::Archived];
+
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+            Self::Archived => "archived",
+        }
+    }
+
+    pub fn from_word(text: &str) -> Option<Self> {
+        match text {
+            "active" => Some(Self::Active),
+            "paused" => Some(Self::Paused),
+            "completed" => Some(Self::Completed),
+            "archived" => Some(Self::Archived),
+            _ => None,
+        }
+    }
+}
+
+/// Priority of a host-stored Native Spec (`[NS-01]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum NativeSpecPriority {
+    High,
+    #[default]
+    Medium,
+    Low,
+}
+
+impl NativeSpecPriority {
+    pub const ALL: [Self; 3] = [Self::High, Self::Medium, Self::Low];
+
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+
+    pub fn from_word(text: &str) -> Option<Self> {
+        match text {
+            "high" => Some(Self::High),
+            "medium" => Some(Self::Medium),
+            "low" => Some(Self::Low),
+            _ => None,
+        }
+    }
+}
+
+/// Validates and normalizes a Native Spec slug: lowercase ASCII kebab-case (`a-z`, `0-9`, single
+/// internal hyphens), bounded length (`1..=80`), no path separators or traversal.
+pub fn check_native_spec_slug(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Spec slug cannot be empty.".to_owned());
+    }
+    if trimmed.len() > MAX_NATIVE_SPEC_SLUG_LEN {
+        return Err(format!("Spec slug exceeds {MAX_NATIVE_SPEC_SLUG_LEN} characters."));
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+        return Err("Spec slug cannot contain path separators or traversal segments.".to_owned());
+    }
+    let bytes = trimmed.as_bytes();
+    if !bytes.first().is_some_and(u8::is_ascii_alphanumeric) || !bytes.last().is_some_and(u8::is_ascii_alphanumeric) {
+        return Err("Spec slug must start and end with a lowercase ASCII letter or digit.".to_owned());
+    }
+    let mut prev_dash = false;
+    for &b in bytes {
+        let valid = b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+        if !valid {
+            return Err("Spec slug must be lowercase ASCII kebab-case (a-z, 0-9, and single hyphens).".to_owned());
+        }
+        if b == b'-' {
+            if prev_dash {
+                return Err("Spec slug cannot contain consecutive hyphens (`--`).".to_owned());
+            }
+            prev_dash = true;
+        } else {
+            prev_dash = false;
+        }
+    }
+    if matches!(
+        trimmed,
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    ) {
+        return Err(
+            "Spec slug cannot be a reserved Windows device name (con, prn, aux, nul, com1-com9, lpt1-lpt9).".to_owned()
+        );
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// One milestone entry stored inside a Native Spec's `milestones_json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SpecMilestoneView {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub summary: Option<String>,
+}
+
+/// Input row for creating or updating one acceptance criterion on a Native Spec.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SpecCriterionInput {
+    /// Existing 1-based criterion sequence number when updating in place; omitted for a new row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub seq: Option<u32>,
+    pub text: String,
+}
+
+/// One acceptance criterion on a Native Spec, including explicit acceptance provenance and
+/// targeted change-recheck status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SpecCriterionView {
+    pub seq: u32,
+    pub text: String,
+    pub accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub accepted_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub accepted_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub needs_recheck: bool,
+    #[ts(type = "number")]
+    pub updated_at_ms: u64,
+}
+
+/// Derived summary of one Board task linked to a Native Spec.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SpecLinkedTaskView {
+    /// `T-<n>`.
+    pub id: String,
+    pub title: String,
+    pub state: crate::board::TaskState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub assignee: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub outcome: Option<crate::board::TaskOutcome>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub blocked_by_paused_spec: bool,
+}
+
+/// Derived summary of one CF4 Memory entry linked to a Native Spec.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SpecLinkedMemoryView {
+    /// `M-<seq>`.
+    pub handle: String,
+    pub kind: crate::memory::MemoryKind,
+    pub topic: crate::memory::MemoryTopic,
+    pub author: String,
+    pub author_role: String,
+    #[ts(type = "number")]
+    pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub summary: Option<String>,
+    pub basis: crate::memory::MemoryBasis,
+    pub limitation: crate::memory::MemoryLimitation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub verdict: Option<crate::memory::MemoryVerdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub attempt: Option<crate::memory::MemoryAttempt>,
+}
+
+/// Live derived progress counters computed strictly from stored criteria and linked Board tasks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SpecProgressView {
+    pub criteria_total: u32,
+    pub criteria_accepted: u32,
+    pub criteria_recheck: u32,
+    pub tasks_total: u32,
+    pub tasks_finished: u32,
+    pub tasks_active: u32,
+    pub tasks_cancelled: u32,
+}
+
+/// Compact list entry returned by `BoardCall::NativeSpecList`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct NativeSpecSummary {
+    pub slug: String,
+    pub title: String,
+    pub status: NativeSpecStatus,
+    pub priority: NativeSpecPriority,
+    pub objective: String,
+    pub progress: SpecProgressView,
+    #[ts(type = "number")]
+    pub created_at_ms: u64,
+    #[ts(type = "number")]
+    pub updated_at_ms: u64,
+}
+
+/// Complete Native Spec detail view returned by `BoardCall::NativeSpecGet` and Native Spec write
+/// operations. For `--blind` task callers, the host returns a neutral projection with
+/// `blind_projected == true` and zero linked tasks, linked memory, acceptors, or verdicts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct NativeSpecView {
+    pub slug: String,
+    pub title: String,
+    pub status: NativeSpecStatus,
+    pub priority: NativeSpecPriority,
+    pub objective: String,
+    pub body_md: String,
+    #[serde(default)]
+    pub milestones: Vec<SpecMilestoneView>,
+    #[serde(default)]
+    pub criteria: Vec<SpecCriterionView>,
+    #[serde(default)]
+    pub linked_tasks: Vec<SpecLinkedTaskView>,
+    #[serde(default)]
+    pub linked_memory: Vec<SpecLinkedMemoryView>,
+    pub progress: SpecProgressView,
+    #[ts(type = "number")]
+    pub created_at_ms: u64,
+    #[ts(type = "number")]
+    pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub blind_projected: bool,
+}
+
+/// One portable UTF-8 file inside a [`SpecExportBundle`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SpecExportFile {
+    pub path: String,
+    pub content: String,
+}
+
+/// Portable Markdown export bundle returned by `BoardCall::NativeSpecExport`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SpecExportBundle {
+    pub project_slug: String,
+    #[ts(type = "number")]
+    pub exported_at_ms: u64,
+    pub spec_count: u32,
+    pub files: Vec<SpecExportFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<String>>", optional)]
+    pub warnings: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,6 +637,97 @@ mod tests {
             assert!(check_specs_folder(bad).is_err(), "expected error for {bad:?}");
         }
         assert!(check_specs_folder(&"a".repeat(MAX_SPECS_FOLDER_CHARS + 1)).is_err());
+    }
+
+    #[test]
+    fn validates_native_spec_slug() {
+        assert_eq!(check_native_spec_slug("native-specs"), Ok("native-specs".to_owned()));
+        assert_eq!(check_native_spec_slug("  bcu-07-v2  "), Ok("bcu-07-v2".to_owned()));
+        assert_eq!(check_native_spec_slug("a"), Ok("a".to_owned()));
+        assert_eq!(check_native_spec_slug("0"), Ok("0".to_owned()));
+        assert_eq!(check_native_spec_slug("con-1"), Ok("con-1".to_owned()));
+        assert_eq!(check_native_spec_slug("console"), Ok("console".to_owned()));
+        assert_eq!(check_native_spec_slug("com0"), Ok("com0".to_owned()));
+        assert_eq!(check_native_spec_slug("com10"), Ok("com10".to_owned()));
+        assert_eq!(check_native_spec_slug("lpt0"), Ok("lpt0".to_owned()));
+        assert_eq!(check_native_spec_slug("lpt10"), Ok("lpt10".to_owned()));
+
+        for bad in [
+            "",
+            "   ",
+            "-leading",
+            "trailing-",
+            "double--dash",
+            "Upper-Case",
+            "under_score",
+            "has space",
+            "a/b",
+            "a\\b",
+            "..",
+            "a..b",
+            "a\nb",
+            "con",
+            "prn",
+            "aux",
+            "nul",
+            "com1",
+            "com2",
+            "com3",
+            "com4",
+            "com5",
+            "com6",
+            "com7",
+            "com8",
+            "com9",
+            "lpt1",
+            "lpt2",
+            "lpt3",
+            "lpt4",
+            "lpt5",
+            "lpt6",
+            "lpt7",
+            "lpt8",
+            "lpt9",
+        ] {
+            assert!(check_native_spec_slug(bad).is_err(), "expected error for {bad:?}");
+        }
+        assert!(check_native_spec_slug(&"a".repeat(MAX_NATIVE_SPEC_SLUG_LEN + 1)).is_err());
+    }
+
+    #[test]
+    fn native_spec_enums_and_blind_projected_flag_round_trip() {
+        for status in NativeSpecStatus::ALL {
+            assert_eq!(NativeSpecStatus::from_word(status.word()), Some(status));
+            assert_eq!(serde_json::to_value(status).unwrap(), serde_json::json!(status.word()));
+        }
+        for priority in NativeSpecPriority::ALL {
+            assert_eq!(NativeSpecPriority::from_word(priority.word()), Some(priority));
+            assert_eq!(serde_json::to_value(priority).unwrap(), serde_json::json!(priority.word()));
+        }
+        let view = NativeSpecView {
+            slug: "native-specs".to_owned(),
+            title: "Native Specs".to_owned(),
+            status: NativeSpecStatus::Active,
+            priority: NativeSpecPriority::High,
+            objective: "Store specs on host.".to_owned(),
+            body_md: "# Body".to_owned(),
+            milestones: Vec::new(),
+            criteria: Vec::new(),
+            linked_tasks: Vec::new(),
+            linked_memory: Vec::new(),
+            progress: SpecProgressView::default(),
+            created_at_ms: 10,
+            updated_at_ms: 20,
+            blind_projected: false,
+        };
+        let normal = serde_json::to_value(&view).unwrap();
+        assert!(normal.get("blindProjected").is_none());
+        assert_eq!(serde_json::from_value::<NativeSpecView>(normal).unwrap(), view);
+
+        let blind_view = NativeSpecView { blind_projected: true, ..view };
+        let blind_json = serde_json::to_value(&blind_view).unwrap();
+        assert_eq!(blind_json["blindProjected"], serde_json::json!(true));
+        assert_eq!(serde_json::from_value::<NativeSpecView>(blind_json).unwrap(), blind_view);
     }
 
     #[test]

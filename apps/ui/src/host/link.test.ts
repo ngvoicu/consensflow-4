@@ -824,4 +824,189 @@ describe("a board change cut off by a dropped connection", () => {
       link3.dispose();
     }
   });
+
+  it("gates hostCapabilities*, browserAuth*/browserViewer*, browserRun/Diagnose, and nativeSpec* on capabilities and op_id", async () => {
+    const bare = machine(["mac-a"]);
+    const link = new ShellLink(bare.calls, 5);
+    await settle();
+
+    // HostRequest::HostCapabilities* gated on host-capabilities
+    for (const req of [
+      { op: "hostCapabilitiesGet" } as HostRequest,
+      { op: "hostCapabilitiesSet", browser_use: "consensflow" } as HostRequest,
+      { op: "hostCapabilitiesVerify" } as HostRequest,
+    ]) {
+      await expect(link.request(req)).rejects.toThrow(/does not support host capability settings\. Nothing was sent/);
+    }
+
+    // HostRequest::BrowserAuth* & BrowserViewer* gated on browser-use
+    for (const req of [
+      { op: "browserAuthStatus", project_slug: "demo" } as HostRequest,
+      { op: "browserAuthOpen", project_slug: "demo" } as HostRequest,
+      { op: "browserAuthResume", project_slug: "demo" } as HostRequest,
+      { op: "browserAuthStop", project_slug: "demo" } as HostRequest,
+      { op: "browserAuthClear", project_slug: "demo" } as HostRequest,
+      { op: "browserViewerStart", project_slug: "demo" } as HostRequest,
+      { op: "browserViewerInput", viewer_id: "v-1", event: { kind: "mouseMove", x: 1, y: 2 } } as HostRequest,
+      { op: "browserViewerStop", viewer_id: "v-1" } as HostRequest,
+    ]) {
+      await expect(link.request(req)).rejects.toThrow(/does not support CF4 browser use\. Nothing was sent/);
+    }
+
+    // BoardCall::BrowserRun & BrowserDiagnose gated on browser-use
+    for (const call of [
+      { call: "browserRun", target: "isolated", action: { action: "inspect" } } as BoardCall,
+      { call: "browserDiagnose", target: "isolated", kind: "lighthousePerformanceSeo" } as BoardCall,
+    ]) {
+      await expect(link.request(board(call))).rejects.toThrow(/does not support CF4 browser use\. Nothing was sent/);
+    }
+
+    // BoardCall::NativeSpec* gated on native-specs
+    for (const call of [
+      { call: "nativeSpecList" } as BoardCall,
+      { call: "nativeSpecGet", slug: "auth" } as BoardCall,
+      { call: "nativeSpecExport" } as BoardCall,
+      { call: "nativeSpecCreate", slug: "auth", title: "Auth", priority: "high", objective: "", body_md: "" } as BoardCall,
+      { call: "nativeSpecUpdate", slug: "auth", title: "Auth v2" } as BoardCall,
+      { call: "nativeSpecSetStatus", slug: "auth", status: "paused" } as BoardCall,
+      { call: "nativeSpecCriterionAccept", slug: "auth", seq: 1, accepted: true } as BoardCall,
+      { call: "nativeSpecLinkTask", slug: "auth", task_id: "T-1" } as BoardCall,
+      { call: "nativeSpecUnlinkTask", slug: "auth", task_id: "T-1" } as BoardCall,
+      { call: "nativeSpecLinkMemory", slug: "auth", handle: "M-1" } as BoardCall,
+      { call: "nativeSpecUnlinkMemory", slug: "auth", handle: "M-1" } as BoardCall,
+    ]) {
+      await expect(link.request(board(call))).rejects.toThrow(/does not support native specs\. Nothing was sent/);
+    }
+    expect(bare.sent).toEqual([]);
+    link.dispose();
+
+    // When all 3 capabilities are advertised: requests pass through; durable NativeSpec writes get op_id; reads/browser do not.
+    const full = machine(["mac-a"]);
+    full.advertise("host-capabilities", "browser-use", "native-specs");
+    const link2 = new ShellLink(full.calls, 5);
+    await settle();
+
+    await expect(link2.request({ op: "hostCapabilitiesGet" })).resolves.toEqual({ kind: "ok" });
+    await expect(link2.request({ op: "browserAuthStatus", project_slug: "demo" })).resolves.toEqual({ kind: "ok" });
+    await expect(
+      link2.request(board({ call: "browserRun", target: "isolated", action: { action: "inspect" } })),
+    ).resolves.toEqual({ kind: "ok" });
+    await expect(link2.request(board({ call: "nativeSpecList" }))).resolves.toEqual({ kind: "ok" });
+    expect(opIdOf(full.sent[2])).toBeUndefined();
+    expect(opIdOf(full.sent[3])).toBeUndefined();
+
+    // Durable NativeSpec write receives op_id and refuses replay if reconnect drops native-specs.
+    full.answer(() => {
+      full.advertise("host-capabilities", "browser-use");
+      full.say({ kind: "gone" });
+      return Promise.reject(new Error("host connection closed"));
+    });
+    await expect(
+      link2.request(board({ call: "nativeSpecSetStatus", slug: "auth", status: "paused" })),
+    ).rejects.toThrow(/could not confirm whether the spec change was saved/i);
+    expect(opIdOf(full.sent[4])).toMatch(/.+/);
+    expect(full.sent).toHaveLength(5);
+    link2.dispose();
+  });
+
+  it("never replays browserRun or browserDiagnose on disconnect even when caller supplies a manual op_id", async () => {
+    const fake = machine(["mac-a", "mac-a"]);
+    fake.advertise("browser-use");
+    const link = new ShellLink(fake.calls, 5);
+    await settle();
+
+    const drop = new Error("host connection closed");
+    for (const call of [
+      { call: "browserRun", target: "isolated", action: { action: "inspect" } } as BoardCall,
+      { call: "browserDiagnose", target: "isolated", kind: "internalTraceMetrics" } as BoardCall,
+    ]) {
+      const sentBefore = fake.sent.length;
+      fake.answer(() => {
+        fake.say({ kind: "gone" });
+        return Promise.reject(drop);
+      });
+      const res = await outcome(
+        link.request({
+          op: "board",
+          member: null,
+          project: "demo",
+          session: null,
+          op_id: "manual-browser-op-id",
+          call,
+        }),
+      );
+      expect(res).toEqual({ answer: undefined, error: drop });
+      await settle(30);
+      expect(link.state().kind).toBe("connected");
+      expect(fake.sent).toHaveLength(sentBefore + 1);
+    }
+    link.dispose();
+  });
+
+  it("requires strictly matching non-empty hostId on reconnect replay for nativeSpec* and W2B mutations", async () => {
+    const drop = new Error("host connection closed");
+    const setStatus: BoardCall = { call: "nativeSpecSetStatus", slug: "auth", status: "paused" };
+
+    // A -> "", "" -> B, A -> B: ALL MUST refuse replay even when native-specs capability matches.
+    for (const hostIds of [
+      ["mac-a", ""],
+      ["", "mac-b"],
+      ["mac-a", "mac-b"],
+    ]) {
+      const fake = machine(hostIds);
+      fake.advertise("native-specs");
+      const link = new ShellLink(fake.calls, 5);
+      await settle();
+      fake.answer(
+        () => {
+          fake.say({ kind: "gone" });
+          return Promise.reject(drop);
+        },
+        () => Promise.resolve({ kind: "ok" }),
+      );
+      expect(await outcome(link.request(board(setStatus)))).toEqual({ answer: undefined, error: drop });
+      await settle(30);
+      expect(fake.sent).toHaveLength(1);
+      link.dispose();
+    }
+
+    // A -> A: replays once with the exact same op_id.
+    const same = machine(["mac-a", "mac-a"]);
+    same.advertise("native-specs");
+    const okLink = new ShellLink(same.calls, 5);
+    await settle();
+    same.answer(
+      () => {
+        same.say({ kind: "gone" });
+        return Promise.reject(drop);
+      },
+      () => Promise.resolve({ kind: "ok" }),
+    );
+    expect(await okLink.request(board(setStatus))).toEqual({ kind: "ok" });
+    expect(same.sent).toHaveLength(2);
+    expect(opIdOf(same.sent[0])).toMatch(/.+/);
+    expect(opIdOf(same.sent[1])).toBe(opIdOf(same.sent[0]));
+    okLink.dispose();
+
+    // W2B memorySave also refuses replay on A -> "".
+    const w2b = machine(["mac-a", ""]);
+    w2b.advertise("project-memory");
+    const w2bLink = new ShellLink(w2b.calls, 5);
+    await settle();
+    w2b.answer(
+      () => {
+        w2b.say({ kind: "gone" });
+        return Promise.reject(drop);
+      },
+      () => Promise.resolve({ kind: "ok" }),
+    );
+    expect(
+      await outcome(
+        w2bLink.request(board({ call: "memorySave", kind: "finding", topic: "gap", summary: "Keep strict id." })),
+      ),
+    ).toEqual({ answer: undefined, error: drop });
+    await settle(30);
+    expect(w2b.sent).toHaveLength(1);
+    w2bLink.dispose();
+  });
 });

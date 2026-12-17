@@ -7,7 +7,8 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use cf_panes::{PaneConfig, PaneEvent, PaneHandle};
 use cf_proto::host::{
-    MEMBER_MCP_CAPABILITY, PROJECT_ARCHIVE_CAPABILITY, PROJECT_MEMORY_CAPABILITY, TASK_CHECKS_CAPABILITY,
+    BROWSER_USE_CAPABILITY, HOST_CAPABILITIES_CAPABILITY, MEMBER_MCP_CAPABILITY, NATIVE_SPECS_CAPABILITY,
+    PROJECT_ARCHIVE_CAPABILITY, PROJECT_MEMORY_CAPABILITY, TASK_CHECKS_CAPABILITY,
 };
 use cf_proto::{
     negotiate_protocol, HostErrorCode, HostEvent, HostRequest, HostResponse, SessionMode, MAX_FRAME_BYTES,
@@ -123,6 +124,9 @@ impl HostIdentity {
             MEMBER_MCP_CAPABILITY.to_owned(),
             PROJECT_MEMORY_CAPABILITY.to_owned(),
             TASK_CHECKS_CAPABILITY.to_owned(),
+            HOST_CAPABILITIES_CAPABILITY.to_owned(),
+            BROWSER_USE_CAPABILITY.to_owned(),
+            NATIVE_SPECS_CAPABILITY.to_owned(),
         ];
         Self {
             host_id,
@@ -241,6 +245,7 @@ pub struct HostServer {
     socket_path: PathBuf,
     panes: Arc<PaneRegistry>,
     leases: Arc<DesktopLeaseManager>,
+    browser: Arc<crate::browser::BrowserService>,
     shutdown_tx: watch::Sender<bool>,
     /// Kept alive from construction so `shutdown_handle().send(true)` never fails or drops the
     /// signal if called before or during `HostServer::run` startup.
@@ -258,6 +263,7 @@ impl HostServer {
             socket_path: socket_path.as_ref().to_path_buf(),
             panes: Arc::new(PaneRegistry::new()),
             leases: Arc::new(DesktopLeaseManager::new()),
+            browser: Arc::new(crate::browser::BrowserService::new()),
             shutdown_tx,
             shutdown_rx,
             board: std::sync::Mutex::new(None),
@@ -282,6 +288,17 @@ impl HostServer {
 
     pub fn shutdown_handle(&self) -> watch::Sender<bool> {
         self.shutdown_tx.clone()
+    }
+
+    /// Gives this host an explicit shared [`crate::browser::BrowserService`] (otherwise a default
+    /// service is created).
+    pub fn with_browser(mut self, browser: Arc<crate::browser::BrowserService>) -> Self {
+        self.browser = browser;
+        self
+    }
+
+    pub fn browser(&self) -> Arc<crate::browser::BrowserService> {
+        Arc::clone(&self.browser)
     }
 
     pub fn panes(&self) -> Arc<PaneRegistry> {
@@ -419,6 +436,7 @@ impl HostServer {
                         config,
                         &self.socket_path,
                         Arc::clone(&self.panes),
+                        Arc::clone(&self.browser),
                         tokio::runtime::Handle::current(),
                     )
                     .map_err(|e| ServerError::Board(e.to_string()))?;
@@ -448,6 +466,7 @@ impl HostServer {
             host_env,
             panes: Arc::clone(&self.panes),
             leases: Arc::clone(&self.leases),
+            browser: Arc::clone(&self.browser),
             board: board.clone(),
             shutdown_tx: self.shutdown_tx.clone(),
         });
@@ -558,6 +577,17 @@ pub(crate) fn persons_alone(req: &HostRequest) -> bool {
         | HostRequest::FsCheck { .. }
         | HostRequest::LoginPaneSpawn { .. }
         | HostRequest::UpdateReadiness
+        | HostRequest::HostCapabilitiesGet
+        | HostRequest::HostCapabilitiesSet { .. }
+        | HostRequest::HostCapabilitiesVerify
+        | HostRequest::BrowserAuthStatus { .. }
+        | HostRequest::BrowserAuthOpen { .. }
+        | HostRequest::BrowserAuthResume { .. }
+        | HostRequest::BrowserAuthStop { .. }
+        | HostRequest::BrowserAuthClear { .. }
+        | HostRequest::BrowserViewerStart { .. }
+        | HostRequest::BrowserViewerInput { .. }
+        | HostRequest::BrowserViewerStop { .. }
         | HostRequest::Shutdown => true,
     }
 }
@@ -566,6 +596,10 @@ pub(crate) fn persons_alone(req: &HostRequest) -> bool {
 /// connection is made anew may still send the ending of a showing it had on the old one,
 /// and no showing on the new one may have that number.
 static SHOWINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Monotonic client connection IDs used for owner-scoped browser viewer routing and disconnect
+/// cleanup (`BCU-08`).
+static CLIENT_CONNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Slices a replay byte buffer into `<= REPLAY_CHUNK_BYTES` [`HostEvent::PaneReplayChunk`]
 /// frames carrying exact byte offsets (`start_seq..end_seq`) (`RM-02`).
@@ -732,16 +766,18 @@ struct ClientContext {
     host_env: Arc<cf_base::env::Env>,
     panes: Arc<PaneRegistry>,
     leases: Arc<DesktopLeaseManager>,
+    browser: Arc<crate::browser::BrowserService>,
     board: Option<Arc<BoardRuntime>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
 async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Arc<ClientContext>) {
-    let ClientContext { identity, host_env, panes, leases, board, shutdown_tx } = &*ctx;
+    let ClientContext { identity, host_env, panes, leases, browser, board, shutdown_tx } = &*ctx;
     let identity = Arc::clone(identity);
     let host_env = Arc::clone(host_env);
     let panes = Arc::clone(panes);
     let leases = Arc::clone(leases);
+    let browser = Arc::clone(browser);
     let board = board.clone();
     let shutdown_tx = shutdown_tx.clone();
     let mut from_a_pane: Option<bool> = match &principal {
@@ -752,6 +788,7 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
         CallerPrincipal::LocalPeer { pid } => *pid,
         CallerPrincipal::RemoteDesktop { .. } => None,
     };
+    let conn_id = CLIENT_CONNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let conn = LinkConn::new();
     let (read_half, mut write_half) = tokio::io::split(stream);
     // Split high-priority control lane from bounded display lane (`RM-02`).
@@ -805,6 +842,7 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
     let mut global_subs = GlobalSubscriptions::default();
     let mut member_scoped = false;
     let mut attached: HashMap<String, (u64, tokio::task::JoinHandle<()>)> = HashMap::new();
+    let mut viewer_bridge: Option<(mpsc::Sender<HostEvent>, tokio::task::JoinHandle<()>)> = None;
     let mut lease_waiters: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut reader = BufReader::new(read_half);
     let mut line_buf = Vec::new();
@@ -1359,6 +1397,79 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
                 });
                 continue;
             }
+            req @ (HostRequest::HostCapabilitiesGet
+            | HostRequest::HostCapabilitiesSet { .. }
+            | HostRequest::HostCapabilitiesVerify) => {
+                let board = board.clone();
+                let identity = Arc::clone(&identity);
+                let env = Arc::clone(&host_env);
+                let tx_clone = ctrl_tx.clone();
+                tokio::spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        crate::capabilities::handle_request(req, board.as_ref(), &identity, &env)
+                    })
+                    .await
+                    .unwrap_or_else(|e| HostResponse::Error {
+                        code: HostErrorCode::BoardFailed.as_str().to_owned(),
+                        message: e.to_string(),
+                    });
+                    let _ = tx_clone.send(WireFrame::Response { id, res }).await;
+                });
+                continue;
+            }
+            req @ (HostRequest::BrowserAuthStatus { .. }
+            | HostRequest::BrowserAuthOpen { .. }
+            | HostRequest::BrowserAuthResume { .. }
+            | HostRequest::BrowserAuthStop { .. }
+            | HostRequest::BrowserAuthClear { .. }
+            | HostRequest::BrowserViewerStart { .. }
+            | HostRequest::BrowserViewerInput { .. }
+            | HostRequest::BrowserViewerStop { .. }) => {
+                let is_viewer_req = matches!(
+                    req,
+                    HostRequest::BrowserViewerStart { .. }
+                        | HostRequest::BrowserViewerInput { .. }
+                        | HostRequest::BrowserViewerStop { .. }
+                );
+                let viewer_owner = if is_viewer_req {
+                    let event_tx = match &viewer_bridge {
+                        Some((tx, _)) => tx.clone(),
+                        None => {
+                            let (v_tx, mut v_rx) = mpsc::channel::<HostEvent>(32);
+                            let disp = disp_tx.clone();
+                            let forwarder = tokio::spawn(async move {
+                                while let Some(ev) = v_rx.recv().await {
+                                    if disp.send(WireFrame::Event { ev }).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                            viewer_bridge = Some((v_tx.clone(), forwarder));
+                            v_tx
+                        }
+                    };
+                    Some(crate::browser::ViewerOwner { conn_id, event_tx })
+                } else {
+                    None
+                };
+                let browser = Arc::clone(&browser);
+                let board = board.clone();
+                let identity = Arc::clone(&identity);
+                let env = Arc::clone(&host_env);
+                let tx_clone = ctrl_tx.clone();
+                tokio::spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        browser.handle_host_request(req, board.as_ref(), &identity, &env, viewer_owner)
+                    })
+                    .await
+                    .unwrap_or_else(|e| HostResponse::Error {
+                        code: HostErrorCode::BoardFailed.as_str().to_owned(),
+                        message: e.to_string(),
+                    });
+                    let _ = tx_clone.send(WireFrame::Response { id, res }).await;
+                });
+                continue;
+            }
             HostRequest::Shutdown => {
                 let _ = shutdown_tx.send(true);
                 let _ = ctrl_tx.send(WireFrame::Response { id, res: HostResponse::Ok }).await;
@@ -1380,6 +1491,11 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
     for (pane_id, (_, forwarder)) in attached {
         forwarder.abort();
         panes.detach(&pane_id);
+    }
+    let browser_cleanup = Arc::clone(&browser);
+    let _ = tokio::task::spawn_blocking(move || browser_cleanup.on_client_disconnect(conn_id)).await;
+    if let Some((_, viewer_forwarder)) = viewer_bridge.take() {
+        viewer_forwarder.abort();
     }
     global_subs.abort();
     drop(ctrl_tx);

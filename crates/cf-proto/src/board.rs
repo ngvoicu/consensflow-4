@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::capabilities::{
+    BrowserAction, BrowserActionResult, BrowserDiagnosticKind, BrowserDiagnosticResult, BrowserTarget,
+};
 pub use crate::memory::{
     memory_label, parse_memory_label, MemoryAttempt, MemoryBasis, MemoryContribution, MemoryFreshness, MemoryKind,
     MemoryLimitation, MemoryOrigin, MemoryRecordView, MemorySavedAck, MemoryScope, MemorySearchHit, MemoryTopic,
@@ -10,7 +13,10 @@ pub use crate::memory::{
 };
 use crate::osc7501::Osc7501Record;
 use crate::rules::{GlobalRulesView, RoleRules};
-use crate::specs::{EffectiveSpecs, SpecVariant, SpecsFileView, SpecsOverride, SpecsSettingsView, SpecsTreeView};
+use crate::specs::{
+    EffectiveSpecs, NativeSpecPriority, NativeSpecStatus, NativeSpecSummary, NativeSpecView, SpecCriterionInput,
+    SpecExportBundle, SpecMilestoneView, SpecVariant, SpecsFileView, SpecsOverride, SpecsSettingsView, SpecsTreeView,
+};
 
 /// The name a message carries when it comes from, or goes to, the person.
 pub const PERSON: &str = "you";
@@ -1735,6 +1741,117 @@ pub enum BoardCall {
         #[ts(optional)]
         supersedes: Option<String>,
     },
+    /// Runs one action through the single host-managed CF4 Browser adapter (`BCU-08`).
+    /// Ephemeral tool call (`is_read_only == false`, `is_durable_mutation == false`).
+    BrowserRun {
+        #[serde(default)]
+        target: BrowserTarget,
+        action: BrowserAction,
+    },
+    /// Runs one allowlisted host-private browser diagnostic (`BCU-08`).
+    /// Ephemeral tool call (`is_read_only == false`, `is_durable_mutation == false`).
+    BrowserDiagnose {
+        #[serde(default)]
+        target: BrowserTarget,
+        kind: BrowserDiagnosticKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        url: Option<String>,
+    },
+    /// Lists host-stored Native Specs for this project (`[NS-01]`). Read-only.
+    NativeSpecList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        status: Option<NativeSpecStatus>,
+    },
+    /// Reads one host-stored Native Spec by slug (`[NS-01]`). Read-only.
+    /// For `--blind` task callers, returns a neutral blind-projected view.
+    NativeSpecGet {
+        slug: String,
+    },
+    /// Exports one or all host-stored Native Specs as a portable Markdown bundle (`[NS-04]`).
+    /// Read-only.
+    NativeSpecExport {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        slug: Option<String>,
+    },
+    /// Creates one host-stored Native Spec (`[NS-01]`). Durable mutation.
+    NativeSpecCreate {
+        slug: String,
+        title: String,
+        #[serde(default)]
+        priority: NativeSpecPriority,
+        #[serde(default)]
+        objective: String,
+        #[serde(default)]
+        body_md: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<SpecMilestoneView>>", optional)]
+        milestones: Vec<SpecMilestoneView>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<SpecCriterionInput>>", optional)]
+        criteria: Vec<SpecCriterionInput>,
+    },
+    /// Updates metadata, Markdown body, milestones, and/or criteria of a Native Spec (`[NS-01]`).
+    /// Durable mutation.
+    NativeSpecUpdate {
+        slug: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        priority: Option<NativeSpecPriority>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        objective: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        body_md: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        milestones: Option<Vec<SpecMilestoneView>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        criteria: Option<Vec<SpecCriterionInput>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<u32>>", optional)]
+        recheck_seqs: Vec<u32>,
+    },
+    /// Changes a Native Spec's lifecycle status (`active` / `paused` / `completed` / `archived`).
+    /// Durable mutation.
+    NativeSpecSetStatus {
+        slug: String,
+        status: NativeSpecStatus,
+    },
+    /// Explicitly accepts or unaccepts one acceptance criterion by sequence number (`[NS-01]`).
+    /// Durable mutation.
+    NativeSpecCriterionAccept {
+        slug: String,
+        seq: u32,
+        accepted: bool,
+    },
+    /// Links a same-project Board task (`T-<n>`) to a Native Spec. Durable mutation.
+    NativeSpecLinkTask {
+        slug: String,
+        task_id: String,
+    },
+    /// Unlinks a Board task (`T-<n>`) from a Native Spec. Durable mutation.
+    NativeSpecUnlinkTask {
+        slug: String,
+        task_id: String,
+    },
+    /// Links a same-project CF4 Memory entry (`M-<seq>`) to a Native Spec. Durable mutation.
+    NativeSpecLinkMemory {
+        slug: String,
+        handle: String,
+    },
+    /// Unlinks a CF4 Memory entry (`M-<seq>`) from a Native Spec. Durable mutation.
+    NativeSpecUnlinkMemory {
+        slug: String,
+        handle: String,
+    },
 }
 
 impl BoardCall {
@@ -1781,15 +1898,27 @@ impl BoardCall {
             | Self::MessageRevise { .. }
             | Self::MessageDecline { .. }
             | Self::CounselCopy { .. }
-            | Self::MemorySave { .. } => true,
+            | Self::MemorySave { .. }
+            | Self::NativeSpecCreate { .. }
+            | Self::NativeSpecUpdate { .. }
+            | Self::NativeSpecSetStatus { .. }
+            | Self::NativeSpecCriterionAccept { .. }
+            | Self::NativeSpecLinkTask { .. }
+            | Self::NativeSpecUnlinkTask { .. }
+            | Self::NativeSpecLinkMemory { .. }
+            | Self::NativeSpecUnlinkMemory { .. } => true,
             // Change the board, yet keep no receipt: each leaves the board as it finds it when
             // sent again (a stopped member stays stopped, a started one started, a flushed team
             // notice has nothing left to send, and an already-executed pending switch is gone),
             // and their replies say how the member's terminals stand now, which a replayed receipt
-            // would say stale.
-            Self::MemberSwitchNow { .. } | Self::MemberStop { .. } | Self::MemberStart { .. } | Self::TeamNotify => {
-                false
-            }
+            // would say stale. Browser tool calls are live ephemeral host actions, never board
+            // receipts.
+            Self::MemberSwitchNow { .. }
+            | Self::MemberStop { .. }
+            | Self::MemberStart { .. }
+            | Self::TeamNotify
+            | Self::BrowserRun { .. }
+            | Self::BrowserDiagnose { .. } => false,
             // Only look.
             Self::ProjectLookup { .. }
             | Self::ProjectList
@@ -1808,7 +1937,10 @@ impl BoardCall {
             | Self::SpecsFile { .. }
             | Self::GlobalRulesGet
             | Self::Screen { .. }
-            | Self::MemorySearch { .. } => false,
+            | Self::MemorySearch { .. }
+            | Self::NativeSpecList { .. }
+            | Self::NativeSpecGet { .. }
+            | Self::NativeSpecExport { .. } => false,
         }
     }
 
@@ -1835,7 +1967,10 @@ impl BoardCall {
             | Self::SpecsFile { .. }
             | Self::GlobalRulesGet
             | Self::Screen { .. }
-            | Self::MemorySearch { .. } => true,
+            | Self::MemorySearch { .. }
+            | Self::NativeSpecList { .. }
+            | Self::NativeSpecGet { .. }
+            | Self::NativeSpecExport { .. } => true,
             Self::ProjectStart { .. }
             | Self::ProjectClose
             | Self::ProjectResume
@@ -1877,7 +2012,17 @@ impl BoardCall {
             | Self::MessageRevise { .. }
             | Self::MessageDecline { .. }
             | Self::CounselCopy { .. }
-            | Self::MemorySave { .. } => false,
+            | Self::MemorySave { .. }
+            | Self::BrowserRun { .. }
+            | Self::BrowserDiagnose { .. }
+            | Self::NativeSpecCreate { .. }
+            | Self::NativeSpecUpdate { .. }
+            | Self::NativeSpecSetStatus { .. }
+            | Self::NativeSpecCriterionAccept { .. }
+            | Self::NativeSpecLinkTask { .. }
+            | Self::NativeSpecUnlinkTask { .. }
+            | Self::NativeSpecLinkMemory { .. }
+            | Self::NativeSpecUnlinkMemory { .. } => false,
         }
     }
 }
@@ -2176,6 +2321,26 @@ pub enum BoardReply {
     MemorySaved {
         saved: MemorySavedAck,
     },
+    /// Reply from `BoardCall::BrowserRun` (`BCU-08`).
+    BrowserAction {
+        result: BrowserActionResult,
+    },
+    /// Reply from `BoardCall::BrowserDiagnose` (`BCU-08`).
+    BrowserDiagnostic {
+        result: BrowserDiagnosticResult,
+    },
+    /// Reply from `BoardCall::NativeSpecList` (`[NS-01]`).
+    NativeSpecs {
+        specs: Vec<NativeSpecSummary>,
+    },
+    /// Reply from `BoardCall::NativeSpecGet` and Native Spec write operations (`[NS-01]`).
+    NativeSpec {
+        spec: NativeSpecView,
+    },
+    /// Reply from `BoardCall::NativeSpecExport` (`[NS-04]`).
+    NativeSpecExport {
+        bundle: SpecExportBundle,
+    },
 }
 
 /// `T-<n>` for a task's number.
@@ -2422,6 +2587,40 @@ mod tests {
                 task_id: None,
                 supersedes: None,
             },
+            BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::Inspect },
+            BoardCall::BrowserDiagnose {
+                target: BrowserTarget::Isolated,
+                kind: BrowserDiagnosticKind::LighthousePerformanceSeo,
+                url: None,
+            },
+            BoardCall::NativeSpecList { status: None },
+            BoardCall::NativeSpecGet { slug: s() },
+            BoardCall::NativeSpecExport { slug: None },
+            BoardCall::NativeSpecCreate {
+                slug: s(),
+                title: s(),
+                priority: NativeSpecPriority::Medium,
+                objective: s(),
+                body_md: s(),
+                milestones: Vec::new(),
+                criteria: Vec::new(),
+            },
+            BoardCall::NativeSpecUpdate {
+                slug: s(),
+                title: None,
+                priority: None,
+                objective: None,
+                body_md: None,
+                milestones: None,
+                criteria: None,
+                recheck_seqs: Vec::new(),
+            },
+            BoardCall::NativeSpecSetStatus { slug: s(), status: NativeSpecStatus::Paused },
+            BoardCall::NativeSpecCriterionAccept { slug: s(), seq: 1, accepted: true },
+            BoardCall::NativeSpecLinkTask { slug: s(), task_id: s() },
+            BoardCall::NativeSpecUnlinkTask { slug: s(), task_id: s() },
+            BoardCall::NativeSpecLinkMemory { slug: s(), handle: s() },
+            BoardCall::NativeSpecUnlinkMemory { slug: s(), handle: s() },
         ]
     }
 
@@ -2553,8 +2752,11 @@ mod tests {
         }
         let neither: Vec<String> =
             calls.iter().filter(|call| !call.is_read_only() && !call.is_durable_mutation()).map(wire_tag).collect();
-        assert_eq!(neither, ["memberSwitchNow", "memberStop", "memberStart", "teamNotify"]);
-        assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 18);
+        assert_eq!(
+            neither,
+            ["memberSwitchNow", "memberStop", "memberStart", "teamNotify", "browserRun", "browserDiagnose"]
+        );
+        assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 21);
     }
 
     #[test]

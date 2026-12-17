@@ -438,6 +438,7 @@ impl Ledger {
             let blind_high = format!("blind_session:{id};");
             conn.prepare_cached("DELETE FROM app_settings WHERE key >= ?1 AND key < ?2")?
                 .execute(params![blind_low, blind_high])?;
+            conn.prepare_cached("DELETE FROM project_specs WHERE project_id = ?1")?.execute([id])?;
             conn.prepare_cached("UPDATE project_memory SET supersedes_id = NULL WHERE project_id = ?1")?
                 .execute([id])?;
             conn.prepare_cached("DELETE FROM project_memory WHERE project_id = ?1")?.execute([id])?;

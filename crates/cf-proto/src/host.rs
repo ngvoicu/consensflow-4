@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::board::{BoardCall, BoardReply, MemberRole};
+use crate::capabilities::{
+    BrowserAuthSessionView, BrowserViewerInputEvent, BrowserViewerView, CapabilityMode, HostCapabilitiesView,
+};
 use crate::lease::DesktopLeaseSnapshot;
 use crate::osc7501::Osc7501Record;
 
@@ -98,6 +101,15 @@ pub const PROJECT_MEMORY_CAPABILITY: &str = "project-memory";
 /// Only send non-blocking `checks` on `TaskNew` / `TaskEdit` or `blind: true` on `TaskNew`
 /// to a host advertising this capability.
 pub const TASK_CHECKS_CAPABILITY: &str = "task-checks";
+/// Only send `HostCapabilitiesGet` / `HostCapabilitiesSet` / `HostCapabilitiesVerify` to a host
+/// advertising this capability (`BCU-07`, additive on Protocol 24).
+pub const HOST_CAPABILITIES_CAPABILITY: &str = "host-capabilities";
+/// Only send `BoardCall::BrowserRun` / `BrowserDiagnose` or `HostRequest::BrowserAuth*` /
+/// `BrowserViewer*` to a host advertising this capability (`BCU-08`, additive on Protocol 24).
+pub const BROWSER_USE_CAPABILITY: &str = "browser-use";
+/// Only send `BoardCall::NativeSpec*` calls to a host advertising this capability (`NS-01..04`,
+/// additive on Protocol 24).
+pub const NATIVE_SPECS_CAPABILITY: &str = "native-specs";
 /// Hard ceiling on a single client request or chunked replay wire frame (1 MiB, `RM-01`/`RM-02`).
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Maximum raw byte payload inside a single `PaneAttached` / `PaneReplayChunk` replay frame (256 KiB).
@@ -385,6 +397,72 @@ pub enum HostRequest {
     /// person's updater only. Unconditional wire variant under protocol 17; supported when the
     /// host advertises `"update-readiness"` (an older host answers it with an error).
     UpdateReadiness,
+    /// Reads per-host Browser Use / Computer Use settings and 6-harness status rows (`BCU-07`).
+    /// Person-only, additive on Protocol 24 (`"host-capabilities"`).
+    HostCapabilitiesGet,
+    /// Updates per-host Browser Use / Computer Use settings (`BCU-07`).
+    /// Person-only, additive on Protocol 24 (`"host-capabilities"`).
+    HostCapabilitiesSet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        browser_use: Option<CapabilityMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        computer_use: Option<CapabilityMode>,
+    },
+    /// Runs local zero-cost per-host capability verification probes (`BCU-07`).
+    /// Person-only, additive on Protocol 24 (`"host-capabilities"`).
+    HostCapabilitiesVerify,
+    /// Reads the authenticated CF4 browser handover session state for a project (`BCU-08`).
+    /// Person-only, additive on Protocol 24 (`"browser-use"`).
+    BrowserAuthStatus {
+        project_slug: String,
+    },
+    /// Opens the CF4-managed persistent browser for manual owner sign-in (`BCU-08`).
+    /// Person-only, additive on Protocol 24 (`"browser-use"`).
+    BrowserAuthOpen {
+        project_slug: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        url: Option<String>,
+    },
+    /// Confirms owner sign-in completion and resumes agent access to the saved session (`BCU-08`).
+    /// Person-only, additive on Protocol 24 (`"browser-use"`).
+    BrowserAuthResume {
+        project_slug: String,
+    },
+    /// Immediately fences and stops active authenticated browser sessions for a project (`BCU-08`).
+    /// Person-only, additive on Protocol 24 (`"browser-use"`).
+    BrowserAuthStop {
+        project_slug: String,
+    },
+    /// Stops active sessions and wipes the project's local persistent browser profile (`BCU-08`).
+    /// Person-only, additive on Protocol 24 (`"browser-use"`).
+    BrowserAuthClear {
+        project_slug: String,
+    },
+    /// Starts an authenticated interactive viewer of a headless host's CF4 browser (`BCU-08`).
+    /// Person-only, additive on Protocol 24 (`"browser-use"`).
+    BrowserViewerStart {
+        project_slug: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        cols: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        rows: Option<u16>,
+    },
+    /// Delivers owner input to an active interactive remote browser viewer (`BCU-08`).
+    /// Person-only, additive on Protocol 24 (`"browser-use"`).
+    BrowserViewerInput {
+        viewer_id: String,
+        event: BrowserViewerInputEvent,
+    },
+    /// Stops an active interactive remote browser viewer (`BCU-08`).
+    /// Person-only, additive on Protocol 24 (`"browser-use"`).
+    BrowserViewerStop {
+        viewer_id: String,
+    },
     Shutdown,
 }
 
@@ -488,6 +566,22 @@ pub enum HostResponse {
         blockers: Vec<UpdateBlocker>,
         open_projects: Vec<String>,
     },
+    /// Per-host capability settings and 6-harness verification view (`BCU-07`).
+    HostCapabilities {
+        view: HostCapabilitiesView,
+    },
+    /// Authenticated CF4 browser handover session state (`BCU-08`).
+    BrowserAuth {
+        session: BrowserAuthSessionView,
+    },
+    /// Interactive remote browser viewer session state (`BCU-08`).
+    BrowserViewer {
+        session: BrowserViewerView,
+    },
+    /// Acknowledges delivered viewer input (`BCU-08`).
+    BrowserViewerAck,
+    /// Confirms interactive browser viewer teardown (`BCU-08`).
+    BrowserViewerStopped,
     Ok,
     Error {
         code: String,
@@ -557,6 +651,16 @@ pub enum HostEvent {
         /// A client that shows the list asks for it again.
         #[serde(default)]
         listed: bool,
+    },
+    /// One rendered frame from an authenticated interactive remote browser viewer (`BCU-08`).
+    BrowserViewerFrame {
+        viewer_id: String,
+        #[ts(type = "number")]
+        seq: u64,
+        width: u16,
+        height: u16,
+        mime: String,
+        data_base64: String,
     },
 }
 
@@ -718,5 +822,90 @@ mod tests {
             })
         );
         assert_eq!(serde_json::from_value::<HostResponse>(value).unwrap(), res);
+    }
+
+    #[test]
+    fn alpha35_capabilities_browser_and_native_specs_wire_round_trips() {
+        use super::{HostEvent, BROWSER_USE_CAPABILITY, HOST_CAPABILITIES_CAPABILITY, NATIVE_SPECS_CAPABILITY};
+        use crate::capabilities::{
+            BrowserAuthSessionView, BrowserAuthState, BrowserViewerInputEvent, BrowserViewerView, CapabilityMode,
+            HostCapabilitiesSettings, HostCapabilitiesView,
+        };
+
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (24, 24));
+        assert_eq!(HOST_CAPABILITIES_CAPABILITY, "host-capabilities");
+        assert_eq!(BROWSER_USE_CAPABILITY, "browser-use");
+        assert_eq!(NATIVE_SPECS_CAPABILITY, "native-specs");
+
+        let requests = [
+            HostRequest::HostCapabilitiesGet,
+            HostRequest::HostCapabilitiesSet { browser_use: Some(CapabilityMode::ConsensFlow), computer_use: None },
+            HostRequest::HostCapabilitiesVerify,
+            HostRequest::BrowserAuthStatus { project_slug: "demo".into() },
+            HostRequest::BrowserAuthOpen { project_slug: "demo".into(), url: Some("https://example.test".into()) },
+            HostRequest::BrowserAuthResume { project_slug: "demo".into() },
+            HostRequest::BrowserAuthStop { project_slug: "demo".into() },
+            HostRequest::BrowserAuthClear { project_slug: "demo".into() },
+            HostRequest::BrowserViewerStart { project_slug: "demo".into(), cols: Some(1280), rows: Some(800) },
+            HostRequest::BrowserViewerInput {
+                viewer_id: "v-1".into(),
+                event: BrowserViewerInputEvent::MouseMove { x: 10, y: 20 },
+            },
+            HostRequest::BrowserViewerStop { viewer_id: "v-1".into() },
+        ];
+        for req in requests {
+            let val = serde_json::to_value(&req).unwrap();
+            assert_eq!(serde_json::from_value::<HostRequest>(val).unwrap(), req);
+        }
+
+        let responses = [
+            HostResponse::HostCapabilities {
+                view: HostCapabilitiesView {
+                    settings: HostCapabilitiesSettings::default(),
+                    rows: Vec::new(),
+                    verified_at_ms: None,
+                    host_platform: "macos/aarch64".into(),
+                    is_headless: false,
+                    auth_browser_supported: true,
+                },
+            },
+            HostResponse::BrowserAuth {
+                session: BrowserAuthSessionView {
+                    project_slug: "demo".into(),
+                    state: BrowserAuthState::Idle,
+                    same_user_notice: None,
+                    interactive_viewer_available: false,
+                    viewer_token_active: false,
+                    updated_at_ms: 42,
+                },
+            },
+            HostResponse::BrowserViewer {
+                session: BrowserViewerView {
+                    viewer_id: "v-1".into(),
+                    project_slug: "demo".into(),
+                    active: true,
+                    width: 1280,
+                    height: 800,
+                },
+            },
+            HostResponse::BrowserViewerAck,
+            HostResponse::BrowserViewerStopped,
+        ];
+        for res in responses {
+            let val = serde_json::to_value(&res).unwrap();
+            assert_eq!(serde_json::from_value::<HostResponse>(val).unwrap(), res);
+        }
+
+        let frame = HostEvent::BrowserViewerFrame {
+            viewer_id: "v-1".into(),
+            seq: 7,
+            width: 1280,
+            height: 800,
+            mime: "image/png".into(),
+            data_base64: "AAAA".into(),
+        };
+        let frame_val = serde_json::to_value(&frame).unwrap();
+        assert_eq!(frame_val["event"], "browserViewerFrame");
+        assert_eq!(serde_json::from_value::<HostEvent>(frame_val).unwrap(), frame);
     }
 }

@@ -979,6 +979,17 @@ fn as_layout_45(
     rows
 }
 
+/// Rows of a store before layout 46, as that layout has them: the four Native Specs tables begin empty.
+fn as_layout_46(
+    mut rows: Vec<(String, Vec<Vec<rusqlite::types::Value>>)>,
+) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
+    for table in ["project_specs", "spec_criteria", "spec_memory_links", "spec_task_links"] {
+        rows.push((table.to_owned(), Vec::new()));
+    }
+    rows.sort_by(|(one, _), (other, _)| one.cmp(other));
+    rows
+}
+
 /// A store of layout 39 (alpha.30) with rows in every table, brought up: each row is there
 /// as it was, ids, keys and counters with it; every child still points at `projects`; and the
 /// folder of a project may hold another, while a short name stays its project's own (`MPSF-01`).
@@ -999,7 +1010,7 @@ fn a_populated_store_of_layout_39_brought_up_keeps_every_row_and_lets_projects_s
         let conn = store.conn();
         let pragma = |name: &str| conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get::<_, i64>(0)).unwrap();
         assert_eq!((pragma("user_version"), pragma("foreign_keys")), (SCHEMA_VERSION, 1));
-        assert_eq!(SCHEMA_VERSION, 45);
+        assert_eq!(SCHEMA_VERSION, 46);
         assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
         let integrity: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0)).unwrap();
         assert_eq!(integrity, "ok");
@@ -1012,7 +1023,7 @@ fn a_populated_store_of_layout_39_brought_up_keeps_every_row_and_lets_projects_s
                 rows.iter_mut().for_each(|row| row.push(rusqlite::types::Value::Null));
             }
         }
-        kept = as_layout_45(as_layout_44(as_layout_43(as_layout_42(kept))));
+        kept = as_layout_46(as_layout_45(as_layout_44(as_layout_43(as_layout_42(kept)))));
         // `reminders` came with layout 41: no reminder stood before it.
         kept.push(("reminders".to_owned(), Vec::new()));
         kept.sort_by(|(one, _), (other, _)| one.cmp(other));
@@ -1942,6 +1953,9 @@ fn removing_a_project_and_deleting_a_task_scan_no_table_and_build_no_autoindex()
     assert_eq!(foreign_keys, 1, "foreign keys must be on for this check");
     // Every statement `Ledger::project_remove` runs, verbatim, plus a single task delete.
     let statements = [
+        "DELETE FROM project_specs WHERE project_id = ?1",
+        "UPDATE project_memory SET supersedes_id = NULL WHERE project_id = ?1",
+        "DELETE FROM project_memory WHERE project_id = ?1",
         "UPDATE messages SET reply_to = NULL WHERE project_id = ?1",
         "DELETE FROM messages WHERE project_id = ?1",
         "DELETE FROM earlier_conversations WHERE member_id IN (SELECT id FROM members WHERE project_id = ?1)",
@@ -2224,7 +2238,7 @@ fn role_rules(role: MemberRole, text: &str) -> cf_proto::RoleRules {
 /// opened again, empty blocks left out of the row, and read back in canonical form.
 #[test]
 fn global_rules_read_empty_until_written_and_back_in_role_order() {
-    assert_eq!(crate::schema::SCHEMA_VERSION, 45);
+    assert_eq!(crate::schema::SCHEMA_VERSION, 46);
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
     {
@@ -3250,7 +3264,7 @@ fn a_populated_store_of_layout_41_brought_up_keeps_every_row_and_reads_finished_
     };
 
     let store = Ledger::open(&path).unwrap();
-    assert_eq!(rows_of(&store.conn()), as_layout_45(as_layout_44(as_layout_43(as_layout_42(before)))));
+    assert_eq!(rows_of(&store.conn()), as_layout_46(as_layout_45(as_layout_44(as_layout_43(as_layout_42(before))))));
     assert_eq!(store.conn().query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
     for (id, satisfies) in [(11, true), (12, true), (13, false), (14, false)] {
         let task = store.task(id).unwrap().unwrap();
@@ -3364,7 +3378,7 @@ fn a_populated_store_of_layout_42_brought_up_loses_own_hands_alone() {
     let empty: Vec<&str> = before.iter().filter(|(_, rows)| rows.is_empty()).map(|(table, _)| table.as_str()).collect();
     assert!(empty.is_empty(), "every table holds a row before: {empty:?}");
 
-    let kept = as_layout_45(as_layout_44(as_layout_43(before)));
+    let kept = as_layout_46(as_layout_45(as_layout_44(as_layout_43(before))));
     for _ in 0..2 {
         let store = Ledger::open(&path).unwrap();
         let conn = store.conn();
@@ -3419,7 +3433,7 @@ fn a_populated_store_of_layout_43_brought_up_keeps_every_row_unarchived() {
     let empty: Vec<&str> = before.iter().filter(|(_, rows)| rows.is_empty()).map(|(table, _)| table.as_str()).collect();
     assert!(empty.is_empty(), "every table holds a row before: {empty:?}");
 
-    let kept = as_layout_45(as_layout_44(before));
+    let kept = as_layout_46(as_layout_45(as_layout_44(before)));
     for _ in 0..2 {
         let store = Ledger::open(&path).unwrap();
         let conn = store.conn();
@@ -3537,7 +3551,7 @@ fn legacy_advisor_rows_reopen_without_rewrite_and_pool_in_slots_and_holds() {
     let path = tmp.path().join("board.sqlite3");
     {
         let store = Ledger::open(&path).unwrap();
-        assert_eq!(SCHEMA_VERSION, 45);
+        assert_eq!(SCHEMA_VERSION, 46);
         let project = store.project_add("demo", "Demo", "/demo", 1).unwrap();
         let adv = store
             .member_add(
@@ -4079,7 +4093,7 @@ fn legacy_layout_44_mixed_store_reopens_every_row_and_state_as_written() {
     };
 
     let store = Ledger::open(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 45);
+    assert_eq!(SCHEMA_VERSION, 46);
     let members = store.all_members_in_project(project_id).unwrap();
     assert_eq!(members, written.0);
     for member in &members {
@@ -4252,7 +4266,7 @@ fn a_populated_store_of_layout_44_brought_up_to_45_keeps_blind_null_and_matches_
         assert_eq!(layout_of(&conn), layout_of(&frozen));
         rows_of(&conn)
     };
-    let kept = as_layout_45(before);
+    let kept = as_layout_46(as_layout_45(before));
     for _ in 0..2 {
         let store = Ledger::open(&path).unwrap();
         let conn = store.conn();
@@ -4782,4 +4796,494 @@ fn message_subject_member_id_persists_enforces_fk_and_upgrades_from_44_to_45() {
             "{label}"
         );
     }
+}
+
+/// A populated layout-45 store upgrades cleanly to layout 46, matching fresh 46 (DDL, FKs, CHECKs,
+/// indexes) and surviving twice-reopened Rust decoding.
+#[test]
+fn a_populated_store_of_layout_45_brought_up_to_46_matches_fresh_and_reopens_twice() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    let before = {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(concat!(include_str!("../layouts/44.sql"), "PRAGMA user_version = 44;")).unwrap();
+        conn.execute_batch(concat!(include_str!("../upgrades/45.sql"), "\nPRAGMA user_version = 45;")).unwrap();
+        // Verify frozen layouts/45.sql matches the upgraded 44->45 layout identically.
+        let frozen = Connection::open_in_memory().unwrap();
+        frozen.execute_batch(include_str!("../layouts/45.sql")).unwrap();
+        assert_eq!(layout_of(&conn), layout_of(&frozen));
+
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (1, 'alpha', 'Alpha', '/shared', 10);
+             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms)
+               VALUES (1, 1, 'chief', 'chief', 'claude', '[]', 'p-chief', 11);
+             INSERT INTO tasks (id, project_id, title, brief, state, assignee, created_at_ms, updated_at_ms, blind)
+               VALUES (1, 1, 'Task 1', 'Do it', 'working', 1, 12, 12, 0);
+             INSERT INTO project_memory (project_id, seq, author_id, author_name, author_role, created_at_ms,
+                                         origin, scope, source_task_id, kind, topic, summary)
+               VALUES (1, 1, 1, 'chief', 'chief', 13, 'save', 'project', NULL, 'decision', 'choice', 'Keep it simple.');",
+        )
+        .unwrap();
+        rows_of(&conn)
+    };
+    let kept = as_layout_46(before);
+    for _ in 0..2 {
+        let store = Ledger::open(&path).unwrap();
+        let conn = store.conn();
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
+        assert_eq!(rows_of(&conn), kept, "every pre-46 row preserved across reopen");
+        assert_eq!(layout_of(&conn), layout_of(&Ledger::in_memory().unwrap().conn()));
+        assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
+        drop(conn);
+        assert_eq!(store.projects().unwrap().len(), 1);
+        assert_eq!(store.tasks(1).unwrap().len(), 1);
+        assert_eq!(store.memory_list_project(1).unwrap().len(), 1);
+        assert!(store.specs_list(1, None).unwrap().is_empty());
+    }
+}
+
+/// Native Specs storage: multi-active specs, same-folder multi-project isolation, same-project link
+/// enforcement, explicit acceptance + targeted `needs_recheck`, multi-spec pause-wins semantics,
+/// cascade on task/memory/spec delete, and `project_remove` cleanup.
+#[test]
+fn native_specs_crud_isolation_criteria_recheck_links_pause_wins_and_cleanup() {
+    use cf_proto::{
+        MemoryBasis, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryScope, MemoryTopic, NativeSpecPriority,
+        NativeSpecStatus,
+    };
+
+    let store = Ledger::in_memory().unwrap();
+    let alpha = store.project_add("alpha", "Alpha", "/shared", 1).unwrap();
+    let beta = store.project_add("beta", "Beta", "/shared", 2).unwrap();
+
+    // Multi-active specs in alpha, and same slug allowed in same-folder sibling beta.
+    let s1 = store
+        .spec_create(&NewProjectSpec {
+            project_id: alpha.id,
+            slug: "auth-flow",
+            title: "Auth Flow",
+            status: NativeSpecStatus::Active,
+            priority: NativeSpecPriority::High,
+            objective: "Ship auth",
+            body_md: "# Auth",
+            milestones_json: r#"[{"id":"m1","title":"Phase 1","status":"active"}]"#,
+            criteria: &[
+                SpecCriterionInputRow { seq: None, text: "Login works".to_owned() },
+                SpecCriterionInputRow { seq: None, text: "Logout clears token".to_owned() },
+                SpecCriterionInputRow { seq: None, text: "Session persists".to_owned() },
+            ],
+            now_ms: 100,
+        })
+        .unwrap();
+    let s2 = store
+        .spec_create(&NewProjectSpec {
+            project_id: alpha.id,
+            slug: "billing",
+            title: "Billing",
+            status: NativeSpecStatus::Active,
+            priority: NativeSpecPriority::Medium,
+            objective: "Ship billing",
+            body_md: "# Billing",
+            milestones_json: "[]",
+            criteria: &[],
+            now_ms: 101,
+        })
+        .unwrap();
+    let beta_spec = store
+        .spec_create(&NewProjectSpec {
+            project_id: beta.id,
+            slug: "auth-flow",
+            title: "Beta Auth",
+            status: NativeSpecStatus::Active,
+            priority: NativeSpecPriority::Low,
+            objective: "Independent spec",
+            body_md: "# Beta",
+            milestones_json: "[]",
+            criteria: &[],
+            now_ms: 102,
+        })
+        .unwrap();
+
+    // Duplicate slug within same project -> typed SpecSlugExists.
+    assert!(matches!(
+        store.spec_create(&NewProjectSpec {
+            project_id: alpha.id,
+            slug: "auth-flow",
+            title: "Dup",
+            status: NativeSpecStatus::Active,
+            priority: NativeSpecPriority::Medium,
+            objective: "",
+            body_md: "",
+            milestones_json: "[]",
+            criteria: &[],
+            now_ms: 103,
+        }),
+        Err(LedgerError::SpecSlugExists)
+    ));
+
+    // Project isolation on reads.
+    assert_eq!(store.specs_list(alpha.id, Some(NativeSpecStatus::Active)).unwrap().len(), 2);
+    assert_eq!(store.specs_list(beta.id, None).unwrap().len(), 1);
+    assert_eq!(store.spec_get(alpha.id, beta_spec.id).unwrap(), None);
+    assert_eq!(store.spec_get_by_slug(beta.id, "billing").unwrap(), None);
+    assert!(store.spec_criteria_list(beta.id, s1.id).unwrap().is_empty());
+
+    // Explicit acceptance + DB CHECK constraint.
+    let c1 = store.spec_criterion_set_accepted(alpha.id, s1.id, 1, true, Some("chief"), 200).unwrap().unwrap();
+    assert!(c1.accepted && c1.accepted_by.as_deref() == Some("chief") && c1.accepted_at_ms == Some(200));
+    let _ = store.spec_criterion_set_accepted(alpha.id, s1.id, 2, true, Some("you"), 201).unwrap().unwrap();
+    let _ = store.spec_criterion_set_accepted(alpha.id, s1.id, 3, true, Some("lead1"), 202).unwrap().unwrap();
+
+    // DB CHECK rejects accepted=1 without accepted_by/accepted_at_ms.
+    assert!(store.conn().execute("UPDATE spec_criteria SET accepted_by = NULL WHERE id = ?1", [c1.id]).is_err());
+
+    // Update: edit criterion 1, keep criterion 2 & 3 unchanged, explicitly recheck criterion 2, add criterion 4.
+    let updated = store
+        .spec_update(
+            alpha.id,
+            s1.id,
+            &UpdateProjectSpec {
+                title: Some("Auth Flow v2"),
+                criteria: Some(&[
+                    SpecCriterionInputRow { seq: Some(1), text: "Login works with 2FA".to_owned() },
+                    SpecCriterionInputRow { seq: Some(2), text: "Logout clears token".to_owned() },
+                    SpecCriterionInputRow { seq: Some(3), text: "Session persists".to_owned() },
+                    SpecCriterionInputRow { seq: None, text: "Audit log written".to_owned() },
+                ]),
+                recheck_seqs: &[2],
+                now_ms: 300,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.title, "Auth Flow v2");
+    let criteria = store.spec_criteria_list(alpha.id, s1.id).unwrap();
+    assert_eq!(criteria.len(), 4);
+    // Changed criterion 1 -> needs_recheck = true, acceptance metadata preserved until re-reviewed.
+    assert_eq!((criteria[0].seq, criteria[0].accepted, criteria[0].needs_recheck), (1, true, true));
+    assert_eq!(criteria[0].text, "Login works with 2FA");
+    // Explicitly requested recheck criterion 2 -> needs_recheck = true, acceptance preserved.
+    assert_eq!((criteria[1].seq, criteria[1].accepted, criteria[1].needs_recheck), (2, true, true));
+    // Unchanged criterion 3 -> acceptance preserved AND needs_recheck stays false!
+    assert_eq!((criteria[2].seq, criteria[2].accepted, criteria[2].needs_recheck), (3, true, false));
+    assert_eq!(criteria[2].accepted_by.as_deref(), Some("lead1"));
+    // New criterion 4 -> unaccepted, not recheck.
+    assert_eq!((criteria[3].seq, criteria[3].accepted, criteria[3].needs_recheck), (4, false, false));
+
+    // Re-accepting clears needs_recheck.
+    let reaccepted = store.spec_criterion_set_accepted(alpha.id, s1.id, 1, true, Some("you"), 350).unwrap().unwrap();
+    assert!(reaccepted.accepted && !reaccepted.needs_recheck && reaccepted.accepted_by.as_deref() == Some("you"));
+
+    // Mark recheck helper.
+    assert_eq!(store.spec_criterion_mark_recheck(alpha.id, s1.id, &[3], 360).unwrap(), 1);
+    assert!(store.spec_criteria_list(alpha.id, s1.id).unwrap()[2].needs_recheck);
+
+    // Tasks & Memory links + cross-project enforcement.
+    let t_alpha = store.task_add(alpha.id, "Implement auth", "Do it", 400).unwrap();
+    let t_beta = store.task_add(beta.id, "Beta task", "Other", 401).unwrap();
+    let m_alpha = store
+        .memory_add(&NewMemoryRecord {
+            project_id: alpha.id,
+            author_id: None,
+            author_name: "you",
+            author_role: "person",
+            created_at_ms: 402,
+            origin: MemoryOrigin::Save,
+            scope: MemoryScope::Project,
+            source_task_id: None,
+            kind: MemoryKind::Decision,
+            topic: MemoryTopic::Choice,
+            summary: Some("Use PKCE."),
+            limitation: MemoryLimitation::NoneStated,
+            basis: MemoryBasis::Observed,
+            task_outcome: None,
+            attempt: None,
+            verdict: None,
+            supersedes_id: None,
+        })
+        .unwrap();
+    let m_beta = store
+        .memory_add(&NewMemoryRecord {
+            project_id: beta.id,
+            author_id: None,
+            author_name: "you",
+            author_role: "person",
+            created_at_ms: 403,
+            origin: MemoryOrigin::Save,
+            scope: MemoryScope::Project,
+            source_task_id: None,
+            kind: MemoryKind::Finding,
+            topic: MemoryTopic::Gap,
+            summary: Some("Beta note."),
+            limitation: MemoryLimitation::Unknown,
+            basis: MemoryBasis::Reported,
+            task_outcome: None,
+            attempt: None,
+            verdict: None,
+            supersedes_id: None,
+        })
+        .unwrap();
+
+    // Cross-project task/memory links are rejected transactionally with SpecCrossProject.
+    assert!(matches!(store.spec_link_task(alpha.id, s1.id, t_beta.id), Err(LedgerError::SpecCrossProject("task"))));
+    assert!(matches!(
+        store.spec_link_task(alpha.id, beta_spec.id, t_alpha.id),
+        Err(LedgerError::SpecCrossProject("spec"))
+    ));
+    assert!(matches!(
+        store.spec_link_memory(alpha.id, beta_spec.id, m_alpha.seq),
+        Err(LedgerError::SpecCrossProject("spec"))
+    ));
+    assert!(matches!(store.spec_link_memory(alpha.id, s1.id, 999), Err(LedgerError::SpecCrossProject("memory"))));
+    assert!(matches!(store.spec_link_memory(beta.id, s1.id, m_beta.seq), Err(LedgerError::SpecCrossProject("spec"))));
+
+    // Same-project links succeed and are idempotent.
+    assert!(store.spec_link_task(alpha.id, s1.id, t_alpha.id).unwrap());
+    assert!(!store.spec_link_task(alpha.id, s1.id, t_alpha.id).unwrap());
+    assert!(store.spec_link_task(alpha.id, s2.id, t_alpha.id).unwrap());
+    assert!(store.spec_link_memory(alpha.id, s1.id, m_alpha.seq).unwrap());
+    assert_eq!(store.spec_task_ids(alpha.id, s1.id).unwrap(), vec![t_alpha.id]);
+    assert_eq!(store.task_spec_ids(alpha.id, t_alpha.id).unwrap(), vec![s1.id, s2.id]);
+    assert_eq!(store.spec_memory_seqs(alpha.id, s1.id).unwrap(), vec![m_alpha.seq]);
+
+    // Multi-spec Pause-wins semantics: s1 active + s2 active => not blocked.
+    assert!(store.project_task_blocked_by_paused_spec(alpha.id, t_alpha.id).unwrap().is_empty());
+    assert!(store.project_paused_spec_tasks(alpha.id).unwrap().is_empty());
+
+    // Pause s2 while s1 remains active => pause wins!
+    let _ = store.spec_set_status(alpha.id, s2.id, NativeSpecStatus::Paused, 500).unwrap().unwrap();
+    assert_eq!(store.project_task_blocked_by_paused_spec(alpha.id, t_alpha.id).unwrap(), vec!["billing"]);
+    let batch = store.project_paused_spec_tasks(alpha.id).unwrap();
+    assert_eq!(batch.get(&t_alpha.id), Some(&vec!["billing".to_owned()]));
+
+    // Pause s1 too => both slugs returned in sorted order.
+    let _ = store.spec_set_status(alpha.id, s1.id, NativeSpecStatus::Paused, 501).unwrap().unwrap();
+    assert_eq!(store.project_task_blocked_by_paused_spec(alpha.id, t_alpha.id).unwrap(), vec!["auth-flow", "billing"]);
+
+    // Resume s1 => still blocked by paused s2.
+    let _ = store.spec_set_status(alpha.id, s1.id, NativeSpecStatus::Active, 502).unwrap().unwrap();
+    assert_eq!(store.project_task_blocked_by_paused_spec(alpha.id, t_alpha.id).unwrap(), vec!["billing"]);
+
+    // Cascade on task delete removes spec_task_links cleanly.
+    let t_temp = store.task_add(alpha.id, "Temp", "Drop me", 510).unwrap();
+    assert!(store.spec_link_task(alpha.id, s1.id, t_temp.id).unwrap());
+    assert_eq!(store.spec_task_ids(alpha.id, s1.id).unwrap(), vec![t_alpha.id, t_temp.id]);
+    store.task_delete(t_temp.id, 511).unwrap();
+    assert_eq!(store.spec_task_ids(alpha.id, s1.id).unwrap(), vec![t_alpha.id]);
+
+    // Cascade on spec delete removes its criteria and links without disturbing other specs or beta.
+    assert!(store.spec_delete(alpha.id, s2.id).unwrap());
+    assert!(store.project_task_blocked_by_paused_spec(alpha.id, t_alpha.id).unwrap().is_empty());
+
+    // Project removal removes all alpha specs/criteria/links while keeping beta completely intact.
+    assert!(store.spec_link_task(beta.id, beta_spec.id, t_beta.id).unwrap());
+    assert!(store.spec_link_memory(beta.id, beta_spec.id, m_beta.seq).unwrap());
+    store.project_remove(alpha.id).unwrap();
+    assert!(store.specs_list(alpha.id, None).unwrap().is_empty());
+    assert_eq!(store.specs_list(beta.id, None).unwrap().len(), 1);
+    assert_eq!(store.spec_task_ids(beta.id, beta_spec.id).unwrap(), vec![t_beta.id]);
+    assert_eq!(store.spec_memory_seqs(beta.id, beta_spec.id).unwrap(), vec![m_beta.seq]);
+    assert_eq!(store.conn().prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
+}
+
+/// Per-host `app_settings['host_capabilities']`: defaults on missing row, atomic patch bumping
+/// `revision` only on change, unknown JSON key preservation, reopen persistence, and safe read /
+/// guarded write handling for malformed or non-text values.
+#[test]
+fn host_capabilities_defaults_atomic_patch_unknown_keys_reopen_and_malformed() {
+    use cf_proto::{CapabilityMode, HostCapabilitiesSettings};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("caps.sqlite3");
+    {
+        let store = Ledger::open(&path).unwrap();
+        assert_eq!(
+            store.host_capabilities().unwrap(),
+            HostCapabilitiesSettings {
+                browser_use: CapabilityMode::Native,
+                computer_use: CapabilityMode::Native,
+                revision: 0,
+            }
+        );
+
+        // No-op patch does not bump revision.
+        let same = store.host_capabilities_set(Some(CapabilityMode::Native), None).unwrap();
+        assert_eq!(same.revision, 0);
+
+        // Seed an unknown future key beside the settings row and verify atomic patch preserves it.
+        store
+            .conn()
+            .execute(
+                "INSERT INTO app_settings (key, value) VALUES ('host_capabilities', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [r#"{"v":1,"browserUse":"native","computerUse":"native","revision":2,"futureFlag":{"keep":true}}"#],
+            )
+            .unwrap();
+
+        let updated = store.host_capabilities_set(Some(CapabilityMode::ConsensFlow), None).unwrap();
+        assert_eq!(
+            updated,
+            HostCapabilitiesSettings {
+                browser_use: CapabilityMode::ConsensFlow,
+                computer_use: CapabilityMode::Native,
+                revision: 3,
+            }
+        );
+
+        // Repeating the same value does NOT bump revision.
+        let again = store.host_capabilities_set(Some(CapabilityMode::ConsensFlow), None).unwrap();
+        assert_eq!(again.revision, 3);
+
+        let raw: String = store
+            .conn()
+            .query_row("SELECT value FROM app_settings WHERE key = 'host_capabilities'", [], |row| row.get(0))
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(json["futureFlag"], serde_json::json!({"keep": true}));
+        assert_eq!(json["browserUse"], serde_json::json!("consensflow"));
+        assert_eq!(json["computerUse"], serde_json::json!("native"));
+        assert_eq!(json["revision"], serde_json::json!(3));
+    }
+
+    // Reopen persistence.
+    {
+        let store = Ledger::open(&path).unwrap();
+        assert_eq!(
+            store.host_capabilities().unwrap(),
+            HostCapabilitiesSettings {
+                browser_use: CapabilityMode::ConsensFlow,
+                computer_use: CapabilityMode::Native,
+                revision: 3,
+            }
+        );
+
+        // Malformed mode value: read safely defaults, write refuses without echoing raw stored value.
+        store
+            .conn()
+            .execute(
+                "UPDATE app_settings SET value = ?1 WHERE key = 'host_capabilities'",
+                [r#"{"v":1,"browserUse":"SECRET_MODE_CANARY","computerUse":"native","revision":3}"#],
+            )
+            .unwrap();
+        assert_eq!(
+            store.host_capabilities().unwrap(),
+            HostCapabilitiesSettings {
+                browser_use: CapabilityMode::Native,
+                computer_use: CapabilityMode::Native,
+                revision: 3,
+            }
+        );
+        let err = store.host_capabilities_set(Some(CapabilityMode::Native), None).unwrap_err();
+        let msg = err.to_string();
+        assert!(!msg.contains("SECRET_MODE_CANARY"), "must never echo raw stored mode: {msg}");
+        assert!(msg.contains("browserUse"), "{msg}");
+
+        // Malformed computerUse mode: also no-echo.
+        store
+            .conn()
+            .execute(
+                "UPDATE app_settings SET value = ?1 WHERE key = 'host_capabilities'",
+                [r#"{"v":1,"browserUse":"native","computerUse":"SECRET_MODE_CANARY","revision":3}"#],
+            )
+            .unwrap();
+        let err = store.host_capabilities_set(None, Some(CapabilityMode::ConsensFlow)).unwrap_err();
+        assert!(!err.to_string().contains("SECRET_MODE_CANARY"), "must never echo raw stored mode: {err}");
+
+        // Malformed JSON: read safely defaults, write refuses to clobber without echoing content.
+        store
+            .conn()
+            .execute("UPDATE app_settings SET value = '{SECRET_MODE_CANARY' WHERE key = 'host_capabilities'", [])
+            .unwrap();
+        assert_eq!(store.host_capabilities().unwrap(), HostCapabilitiesSettings::default());
+        let err = store.host_capabilities_set(Some(CapabilityMode::Native), None).unwrap_err();
+        assert!(!err.to_string().contains("SECRET_MODE_CANARY"), "must never echo raw broken json: {err}");
+
+        // Non-text BLOB value: read safely defaults, write refuses to clobber.
+        store.conn().execute("UPDATE app_settings SET value = X'FF00FE' WHERE key = 'host_capabilities'", []).unwrap();
+        assert_eq!(store.host_capabilities().unwrap(), HostCapabilitiesSettings::default());
+        assert!(store.host_capabilities_set(Some(CapabilityMode::Native), None).is_err());
+    }
+}
+
+/// `T-1549` Blocker 1: narrow blind-safe spec queries (`spec_get_linked_neutral`,
+/// `spec_criteria_neutral_list`) join `spec_task_links` inside SQL and select ONLY allowlisted
+/// columns (`id`, `slug`, `title`, `objective` and `seq`, `text`), so malformed non-UTF-8 bytes in
+/// an unlinked spec's `milestones_json` or a linked spec's `body_md`/`accepted_by` never trigger
+/// decode failures or leak existence.
+#[test]
+fn t1549_neutral_spec_queries_never_read_unlinked_or_non_allowlisted_columns() {
+    use cf_proto::{NativeSpecPriority, NativeSpecStatus};
+
+    let store = Ledger::in_memory().unwrap();
+    let project = store.project_add("blind-ledger", "Blind Ledger", "/tmp/blind-ledger", 1).unwrap();
+    let blind_task = store.task_add_with_blind(project.id, "Blind check", "neutral", true, 2).unwrap();
+
+    let linked = store
+        .spec_create(&NewProjectSpec {
+            project_id: project.id,
+            slug: "linked-spec",
+            title: "Linked Title",
+            status: NativeSpecStatus::Active,
+            priority: NativeSpecPriority::High,
+            objective: "Neutral Objective",
+            body_md: "Prior verdict",
+            milestones_json: "[]",
+            criteria: &[SpecCriterionInputRow { seq: Some(1), text: "Neutral criterion".to_owned() }],
+            now_ms: 10,
+        })
+        .unwrap();
+    store.spec_link_task(project.id, linked.id, blind_task.id).unwrap();
+    store.spec_criterion_set_accepted(project.id, linked.id, 1, true, Some("you"), 11).unwrap();
+
+    let unlinked = store
+        .spec_create(&NewProjectSpec {
+            project_id: project.id,
+            slug: "unlinked-spec",
+            title: "Unlinked",
+            status: NativeSpecStatus::Active,
+            priority: NativeSpecPriority::Low,
+            objective: "Other",
+            body_md: "Secret",
+            milestones_json: "[]",
+            criteria: &[],
+            now_ms: 12,
+        })
+        .unwrap();
+
+    // Corrupt non-allowlisted columns with invalid UTF-8 TEXT (`CAST(X'FF' AS TEXT)`).
+    store
+        .conn()
+        .execute("UPDATE project_specs SET milestones_json = CAST(X'FF' AS TEXT) WHERE id = ?1", [unlinked.id])
+        .unwrap();
+    store
+        .conn()
+        .execute(
+            "UPDATE project_specs SET body_md = CAST(X'FF' AS TEXT), milestones_json = CAST(X'FF' AS TEXT) WHERE id = ?1",
+            [linked.id],
+        )
+        .unwrap();
+    store
+        .conn()
+        .execute("UPDATE spec_criteria SET accepted_by = CAST(X'FF' AS TEXT) WHERE spec_id = ?1", [linked.id])
+        .unwrap();
+
+    // Unlinked spec returns Ok(None) identically to a missing slug (zero decode error / zero oracle).
+    assert_eq!(store.spec_get_linked_neutral(project.id, blind_task.id, "unlinked-spec").unwrap(), None);
+    assert_eq!(store.spec_get_linked_neutral(project.id, blind_task.id, "missing-spec").unwrap(), None);
+
+    // Linked spec decodes cleanly returning ONLY allowlisted fields.
+    let neutral = store.spec_get_linked_neutral(project.id, blind_task.id, "linked-spec").unwrap().unwrap();
+    assert_eq!(
+        neutral,
+        NeutralSpec {
+            id: linked.id,
+            slug: "linked-spec".into(),
+            title: "Linked Title".into(),
+            objective: "Neutral Objective".into(),
+        }
+    );
+    let criteria = store.spec_criteria_neutral_list(project.id, linked.id).unwrap();
+    assert_eq!(criteria, vec![NeutralCriterion { seq: 1, text: "Neutral criterion".into() }]);
 }

@@ -103,7 +103,51 @@ const DURABLE_BOARD_MUTATIONS = new Set([
   "messageDecline",
   "counselCopy",
   "memorySave",
+  "nativeSpecCreate",
+  "nativeSpecUpdate",
+  "nativeSpecSetStatus",
+  "nativeSpecCriterionAccept",
+  "nativeSpecLinkTask",
+  "nativeSpecUnlinkTask",
+  "nativeSpecLinkMemory",
+  "nativeSpecUnlinkMemory",
 ]);
+
+/**
+ * Non-idempotent live browser side-effect calls: gated on `"browser-use"` before send, never
+ * auto-keyed, and never routed through `requestKeyed` / reconnect replay even when a caller
+ * manually passes `op_id`.
+ */
+const NON_REPLAYABLE_BOARD_CALLS = new Set(["browserRun", "browserDiagnose"]);
+
+/**
+ * Durable calls whose reconnect replay requires a strictly matching non-empty `hostId` on both
+ * the original and reconnected Hello (`A -> A`), refusing replay on `A -> ""`, `"" -> B`, `"" -> ""`,
+ * and `A -> B` even when capabilities match.
+ */
+function requiresStrictHostId(call: BoardCall): boolean {
+  switch (call.call) {
+    case "memorySave":
+    case "nativeSpecCreate":
+    case "nativeSpecUpdate":
+    case "nativeSpecSetStatus":
+    case "nativeSpecCriterionAccept":
+    case "nativeSpecLinkTask":
+    case "nativeSpecUnlinkTask":
+    case "nativeSpecLinkMemory":
+    case "nativeSpecUnlinkMemory":
+      return true;
+    case "taskNew":
+      return call.checks !== undefined || call.blind === true;
+    case "taskEdit":
+      return call.checks !== undefined;
+    case "taskFinish":
+    case "taskCheck":
+      return call.memory !== undefined;
+    default:
+      return false;
+  }
+}
 
 /**
  * What a board change needs its host to advertise beyond its protocol, as cf4's `needs_of` says:
@@ -168,6 +212,51 @@ const taskChecksNeed = (done: "created" | "updated"): Need => ({
   refusedAgain: `The reconnected host does not support check references or blind tasks. It was not sent again; we could not confirm whether the task was ${done}.`,
 });
 
+const NATIVE_SPECS_READ: Need = {
+  capability: "native-specs",
+  refused: "This host does not support native specs. Nothing was sent.",
+  refusedAgain: "The reconnected host does not support native specs.",
+};
+
+const NATIVE_SPECS_WRITE: Need = {
+  capability: "native-specs",
+  refused: "This host does not support native specs. Nothing was sent.",
+  refusedAgain:
+    "The reconnected host does not support native specs. It was not sent again; we could not confirm whether the spec change was saved.",
+};
+
+const BROWSER_USE_NEED: Need = {
+  capability: "browser-use",
+  refused: "This host does not support CF4 browser use. Nothing was sent.",
+  refusedAgain: "The reconnected host does not support CF4 browser use.",
+};
+
+const HOST_CAPABILITIES_NEED: Need = {
+  capability: "host-capabilities",
+  refused: "This host does not support host capability settings. Nothing was sent.",
+  refusedAgain: "The reconnected host does not support host capability settings.",
+};
+
+function hostNeedsOf(request: HostRequest): Need[] {
+  switch (request.op) {
+    case "hostCapabilitiesGet":
+    case "hostCapabilitiesSet":
+    case "hostCapabilitiesVerify":
+      return [HOST_CAPABILITIES_NEED];
+    case "browserAuthStatus":
+    case "browserAuthOpen":
+    case "browserAuthResume":
+    case "browserAuthStop":
+    case "browserAuthClear":
+    case "browserViewerStart":
+    case "browserViewerInput":
+    case "browserViewerStop":
+      return [BROWSER_USE_NEED];
+    default:
+      return [];
+  }
+}
+
 function needsOf(call: BoardCall): Need[] {
   switch (call.call) {
     case "questionDismiss":
@@ -210,6 +299,22 @@ function needsOf(call: BoardCall): Need[] {
       }
       return needs;
     }
+    case "nativeSpecList":
+    case "nativeSpecGet":
+    case "nativeSpecExport":
+      return [NATIVE_SPECS_READ];
+    case "nativeSpecCreate":
+    case "nativeSpecUpdate":
+    case "nativeSpecSetStatus":
+    case "nativeSpecCriterionAccept":
+    case "nativeSpecLinkTask":
+    case "nativeSpecUnlinkTask":
+    case "nativeSpecLinkMemory":
+    case "nativeSpecUnlinkMemory":
+      return [NATIVE_SPECS_WRITE];
+    case "browserRun":
+    case "browserDiagnose":
+      return [BROWSER_USE_NEED];
     default:
       return [];
   }
@@ -300,17 +405,22 @@ export class ShellLink implements Link {
   }
 
   request(request: HostRequest): Promise<HostResponse> {
+    const isNonReplayableBoard = request.op === "board" && NON_REPLAYABLE_BOARD_CALLS.has(request.call.call);
     const outgoing: HostRequest =
       request.op === "board" && !request.op_id && DURABLE_BOARD_MUTATIONS.has(request.call.call)
         ? { ...request, op_id: nextOpId() }
         : request;
+    const missingHost = this.missingHostNeed(outgoing);
+    if (missingHost) {
+      return Promise.reject(new Error(missingHost.refused));
+    }
     if (outgoing.op === "board") {
       const missing = this.missingNeed(outgoing.call);
       if (missing) {
         return Promise.reject(new Error(missing.refused));
       }
     }
-    if (outgoing.op !== "board" || !outgoing.op_id) {
+    if (outgoing.op !== "board" || !outgoing.op_id || isNonReplayableBoard) {
       return this.shell.request(outgoing);
     }
     return this.requestKeyed(outgoing);
@@ -318,6 +428,10 @@ export class ShellLink implements Link {
 
   private hostCan(capability: string): boolean {
     return !this.disposed && this.current.kind === "connected" && this.current.host?.capabilities?.includes(capability) === true;
+  }
+
+  private missingHostNeed(request: HostRequest): Need | undefined {
+    return hostNeedsOf(request).find((need) => !this.hostCan(need.capability));
   }
 
   private missingNeed(call: BoardCall): Need | undefined {
@@ -339,13 +453,14 @@ export class ShellLink implements Link {
     }
     const connectionBefore = this.connections;
     const hostIdBefore = this.hostId;
+    const strictHostId = outgoing.op === "board" && requiresStrictHostId(outgoing.call);
     try {
       return await this.shell.request(outgoing);
     } catch (error) {
       if (this.disposed || this.reconnectPaused || !isTransportDrop(error)) {
         throw error;
       }
-      await this.connectedAgain(connectionBefore, hostIdBefore, error);
+      await this.connectedAgain(connectionBefore, hostIdBefore, strictHostId, error);
       // The same machine can reconnect on an older build. The first request may have reached it.
       if (outgoing.op === "board") {
         const missing = this.missingNeed(outgoing.call);
@@ -362,7 +477,12 @@ export class ShellLink implements Link {
    * `hostIdBefore`. Rejects with `error` when it will not be in time: disposed, paused, refused for
    * good, connected to another machine, or not back within {@link OP_REPLAY_WAIT_MS}.
    */
-  private connectedAgain(connectionBefore: number, hostIdBefore: string | undefined, error: unknown): Promise<void> {
+  private connectedAgain(
+    connectionBefore: number,
+    hostIdBefore: string | undefined,
+    strictHostId: boolean,
+    error: unknown,
+  ): Promise<void> {
     return new Promise((resolve, reject) => {
       const verdict = (): "wait" | "send" | "fail" => {
         if (this.disposed || this.reconnectPaused) {
@@ -377,6 +497,9 @@ export class ShellLink implements Link {
           return "wait";
         }
         const hostIdNow = state.host?.hostId;
+        if (strictHostId) {
+          return Boolean(hostIdBefore && hostIdNow && hostIdBefore === hostIdNow) ? "send" : "fail";
+        }
         return hostIdBefore && hostIdNow && hostIdNow !== hostIdBefore ? "fail" : "send";
       };
       const look = () => {

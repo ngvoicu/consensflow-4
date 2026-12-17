@@ -894,6 +894,11 @@ fn scope_reply_non_diagnostic(reply: BoardReply) -> BoardReply {
             BoardReply::MemorySearch { hits, total_matched, truncated }
         }
         BoardReply::MemorySaved { saved } => BoardReply::MemorySaved { saved },
+        BoardReply::BrowserAction { result } => BoardReply::BrowserAction { result },
+        BoardReply::BrowserDiagnostic { result } => BoardReply::BrowserDiagnostic { result },
+        BoardReply::NativeSpecs { specs } => BoardReply::NativeSpecs { specs },
+        BoardReply::NativeSpec { spec } => BoardReply::NativeSpec { spec },
+        BoardReply::NativeSpecExport { bundle } => BoardReply::NativeSpecExport { bundle },
     }
 }
 

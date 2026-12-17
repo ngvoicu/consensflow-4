@@ -1,0 +1,544 @@
+//! Native Specs `BoardCall::NativeSpec*` handler seam (`[NS-01]..[NS-04]` — Stream B seam).
+//!
+//! `board/dispatch.rs` delegates every `BoardCall::NativeSpec*` variant here so Stream B owns
+//! all Native Specs host logic without touching `dispatch.rs` or Stream A files.
+
+use cf_engine::{BoardError, Caller, NativeSpecCreateInput, NativeSpecUpdateInput};
+use cf_ledger::Project;
+use cf_proto::memory::parse_memory_label;
+use cf_proto::{BoardCall, BoardReply};
+
+use super::BoardRuntime;
+
+impl BoardRuntime {
+    /// Handles all `BoardCall::NativeSpec*` calls delegated from `board/dispatch.rs`.
+    pub(crate) fn handle_native_spec(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        call: BoardCall,
+    ) -> Result<BoardReply, BoardError> {
+        let board = &self.board;
+        match call {
+            BoardCall::NativeSpecList { status } => {
+                let specs = board.ledger().read_snapshot(|| board.native_specs_list(caller, project, status))?;
+                Ok(BoardReply::NativeSpecs { specs })
+            }
+            BoardCall::NativeSpecGet { slug } => {
+                let spec = board.ledger().read_snapshot(|| board.native_spec_get(caller, project, &slug))?;
+                Ok(BoardReply::NativeSpec { spec })
+            }
+            BoardCall::NativeSpecExport { slug } => {
+                let bundle =
+                    board.ledger().read_snapshot(|| board.native_spec_export(caller, project, slug.as_deref()))?;
+                Ok(BoardReply::NativeSpecExport { bundle })
+            }
+            BoardCall::NativeSpecCreate { slug, title, priority, objective, body_md, milestones, criteria } => {
+                let spec = board.native_spec_create(
+                    caller,
+                    project,
+                    &NativeSpecCreateInput {
+                        slug: &slug,
+                        title: &title,
+                        priority,
+                        objective: &objective,
+                        body_md: &body_md,
+                        milestones: &milestones,
+                        criteria: &criteria,
+                    },
+                )?;
+                Ok(BoardReply::NativeSpec { spec })
+            }
+            BoardCall::NativeSpecUpdate {
+                slug,
+                title,
+                priority,
+                objective,
+                body_md,
+                milestones,
+                criteria,
+                recheck_seqs,
+            } => {
+                let spec = board.native_spec_update(
+                    caller,
+                    project,
+                    &slug,
+                    &NativeSpecUpdateInput {
+                        title: title.as_deref(),
+                        priority,
+                        objective: objective.as_deref(),
+                        body_md: body_md.as_deref(),
+                        milestones: milestones.as_deref(),
+                        criteria: criteria.as_deref(),
+                        recheck_seqs: &recheck_seqs,
+                    },
+                )?;
+                Ok(BoardReply::NativeSpec { spec })
+            }
+            BoardCall::NativeSpecSetStatus { slug, status } => {
+                let spec = board.native_spec_set_status(caller, project, &slug, status)?;
+                Ok(BoardReply::NativeSpec { spec })
+            }
+            BoardCall::NativeSpecCriterionAccept { slug, seq, accepted } => {
+                let spec = board.native_spec_criterion_accept(caller, project, &slug, seq, accepted)?;
+                Ok(BoardReply::NativeSpec { spec })
+            }
+            BoardCall::NativeSpecLinkTask { slug, task_id } => {
+                let id = Self::task_id(&task_id)?;
+                let spec = board.native_spec_link_task(caller, project, &slug, id)?;
+                Ok(BoardReply::NativeSpec { spec })
+            }
+            BoardCall::NativeSpecUnlinkTask { slug, task_id } => {
+                let id = Self::task_id(&task_id)?;
+                let spec = board.native_spec_unlink_task(caller, project, &slug, id)?;
+                Ok(BoardReply::NativeSpec { spec })
+            }
+            BoardCall::NativeSpecLinkMemory { slug, handle } => {
+                let seq = parse_memory_label(&handle)
+                    .ok_or_else(|| BoardError::Refused(format!("invalid memory handle {handle:?} (expected M-<n>)")))?;
+                let spec = board.native_spec_link_memory(caller, project, &slug, seq)?;
+                Ok(BoardReply::NativeSpec { spec })
+            }
+            BoardCall::NativeSpecUnlinkMemory { slug, handle } => {
+                let seq = parse_memory_label(&handle)
+                    .ok_or_else(|| BoardError::Refused(format!("invalid memory handle {handle:?} (expected M-<n>)")))?;
+                let spec = board.native_spec_unlink_memory(caller, project, &slug, seq)?;
+                Ok(BoardReply::NativeSpec { spec })
+            }
+            _ => Err(BoardError::Refused("unexpected call routed to native specs handler".to_owned())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use cf_base::time::ManualClock;
+    use cf_engine::{Telling, Way};
+    use cf_proto::{
+        BrowserAction, BrowserDiagnosticKind, BrowserTarget, MemberRole, NativeSpecPriority, NativeSpecStatus,
+        SpecCriterionInput, TaskState,
+    };
+    use uuid::Uuid;
+
+    use super::super::tests::{dummy_live_pane, file_runtime_at, make_runtime_with, member_on, project_of};
+    use super::super::{PaneKey, GRANT_PREFIX};
+    use super::*;
+
+    const TEST_NOW: u64 = 1_000_000;
+
+    fn grant_live(rt: &BoardRuntime, member: &cf_ledger::Member, task_id: Option<i64>, tag: &str) -> String {
+        let grant = format!("{GRANT_PREFIX}{tag}-{}", Uuid::new_v4());
+        rt.board.ledger().run_grant_issue(&grant, member.id, task_id, 1, TEST_NOW).unwrap();
+        let key = PaneKey { member: member.id, task: task_id };
+        let live =
+            dummy_live_pane(&format!("pane-{tag}"), &grant, Telling::new(Way::Typed { enter_after_ms: 250 }, 0, 0));
+        rt.slots().entry(key).or_default().live = Some(live);
+        grant
+    }
+
+    #[tokio::test]
+    async fn native_specs_dispatch_receipts_blind_isolation_and_browser_invariants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = make_runtime_with(
+            tmp.path(),
+            Arc::new(ManualClock::at(TEST_NOW)),
+            vec![Arc::new(cf_harness::Claude), Arc::new(cf_harness::Codex)],
+        );
+        let project = project_of(&rt, tmp.path(), "demo");
+        let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "claude", None, None);
+        let lead1 = member_on(&rt, &project, "lead1", MemberRole::Lead, "claude", None, None);
+        let counsel = member_on(&rt, &project, "counsel", MemberRole::Counsel, "claude", None, None);
+        let reviewer = member_on(&rt, &project, "r1", MemberRole::Reviewer, "codex", None, None);
+        let worker = member_on(&rt, &project, "w1", MemberRole::Worker, "codex", None, None);
+
+        let chief_grant = grant_live(&rt, &chief, None, "chief");
+        let lead1_grant = grant_live(&rt, &lead1, None, "lead1");
+        let counsel_grant = grant_live(&rt, &counsel, None, "counsel");
+
+        // Create spec via op_id and verify idempotent replay.
+        let create_call = BoardCall::NativeSpecCreate {
+            slug: "native-specs".into(),
+            title: "Native Specs".into(),
+            priority: NativeSpecPriority::High,
+            objective: "Store specs on host".into(),
+            body_md: "# SECRET DETAILS".into(),
+            milestones: vec![cf_proto::SpecMilestoneView {
+                id: "m1".into(),
+                title: "Phase 1".into(),
+                status: "done".into(),
+                summary: Some("Private status".into()),
+            }],
+            criteria: vec![SpecCriterionInput { seq: None, text: "Isolated per project".into() }],
+        };
+        let first = rt.handle(Some(&chief_grant), None, None, Some("op-spec-1"), create_call.clone()).unwrap();
+        let replay = rt.handle(Some(&chief_grant), None, None, Some("op-spec-1"), create_call).unwrap();
+        assert_eq!(first, replay);
+
+        let _ = rt
+            .handle(
+                Some(&chief_grant),
+                None,
+                None,
+                Some("op-acc-1"),
+                BoardCall::NativeSpecCriterionAccept { slug: "native-specs".into(), seq: 1, accepted: true },
+            )
+            .unwrap();
+        let _ = rt
+            .handle(
+                Some(&chief_grant),
+                None,
+                None,
+                Some("op-pause-1"),
+                BoardCall::NativeSpecSetStatus { slug: "native-specs".into(), status: NativeSpecStatus::Paused },
+            )
+            .unwrap();
+
+        // Seed memory & link to native-specs.
+        let mem = rt
+            .board
+            .ledger()
+            .memory_add(&cf_ledger::NewMemoryRecord {
+                project_id: project.id,
+                author_id: None,
+                author_name: "you",
+                author_role: "person",
+                created_at_ms: TEST_NOW,
+                origin: cf_proto::MemoryOrigin::Save,
+                scope: cf_proto::MemoryScope::Project,
+                source_task_id: None,
+                kind: cf_proto::MemoryKind::Verification,
+                topic: cf_proto::MemoryTopic::Test,
+                summary: Some("PRIOR VERDICT"),
+                limitation: cf_proto::MemoryLimitation::NoneStated,
+                basis: cf_proto::MemoryBasis::Observed,
+                task_outcome: None,
+                attempt: None,
+                verdict: Some(cf_proto::MemoryVerdict::Fail),
+                supersedes_id: None,
+            })
+            .unwrap();
+        let _ = rt
+            .handle(
+                Some(&chief_grant),
+                None,
+                None,
+                Some("op-link-mem"),
+                BoardCall::NativeSpecLinkMemory {
+                    slug: "native-specs".into(),
+                    handle: cf_proto::memory::memory_label(mem.seq),
+                },
+            )
+            .unwrap();
+
+        // Lead without an open feature cannot modify specs.
+        assert!(matches!(
+            rt.handle(
+                Some(&lead1_grant),
+                None,
+                None,
+                None,
+                BoardCall::NativeSpecCriterionAccept { slug: "native-specs".into(), seq: 1, accepted: false },
+            ),
+            Err(BoardError::NotAllowed(_))
+        ));
+
+        // Blind task caller: denied list/export/writes, Authenticated browser, AND unlinked/missing
+        // NativeSpecGet with identical content-free NotAllowed (zero oracle!).
+        let blind_task =
+            rt.board.ledger().task_add_with_blind(project.id, "Blind review", "b", true, TEST_NOW).unwrap();
+        rt.board.ledger().task_set_assignee(blind_task.id, Some(reviewer.id), TEST_NOW).unwrap();
+        rt.board.ledger().task_set_state(blind_task.id, TaskState::Working, TEST_NOW).unwrap();
+        let blind_grant = grant_live(&rt, &reviewer, Some(blind_task.id), "blind");
+
+        for denied in [
+            BoardCall::NativeSpecList { status: None },
+            BoardCall::NativeSpecExport { slug: None },
+            BoardCall::NativeSpecSetStatus { slug: "native-specs".into(), status: NativeSpecStatus::Paused },
+            BoardCall::NativeSpecCriterionAccept { slug: "native-specs".into(), seq: 1, accepted: false },
+            BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
+            BoardCall::BrowserDiagnose {
+                target: BrowserTarget::Authenticated,
+                kind: BrowserDiagnosticKind::LighthousePerformanceSeo,
+                url: None,
+            },
+        ] {
+            assert!(
+                matches!(rt.handle(Some(&blind_grant), None, None, None, denied), Err(BoardError::NotAllowed(_))),
+                "blind caller must be denied"
+            );
+        }
+
+        let err_unlinked = rt
+            .handle(Some(&blind_grant), None, None, None, BoardCall::NativeSpecGet { slug: "native-specs".into() })
+            .unwrap_err();
+        let err_missing = rt
+            .handle(Some(&blind_grant), None, None, None, BoardCall::NativeSpecGet { slug: "no-such-spec".into() })
+            .unwrap_err();
+        assert!(matches!(err_unlinked, BoardError::NotAllowed(_)));
+        assert_eq!(err_unlinked.to_string(), err_missing.to_string());
+
+        // Link blind_task to native-specs -> blind caller receives strictly allowlisted neutral view ONLY.
+        let _ = rt
+            .handle(
+                Some(&chief_grant),
+                None,
+                None,
+                Some("op-link-blind"),
+                BoardCall::NativeSpecLinkTask {
+                    slug: "native-specs".into(),
+                    task_id: cf_proto::board::task_label(blind_task.id),
+                },
+            )
+            .unwrap();
+        let BoardReply::NativeSpec { spec } = rt
+            .handle(Some(&blind_grant), None, None, None, BoardCall::NativeSpecGet { slug: "native-specs".into() })
+            .unwrap()
+        else {
+            panic!("expected NativeSpec");
+        };
+        assert!(spec.blind_projected);
+        assert_eq!(spec.slug, "native-specs");
+        assert_eq!(spec.title, "Native Specs");
+        assert_eq!(spec.objective, "Store specs on host");
+        assert_eq!(spec.body_md, "");
+        assert!(spec.milestones.is_empty());
+        assert_eq!(spec.status, NativeSpecStatus::Active);
+        assert_eq!(spec.priority, NativeSpecPriority::Medium);
+        assert_eq!(spec.created_at_ms, 0);
+        assert_eq!(spec.updated_at_ms, 0);
+        assert_eq!(spec.progress, cf_proto::SpecProgressView::default());
+        assert!(!spec.criteria[0].accepted);
+        assert_eq!(spec.criteria[0].accepted_by, None);
+        assert_eq!(spec.criteria[0].updated_at_ms, 0);
+        assert!(spec.linked_tasks.is_empty());
+        assert!(spec.linked_memory.is_empty());
+
+        // Pre-upgrade blind=NULL task calling NativeSpecGet gets empty linked_memory.
+        let legacy_task = rt.board.ledger().task_add(project.id, "Legacy", "b", TEST_NOW).unwrap();
+        rt.board.ledger().task_clear_blind_for_test(legacy_task.id).unwrap();
+        rt.board.ledger().task_set_assignee(legacy_task.id, Some(worker.id), TEST_NOW).unwrap();
+        rt.board.ledger().task_set_state(legacy_task.id, TaskState::Working, TEST_NOW).unwrap();
+        let legacy_grant = grant_live(&rt, &worker, Some(legacy_task.id), "legacy");
+        let BoardReply::NativeSpec { spec: legacy_spec } = rt
+            .handle(Some(&legacy_grant), None, None, None, BoardCall::NativeSpecGet { slug: "native-specs".into() })
+            .unwrap()
+        else {
+            panic!("expected NativeSpec");
+        };
+        assert!(!legacy_spec.blind_projected);
+        assert!(legacy_spec.linked_memory.is_empty());
+
+        // Counsel is refused BrowserRun / BrowserDiagnose with NotAllowed.
+        assert!(matches!(
+            rt.handle(
+                Some(&counsel_grant),
+                None,
+                None,
+                None,
+                BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::Inspect },
+            ),
+            Err(BoardError::NotAllowed(_))
+        ));
+
+        // BrowserRun/BrowserDiagnose execute OUTSIDE `self.turn`, NEVER write/replay operation_receipts
+        // even with manual `op_id`, NEVER rearm failed_starts, NEVER touch board change, NEVER persist session.
+        rt.slots().entry(PaneKey::own(chief.id)).or_default().failed_starts = 2;
+        let change_before = rt.all_changed();
+        let chief_scope = format!("member:{}", chief.id);
+        // Pre-seed a receipt under `manual-browser-op-1`: BrowserRun MUST ignore it (never replay!).
+        rt.board
+            .ledger()
+            .operation_receipt_put(
+                &chief_scope,
+                "manual-browser-op-1",
+                "sentinel-digest",
+                "{\"reply\":\"ok\"}",
+                TEST_NOW,
+            )
+            .unwrap();
+
+        let _hold_turn = rt.turn.lock().unwrap();
+        let rt_bg = Arc::clone(&rt);
+        let chief_grant_bg = chief_grant.clone();
+        let (run_res, diag_res) = std::thread::spawn(move || {
+            let r1 = rt_bg.handle(
+                Some(&chief_grant_bg),
+                None,
+                Some("fake-session-should-not-persist"),
+                Some("manual-browser-op-1"),
+                BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::Inspect },
+            );
+            let r2 = rt_bg.handle(
+                Some(&chief_grant_bg),
+                None,
+                Some("fake-session-should-not-persist"),
+                Some("manual-browser-op-2"),
+                BoardCall::BrowserDiagnose {
+                    target: BrowserTarget::Isolated,
+                    kind: BrowserDiagnosticKind::InternalTraceMetrics,
+                    url: None,
+                },
+            );
+            (r1, r2)
+        })
+        .join()
+        .unwrap();
+        drop(_hold_turn);
+
+        assert!(matches!(run_res, Err(BoardError::Refused(_))));
+        assert!(matches!(diag_res, Err(BoardError::Refused(_))));
+        assert!(
+            rt.board.ledger().operation_receipt_get(&chief_scope, "manual-browser-op-2").unwrap().is_none(),
+            "BrowserDiagnose must never write an operation receipt"
+        );
+        let slot = rt.slots();
+        let chief_slot = slot.get(&PaneKey::own(chief.id)).unwrap();
+        assert_eq!(chief_slot.failed_starts, 2);
+        assert_eq!(chief_slot.live.as_ref().unwrap().named_by_the_agent, None);
+        drop(slot);
+        assert_eq!(rt.all_changed(), change_before);
+
+        // Archived project: refuses Person writes and agent reads, while allowing Person read/export.
+        rt.board.ledger().project_set_archived(project.id, Some(TEST_NOW + 1)).unwrap();
+        assert!(matches!(
+            rt.handle(
+                None,
+                Some(&project.slug),
+                None,
+                Some("op-arch-write"),
+                BoardCall::NativeSpecSetStatus { slug: "native-specs".into(), status: NativeSpecStatus::Active },
+            ),
+            Err(BoardError::Refused(_))
+        ));
+        assert!(matches!(
+            rt.handle(Some(&chief_grant), None, None, None, BoardCall::NativeSpecList { status: None }),
+            Err(BoardError::NotAllowed(_))
+        ));
+        assert!(matches!(
+            rt.handle(None, Some(&project.slug), None, None, BoardCall::NativeSpecExport { slug: None }),
+            Ok(BoardReply::NativeSpecExport { .. })
+        ));
+    }
+
+    /// `T-1549` Blocker 1 end-to-end host dispatch test: invalid UTF-8 bytes in an unlinked spec's
+    /// `milestones_json` or a linked spec's `body_md`/`accepted_by` MUST NOT break uniform
+    /// `NotAllowed` or blind `NativeSpecGet` neutral projection through `BoardRuntime::handle`.
+    #[tokio::test]
+    async fn t1549_blind_spec_get_host_dispatch_ignores_corrupted_non_allowlisted_columns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rt, db_path) = file_runtime_at(tmp.path(), Arc::new(ManualClock::at(TEST_NOW)));
+        let project = project_of(&rt, tmp.path(), "blindcorrupt");
+        let reviewer = member_on(&rt, &project, "r1", MemberRole::Reviewer, "mock", None, None);
+
+        let blind_task =
+            rt.board.ledger().task_add_with_blind(project.id, "Blind check", "neutral", true, TEST_NOW).unwrap();
+        rt.board.ledger().task_set_assignee(blind_task.id, Some(reviewer.id), TEST_NOW).unwrap();
+        rt.board.ledger().task_set_state(blind_task.id, TaskState::Working, TEST_NOW).unwrap();
+        let blind_grant = grant_live(&rt, &reviewer, Some(blind_task.id), "blind-corrupt");
+
+        // Create both linked and unlinked specs, accept criterion 1 on the linked spec.
+        rt.handle(
+            None,
+            Some(&project.slug),
+            None,
+            Some("op-linked"),
+            BoardCall::NativeSpecCreate {
+                slug: "linked-spec".into(),
+                title: "Linked".into(),
+                priority: NativeSpecPriority::High,
+                objective: "Neutral objective".into(),
+                body_md: "Secret verdict".into(),
+                milestones: vec![],
+                criteria: vec![SpecCriterionInput { seq: None, text: "Neutral requirement".into() }],
+            },
+        )
+        .unwrap();
+        rt.handle(
+            None,
+            Some(&project.slug),
+            None,
+            Some("op-link-t"),
+            BoardCall::NativeSpecLinkTask {
+                slug: "linked-spec".into(),
+                task_id: cf_proto::board::task_label(blind_task.id),
+            },
+        )
+        .unwrap();
+        rt.handle(
+            None,
+            Some(&project.slug),
+            None,
+            Some("op-accept-1"),
+            BoardCall::NativeSpecCriterionAccept { slug: "linked-spec".into(), seq: 1, accepted: true },
+        )
+        .unwrap();
+        rt.handle(
+            None,
+            Some(&project.slug),
+            None,
+            Some("op-unlinked"),
+            BoardCall::NativeSpecCreate {
+                slug: "unlinked-corrupt".into(),
+                title: "Unlinked".into(),
+                priority: NativeSpecPriority::Low,
+                objective: "Other".into(),
+                body_md: "Other secret".into(),
+                milestones: vec![],
+                criteria: vec![],
+            },
+        )
+        .unwrap();
+
+        // Corrupt non-allowlisted columns directly on the SQLite file.
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE project_specs SET milestones_json = CAST(X'FF' AS TEXT) WHERE project_id = ?1 AND slug = 'unlinked-corrupt'",
+            [project.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE project_specs SET body_md = CAST(X'FF' AS TEXT), milestones_json = CAST(X'FF' AS TEXT) \
+             WHERE project_id = ?1 AND slug = 'linked-spec'",
+            [project.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE spec_criteria SET accepted_by = CAST(X'FF' AS TEXT) \
+             WHERE spec_id = (SELECT id FROM project_specs WHERE project_id = ?1 AND slug = 'linked-spec')",
+            [project.id],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Unlinked corrupted spec returns identical uniform `NotAllowed` as a nonexistent slug.
+        let err_unlinked = rt
+            .handle(Some(&blind_grant), None, None, None, BoardCall::NativeSpecGet { slug: "unlinked-corrupt".into() })
+            .unwrap_err();
+        let err_missing = rt
+            .handle(Some(&blind_grant), None, None, None, BoardCall::NativeSpecGet { slug: "no-such-spec".into() })
+            .unwrap_err();
+        assert_eq!(err_unlinked.to_string(), err_missing.to_string());
+        assert!(matches!(err_unlinked, BoardError::NotAllowed(_)));
+
+        // Linked spec with corrupted non-allowlisted columns still succeeds with neutral fields only.
+        let BoardReply::NativeSpec { spec } = rt
+            .handle(Some(&blind_grant), None, None, None, BoardCall::NativeSpecGet { slug: "linked-spec".into() })
+            .unwrap()
+        else {
+            panic!("expected BoardReply::NativeSpec");
+        };
+        assert!(spec.blind_projected);
+        assert_eq!(spec.slug, "linked-spec");
+        assert_eq!(spec.title, "Linked");
+        assert_eq!(spec.objective, "Neutral objective");
+        assert!(spec.body_md.is_empty());
+        assert!(spec.milestones.is_empty());
+        assert_eq!(spec.criteria.len(), 1);
+        assert_eq!(spec.criteria[0].seq, 1);
+        assert_eq!(spec.criteria[0].text, "Neutral requirement");
+        assert!(!spec.criteria[0].accepted);
+        assert_eq!(spec.criteria[0].accepted_by, None);
+    }
+}

@@ -14,6 +14,8 @@ pub use memory::{
 mod messages;
 mod projects;
 mod routing;
+pub mod specs;
+pub use specs::{project_spec_blind, NativeSpecCreateInput, NativeSpecUpdateInput};
 mod tasks;
 pub use tasks::{ExhaustedDispatch, ExhaustedStage, TaskNewOptions};
 mod views;

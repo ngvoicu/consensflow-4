@@ -1,0 +1,426 @@
+//! Per-host capability settings (`Browser Use` / `Computer Use`), 6-harness verification view,
+//! authenticated CF4 browser handover/viewer contracts, and single vendor-neutral browser control
+//! wire types (`BCU-07`, `BCU-08`).
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+/// The two per-host agent capabilities configured in host Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum CapabilityKind {
+    BrowserUse,
+    ComputerUse,
+}
+
+impl CapabilityKind {
+    pub const ALL: [Self; 2] = [Self::BrowserUse, Self::ComputerUse];
+
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::BrowserUse => "browserUse",
+            Self::ComputerUse => "computerUse",
+        }
+    }
+
+    pub fn from_word(text: &str) -> Option<Self> {
+        match text {
+            "browserUse" | "browser_use" | "browser-use" => Some(Self::BrowserUse),
+            "computerUse" | "computer_use" | "computer-use" => Some(Self::ComputerUse),
+            _ => None,
+        }
+    }
+}
+
+/// Per-host choice for one capability: keep the harness's native integration or use ConsensFlow's
+/// host-managed integration (no separate `Disabled` mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum CapabilityMode {
+    #[default]
+    Native,
+    ConsensFlow,
+}
+
+impl CapabilityMode {
+    pub const ALL: [Self; 2] = [Self::Native, Self::ConsensFlow];
+
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::ConsensFlow => "consensflow",
+        }
+    }
+
+    pub fn from_word(text: &str) -> Option<Self> {
+        match text {
+            "native" => Some(Self::Native),
+            "consensflow" => Some(Self::ConsensFlow),
+            _ => None,
+        }
+    }
+}
+
+/// Persisted per-host capability settings (`app_settings['host_capabilities']`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HostCapabilitiesSettings {
+    #[serde(default)]
+    pub browser_use: CapabilityMode,
+    #[serde(default)]
+    pub computer_use: CapabilityMode,
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub revision: u64,
+}
+
+/// Observed verification / usability state for one `(harness, capability)` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum HarnessCapabilityState {
+    Enabled,
+    Working,
+    Unverified,
+    Unavailable,
+    Unsupported,
+}
+
+/// Which integration a newly launched terminal for this harness actually receives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum HarnessEffectiveIntegration {
+    Native,
+    ConsensFlow,
+    None,
+}
+
+/// One row in the host's 6-harness × 2-capability (12-row) status table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HarnessCapabilityRow {
+    pub harness: String,
+    pub capability: CapabilityKind,
+    pub chosen: CapabilityMode,
+    pub effective_integration: HarnessEffectiveIntegration,
+    pub machine_label: String,
+    pub state: HarnessCapabilityState,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub remediation: Option<String>,
+    #[serde(default)]
+    pub needs_relaunch: bool,
+    #[serde(default)]
+    pub detected_conflicts: Vec<String>,
+}
+
+/// Complete per-host capability settings & 12-row verification snapshot returned by
+/// `HostRequest::HostCapabilitiesGet`, `HostCapabilitiesSet`, and `HostCapabilitiesVerify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HostCapabilitiesView {
+    pub settings: HostCapabilitiesSettings,
+    pub rows: Vec<HarnessCapabilityRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub verified_at_ms: Option<u64>,
+    pub host_platform: String,
+    pub is_headless: bool,
+    pub auth_browser_supported: bool,
+}
+
+/// Lifecycle state of a project's CF4-managed persistent authenticated browser session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum BrowserAuthState {
+    #[default]
+    Idle,
+    AwaitingLogin,
+    Authenticated,
+    Expired,
+    Stopped,
+}
+
+/// Owner-facing status snapshot of a project's authenticated CF4 browser handover session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BrowserAuthSessionView {
+    pub project_slug: String,
+    pub state: BrowserAuthState,
+    /// Plain-language boundary notice when other same-user processes could observe the profile or
+    /// display (`m-4556`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub same_user_notice: Option<String>,
+    pub interactive_viewer_available: bool,
+    pub viewer_token_active: bool,
+    #[ts(type = "number")]
+    pub updated_at_ms: u64,
+}
+
+/// Active interactive remote browser viewer session (e.g. headless Linux Xvnc-over-SSH stream).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BrowserViewerView {
+    pub viewer_id: String,
+    pub project_slug: String,
+    pub active: bool,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// Owner input forwarded over the authenticated SSH channel to a remote interactive browser viewer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[ts(export)]
+pub enum BrowserViewerInputEvent {
+    MouseMove {
+        x: u16,
+        y: u16,
+    },
+    MouseButton {
+        x: u16,
+        y: u16,
+        button: u8,
+        pressed: bool,
+    },
+    Wheel {
+        x: u16,
+        y: u16,
+        dx: i32,
+        dy: i32,
+    },
+    Key {
+        key: String,
+        pressed: bool,
+        #[serde(default)]
+        modifiers: u8,
+    },
+    Text {
+        text: String,
+    },
+    Resize {
+        width: u16,
+        height: u16,
+    },
+}
+
+/// Browser target selected for a single CF4 Browser tool call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum BrowserTarget {
+    #[default]
+    Isolated,
+    Authenticated,
+}
+
+/// Vendor-neutral operation accepted by the single CF4 Browser control interface (`eval-bcu-04`).
+/// Never exposes arbitrary script execution, raw CDP endpoints, or host profile paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "action", rename_all = "camelCase")]
+#[ts(export)]
+pub enum BrowserAction {
+    Open {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        viewport: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        color_scheme: Option<String>,
+    },
+    Inspect,
+    Click {
+        element_ref: String,
+    },
+    Fill {
+        element_ref: String,
+        value: String,
+    },
+    Press {
+        key: String,
+    },
+    Wait {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        selector: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        timeout_ms: Option<u32>,
+    },
+    SelectTab {
+        tab_ref: String,
+    },
+    CloseTab {
+        tab_ref: String,
+    },
+    CloseSession,
+}
+
+/// Structured, compact failure diagnostics returned on browser action failure (`m-4533`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BrowserFailureDiagnostics {
+    pub failing_step: String,
+    #[serde(default)]
+    pub console_errors: Vec<String>,
+    #[serde(default)]
+    pub failed_requests: Vec<String>,
+    #[serde(default)]
+    pub dom_changes: Vec<String>,
+}
+
+/// Bounded typed reply returned by `BoardCall::BrowserRun`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BrowserActionResult {
+    pub ok: bool,
+    pub target: BrowserTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tab_ref: Option<String>,
+    #[serde(default)]
+    pub open_tabs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub observation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub failure: Option<BrowserFailureDiagnostics>,
+}
+
+/// Strictly allowlisted diagnostic operation run privately inside `cf-host` (`m-4533`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum BrowserDiagnosticKind {
+    LighthousePerformanceSeo,
+    InternalTraceMetrics,
+}
+
+/// Compact typed diagnostic result returned by `BoardCall::BrowserDiagnose`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BrowserDiagnosticResult {
+    pub kind: BrowserDiagnosticKind,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub performance_score: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub seo_score: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub accessibility_score: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub best_practices_score: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub lcp_ms: Option<u32>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub issues: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capability_mode_and_settings_wire_round_trip() {
+        let default = HostCapabilitiesSettings::default();
+        assert_eq!(
+            default,
+            HostCapabilitiesSettings {
+                browser_use: CapabilityMode::Native,
+                computer_use: CapabilityMode::Native,
+                revision: 0
+            }
+        );
+        let wire = serde_json::json!({
+            "browserUse": "consensflow",
+            "computerUse": "native",
+            "revision": 3
+        });
+        let decoded: HostCapabilitiesSettings = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            decoded,
+            HostCapabilitiesSettings {
+                browser_use: CapabilityMode::ConsensFlow,
+                computer_use: CapabilityMode::Native,
+                revision: 3,
+            }
+        );
+        assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+
+        for mode in CapabilityMode::ALL {
+            assert_eq!(CapabilityMode::from_word(mode.word()), Some(mode));
+            assert_eq!(serde_json::to_value(mode).unwrap(), serde_json::json!(mode.word()));
+        }
+        for kind in CapabilityKind::ALL {
+            assert_eq!(CapabilityKind::from_word(kind.word()), Some(kind));
+            assert_eq!(serde_json::to_value(kind).unwrap(), serde_json::json!(kind.word()));
+        }
+    }
+
+    #[test]
+    fn browser_action_and_diagnostic_contracts_round_trip() {
+        let action = BrowserAction::Open {
+            url: "http://127.0.0.1:3000".to_owned(),
+            viewport: Some("1280x720".to_owned()),
+            color_scheme: Some("dark".to_owned()),
+        };
+        let encoded = serde_json::to_value(&action).unwrap();
+        assert_eq!(encoded["action"], "open");
+        assert_eq!(serde_json::from_value::<BrowserAction>(encoded).unwrap(), action);
+
+        let diag = BrowserDiagnosticResult {
+            kind: BrowserDiagnosticKind::LighthousePerformanceSeo,
+            ok: true,
+            url: Some("http://127.0.0.1:3000".to_owned()),
+            performance_score: Some(98),
+            seo_score: Some(100),
+            accessibility_score: Some(95),
+            best_practices_score: Some(96),
+            lcp_ms: Some(180),
+            summary: "Lighthouse completed cleanly.".to_owned(),
+            issues: Vec::new(),
+        };
+        let diag_val = serde_json::to_value(&diag).unwrap();
+        assert_eq!(diag_val["kind"], "lighthousePerformanceSeo");
+        assert_eq!(serde_json::from_value::<BrowserDiagnosticResult>(diag_val).unwrap(), diag);
+
+        let viewer_ev = BrowserViewerInputEvent::Wheel { x: 100, y: 200, dx: 0, dy: -120 };
+        let ev_val = serde_json::to_value(&viewer_ev).unwrap();
+        assert_eq!(ev_val["kind"], "wheel");
+        assert_eq!(serde_json::from_value::<BrowserViewerInputEvent>(ev_val).unwrap(), viewer_ev);
+    }
+}

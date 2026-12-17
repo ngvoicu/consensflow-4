@@ -21,6 +21,7 @@ pub mod doctor;
 pub mod mcp;
 mod member_mcp;
 pub mod render;
+pub mod specs_cmd;
 
 use args::{Command, Invocation, RulesBlock, SessionRoleMode, TextSource};
 
@@ -308,6 +309,21 @@ fn needs_of(call: &BoardCall) -> Vec<Need> {
                         sent again, and whether the first try was done is not known (see cf4 board). Update \
                         ConsensFlow and restart its host before trying again",
     };
+    let native_specs = || Need {
+        capability: cf_proto::NATIVE_SPECS_CAPABILITY,
+        refused: "this host does not support native specs (it is of a ConsensFlow from before native specs): \
+                  nothing was sent. Update ConsensFlow and restart its host, then try again",
+        refused_again: "it was reached again, but no longer supports native specs: nothing was sent again, and \
+                        whether the first try was done is not known. Update ConsensFlow and restart its host \
+                        before trying again",
+    };
+    let browser_use = || Need {
+        capability: cf_proto::BROWSER_USE_CAPABILITY,
+        refused: "this host does not support CF4 browser use (it is of a ConsensFlow from before browser use): \
+                  nothing was sent. Update ConsensFlow and restart its host, then try again",
+        refused_again: "it was reached again, but no longer supports CF4 browser use: nothing was sent again. \
+                        Update ConsensFlow and restart its host before trying again",
+    };
     match call {
         BoardCall::ProjectArchive | BoardCall::ProjectRestore => needs.push(Need {
             capability: cf_proto::host::PROJECT_ARCHIVE_CAPABILITY,
@@ -342,6 +358,22 @@ fn needs_of(call: &BoardCall) -> Vec<Need> {
         BoardCall::TaskEdit { checks: Some(_), .. } => {
             needs.push(task_checks());
         }
+        BoardCall::NativeSpecList { .. }
+        | BoardCall::NativeSpecGet { .. }
+        | BoardCall::NativeSpecExport { .. }
+        | BoardCall::NativeSpecCreate { .. }
+        | BoardCall::NativeSpecUpdate { .. }
+        | BoardCall::NativeSpecSetStatus { .. }
+        | BoardCall::NativeSpecCriterionAccept { .. }
+        | BoardCall::NativeSpecLinkTask { .. }
+        | BoardCall::NativeSpecUnlinkTask { .. }
+        | BoardCall::NativeSpecLinkMemory { .. }
+        | BoardCall::NativeSpecUnlinkMemory { .. } => {
+            needs.push(native_specs());
+        }
+        BoardCall::BrowserRun { .. } | BoardCall::BrowserDiagnose { .. } => {
+            needs.push(browser_use());
+        }
         _ => {}
     }
     needs
@@ -365,6 +397,8 @@ fn check_host_identity_retry(
         Draft(&'a str),
         MemoryRead,
         W2bWrite,
+        NativeSpecRead,
+        NativeSpecWrite,
     }
     let kind = match call {
         BoardCall::MessageApprove { message_id, .. }
@@ -377,6 +411,17 @@ fn check_host_identity_retry(
         | BoardCall::TaskNew { checks: Some(_), .. }
         | BoardCall::TaskNew { blind: true, .. }
         | BoardCall::TaskEdit { checks: Some(_), .. } => Kind::W2bWrite,
+        BoardCall::NativeSpecList { .. } | BoardCall::NativeSpecGet { .. } | BoardCall::NativeSpecExport { .. } => {
+            Kind::NativeSpecRead
+        }
+        BoardCall::NativeSpecCreate { .. }
+        | BoardCall::NativeSpecUpdate { .. }
+        | BoardCall::NativeSpecSetStatus { .. }
+        | BoardCall::NativeSpecCriterionAccept { .. }
+        | BoardCall::NativeSpecLinkTask { .. }
+        | BoardCall::NativeSpecUnlinkTask { .. }
+        | BoardCall::NativeSpecLinkMemory { .. }
+        | BoardCall::NativeSpecUnlinkMemory { .. } => Kind::NativeSpecWrite,
         _ => return Ok(()),
     };
     let why = match (host_id(original), host_id(fresh)) {
@@ -403,6 +448,15 @@ fn check_host_identity_retry(
             "the connection closed before a reply and {why}. The request was not repeated. \
              Its outcome is not known. Verify you are connected to the original host and inspect \
              the original board before trying again."
+        ),
+        Kind::NativeSpecRead => format!(
+            "the connection closed before a reply and {why}. The spec request was not repeated. \
+             Verify you are connected to the original host and try again."
+        ),
+        Kind::NativeSpecWrite => format!(
+            "the connection closed before a reply and {why}. The spec update was not repeated. \
+             Its outcome is not known. Verify you are connected to the original host and inspect \
+             project specs before trying again."
         ),
     };
     Err(CallError::transport(TransportKind::Closed, message))

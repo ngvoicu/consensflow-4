@@ -42,6 +42,29 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
             | BoardCall::MessageDecline { .. }
             | BoardCall::CounselCopy { .. }
             | BoardCall::MemorySave { .. }
+            | BoardCall::NativeSpecCreate { .. }
+            | BoardCall::NativeSpecUpdate { .. }
+            | BoardCall::NativeSpecSetStatus { .. }
+            | BoardCall::NativeSpecCriterionAccept { .. }
+            | BoardCall::NativeSpecLinkTask { .. }
+            | BoardCall::NativeSpecUnlinkTask { .. }
+            | BoardCall::NativeSpecLinkMemory { .. }
+            | BoardCall::NativeSpecUnlinkMemory { .. }
+    )
+}
+
+fn is_incarnation_scoped_receipt(call: &BoardCall) -> bool {
+    matches!(
+        call,
+        BoardCall::MemorySave { .. }
+            | BoardCall::NativeSpecCreate { .. }
+            | BoardCall::NativeSpecUpdate { .. }
+            | BoardCall::NativeSpecSetStatus { .. }
+            | BoardCall::NativeSpecCriterionAccept { .. }
+            | BoardCall::NativeSpecLinkTask { .. }
+            | BoardCall::NativeSpecUnlinkTask { .. }
+            | BoardCall::NativeSpecLinkMemory { .. }
+            | BoardCall::NativeSpecUnlinkMemory { .. }
     )
 }
 
@@ -357,11 +380,11 @@ impl BoardRuntime {
         op_id: Option<&str>,
         call: &BoardCall,
     ) -> Option<(String, String, String)> {
-        if only_looks(call) {
+        if only_looks(call) || matches!(call, BoardCall::BrowserRun { .. } | BoardCall::BrowserDiagnose { .. }) {
             return None;
         }
         let id = op_id.filter(|id| !id.is_empty())?;
-        if matches!(call, BoardCall::MemorySave { .. }) {
+        if is_incarnation_scoped_receipt(call) {
             let proj = self.project_for(caller, project).ok()?;
             let scope = cf_ledger::project_incarnation_receipt_scope(&proj, &caller_scope(caller));
             let digest = request_digest_with_incarnation(project, Some((proj.id, proj.created_at_ms)), call);
@@ -384,9 +407,13 @@ impl BoardRuntime {
         let own_task_ok =
             |task_id: &Option<String>| task_id.as_deref().is_none_or(|raw| parse_label('T', raw) == Some(own_blind.id));
         match call {
-            BoardCall::Inbox | BoardCall::Started | BoardCall::RoleBrief | BoardCall::Show { .. } => {
-                Ok(Some(own_blind))
-            }
+            BoardCall::Inbox
+            | BoardCall::Started
+            | BoardCall::RoleBrief
+            | BoardCall::Show { .. }
+            | BoardCall::NativeSpecGet { .. }
+            | BoardCall::BrowserRun { target: cf_proto::BrowserTarget::Isolated, .. }
+            | BoardCall::BrowserDiagnose { target: cf_proto::BrowserTarget::Isolated, .. } => Ok(Some(own_blind)),
             BoardCall::TaskShow { task_id }
             | BoardCall::TaskFinish { task_id, .. }
             | BoardCall::Ask { task_id, .. }
@@ -473,7 +500,19 @@ impl BoardRuntime {
             | BoardCall::MessageApprove { .. }
             | BoardCall::MessageRevise { .. }
             | BoardCall::MessageDecline { .. }
-            | BoardCall::CounselCopy { .. } => deny(),
+            | BoardCall::CounselCopy { .. }
+            | BoardCall::BrowserRun { target: cf_proto::BrowserTarget::Authenticated, .. }
+            | BoardCall::BrowserDiagnose { target: cf_proto::BrowserTarget::Authenticated, .. }
+            | BoardCall::NativeSpecList { .. }
+            | BoardCall::NativeSpecExport { .. }
+            | BoardCall::NativeSpecCreate { .. }
+            | BoardCall::NativeSpecUpdate { .. }
+            | BoardCall::NativeSpecSetStatus { .. }
+            | BoardCall::NativeSpecCriterionAccept { .. }
+            | BoardCall::NativeSpecLinkTask { .. }
+            | BoardCall::NativeSpecUnlinkTask { .. }
+            | BoardCall::NativeSpecLinkMemory { .. }
+            | BoardCall::NativeSpecUnlinkMemory { .. } => deny(),
         }
     }
 
@@ -825,6 +864,34 @@ impl BoardRuntime {
         if matches!(call, BoardCall::CounselCopy { .. }) && caller != Caller::Person {
             return Err(BoardError::NotAllowed("only the user may send a copy to Counsel".to_owned()));
         }
+        let is_browser_call = matches!(call, BoardCall::BrowserRun { .. } | BoardCall::BrowserDiagnose { .. });
+        if is_browser_call {
+            if matches!(&caller, Caller::Member(member) if member.role.is_counsel()) {
+                return Err(BoardError::NotAllowed("Counsel is read-only and cannot invoke browser tools".to_owned()));
+            }
+            if let Caller::Member(member) = &caller {
+                let key = self.key_of_caller(member);
+                let has_live = self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some();
+                if !has_live {
+                    return Err(BoardError::Refused(format!(
+                        "{}'s terminal is gone: what was asked from it is not carried out",
+                        member.name
+                    )));
+                }
+            }
+            // Dispatch browser actions completely OUTSIDE `self.turn` so slow browser operations
+            // never block `Stop` or concurrent board calls, and skip receipts/replay, session
+            // proofs, `rearm_failed_starts`, `touched`, and `wake.notify_one()` (`BCU-08`).
+            drop(auth);
+            let in_project = self.project_for(&caller, project)?;
+            if in_project.archived {
+                return Err(BoardError::Refused(
+                    "this project is archived: browser tools cannot run on an archived project".to_owned(),
+                ));
+            }
+            let reply = self.handle_browser_call(&caller, &in_project, call)?;
+            return Ok((caller, reply));
+        }
         let looks = only_looks(&call);
         let is_explicit_task_read = matches!(call, BoardCall::Show { .. } | BoardCall::TaskShow { .. });
         let saving_memory = matches!(call, BoardCall::MemorySave { .. });
@@ -931,9 +998,9 @@ impl BoardRuntime {
             caller = self.held_caller_again(&caller, pass)?;
         }
         if !looks {
-            // Recompute incarnation-bound `MemorySave` receipt key under `self.turn` so a project
-            // removed & recreated while waiting on `self.turn` never matches a stale incarnation.
-            if saving_memory {
+            // Recompute incarnation-bound receipt key under `self.turn` so a project removed &
+            // recreated while waiting on `self.turn` never matches a stale incarnation.
+            if is_incarnation_scoped_receipt(&call) {
                 receipt_key = self.receipt_key_for(&caller, project, op_id, &call);
             }
             if let Some(reply) = replay(&receipt_key)? {
@@ -1247,6 +1314,7 @@ impl BoardRuntime {
                     let archiving = matches!(other, BoardCall::ProjectArchive | BoardCall::ProjectRestore);
                     // Reading what waits for the person is no act on the team either.
                     if caller == Caller::Person
+                        && !project.archived
                         && !looks
                         && !dismissing
                         && !starting
@@ -3441,6 +3509,20 @@ impl BoardRuntime {
                 )?;
                 Ok(BoardReply::MemorySaved { saved })
             }
+            call @ (BoardCall::BrowserRun { .. } | BoardCall::BrowserDiagnose { .. }) => {
+                self.handle_browser_call(caller, project, call)
+            }
+            call @ (BoardCall::NativeSpecList { .. }
+            | BoardCall::NativeSpecGet { .. }
+            | BoardCall::NativeSpecExport { .. }
+            | BoardCall::NativeSpecCreate { .. }
+            | BoardCall::NativeSpecUpdate { .. }
+            | BoardCall::NativeSpecSetStatus { .. }
+            | BoardCall::NativeSpecCriterionAccept { .. }
+            | BoardCall::NativeSpecLinkTask { .. }
+            | BoardCall::NativeSpecUnlinkTask { .. }
+            | BoardCall::NativeSpecLinkMemory { .. }
+            | BoardCall::NativeSpecUnlinkMemory { .. }) => self.handle_native_spec(caller, project, call),
         }
     }
 

@@ -148,7 +148,16 @@ class FixtureLink implements Link {
     kind: "connected",
     hostVersion: "made up",
     since: 1,
-    host: { hostId: "made-up", bootId: "made-up", os: "macos", arch: "aarch64", hostname: "demo", homeDir: "/Users/demo", pathSep: "/", capabilities: ["project-archive", "global-rules"] },
+    host: {
+      hostId: "made-up",
+      bootId: "made-up",
+      os: "macos",
+      arch: "aarch64",
+      hostname: "demo",
+      homeDir: "/Users/demo",
+      pathSep: "/",
+      capabilities: ["project-archive", "global-rules", "host-capabilities", "browser-use", "native-specs"],
+    },
   };
   private nextMessageSeq = LOG.length;
   private projects = PROJECTS.map((one) => ({ ...one }));
@@ -284,9 +293,53 @@ class FixtureLink implements Link {
             };
             return { kind: "board", reply: { reply: "message", message: sent } };
           }
+          case "nativeSpecList":
+            return { kind: "board", reply: { reply: "nativeSpecs", specs: [] } };
+          case "nativeSpecExport":
+            return {
+              kind: "board",
+              reply: {
+                reply: "nativeSpecExport",
+                bundle: { projectSlug: request.project ?? "pantry", exportedAtMs: Date.now(), specCount: 0, files: [] },
+              },
+            };
           default:
             return { kind: "error", code: "made-up", message: "this is a preview with made-up data: nothing is changed" };
         }
+      case "hostCapabilitiesGet":
+      case "hostCapabilitiesSet":
+      case "hostCapabilitiesVerify":
+        return {
+          kind: "hostCapabilities",
+          view: {
+            settings: { browserUse: "native", computerUse: "native", revision: 0 },
+            rows: [],
+            hostPlatform: "macos/aarch64",
+            isHeadless: false,
+            authBrowserSupported: true,
+          },
+        };
+      case "browserAuthStatus":
+      case "browserAuthOpen":
+      case "browserAuthResume":
+      case "browserAuthStop":
+      case "browserAuthClear":
+        return {
+          kind: "browserAuth",
+          session: {
+            projectSlug: request.project_slug,
+            state: "idle",
+            interactiveViewerAvailable: false,
+            viewerTokenActive: false,
+            updatedAtMs: Date.now(),
+          },
+        };
+      case "browserViewerStart":
+        return { kind: "error", code: "browser-unavailable", message: "preview mode has no live browser viewer" };
+      case "browserViewerInput":
+        return { kind: "browserViewerAck" };
+      case "browserViewerStop":
+        return { kind: "browserViewerStopped" };
       default:
         return { kind: "ok" };
     }
