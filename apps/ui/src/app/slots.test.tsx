@@ -199,7 +199,7 @@ const cell = (page: HTMLElement, slot: string) => {
 };
 /** Whether `first` comes before `second` in the page. */
 const before = (first: Element, second: Element) => Boolean(first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING);
-const TIERED_ROWS = ["worker", "frontend", "architect", "advisor", "reviewer", "tester"];
+const TIERED_ROWS = ["worker", "frontend", "architect", "reviewer", "tester"];
 /**
  * The owner's structure for Team slots, the same in both dialogs: Leads above the tier table
  * and image designer below it, each outside the table with no cell, column or tier heading of
@@ -1366,6 +1366,78 @@ describe("New project: the team's slots", () => {
   });
 });
 
+describe("Architect / Advisor: one role, one row of slots", () => {
+  /** A member the host still names an Advisor, and one it projects to Architect with the stored word beside it. */
+  const legacy = [
+    member("chief", { role: "chief", tier: null }),
+    member("ar1", { role: "architect", tier: "complex" }),
+    member("ad1", { role: "advisor", tier: "complex" }),
+    member("ad2", { role: "architect", storedRole: "advisor", tier: "light" }),
+  ];
+
+  it("offers one row for the role in both dialogs, named in full, and no Advisor row or choice", async () => {
+    for (const page of [
+      await drawn(<ProjectSettingsDialog bridge={bridge} board={board(legacy)} onChanged={() => undefined} onClose={() => undefined} />),
+      await drawn(<NewProjectDialog bridge={bridge} onStarted={() => undefined} onClose={() => undefined} />),
+    ]) {
+      const rows = [...page.querySelectorAll<HTMLTableRowElement>("table.slots tbody tr[data-role]")];
+      expect(rows.map((row) => row.getAttribute("data-role"))).toEqual(TIERED_ROWS);
+      expect(rows.map((row) => words(row.querySelector("th[scope='row']")))).toEqual([
+        "worker",
+        "frontend designer",
+        "architect / advisor",
+        "reviewer",
+        "tester",
+      ]);
+      expect(page.querySelector("[data-role='advisor'], [aria-label$='advisor slot']:not([aria-label*='architect'])")).toBeNull();
+      expect(button(page, "Hire critical architect / advisor")).toBeTruthy();
+    }
+  });
+
+  it("holds a member hired as an Advisor in the Architect / Advisor slot of its tier, with what it was hired as said and never chosen", async () => {
+    const page = await drawn(<ProjectSettingsDialog bridge={bridge} board={board(legacy)} onChanged={() => undefined} onClose={() => undefined} />);
+    // One pool for the tier: the Architect and the Advisor are counted together.
+    const complex = cell(page, "complex architect / advisor");
+    expect([...complex.querySelectorAll(".slot-holder")].map((card) => card.getAttribute("data-member"))).toEqual(["ar1", "ad1"]);
+    expect(words(complex.querySelector(".slot-count"))).toBe("2× 2/5");
+    expect(words(button(complex, "Hire another complex architect / advisor"))).toBe("+ Hire (2/5)");
+    const said = (name: string) => words(page.querySelector(`.slot-holder[data-member='${name}'] .slot-hired-as`));
+    expect(said("ar1")).toBe("");
+    expect(said("ad1")).toBe("hired as advisor");
+    expect(said("ad2")).toBe("hired as advisor");
+    const note = page.querySelector<HTMLElement>(".slot-holder[data-member='ad2'] .slot-hired-as")!;
+    expect(note.title).toBe("Hired as an Advisor before the Architect and Advisor roles became one. It works as an Architect / Advisor.");
+    expect(note.closest("button, select, label")).toBeNull();
+    expect(cell(page, "light architect / advisor").querySelector(".slot-holder")?.getAttribute("data-member")).toBe("ad2");
+
+    // Edited like any other of its slot: the role as a badge, no way to pick Advisor or Architect.
+    await press(complex, "Edit ad1");
+    const form = page.querySelector("tr[data-role='architect'] + tr.slot-open-row form")!;
+    expect(words(form.querySelector(".slot-badge"))).toBe("Role: architect / advisor");
+    expect(form.querySelector("select[aria-label^='Role of']")).toBeNull();
+    expect((field(page, "Tier of ad1") as HTMLSelectElement).value).toBe("complex");
+  });
+
+  it("counts both words toward the one limit: five in a tier hides Hire, whichever they were hired as", async () => {
+    const five = [
+      ...["ar1", "ar2", "ar3"].map((name) => member(name, { role: "architect" as const })),
+      ...["ad1", "ad2"].map((name) => member(name, { role: "advisor" as const })),
+    ];
+    const page = await drawn(
+      <ProjectSettingsDialog
+        bridge={bridge}
+        board={board([member("chief", { role: "chief", tier: null }), ...five])}
+        onChanged={() => undefined}
+        onClose={() => undefined}
+      />,
+    );
+    const slot = cell(page, "standard architect / advisor");
+    expect(words(slot.querySelector(".slot-count"))).toBe("5× 5/5");
+    expect(slot.querySelector("button[aria-label^='Hire']")).toBeNull();
+    expect(slot.querySelector(".slot-over")).toBeNull();
+  });
+});
+
 describe("a backup and a member's slot, beyond the team's slots", () => {
   const team = [
     member("w1", {}),
@@ -1462,6 +1534,59 @@ describe("multi-instance role × tier slots (1×–5×)", () => {
     const fullCell = cell(fullPage, "standard worker");
     expect(words(fullCell.querySelector(".slot-count"))).toBe("5× 5/5");
     expect(fullCell.querySelector('button[aria-label="Hire another standard worker"]')).toBeNull();
+  });
+
+  it("keeps every member of a slot over its limit: the true count, each to edit, move or fire, and no Hire", async () => {
+    // Seven standard workers, from before the limit of five: none is hidden or asked to leave.
+    const names = ["w1", "w2", "w3", "w4", "w5", "w6", "w7"];
+    const crowded = [member("chief", { role: "chief", tier: null }), ...names.map((name) => member(name, {}))];
+    const page = await drawn(<ProjectSettingsDialog bridge={bridge} board={board(crowded)} onChanged={() => undefined} onClose={() => undefined} />);
+    const slot = cell(page, "standard worker");
+    expect(words(slot.querySelector(".slot-count"))).toBe("7× 7/5");
+    expect([...slot.querySelectorAll(".slot-holder")].map((card) => card.getAttribute("data-member"))).toEqual(names);
+    expect(words(slot.querySelector(".slot-over[role='note']"))).toBe(
+      "7 here, over the limit of 5. All of them stay as they are; no more can be hired in this slot.",
+    );
+    expect(slot.querySelector("button[aria-label^='Hire']")).toBeNull();
+    for (const name of names) {
+      expect(button(slot, `Edit ${name}`).disabled).toBe(false);
+      expect(button(slot, `Fire ${name}`).disabled).toBe(false);
+    }
+    // A slot under its limit says nothing of the kind.
+    expect(cell(page, "complex worker").querySelector(".slot-over")).toBeNull();
+
+    // One of them moves to a tier with room: its own tier stays choosable, though over its limit.
+    await click(button(slot, "Edit w7"));
+    const tier = field(page, "Tier of w7") as HTMLSelectElement;
+    expect([...tier.options].map((option) => [words(option), option.disabled])).toEqual([
+      ["critical", false],
+      ["complex", false],
+      ["standard", false],
+      ["light", false],
+    ]);
+    set(tier, "light");
+    await click(button(page.querySelector("tr.slot-open-row form")!, "Save"));
+    expect(calls.filter((call) => call.call === "memberTier")).toEqual([{ call: "memberTier", name: "w7", tier: "light" }]);
+  });
+
+  it("offers a member no move to a tier that is full for its role", async () => {
+    const full = ["c1", "c2", "c3", "c4", "c5"].map((name) => member(name, { tier: "complex" }));
+    const page = await drawn(
+      <ProjectSettingsDialog
+        bridge={bridge}
+        board={board([member("chief", { role: "chief", tier: null }), member("w1", {}), ...full])}
+        onChanged={() => undefined}
+        onClose={() => undefined}
+      />,
+    );
+    await click(button(page, "Edit w1"));
+    const tier = field(page, "Tier of w1") as HTMLSelectElement;
+    expect([...tier.options].map((option) => [words(option), option.disabled])).toEqual([
+      ["critical", false],
+      ["complex · full", true],
+      ["standard", false],
+      ["light", false],
+    ]);
   });
 
   it("previews and submits 4× instances in NewProjectDialog and decrements when firing one preview card", async () => {

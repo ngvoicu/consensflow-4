@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::osc7501::Osc7501Record;
-use crate::rules::{GlobalRulesView, RoleRules};
+use crate::rules::{GlobalRulesView, RoleRules, RulesConflictChoice};
 use crate::specs::{EffectiveSpecs, SpecVariant, SpecsFileView, SpecsOverride, SpecsSettingsView, SpecsTreeView};
 
 /// The name a message carries when it comes from, or goes to, the person.
@@ -29,12 +29,13 @@ pub enum MemberRole {
     Worker,
     /// A frontend designer: decides and builds how the product's screens look, feel and move.
     Frontend,
-    /// Designs the software before it is built: design documents, contracts and the code's
-    /// frame. Nothing it writes runs.
+    /// Architect / Advisor: researches the request, compares options, and recommends a design with
+    /// supporting evidence; read-only by default, writing design documents, contracts, or
+    /// scaffolding only when explicitly requested.
     Architect,
-    /// Researches and advises: looks into what is asked in the code, the project's documents and
-    /// the web, and answers with what it found and what it advises. Changes nothing in the
-    /// project's folder.
+    /// Legacy stored role word retained for read-compatibility with pre-merge SQLite rows,
+    /// historical receipts, raw global rules, and authenticated launch contexts. Not selectable
+    /// for new assignments; projected onto [`MemberRole::Architect`] at runtime.
     Advisor,
     /// Takes tasks to review work: reads it, tries it, and reports what it found, with the
     /// evidence. Changes nothing in the project's folder.
@@ -49,8 +50,23 @@ pub enum MemberRole {
 }
 
 impl MemberRole {
-    /// All ten member roles, in canonical display order.
-    pub const ALL: [MemberRole; 10] = [
+    /// The nine currently selectable member roles, in canonical display order (`Advisor` is
+    /// retired as a selectable input and projected onto `Architect`).
+    pub const ALL: [MemberRole; 9] = [
+        Self::Chief,
+        Self::Lead,
+        Self::Counsel,
+        Self::Worker,
+        Self::Frontend,
+        Self::Architect,
+        Self::Reviewer,
+        Self::Tester,
+        Self::Designer,
+    ];
+
+    /// All ten known stored role words (including legacy [`MemberRole::Advisor`]) for ledger
+    /// decoding, historical receipts, raw global rules, and authenticated launch contexts.
+    pub const STORED_ALL: [MemberRole; 10] = [
         Self::Chief,
         Self::Lead,
         Self::Counsel,
@@ -63,9 +79,9 @@ impl MemberRole {
         Self::Designer,
     ];
 
-    /// The roles that take tasks from a coordinator, in the team's order.
-    pub const TAKING: [MemberRole; 7] =
-        [Self::Worker, Self::Frontend, Self::Architect, Self::Advisor, Self::Reviewer, Self::Tester, Self::Designer];
+    /// The six selectable roles that take tasks from a coordinator, in the team's order.
+    pub const TAKING: [MemberRole; 6] =
+        [Self::Worker, Self::Frontend, Self::Architect, Self::Reviewer, Self::Tester, Self::Designer];
 
     /// Whether it coordinates: the Chief and a lead give tasks out, own them and decide on
     /// what comes of them.
@@ -121,7 +137,7 @@ impl MemberRole {
     pub const fn slot_cap(self) -> usize {
         match self {
             Self::Chief | Self::Designer => 1,
-            Self::Counsel => 2,
+            Self::Counsel => 3,
             Self::Lead
             | Self::Worker
             | Self::Frontend
@@ -129,6 +145,20 @@ impl MemberRole {
             | Self::Advisor
             | Self::Reviewer
             | Self::Tester => 5,
+        }
+    }
+
+    /// Whether this role may be selected for new team members, task routes, or global rules edits.
+    pub const fn is_selectable(self) -> bool {
+        !matches!(self, Self::Advisor)
+    }
+
+    /// The runtime role projected for pooling, routing, views, and briefs: maps legacy
+    /// [`MemberRole::Advisor`] onto [`MemberRole::Architect`], and leaves every other role as-is.
+    pub const fn effective(self) -> Self {
+        match self {
+            Self::Advisor => Self::Architect,
+            other => other,
         }
     }
 
@@ -162,9 +192,17 @@ impl MemberRole {
         }
     }
 
-    /// The role a word names.
+    /// The selectable role a word names (the nine roles in [`MemberRole::ALL`]; excludes legacy
+    /// `advisor`).
     pub fn from_word(word: &str) -> Option<Self> {
-        [Self::Chief, Self::Lead, Self::Counsel].into_iter().chain(Self::TAKING).find(|role| role.word() == word)
+        Self::ALL.into_iter().find(|role| role.word() == word)
+    }
+
+    /// Any known stored role word (all ten roles in [`MemberRole::STORED_ALL`], including legacy
+    /// `advisor`) for ledger decoding, historical receipts, raw global rules, and authenticated
+    /// launch contexts.
+    pub fn from_stored_word(word: &str) -> Option<Self> {
+        Self::STORED_ALL.into_iter().find(|role| role.word() == word)
     }
 }
 
@@ -519,6 +557,11 @@ pub struct HarnessView {
 pub struct MemberView {
     pub name: String,
     pub role: MemberRole,
+    /// Read-only provenance when the stored role in the ledger differs from the effective projected
+    /// `role` (e.g. legacy `advisor` projected onto `architect`). Omitted when equal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stored_role: Option<MemberRole>,
     /// A member that takes tasks: its work tier. A Chief and a lead have none.
     pub tier: Option<Tier>,
     /// A backup: the name of the member whose tasks it takes when they are moved to it.
@@ -1017,6 +1060,9 @@ pub enum SlotWait {
         #[ts(optional, type = "number")]
         until_ms: Option<u64>,
     },
+    /// Unassigned waiting Architect / Advisor route held until the person resolves the host's
+    /// conflicting `architect` and legacy `advisor` global rules blocks.
+    RulesConflict,
 }
 
 /// The role and tier a task was given by.
@@ -1030,6 +1076,11 @@ pub struct RouteView {
     /// The tier asked for, when nobody of the role holds it and it went to the nearest one
     /// held.
     pub asked: Option<Tier>,
+    /// Read-only provenance when the stored route role differs from the effective projected `role`
+    /// (e.g. legacy `advisor` projected onto `architect`). Omitted when equal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stored_role: Option<MemberRole>,
 }
 
 /// A finished task kept when clearing finished tasks, with why it stayed on the board.
@@ -1550,6 +1601,15 @@ pub enum BoardCall {
         #[ts(as = "Option<Vec<RoleRules>>", optional)]
         roles: Vec<RoleRules>,
     },
+    /// Explicitly resolves an unresolved Architect / Advisor global rules conflict on this host:
+    /// verifies the conflict still matches `expected_token`, archives both originals inside the
+    /// same settings JSON, writes the chosen active `architect` block (or clears it), removes the
+    /// active legacy `advisor` key, notifies affected standing seats, and re-evaluates held slots
+    /// across active projects. Project-less. The person's alone.
+    GlobalRulesResolve {
+        choice: RulesConflictChoice,
+        expected_token: String,
+    },
     /// Marks one open question in the person's Inbox read without answering it. The person's alone.
     QuestionDismiss {
         message_id: String,
@@ -1620,6 +1680,7 @@ impl BoardCall {
             | Self::SpecsSet { .. }
             | Self::ProjectSpecsSet { .. }
             | Self::GlobalRulesSet { .. }
+            | Self::GlobalRulesResolve { .. }
             | Self::MemberAdd { .. }
             | Self::MemberChange { .. }
             | Self::MemberSwitch { .. }
@@ -1709,6 +1770,7 @@ impl BoardCall {
             | Self::SpecsSet { .. }
             | Self::ProjectSpecsSet { .. }
             | Self::GlobalRulesSet { .. }
+            | Self::GlobalRulesResolve { .. }
             | Self::MemberAdd { .. }
             | Self::MemberChange { .. }
             | Self::MemberSwitch { .. }
@@ -2065,13 +2127,14 @@ mod tests {
         assert_eq!(parse_label('T', "T-x"), None);
     }
 
-    /// `apps/ui/src/app/roles.ts` mirrors `MemberRole`'s capability methods line-for-line.
+    /// `apps/ui/src/app/roles.ts` mirrors `MemberRole`'s capability methods line-for-line for all
+    /// stored roles, and lists the exact nine selectable roles in `SELECTABLE_ROLES`.
     #[test]
     fn windows_role_table_matches_rust_capabilities() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/ui/src/app/roles.ts");
         let text = std::fs::read_to_string(path).unwrap();
         let mut seen = 0usize;
-        for role in MemberRole::ALL {
+        for role in MemberRole::STORED_ALL {
             let prefix = format!("  {}: {{", role.word());
             let line = text
                 .lines()
@@ -2091,7 +2154,46 @@ mod tests {
             assert_eq!(line, expected, "capability mismatch for role {} in {path}", role.word());
             seen += 1;
         }
-        assert_eq!(seen, 10);
+        assert_eq!(seen, MemberRole::STORED_ALL.len());
+
+        let start = "export const SELECTABLE_ROLES: readonly SelectableMemberRole[] = [";
+        let block = text
+            .split_once(start)
+            .and_then(|(_, rest)| rest.split_once("];"))
+            .map(|(block, _)| block)
+            .unwrap_or_else(|| panic!("no SELECTABLE_ROLES in {path}"));
+        let ui_selectable: Vec<&str> = block.split('"').skip(1).step_by(2).collect();
+        let rust_selectable: Vec<&str> = MemberRole::ALL.iter().map(|r| r.word()).collect();
+        assert_eq!(ui_selectable, rust_selectable, "SELECTABLE_ROLES in {path} differs from MemberRole::ALL");
+    }
+
+    #[test]
+    fn member_role_split_parsing_projection_and_counsel_cap() {
+        assert_eq!(MemberRole::ALL.len(), 9);
+        assert_eq!(MemberRole::STORED_ALL.len(), 10);
+        assert_eq!(MemberRole::TAKING.len(), 6);
+        assert!(!MemberRole::ALL.contains(&MemberRole::Advisor));
+        assert!(!MemberRole::TAKING.contains(&MemberRole::Advisor));
+        assert!(MemberRole::STORED_ALL.contains(&MemberRole::Advisor));
+        assert_eq!(MemberRole::from_word("advisor"), None);
+        assert_eq!(MemberRole::from_stored_word("advisor"), Some(MemberRole::Advisor));
+        assert_eq!(MemberRole::Advisor.word(), "advisor");
+        assert!(!MemberRole::Advisor.is_selectable());
+        assert_eq!(MemberRole::Advisor.effective(), MemberRole::Architect);
+        for role in MemberRole::ALL {
+            assert!(role.is_selectable());
+            assert_eq!(role.effective(), role);
+            assert_eq!(MemberRole::from_word(role.word()), Some(role));
+            assert_eq!(MemberRole::from_stored_word(role.word()), Some(role));
+        }
+        assert_eq!(MemberRole::Counsel.slot_cap(), 3);
+        // No serde(alias): `"advisor"` stays `Advisor` on wire so callers reject retired input explicitly.
+        assert_eq!(serde_json::from_str::<MemberRole>("\"advisor\"").unwrap(), MemberRole::Advisor);
+        assert_eq!(serde_json::to_string(&MemberRole::Advisor).unwrap(), "\"advisor\"");
+        // SlotWait::RulesConflict wire round-trip.
+        let conflict_wait = serde_json::json!({ "reason": "rulesConflict" });
+        assert_eq!(serde_json::to_value(SlotWait::RulesConflict).unwrap(), conflict_wait);
+        assert_eq!(serde_json::from_value::<SlotWait>(conflict_wait).unwrap(), SlotWait::RulesConflict);
     }
 
     /// One call of every kind [`BoardCall`] has; a test below fails when a kind is missing.
@@ -2209,6 +2311,7 @@ mod tests {
             BoardCall::SpecsFile { path: s() },
             BoardCall::GlobalRulesGet,
             BoardCall::GlobalRulesSet { all: Some(s()), roles: Vec::new() },
+            BoardCall::GlobalRulesResolve { choice: RulesConflictChoice::Clear, expected_token: s() },
             BoardCall::QuestionDismiss { message_id: s() },
             BoardCall::MessageApprove { message_id: s(), body: None, reviewed: None },
             BoardCall::MessageRevise { message_id: s(), body: s() },
@@ -2565,6 +2668,9 @@ mod tests {
             rules: GlobalRules { all: "Be brief.".to_owned(), roles: Vec::new() },
             block_max_bytes: GLOBAL_RULES_BLOCK_MAX_BYTES as u32,
             built_in: None,
+            architect_origin: None,
+            architect_conflict: None,
+            architect_archive: None,
         };
         let reply = BoardReply::GlobalRules { settings: settings.clone(), notified: Vec::new() };
         let value = serde_json::to_value(&reply).unwrap();

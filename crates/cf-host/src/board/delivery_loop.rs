@@ -831,7 +831,21 @@ impl BoardRuntime {
                 return;
             }
         };
-        let given = self.board.give_all_in_line();
+        // Sweep only active (open, non-archived) projects: paused and archived projects stay
+        // undispatched until the person explicitly resumes them (`ProjectResume`).
+        let paused: HashSet<i64> = self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let given = self.board.ledger().atomic(|| -> Result<Vec<Project>, BoardError> {
+            let mut projects = Vec::new();
+            for project in self.board.ledger().projects()? {
+                if project.archived || paused.contains(&project.id) {
+                    continue;
+                }
+                if self.board.give_project_in_line(project.id)? {
+                    projects.push(project);
+                }
+            }
+            Ok(projects)
+        });
         if let Ok(projects) = &given {
             *self.rest_ends_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             for project in projects {

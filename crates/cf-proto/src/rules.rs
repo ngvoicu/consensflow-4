@@ -33,7 +33,9 @@ pub struct GlobalRules {
 }
 
 /// Either block may be left out. A role this build does not know is skipped, not refused: a host
-/// of another build on the same protocol may still name one. A malformed block is refused.
+/// of another build on the same protocol may still name one. Stored legacy roles (`advisor`) are
+/// kept via [`MemberRole::from_stored_word`] so saved historical `GlobalRules` receipts replay
+/// intact. A malformed block is refused.
 impl<'de> Deserialize<'de> for GlobalRules {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
@@ -53,7 +55,9 @@ impl<'de> Deserialize<'de> for GlobalRules {
         let SentRules { all, roles } = SentRules::deserialize(deserializer)?;
         let roles = roles
             .into_iter()
-            .filter_map(|SentRole { role, text }| MemberRole::from_word(&role).map(|role| RoleRules { role, text }))
+            .filter_map(|SentRole { role, text }| {
+                MemberRole::from_stored_word(&role).map(|role| RoleRules { role, text })
+            })
             .collect();
         Ok(Self { all, roles })
     }
@@ -61,8 +65,9 @@ impl<'de> Deserialize<'de> for GlobalRules {
 
 impl GlobalRules {
     /// The two blocks a member of `role` is given: the one for all roles, and its role's own
-    /// (`""` where there is none).
+    /// (`""` where there is none). Projects legacy `Advisor` onto `Architect`.
     pub fn for_role(&self, role: MemberRole) -> (&str, &str) {
+        let role = role.effective();
         let own = self.roles.iter().rev().find(|rules| rules.role == role).map_or("", |rules| rules.text.as_str());
         (self.all.as_str(), own)
     }
@@ -90,6 +95,43 @@ impl GlobalRules {
     }
 }
 
+/// Unresolved conflict between pre-existing `architect` and legacy `advisor` global rules blocks
+/// on this host. Both originals are kept untouched until the person resolves them via
+/// [`crate::BoardCall::GlobalRulesResolve`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RoleRulesConflict {
+    pub architect: String,
+    pub architect_bytes: u32,
+    pub advisor: String,
+    pub advisor_bytes: u32,
+    pub token: String,
+}
+
+/// Read-only archive of both original `architect` and legacy `advisor` global rules blocks saved
+/// atomically when the person resolved an Architect / Advisor rules conflict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RoleRulesArchive {
+    #[ts(type = "number")]
+    pub resolved_at_ms: u64,
+    pub architect: String,
+    pub advisor: String,
+}
+
+/// How the person chooses to resolve an unresolved Architect / Advisor global rules conflict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[ts(export)]
+pub enum RulesConflictChoice {
+    KeepArchitect,
+    KeepAdvisor,
+    Replace { text: String },
+    Clear,
+}
+
 /// The global rules as the host holds them, with the most one block may hold.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -103,6 +145,20 @@ pub struct GlobalRulesView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub built_in: Option<GlobalRules>,
+    /// Set to `Some(MemberRole::Advisor)` when a sole legacy `advisor` block supplies the
+    /// effective `architect` rules without having been canonically rewritten yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub architect_origin: Option<MemberRole>,
+    /// Present while distinct nonempty `architect` and legacy `advisor` blocks coexist on this
+    /// host and require explicit person resolution via [`crate::BoardCall::GlobalRulesResolve`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub architect_conflict: Option<RoleRulesConflict>,
+    /// Read-only archive of both original blocks kept after resolving a conflict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub architect_archive: Option<RoleRulesArchive>,
 }
 
 /// Normalizes one rules block and checks its size: `\r\n` and a stray `\r` become `\n`, control
@@ -239,6 +295,9 @@ mod tests {
             },
             block_max_bytes: GLOBAL_RULES_BLOCK_MAX_BYTES as u32,
             built_in: None,
+            architect_origin: None,
+            architect_conflict: None,
+            architect_archive: None,
         };
         let value = serde_json::to_value(&view).unwrap();
         // Without the built-in prompts, `builtIn` is left off the wire.
@@ -298,6 +357,9 @@ mod tests {
             rules: GlobalRules { all: "Be brief.".to_owned(), roles: known.clone() },
             block_max_bytes: GLOBAL_RULES_BLOCK_MAX_BYTES as u32,
             built_in: Some(GlobalRules { all: "Shared folder.".to_owned(), roles: known }),
+            architect_origin: None,
+            architect_conflict: None,
+            architect_archive: None,
         };
         assert_eq!(serde_json::from_value::<GlobalRulesView>(reply["settings"].clone()).unwrap(), settings);
         assert_eq!(
@@ -319,5 +381,113 @@ mod tests {
         // So is a set that names an unknown role: what the person writes is never dropped.
         let set = serde_json::json!({ "call": "globalRulesSet", "roles": [{ "role": "retired", "text": "x" }] });
         assert!(serde_json::from_value::<BoardCall>(set).is_err());
+    }
+
+    #[test]
+    fn architect_conflict_origin_archive_and_resolve_choice_round_trip() {
+        let conflict = RoleRulesConflict {
+            architect: "Write specs.".to_owned(),
+            architect_bytes: 12,
+            advisor: "Stay read-only.".to_owned(),
+            advisor_bytes: 15,
+            token: "tok-123".to_owned(),
+        };
+        let archive = RoleRulesArchive {
+            resolved_at_ms: 1_765_500_000_000,
+            architect: "Write specs.".to_owned(),
+            advisor: "Stay read-only.".to_owned(),
+        };
+        let view = GlobalRulesView {
+            rules: GlobalRules::default(),
+            block_max_bytes: GLOBAL_RULES_BLOCK_MAX_BYTES as u32,
+            built_in: None,
+            architect_origin: Some(MemberRole::Advisor),
+            architect_conflict: Some(conflict.clone()),
+            architect_archive: Some(archive.clone()),
+        };
+        let value = serde_json::to_value(&view).unwrap();
+        assert_eq!(value["architectOrigin"], serde_json::json!("advisor"));
+        assert_eq!(
+            value["architectConflict"],
+            serde_json::json!({
+                "architect": "Write specs.",
+                "architectBytes": 12,
+                "advisor": "Stay read-only.",
+                "advisorBytes": 15,
+                "token": "tok-123"
+            })
+        );
+        assert_eq!(
+            value["architectArchive"],
+            serde_json::json!({
+                "resolvedAtMs": 1_765_500_000_000_u64,
+                "architect": "Write specs.",
+                "advisor": "Stay read-only."
+            })
+        );
+        assert_eq!(serde_json::from_value::<GlobalRulesView>(value).unwrap(), view);
+
+        for (choice, wire) in [
+            (RulesConflictChoice::KeepArchitect, serde_json::json!({ "kind": "keepArchitect" })),
+            (RulesConflictChoice::KeepAdvisor, serde_json::json!({ "kind": "keepAdvisor" })),
+            (
+                RulesConflictChoice::Replace { text: "Unified.".to_owned() },
+                serde_json::json!({ "kind": "replace", "text": "Unified." }),
+            ),
+            (RulesConflictChoice::Clear, serde_json::json!({ "kind": "clear" })),
+        ] {
+            assert_eq!(serde_json::to_value(&choice).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<RulesConflictChoice>(wire).unwrap(), choice);
+            let call = BoardCall::GlobalRulesResolve { choice, expected_token: "tok-123".to_owned() };
+            assert!(call.is_durable_mutation() && !call.is_read_only());
+            let call_wire = serde_json::to_value(&call).unwrap();
+            assert_eq!(call_wire["call"], serde_json::json!("globalRulesResolve"));
+            assert_eq!(call_wire["expected_token"], serde_json::json!("tok-123"));
+            assert_eq!(serde_json::from_value::<BoardCall>(call_wire).unwrap(), call);
+        }
+    }
+
+    #[test]
+    fn global_rules_reply_preserves_historical_advisor_blocks_for_receipt_replay() {
+        let historical = serde_json::json!({
+            "reply": "globalRules",
+            "settings": {
+                "rules": {
+                    "all": "Be concise.",
+                    "roles": [
+                        { "role": "architect", "text": "Write specs." },
+                        { "role": "advisor", "text": "Review only." }
+                    ]
+                },
+                "blockMaxBytes": 2500,
+                "builtIn": {
+                    "all": "Shared workspace.",
+                    "roles": [
+                        { "role": "architect", "text": "Built-in arch." },
+                        { "role": "advisor", "text": "Built-in adv." }
+                    ]
+                }
+            }
+        });
+        let raw = historical.to_string();
+        let parsed: BoardReply = serde_json::from_str(&raw).unwrap();
+        let BoardReply::GlobalRules { settings, .. } = &parsed else {
+            panic!("expected GlobalRules reply, got {parsed:?}");
+        };
+        assert_eq!(
+            settings.rules.roles,
+            vec![
+                RoleRules { role: MemberRole::Architect, text: "Write specs.".to_owned() },
+                RoleRules { role: MemberRole::Advisor, text: "Review only.".to_owned() },
+            ]
+        );
+        assert_eq!(
+            settings.built_in.as_ref().unwrap().roles,
+            vec![
+                RoleRules { role: MemberRole::Architect, text: "Built-in arch.".to_owned() },
+                RoleRules { role: MemberRole::Advisor, text: "Built-in adv.".to_owned() },
+            ]
+        );
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), historical);
     }
 }

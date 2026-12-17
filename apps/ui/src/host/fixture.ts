@@ -3,19 +3,35 @@
 // harness wrote in one recorded task. The window says so in its top bar.
 
 import type { BoardView } from "../bindings/BoardView";
+import type { GlobalRulesView } from "../bindings/GlobalRulesView";
 import type { HostEvent } from "../bindings/HostEvent";
 import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageView } from "../bindings/MessageView";
 import type { ProjectView } from "../bindings/ProjectView";
+import type { RulesConflictChoice } from "../bindings/RulesConflictChoice";
+import type { TaskView } from "../bindings/TaskView";
 import claudeUrl from "../terminal/replays/claude.bin?url";
 import codexUrl from "../terminal/replays/codex.bin?url";
 import piUrl from "../terminal/replays/pi.bin?url";
 import { toBase64 } from "./bridge";
 import type { Link, LinkState } from "./link";
 
-const RECORDINGS: Record<string, string> = { "pane-chief": claudeUrl, "pane-w1": codexUrl, "pane-w2": piUrl };
+const RECORDINGS: Record<string, string> = {
+  "pane-chief": claudeUrl,
+  "pane-w1": codexUrl,
+  "pane-w2": piUrl,
+  "pane-counsel": claudeUrl,
+  "pane-counsel2": codexUrl,
+  "pane-counsel3": piUrl,
+};
+
+/** A made-up Counsel at its terminal: three of them stack in the Counsel column. */
+const counsel = (name: string, harness: string, model: string): MemberView => {
+  const paneId = `pane-${name}`;
+  return { name, role: "counsel", harness, model, effort: null, modelName: null, args: [], paneId, running: true, status: { state: "idle" }, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, backupOf: null, tier: null, terminals: [{ task: null, paneId, running: true, status: { state: "idle" }, held: null }] };
+};
 
 /** So many minutes before the preview opened: when a made-up task came to its state, so its card tells an age. */
 const minutesAgo = (minutes: number) => Date.now() - minutes * 60_000;
@@ -26,12 +42,19 @@ const BOARD: BoardView = {
   unreadForYou: 1,
   members: [
     { name: "chief", role: "chief", harness: "claude", model: "opus", effort: null, modelName: null, args: [], paneId: "pane-chief", running: true, status: { state: "working", msg: "Reading board inbox" }, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, backupOf: null, tier: null, terminals: [{ task: null, paneId: "pane-chief", running: true, status: { state: "working", msg: "Reading board inbox" }, held: null }] },
+    counsel("counsel", "claude", "opus"),
+    counsel("counsel2", "codex", "gpt-5.6-luna"),
+    counsel("counsel3", "pi", "openai/gpt-5.6-luna"),
     { name: "w1", role: "worker", harness: "codex", model: "gpt-5.6-luna", effort: null, modelName: null, args: [], paneId: "pane-w1", running: true, status: { state: "blocked", kind: "permission", msg: "approve Bash: npm test" }, unread: 1, held: "it waits for an answer in its terminal", stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, backupOf: null, tier: "complex", terminals: [{ task: "T-4", paneId: "pane-w1", running: true, status: { state: "blocked", kind: "permission", msg: "approve Bash: npm test" }, held: "it waits for an answer in its terminal" }] },
     { name: "w2", role: "worker", harness: "pi", model: "openai/gpt-5.6-luna", effort: null, modelName: null, args: [], paneId: "pane-w2", running: true, status: { state: "done" }, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: true, note: null, backupOf: null, tier: "standard", terminals: [{ task: "T-5", paneId: "pane-w2", running: true, status: { state: "done" }, held: null }] },
     { name: "w3", role: "worker", harness: "devin", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, off: "ready", stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: true, note: null, backupOf: null, tier: "light", terminals: [] },
+    // Hired as an Advisor before Architect and Advisor were one role: an Architect / Advisor like any other.
+    { name: "ar1", role: "architect", storedRole: "advisor", harness: "claude", model: "opus", effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, off: "ready", stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: true, note: null, backupOf: null, tier: "complex", terminals: [] },
   ],
   tasks: [
     { id: "T-7", title: "Expiry reminders by email", brief: "Send at 08:00 in each household's own time zone, the day before an item expires.", state: "backlog", assignee: null, result: null, changedAtMs: minutesAgo(3 * 24 * 60 + 130), checked: null, routed: null },
+    // Held in line while the made-up host's Architect / Advisor rules conflict: resolved in Settings, it is given out.
+    { id: "T-8", title: "Compare ways to sync lists offline", brief: "Weigh a local queue against a CRDT, and recommend one.", state: "lined", assignee: null, result: null, changedAtMs: minutesAgo(18), checked: null, routed: { role: "architect", tier: "complex", asked: null }, slotWait: { reason: "rulesConflict" } },
     { id: "T-6", title: "Store each household's time zone", brief: "Add households.time_zone (an IANA name) and fill it at sign-up.", state: "queued", assignee: "w3", result: null, changedAtMs: minutesAgo(47), checked: null, routed: null },
     { id: "T-4", title: "Shopping list page: add, check off, clear done", brief: "The page beside the pantry page, against the list API.", state: "working", assignee: "w1", result: null, changedAtMs: minutesAgo(72), checked: null, routed: null },
     { id: "T-5", title: "Quantities with decimals round to whole numbers", brief: "Find where the page formats quantities and fix it.", state: "done", assignee: "w2", result: "Formatting keeps one decimal; 3 tests added.", changedAtMs: minutesAgo(9), checked: null, routed: null },
@@ -96,6 +119,19 @@ const PROJECTS: ProjectView[] = [
   { slug: "attic", name: "attic", dir: "/Users/demo/projects/attic", description: null, paused: true, archived: true },
 ];
 
+/**
+ * The made-up global rules, as a host from before Architect and Advisor were one role keeps
+ * them: a text for each, which Settings asks the person to resolve.
+ */
+const RULES = { all: "- Favor simplicity, clarity and maintainability.", roles: [{ role: "worker" as const, text: "Use meaningful names and straightforward control flow." }] };
+const ARCHITECT_RULES = "Design cohesive modules with clear boundaries.\nWrite the contract before the first line of code.";
+const ADVISOR_RULES = "Compare at least two options, and say what each costs.\nRecommend one, and say why.";
+const RULES_TOKEN = "made-up";
+const bytesOf = (text: string) => new TextEncoder().encode(text).length;
+
+/** A task as it is once what held it in line is gone. */
+const released = ({ slotWait: _, ...task }: TaskView): TaskView => task;
+
 /** A member of a project that is not at work: no terminal, for the reason the host gives. */
 const atRest = (member: MemberView, project: ProjectView): MemberView => ({
   ...member,
@@ -116,18 +152,51 @@ class FixtureLink implements Link {
     kind: "connected",
     hostVersion: "made up",
     since: 1,
-    host: { hostId: "made-up", bootId: "made-up", os: "macos", arch: "aarch64", hostname: "demo", homeDir: "/Users/demo", pathSep: "/", capabilities: ["project-archive"] },
+    host: { hostId: "made-up", bootId: "made-up", os: "macos", arch: "aarch64", hostname: "demo", homeDir: "/Users/demo", pathSep: "/", capabilities: ["project-archive", "global-rules"] },
   };
   private nextMessageSeq = LOG.length;
   private projects = PROJECTS.map((one) => ({ ...one }));
   private change = BOARD.change;
+  /** How the made-up rules conflict was resolved in this preview, and when; `null` while it stands. */
+  private resolved: { text: string; atMs: number } | null = null;
 
   /** The board of a made-up project: the recorded one while it is at work, and its team at rest otherwise. */
   private boardOf(project: ProjectView): BoardView {
     const atWork = project.slug === BOARD.project.slug && !project.paused;
+    // A task the rules conflict held in line waits for its member alone once the conflict is resolved.
+    const tasks = this.resolved ? BOARD.tasks.map((task) => (task.slotWait?.reason === "rulesConflict" ? released(task) : task)) : BOARD.tasks;
     return atWork
-      ? { ...BOARD, project, change: this.change }
-      : { ...BOARD, project, change: this.change, unreadForYou: 0, tasks: project.slug === BOARD.project.slug ? BOARD.tasks : [], members: BOARD.members.map((member) => atRest(member, project)) };
+      ? { ...BOARD, tasks, project, change: this.change }
+      : { ...BOARD, project, change: this.change, unreadForYou: 0, tasks: project.slug === BOARD.project.slug ? tasks : [], members: BOARD.members.map((member) => atRest(member, project)) };
+  }
+
+  /** The made-up rules as the host tells them: the two texts in conflict, or the one chosen with both kept to read. */
+  private rulesView(): GlobalRulesView {
+    if (!this.resolved) {
+      const architectConflict = { architect: ARCHITECT_RULES, architectBytes: bytesOf(ARCHITECT_RULES), advisor: ADVISOR_RULES, advisorBytes: bytesOf(ADVISOR_RULES), token: RULES_TOKEN };
+      return { rules: RULES, blockMaxBytes: 2500, architectConflict };
+    }
+    const chosen = this.resolved.text === "" ? [] : [{ role: "architect" as const, text: this.resolved.text }];
+    return {
+      rules: { all: RULES.all, roles: [...RULES.roles, ...chosen] },
+      blockMaxBytes: 2500,
+      architectArchive: { resolvedAtMs: this.resolved.atMs, architect: ARCHITECT_RULES, advisor: ADVISOR_RULES },
+    };
+  }
+
+  /** Resolves the made-up conflict as the host does, and lets the task it held go. */
+  private resolveRules(choice: RulesConflictChoice): HostResponse {
+    if (this.resolved) {
+      return { kind: "error", code: "refused", message: "no unresolved Architect / Advisor global rules conflict exists" };
+    }
+    const text = { keepArchitect: ARCHITECT_RULES, keepAdvisor: ADVISOR_RULES, replace: choice.kind === "replace" ? choice.text : "", clear: "" }[choice.kind];
+    this.resolved = { text, atMs: Date.now() };
+    this.change += 1;
+    const event: HostEvent = { event: "boardChanged", project: BOARD.project.slug, change: this.change, listed: false };
+    queueMicrotask(() => {
+      for (const listener of this.listeners) listener(event);
+    });
+    return { kind: "board", reply: { reply: "globalRules", settings: this.rulesView() } };
   }
 
   /** Changes a made-up project and says so, as the host does: the list and its board are asked for again. */
@@ -217,6 +286,10 @@ class FixtureLink implements Link {
             const project = this.become(request.project, active ? "active" : "closed");
             return project ? { kind: "board", reply: { reply: "projectRestored", project } } : NO_PROJECT;
           }
+          case "globalRulesGet":
+            return { kind: "board", reply: { reply: "globalRules", settings: this.rulesView() } };
+          case "globalRulesResolve":
+            return this.resolveRules(request.call.choice);
           case "inbox":
             return {
               kind: "board",

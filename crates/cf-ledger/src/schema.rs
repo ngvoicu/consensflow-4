@@ -458,7 +458,7 @@ pub(crate) fn role_text(role: MemberRole) -> &'static str {
 }
 
 pub(crate) fn role_from(text: &str) -> Result<MemberRole, LedgerError> {
-    MemberRole::from_word(text).ok_or_else(|| LedgerError::Unknown(format!("team member role {text:?}")))
+    MemberRole::from_stored_word(text).ok_or_else(|| LedgerError::Unknown(format!("team member role {text:?}")))
 }
 
 /// A member's roles as they are stored: a JSON list of their words.

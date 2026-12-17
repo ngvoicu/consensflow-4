@@ -11,6 +11,7 @@ use cf_base::time::ManualClock;
 
 use super::*;
 
+mod architect_advisor_merge;
 mod delivery;
 mod failover;
 mod inspection;

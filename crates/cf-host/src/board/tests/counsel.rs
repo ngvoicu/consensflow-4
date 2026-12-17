@@ -546,3 +546,519 @@ async fn notice_recipient_matrix() {
     check(&lead, None, Party::Member(chief.id));
     check(&seat("counsel", MemberRole::Counsel), None, Party::Person);
 }
+
+/// A Counsel hire, as the person asks it.
+fn hire_counsel(name: &str) -> BoardCall {
+    BoardCall::MemberAdd {
+        name: name.to_owned(),
+        role: MemberRole::Counsel,
+        tier: None,
+        harness: "mock".to_owned(),
+        model: None,
+        effort: None,
+        read: None,
+        args: Vec::new(),
+    }
+}
+
+/// `member`'s terminal at rest, its calls carried out under `grant`.
+fn at_rest(rt: &BoardRuntime, member: &cf_ledger::Member, grant: &str) {
+    rt.board.ledger().run_grant_issue(grant, member.id, None, 1, NOW).unwrap();
+    let telling = Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0);
+    let slot = &mut *rt.slots();
+    let slot = slot.entry(PaneKey::own(member.id)).or_default();
+    slot.live = Some(dummy_live_pane(&format!("pane-{}", member.name), grant, telling));
+    slot.failed_starts = START_TRIES - 1;
+}
+
+/// `T-1479`: a project starts with none to three Counsel and is hired up to three; a fourth, at
+/// the start or by a hire, is refused with nothing made, and a place freed is taken again.
+#[tokio::test]
+async fn three_counsels_at_most_start_or_are_hired_and_a_fourth_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let ledger = rt.board.ledger();
+    for counsels in 0..=4 {
+        let slug = format!("c{counsels}");
+        let dir = tmp.path().join(&slug);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut members = vec![spec("chief", MemberRole::Chief, "mock")];
+        members.extend((1..=counsels).map(|n| spec(&format!("counsel{n}"), MemberRole::Counsel, "mock")));
+        let call = BoardCall::ProjectStart {
+            dir: dir.to_string_lossy().into_owned(),
+            name: Some(slug.clone()),
+            members,
+            specs: None,
+        };
+        let started = rt.handle(None, None, None, Some(&format!("op-start-{counsels}")), call);
+        let project = ledger.project_by_slug(&slug).unwrap();
+        if counsels <= 3 {
+            assert!(matches!(started, Ok(BoardReply::ProjectStarted { .. })), "{counsels}: {started:?}");
+            assert_eq!(ledger.members(project.unwrap().id).unwrap().len(), 1 + counsels, "{counsels}");
+        } else {
+            let refused = started.unwrap_err();
+            assert_eq!(refused.code(), "slot-taken", "{refused}");
+            assert!(refused.to_string().starts_with("a project has at most 3 Counsel"), "{refused}");
+            assert!(project.is_none(), "a refused start makes no project");
+        }
+    }
+
+    let p = project_with_chief(&rt, tmp.path(), "p");
+    for n in 1..=3 {
+        rt.handle(None, Some("p"), None, Some(&format!("op-hire-{n}")), hire_counsel(&format!("counsel{n}"))).unwrap();
+    }
+    let team = || ledger.members(p.id).unwrap().into_iter().map(|m| m.name).collect::<Vec<_>>();
+    let three = team();
+    let fourth = rt.handle(None, Some("p"), None, Some("op-hire-4"), hire_counsel("counsel4")).unwrap_err();
+    assert_eq!(fourth.to_string(), "a project has at most 3 Counsel: @counsel1, @counsel2, @counsel3");
+    assert_eq!(team(), three);
+    let counsel2 = ledger.member_by_name(p.id, "counsel2").unwrap().unwrap();
+    ledger.member_leave(counsel2.id, NOW).unwrap();
+    rt.handle(None, Some("p"), None, Some("op-hire-again"), hire_counsel("counsel4")).unwrap();
+    assert_eq!(ledger.members(p.id).unwrap().iter().filter(|m| m.role == MemberRole::Counsel).count(), 3);
+}
+
+/// `T-1479`: three Counsel, each of the six ordered pairs held apart on every surface a Counsel
+/// reads: the board, History of a member and by message, the log and by message, its inbox and
+/// what it may say. A copy the person shares reaches its one Counsel. Renamed, removed, and
+/// re-added under its old name (the same member again), a sibling stays apart.
+#[tokio::test]
+async fn three_counsels_each_ordered_pair_is_isolated_on_every_surface() {
+    use cf_proto::board::message_label;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let ledger = rt.board.ledger();
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    at_rest(&rt, &chief, "rg-chief");
+    let mut counsels = Vec::new();
+    for n in 1..=3 {
+        let counsel = member_on(&rt, &p, &format!("counsel{n}"), MemberRole::Counsel, "mock", None, None);
+        at_rest(&rt, &counsel, &format!("rg-c{n}"));
+        counsels.push(counsel);
+    }
+    let grants = std::cell::RefCell::new(["rg-c1", "rg-c2", "rg-c3"].map(str::to_owned));
+    let grant = |n: usize| grants.borrow()[n].clone();
+    let ask = |n: usize, call: BoardCall| rt.handle(Some(&grant(n)), Some("p"), None, None, call);
+    let history = |of: Option<&str>, message_id: Option<String>| BoardCall::History {
+        message_id,
+        of: of.map(str::to_owned),
+        page: None,
+        find: None,
+        tools: false,
+        before: None,
+        limit: None,
+        participant: None,
+        dialogue: false,
+    };
+    let log = |message_id: Option<String>| BoardCall::LogPage {
+        task_id: None,
+        before_id: None,
+        limit: None,
+        find: None,
+        compact: false,
+        message_id,
+    };
+
+    // Each Counsel's own words: a note from the person, a copy the person shares, its draft.
+    let mut own: Vec<Vec<String>> = Vec::new();
+    for (n, counsel) in counsels.iter().enumerate() {
+        let note = rt.board.say(&Caller::Person, &p, &counsel.name, &format!("NOTE-FOR-C{}", n + 1)).unwrap();
+        let copy = BoardCall::CounselCopy {
+            to: counsel.name.clone(),
+            body: format!("COPY-FOR-C{}", n + 1),
+            source: Some("the person's own".to_owned()),
+        };
+        let BoardReply::Message { message: copy, .. } =
+            rt.handle(None, Some("p"), None, Some(&format!("op-copy-{n}")), copy).unwrap()
+        else {
+            panic!("expected the copy");
+        };
+        assert_eq!(copy.to, counsel.name);
+        let draft =
+            rt.board.say(&Caller::Member(counsel.clone()), &p, "chief", &format!("DRAFT-OF-C{}", n + 1)).unwrap();
+        own.push(vec![message_label(note.id), copy.id, message_label(draft.id)]);
+    }
+    let markers =
+        |n: usize| [format!("NOTE-FOR-C{}", n + 1), format!("COPY-FOR-C{}", n + 1), format!("DRAFT-OF-C{}", n + 1)];
+
+    // A Counsel's inbox brings its note (one a turn) and keeps its copy for the next; nothing of
+    // another's is brought or waits for it. The Chief's holds no draft.
+    for (n, counsel) in counsels.iter().enumerate() {
+        let BoardReply::Inbox { messages, .. } = ask(n, BoardCall::Inbox).unwrap() else {
+            panic!("expected the inbox")
+        };
+        let brought: Vec<_> = messages.into_iter().map(|m| m.body).collect();
+        let waiting: Vec<_> = ledger.unread_for_member(counsel.id).unwrap().into_iter().map(|m| m.body).collect();
+        assert_eq!(brought, [markers(n)[0].clone()], "{n}");
+        assert_eq!(waiting.len(), 1, "{n}: {waiting:?}");
+        assert!(waiting[0].ends_with(&markers(n)[1]), "{n}: {waiting:?}");
+    }
+    assert!(ledger.unread_for_member(chief.id).unwrap().is_empty(), "drafts wait for the person");
+
+    // A refusal, its message's number left out: a sibling's reads as one that is not there.
+    let not_found = |n: usize, call: BoardCall, id: &str| ask(n, call).unwrap_err().to_string().replace(id, "m-#");
+    let pairs_apart = |names: &[&str], stage: &str| {
+        for viewer in 0..3 {
+            if names[viewer].is_empty() {
+                continue;
+            }
+            // The board and the log: its own are there, a sibling's not at all.
+            let board = ask(viewer, BoardCall::Show { tasks: None }).unwrap();
+            let BoardReply::Board { board: shown } = &board else { panic!("expected the board") };
+            let log_page = ask(viewer, log(None)).unwrap();
+            let said =
+                format!("{}{}", serde_json::to_string(&board).unwrap(), serde_json::to_string(&log_page).unwrap());
+            assert!(said.contains(&markers(viewer)[0]), "{stage}: {viewer} reads its own note");
+            for other in (0..3).filter(|&o| o != viewer) {
+                let what = format!("{stage}: {} of {}", names[viewer], other + 1);
+                assert!(!markers(other).iter().any(|m| said.contains(m.as_str())), "{what}");
+                assert!(shown.members.iter().all(|m| m.name != names[other] || names[other].is_empty()), "{what}");
+                // History of the sibling, by name, is refused alike whether it is here or gone.
+                if !names[other].is_empty() {
+                    let refused = ask(viewer, history(Some(names[other]), None)).unwrap_err();
+                    assert_eq!(refused.to_string(), "Counsel does not read another Counsel", "{what}");
+                }
+                // By message, each of the sibling's reads as one that is not there.
+                let none = "m-999999";
+                let absent = (not_found(viewer, log(Some(none.into())), none), {
+                    not_found(viewer, history(None, Some(none.into())), none)
+                });
+                for id in &own[other] {
+                    assert_eq!(not_found(viewer, log(Some(id.clone())), id), absent.0, "{what}: log {id}");
+                    assert_eq!(
+                        not_found(viewer, history(None, Some(id.clone())), id),
+                        absent.1,
+                        "{what}: history {id}"
+                    );
+                }
+            }
+            for id in &own[viewer] {
+                ask(viewer, log(Some(id.clone()))).unwrap();
+                ask(viewer, history(None, Some(id.clone()))).unwrap();
+            }
+        }
+    };
+    pairs_apart(&["counsel1", "counsel2", "counsel3"], "three");
+
+    // A Counsel writes to the Chief alone: never to a sibling, nor a lead; nothing is sent.
+    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
+    let sent = ledger.messages_of(p.id).unwrap().len();
+    for (from, to) in [(0, "counsel2"), (1, "counsel3"), (2, "counsel1"), (0, "lead1")] {
+        let say = BoardCall::Say { to: to.to_owned(), body: "Between us.".to_owned(), task_id: None };
+        let refused =
+            rt.handle(Some(&grant(from)), Some("p"), None, Some(&format!("op-say-{from}-{to}")), say).unwrap_err();
+        assert!(matches!(refused, BoardError::Refused(_)), "{from} to {to}: {refused}");
+    }
+    assert_eq!(ledger.messages_of(p.id).unwrap().len(), sent);
+    assert!(ledger.unread_for_member(lead.id).unwrap().is_empty());
+
+    // Renamed, removed, and back under its old name: still apart.
+    let rename = BoardCall::MemberChange {
+        name: "counsel3".to_owned(),
+        new_name: Some("counsel3b".to_owned()),
+        harness: "mock".to_owned(),
+        model: None,
+        effort: None,
+        read: None,
+        args: Vec::new(),
+    };
+    rt.handle(None, Some("p"), None, Some("op-rename"), rename).unwrap();
+    pairs_apart(&["counsel1", "counsel2", "counsel3b"], "renamed");
+    ledger.member_leave(counsels[1].id, NOW + 1).unwrap();
+    pairs_apart(&["counsel1", "", "counsel3b"], "removed");
+    // Gone, it is no member to read the history of; as a participant it is still a sibling.
+    for viewer in [0, 2] {
+        let gone = ask(viewer, history(Some("counsel2"), None)).unwrap_err();
+        assert_eq!(gone.to_string(), "no team member is named counsel2", "removed, of {viewer}");
+        let mut with = history(Some("chief"), None);
+        if let BoardCall::History { participant, .. } = &mut with {
+            *participant = Some("counsel2".to_owned());
+        }
+        let refused = ask(viewer, with).unwrap_err();
+        assert_eq!(refused.to_string(), "Counsel does not read another Counsel", "removed, with {viewer}");
+    }
+    rt.handle(None, Some("p"), None, Some("op-back"), hire_counsel("counsel2")).unwrap();
+    let back = ledger.member_by_name(p.id, "counsel2").unwrap().unwrap();
+    assert_eq!(back.id, counsels[1].id, "the same member again");
+    at_rest(&rt, &back, "rg-c2-again");
+    grants.borrow_mut()[1] = "rg-c2-again".to_owned();
+    pairs_apart(&["counsel1", "counsel2", "counsel3b"], "back");
+}
+
+/// `T-1479`: three Counsel drafts to the Chief, each decided by the person on its own: one
+/// approved as revised, one declined, one approved as the person edited it. No Counsel decides
+/// or revises another's, and only what was approved reaches the Chief.
+#[tokio::test]
+async fn three_counsels_drafts_are_approved_declined_and_edited_each_on_its_own() {
+    use cf_proto::board::message_label;
+    use cf_proto::Withheld;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let ledger = rt.board.ledger();
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let mut drafts = Vec::new();
+    for n in 1..=3 {
+        let counsel = member_on(&rt, &p, &format!("counsel{n}"), MemberRole::Counsel, "mock", None, None);
+        at_rest(&rt, &counsel, &format!("rg-c{n}"));
+        let draft = rt.board.say(&Caller::Member(counsel.clone()), &p, "chief", &format!("Draft {n}.")).unwrap();
+        drafts.push(message_label(draft.id));
+    }
+    let before = rt.view(&p, &Caller::Person).unwrap().pending_approvals.unwrap();
+    assert_eq!(before.iter().map(|m| m.from.as_str()).collect::<Vec<_>>(), ["counsel1", "counsel2", "counsel3"]);
+    let approve = |n: usize, body: Option<&str>, reviewed| BoardCall::MessageApprove {
+        message_id: drafts[n].clone(),
+        body: body.map(str::to_owned),
+        reviewed,
+    };
+    let decline =
+        |n: usize| BoardCall::MessageDecline { message_id: drafts[n].clone(), reason: Some("Not now.".to_owned()) };
+    let revise =
+        |n: usize| BoardCall::MessageRevise { message_id: drafts[n].clone(), body: "Draft 1, revised.".to_owned() };
+
+    // No Counsel revises, approves or declines a sibling's draft, nor approves its own.
+    for (by, of) in [(1, 0), (2, 0), (0, 1), (2, 1), (0, 2), (1, 2)] {
+        let grant = format!("rg-c{}", by + 1);
+        for (verb, call) in [("revise", revise(of)), ("approve", approve(of, None, None)), ("decline", decline(of))] {
+            let op = format!("op-{verb}-{by}-{of}");
+            assert!(rt.handle(Some(&grant), Some("p"), None, Some(&op), call).is_err(), "{by} {verb}s {of}");
+        }
+    }
+    assert!(rt.handle(Some("rg-c1"), Some("p"), None, Some("op-own"), approve(0, None, Some(0))).is_err());
+    for (n, label) in drafts.iter().enumerate() {
+        let draft = ledger.message(cf_proto::board::parse_label('m', label).unwrap()).unwrap().unwrap();
+        assert_eq!(
+            (draft.body, draft.withheld, draft.revision),
+            (format!("Draft {}.", n + 1), Some(Withheld::Pending), 0)
+        );
+    }
+
+    // counsel1 revises its own; the person approves that revision, declines counsel2's, and
+    // sends counsel3's as edited.
+    rt.handle(Some("rg-c1"), Some("p"), None, Some("op-revise"), revise(0)).unwrap();
+    rt.handle(None, Some("p"), None, Some("op-approve-1"), approve(0, None, Some(1))).unwrap();
+    rt.handle(None, Some("p"), None, Some("op-decline-2"), decline(1)).unwrap();
+    rt.handle(None, Some("p"), None, Some("op-edit-3"), approve(2, Some("Draft 3, as the person put it."), Some(0)))
+        .unwrap();
+    let after: Vec<_> = drafts
+        .iter()
+        .map(|l| ledger.message(cf_proto::board::parse_label('m', l).unwrap()).unwrap().unwrap())
+        .collect();
+    assert_eq!(after.iter().map(|m| m.withheld).collect::<Vec<_>>(), [None, Some(Withheld::Declined), None]);
+    let brought: Vec<_> = ledger.unread_for_member(chief.id).unwrap().into_iter().map(|m| m.body).collect();
+    assert_eq!(brought, ["Draft 1, revised.", "Draft 3, as the person put it."]);
+    assert!(rt.view(&p, &Caller::Person).unwrap().pending_approvals.unwrap_or_default().is_empty());
+}
+
+/// `T-1488` Blocker #1: removing a Counsel and attempting to rehire that name as a non-Counsel
+/// primary (`Worker`) or as a backup (`w1` backup) is refused so the departed Counsel's row is
+/// never revived with a non-Counsel role, preserving sibling Counsel privacy across `Show`,
+/// `History`, `Log`, and by-ID message lookup. Rehiring the departed Counsel back as `Counsel`
+/// remains allowed and preserves isolation.
+#[tokio::test]
+async fn departed_counsel_cannot_be_rehired_as_non_counsel_primary_or_backup_preserving_isolation() {
+    use cf_proto::board::message_label;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let ledger = rt.board.ledger();
+    let _chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let _w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let c1 = member_on(&rt, &p, "c1", MemberRole::Counsel, "mock", None, None);
+    let c2 = member_on(&rt, &p, "c2", MemberRole::Counsel, "mock", None, None);
+    at_rest(&rt, &c1, "rg-c1");
+    at_rest(&rt, &c2, "rg-c2");
+
+    // Seed private Counsel history on `c2` (person <-> c2 and an approved c2 -> chief message).
+    let secret_direct = "PRIVATE_C2_DIRECT_SECRET_991";
+    let secret_approved = "PRIVATE_C2_APPROVED_SECRET_992";
+    let direct_msg = rt.board.say(&Caller::Person, &p, "c2", secret_direct).unwrap();
+    let draft_msg = rt.board.say(&Caller::Member(c2.clone()), &p, "chief", secret_approved).unwrap();
+    rt.board.message_approve(&Caller::Person, &p, draft_msg.id, None, None).unwrap();
+    let _team_msg = rt.board.say(&Caller::Person, &p, "chief", "Public team update.").unwrap();
+
+    // Remove `c2` through the board call.
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        Some("op-rm-c2"),
+        BoardCall::MemberRemove { name: "c2".into(), handover_to: None },
+    )
+    .unwrap();
+    assert!(ledger.member_by_name(p.id, "c2").unwrap().is_none());
+
+    // Rehire `c2` as non-Counsel primary (Worker) -> REFUSED!
+    let primary_err = rt
+        .handle(
+            None,
+            Some("p"),
+            None,
+            Some("op-rehire-worker"),
+            BoardCall::MemberAdd {
+                name: "c2".into(),
+                role: MemberRole::Worker,
+                tier: Some(cf_proto::Tier::Standard),
+                harness: "mock".into(),
+                model: None,
+                effort: None,
+                read: None,
+                args: Vec::new(),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(&primary_err, BoardError::Refused(why) if why.contains("Counsel")), "{primary_err:?}");
+
+    // Rehire `c2` as a backup for `w1` -> REFUSED!
+    let backup_err = rt
+        .handle(
+            None,
+            Some("p"),
+            None,
+            Some("op-rehire-backup"),
+            BoardCall::MemberBackup {
+                of: "w1".into(),
+                name: Some("c2".into()),
+                harness: "mock".into(),
+                model: None,
+                effort: None,
+                read: None,
+                args: Vec::new(),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(&backup_err, BoardError::Refused(why) if why.contains("Counsel")), "{backup_err:?}");
+
+    // Stored row for `c2` remained departed and Counsel.
+    let departed = ledger.member(c2.id).unwrap().unwrap();
+    assert!(departed.left && departed.role == MemberRole::Counsel);
+
+    // Helper verifying `c1` sees ZERO trace of `c2`'s private messages across Show, History, Log, and by-ID.
+    let assert_c1_isolated = |stage: &str| {
+        let BoardReply::Board { board } =
+            rt.handle(Some("rg-c1"), Some("p"), None, None, BoardCall::Show { tasks: None }).unwrap()
+        else {
+            panic!("expected Board");
+        };
+        let board_json = serde_json::to_string(&board).unwrap();
+        assert!(!board_json.contains(secret_direct) && !board_json.contains(secret_approved), "{stage}: {board_json}");
+
+        let BoardReply::History { text, items, .. } = rt
+            .handle(
+                Some("rg-c1"),
+                Some("p"),
+                None,
+                None,
+                BoardCall::History {
+                    of: None,
+                    page: None,
+                    find: None,
+                    tools: false,
+                    message_id: None,
+                    before: None,
+                    limit: None,
+                    participant: None,
+                    dialogue: false,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected History");
+        };
+        let items_joined = items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>().join("\n");
+        for haystack in [&text, &items_joined] {
+            assert!(!haystack.contains(secret_direct), "{stage} history leaked direct: {haystack}");
+            assert!(!haystack.contains(secret_approved), "{stage} history leaked approved: {haystack}");
+        }
+
+        let log_reply = rt
+            .handle(
+                Some("rg-c1"),
+                Some("p"),
+                None,
+                None,
+                BoardCall::LogPage {
+                    task_id: None,
+                    before_id: None,
+                    limit: Some(50),
+                    find: None,
+                    compact: false,
+                    message_id: None,
+                },
+            )
+            .unwrap();
+        let log_json = serde_json::to_string(&log_reply).unwrap();
+        assert!(!log_json.contains(secret_direct) && !log_json.contains(secret_approved), "{stage} log: {log_json}");
+
+        for id in [direct_msg.id, draft_msg.id] {
+            let label = message_label(id);
+            let hist_err = rt
+                .handle(
+                    Some("rg-c1"),
+                    Some("p"),
+                    None,
+                    None,
+                    BoardCall::History {
+                        of: None,
+                        page: None,
+                        find: None,
+                        tools: false,
+                        message_id: Some(label.clone()),
+                        before: None,
+                        limit: None,
+                        participant: None,
+                        dialogue: false,
+                    },
+                )
+                .unwrap_err();
+            assert!(matches!(hist_err, BoardError::NotFound(_)), "{stage} history by-id {id}: {hist_err:?}");
+            assert!(!hist_err.to_string().contains(secret_direct) && !hist_err.to_string().contains(secret_approved));
+
+            let log_err = rt
+                .handle(
+                    Some("rg-c1"),
+                    Some("p"),
+                    None,
+                    None,
+                    BoardCall::LogPage {
+                        task_id: None,
+                        before_id: None,
+                        limit: None,
+                        find: None,
+                        compact: false,
+                        message_id: Some(label),
+                    },
+                )
+                .unwrap_err();
+            assert!(matches!(log_err, BoardError::NotFound(_)), "{stage} log by-id {id}: {log_err:?}");
+            assert!(!log_err.to_string().contains(secret_direct) && !log_err.to_string().contains(secret_approved));
+        }
+    };
+
+    assert_c1_isolated("after-refused-cross-role-rehires");
+
+    // Rehiring `c2` back as Counsel remains allowed and preserves `c1`'s isolation.
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        Some("op-rehire-counsel"),
+        BoardCall::MemberAdd {
+            name: "c2".into(),
+            role: MemberRole::Counsel,
+            tier: None,
+            harness: "mock".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert_eq!(ledger.member_by_name(p.id, "c2").unwrap().unwrap().id, c2.id);
+    assert_c1_isolated("after-same-role-counsel-rehire");
+}

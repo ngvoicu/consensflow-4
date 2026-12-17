@@ -352,7 +352,20 @@ export function MemberFields({
  * A member that takes tasks: its role (what it does) and its work tier (which tasks it takes).
  * The tier starts unchosen, and is the person's to choose: nothing gives a model a tier.
  */
-export function RoleAndTier({ draft, onChange, about, tierOnly = false }: { draft: MemberDraft; onChange: (draft: MemberDraft) => void; about: string; tierOnly?: boolean }) {
+export function RoleAndTier({
+  draft,
+  onChange,
+  about,
+  tierOnly = false,
+  fullTiers = [],
+}: {
+  draft: MemberDraft;
+  onChange: (draft: MemberDraft) => void;
+  about: string;
+  tierOnly?: boolean;
+  /** The tiers with no room for one more of its role: shown, and not to be moved to. */
+  fullTiers?: readonly Tier[];
+}) {
   return (
     <>
       {tierOnly ? null : (
@@ -373,8 +386,9 @@ export function RoleAndTier({ draft, onChange, about, tierOnly = false }: { draf
           <select aria-label={`Tier of ${about}`} value={draft.tier} onChange={(event) => onChange({ ...draft, tier: event.target.value as Tier | "" })} required>
             {draft.tier === "" ? <option value="">choose one</option> : null}
             {TIERS.map((tier) => (
-              <option key={tier} value={tier}>
+              <option key={tier} value={tier} disabled={fullTiers.includes(tier)}>
                 {tier}
+                {fullTiers.includes(tier) ? " · full" : ""}
               </option>
             ))}
           </select>

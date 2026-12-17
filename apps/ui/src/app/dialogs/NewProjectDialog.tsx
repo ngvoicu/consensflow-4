@@ -71,7 +71,7 @@ const withBackup = (backups: Array<MemberDraft | null>, at: number, backup: Memb
 };
 
 /**
- * New project dialog: folder, name, Leadership (mandatory Chief + 0..2 Counsels), and Team slots
+ * New project dialog: folder, name, Leadership (mandatory Chief + up to `COUNSEL_CAP` Counsels), and Team slots
  * (`1×–5×` tier-less Leads with backups first, then task-taking roles).
  *
  * A folder another project works in is not refused: the new project is a board of its own there,

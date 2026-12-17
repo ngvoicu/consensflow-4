@@ -83,8 +83,32 @@ pub enum Said {
     Brief(Task),
 }
 
+/// Actionable refusal returned when new/unassigned Architect / Advisor task writes are blocked
+/// by an unresolved conflict between existing `architect` and legacy `advisor` global rules.
+/// Never leaks private rule text.
+pub const ARCHITECT_RULES_CONFLICT_TASK_REFUSAL: &str =
+    "Architect / Advisor global rules have an unresolved conflict between existing `architect` and legacy `advisor` \
+     rules on this host; resolve the conflict in Global Rules (Settings or `cf4 rules`) before creating or assigning \
+     new Architect / Advisor tasks";
+
+/// Actionable refusal returned when editing or clearing `architect` global rules while an
+/// unresolved `architect`/`advisor` conflict exists. Never leaks private rule text.
+pub const ARCHITECT_RULES_CONFLICT_EDIT_REFUSAL: &str =
+    "existing `architect` and legacy `advisor` global rules conflict on this host; resolve the conflict first before \
+     editing or clearing `architect` rules";
+
+/// Rejects retired non-selectable roles (specifically legacy `advisor`) on every new typed input,
+/// pointing the caller to `architect` (`Architect / Advisor`).
+pub fn require_selectable_role(role: MemberRole) -> Result<(), BoardError> {
+    if role.is_selectable() {
+        return Ok(());
+    }
+    refused("the `advisor` role has been merged into `architect` (Architect / Advisor): use `architect` instead")
+}
+
 /// The refusal of a slot at capacity (`role.slot_cap()`).
 fn slot_taken(role: MemberRole, tier: Option<Tier>, holders: &[cf_ledger::Member]) -> BoardError {
+    let role = role.effective();
     let cap = role.slot_cap();
     let names = holders.iter().map(|h| format!("@{}", h.name)).collect::<Vec<_>>().join(", ");
     BoardError::SlotTaken(match (role, tier) {
@@ -544,6 +568,26 @@ impl Board {
     /// The board's clock: wall-clock milliseconds since the epoch (cooldowns are kept by it).
     pub fn now(&self) -> u64 {
         self.clock.now_ms()
+    }
+
+    /// Whether the host's `global_rules` currently holds an unresolved conflict between existing
+    /// `architect` and legacy `advisor` blocks. Malformed JSON in `global_rules` never blocks
+    /// unrelated reads or dispatch (treated as no conflict here; surfaced on explicit rules calls).
+    pub(super) fn has_architect_rules_conflict(&self) -> Result<bool, BoardError> {
+        match self.ledger.global_rules_state() {
+            Ok(state) => Ok(state.architect_conflict.is_some()),
+            Err(LedgerError::Unknown(_)) => Ok(false),
+            Err(other) => Err(BoardError::Ledger(other)),
+        }
+    }
+
+    /// Refuses affected new/unassigned Architect / Advisor writes while a global rules conflict
+    /// is unresolved, without leaking any private rule text.
+    pub(super) fn refuse_if_architect_rules_conflict(&self) -> Result<(), BoardError> {
+        if self.has_architect_rules_conflict()? {
+            return refused(ARCHITECT_RULES_CONFLICT_TASK_REFUSAL);
+        }
+        Ok(())
     }
 
     /// Who a call is from. A pass that no member holds is refused; it is never taken for the

@@ -157,6 +157,16 @@ fn held_needs(
     Ok((cancelled, outcomes))
 }
 
+fn route_view(route: cf_ledger::Route) -> RouteView {
+    let effective = route.role.effective();
+    RouteView {
+        role: effective,
+        tier: route.tier,
+        asked: route.asked,
+        stored_role: (route.role != effective).then_some(route.role),
+    }
+}
+
 /// Why a `Lined` task has not started. `resting`: the members on an active cooldown, with when
 /// each cooldown ends; a task does not go to a resting holder (it goes to its free backup, or
 /// waits; a continuation waits), so a resting holder is no free one (`A11-06`). A `Resting`
@@ -170,19 +180,20 @@ fn slot_wait_from(
     all_tasks: &[Task],
     resting: &HashMap<i64, u64>,
     moved_by_hand: bool,
+    architect_rules_conflict: bool,
 ) -> Option<SlotWait> {
     if task.state != TaskState::Lined {
         return None;
     }
+    if architect_rules_conflict
+        && task.assignee.is_none()
+        && task.route.is_some_and(|route| route.role.effective() == cf_proto::MemberRole::Architect)
+    {
+        return Some(SlotWait::RulesConflict);
+    }
     let holders: Vec<&Member> = match (task.assignee, task.route) {
         (Some(id), _) => active_members.iter().copied().filter(|m| m.id == id).collect(),
-        (None, Some(route)) => active_members
-            .iter()
-            .copied()
-            .filter(|m| {
-                m.backup_of.is_none() && m.role == route.role && (!route.role.has_tier() || m.tier == route.tier)
-            })
-            .collect(),
+        (None, Some(route)) => active_members.iter().copied().filter(|m| m.holds(route.role, route.tier)).collect(),
         (None, None) => Vec::new(),
     };
     if holders.is_empty() {
@@ -411,7 +422,7 @@ impl Board {
     pub fn task_view(&self, task: &Task) -> Result<TaskView, BoardError> {
         let (assignee, assignee_role) = match task.assignee {
             Some(id) => match self.ledger.member(id)? {
-                Some(member) => (Some(member.name), Some(member.role)),
+                Some(member) => (Some(member.name), Some(member.role.effective())),
                 None => (Some(format!("member-{id}")), None),
             },
             None => (None, None),
@@ -429,7 +440,8 @@ impl Board {
                 let active_refs: Vec<&Member> = active.iter().collect();
                 let resting = self.resting(&active_refs)?;
                 let moved_by_hand = task.assignee.is_some() && self.held_move_waits_for_its_member(task)?;
-                slot_wait_from(task, &active_refs, all_tasks, &resting, moved_by_hand)
+                let architect_rules_conflict = self.has_architect_rules_conflict()?;
+                slot_wait_from(task, &active_refs, all_tasks, &resting, moved_by_hand, architect_rules_conflict)
             }
         } else {
             None
@@ -460,7 +472,7 @@ impl Board {
                 Some(Check { what, by }) => Some(CheckView { by: self.party_name(*by)?, what: what.clone() }),
                 None => None,
             },
-            routed: task.route.map(|route| RouteView { role: route.role, tier: route.tier, asked: route.asked }),
+            routed: task.route.map(route_view),
             assignee_role,
             parent_feature_id: task.parent_feature_id.map(task_label),
             needs,
@@ -552,6 +564,7 @@ impl Board {
         active_sorted.sort_by_key(|m| m.id);
         let resting = self.resting(&active_sorted)?;
         let answers_queued = self.answers_queued(tasks)?;
+        let architect_rules_conflict = self.has_architect_rules_conflict()?;
         // The tasks any refused attempt names, read once per member; which attempt a task shows
         // is then the ledger's one rule ([`cf_ledger::Ledger::task_refusal`]).
         let mut refused: HashSet<i64> = HashSet::new();
@@ -563,7 +576,7 @@ impl Board {
         for task in tasks {
             let (assignee, assignee_role) = match task.assignee {
                 Some(id) => match members.get(&id) {
-                    Some(member) => (Some(member.name.clone()), Some(member.role)),
+                    Some(member) => (Some(member.name.clone()), Some(member.role.effective())),
                     None => (Some(format!("member-{id}")), None),
                 },
                 None => (None, None),
@@ -593,7 +606,7 @@ impl Board {
                 let moved_by_hand = task.assignee.is_some()
                     && refused.contains(&task.id)
                     && self.held_move_waits_for_its_member(task)?;
-                slot_wait_from(task, &active_sorted, tasks, &resting, moved_by_hand)
+                slot_wait_from(task, &active_sorted, tasks, &resting, moved_by_hand, architect_rules_conflict)
             };
             let refusal = if refused.contains(&task.id) {
                 self.ledger.task_refusal(task.id)?.map(|fact| task_refusal_shown(&fact, name)).transpose()?
@@ -612,7 +625,7 @@ impl Board {
                     .check
                     .as_ref()
                     .map(|Check { what, by }| CheckView { by: party_name_from_map(*by, &members), what: what.clone() }),
-                routed: task.route.map(|route| RouteView { role: route.role, tier: route.tier, asked: route.asked }),
+                routed: task.route.map(route_view),
                 assignee_role,
                 parent_feature_id: task.parent_feature_id.map(task_label),
                 needs,

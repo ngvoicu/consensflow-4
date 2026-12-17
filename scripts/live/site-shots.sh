@@ -45,9 +45,9 @@
 #                   backup |harness|model|effort
 #   PANORAMA=1      with ONLY=hero-team: hero-team.png is the panorama (see panorama() below),
 #                   PANO_W points wide (default: the Retina screen's width, 1920 at the most);
-#                   its team is TEAM_PANORAMA (no agy, no Pi; a frontend designer, an architect
-#                   and an advisor beside a worker and its backup), and DEMO_PROJECTS are added
-#                   beside pantry
+#                   its team is TEAM_PANORAMA (no agy, no Pi; a frontend designer and two
+#                   Architect / Advisors beside a worker and its backup), and DEMO_PROJECTS are
+#                   added beside pantry
 #   PANO_COUNSEL=<n>, PANO_CHIEF=<n>   in the panorama, the Counsel and the Chief n splitter
 #                   steps (32 points each) wider than their least, taken from the board (0 and 0:
 #                   at 1800 points the board then keeps its widest table)
@@ -107,7 +107,7 @@ lead2|claude|lead||claude-sonnet-5-5|low
 w1|devin|worker|standard|swe-2-1-lightning|low|codex|gpt-6.1-terra|low
 fe1|claude|frontend|standard|claude-haiku-5-5|low
 arch1|codex|architect|standard|gpt-6.1-terra|low
-adv1|claude|advisor|standard|claude-haiku-5-5|low
+adv1|claude|architect|standard|claude-haiku-5-5|low
 rev1|codex|reviewer|standard|gpt-6.1-terra|low
 qa1|claude|tester|standard|claude-haiku-5-5|low"
 if [ -n "${PANORAMA:-}" ]; then TEAM=${TEAM:-$TEAM_PANORAMA}; else TEAM=${TEAM:-$TEAM_DEFAULT}; fi
@@ -1251,7 +1251,7 @@ done
 log "the no-sleep rule typed to $LEADS"
 BRIEF="Please build the use-by alerts in .specs/use-by-alerts/SPEC.md. Do not ask me anything: decide yourself. With cf4 task new, give lead1 Phase 1 (useBy on items, validated on add, and Pantry.expiring(days, today)) and lead2 Phase 2 (the pantry expiring command in src/cli.ts and the README section), both at once: lead2 codes against the API the spec gives, without waiting for lead1. In each lead's brief, ask it to split its feature into three small tasks for the team, by role and tier: the code to a standard worker; then, each with --needs on that code task, its tests to a standard tester and a review of the change to a standard reviewer. Never run shell sleep or a polling loop to wait: end your turn, and the board brings you every result; put the same rule in each lead's brief. Use only this folder and the board. When both features are finished and you have run npm test yourself, tell me with cf4 say you."
 # The panorama's brief: the same work, with a task for each role on its board.
-[ -z "${PANORAMA:-}" ] || BRIEF="Please build the use-by alerts in .specs/use-by-alerts/SPEC.md. Do not ask me anything: decide yourself. With cf4 task new, give lead1 Phase 1 (useBy on items, validated on add, and Pantry.expiring(days, today)) and lead2 Phase 2 (the pantry expiring command in src/cli.ts and the README section), both at once: lead2 codes against the API the spec gives, without waiting for lead1. In each lead's brief, ask it to split its feature into small tasks for the team with cf4 task new, by role and tier. lead1: a short read-only check of the date API to a standard architect; the code to a standard worker; then, each with --needs on that code task, its tests to a standard tester and a review of the change to a standard reviewer. lead2: the expiring command's output (columns, soonest first, expired flagged) to a standard frontend designer; the README section to a standard worker, with --needs on that output task; a short read-only note on the --days default to a standard advisor. Never run shell sleep or a polling loop to wait: end your turn, and the board brings you every result; put the same rule in each lead's brief. Use only this folder and the board. When both features are finished and you have run npm test yourself, tell me with cf4 say you."
+[ -z "${PANORAMA:-}" ] || BRIEF="Please build the use-by alerts in .specs/use-by-alerts/SPEC.md. Do not ask me anything: decide yourself. With cf4 task new, give lead1 Phase 1 (useBy on items, validated on add, and Pantry.expiring(days, today)) and lead2 Phase 2 (the pantry expiring command in src/cli.ts and the README section), both at once: lead2 codes against the API the spec gives, without waiting for lead1. In each lead's brief, ask it to split its feature into small tasks for the team with cf4 task new, by role and tier. lead1: a short read-only check of the date API to a standard architect; the code to a standard worker; then, each with --needs on that code task, its tests to a standard tester and a review of the change to a standard reviewer. lead2: the expiring command's output (columns, soonest first, expired flagged) to a standard frontend designer; the README section to a standard worker, with --needs on that output task; a short read-only note on the --days default to a standard architect. Never run shell sleep or a polling loop to wait: end your turn, and the board brings you every result; put the same rule in each lead's brief. Use only this folder and the board. When both features are finished and you have run npm test yourself, tell me with cf4 say you."
 printf '%s\n' "$BRIEF" > "$OUT/brief.txt"
 type_to chief "$(json "$BRIEF")" > /dev/null || fail "the Chief's terminal could not be typed in"
 sleep 1

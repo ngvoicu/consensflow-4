@@ -1,10 +1,13 @@
 use std::path::Path;
 
-use cf_ledger::{Member, Project};
+use cf_ledger::{GlobalRulesState, LedgerError, Member, Project};
 use cf_proto::board::MemberSpec;
-use cf_proto::MemberRole;
+use cf_proto::{MemberRole, RulesConflictChoice};
 
-use super::{refused, slug_of, Board, BoardError, Caller, Runs, DESCRIPTION_MOST, NAME_MOST};
+use super::{
+    refused, require_selectable_role, slug_of, Board, BoardError, Caller, Runs, ARCHITECT_RULES_CONFLICT_EDIT_REFUSAL,
+    DESCRIPTION_MOST, NAME_MOST,
+};
 
 impl Board {
     /// The project a call is about: a member's own; for the person, the one named by its short
@@ -137,6 +140,10 @@ impl Board {
         Self::person_only(caller, "start a project")?;
         if passes.len() != members.len() || model_names.len() != members.len() {
             return refused("a project is started with one pass for each of its team members");
+        }
+        // Reject retired roles across every primary and backup spec before mutating anything.
+        for member in members {
+            require_selectable_role(member.role)?;
         }
         // Every project has exactly one mandatory Chief (non-backup).
         let chiefs =
@@ -314,21 +321,38 @@ impl Board {
 
     /// Reads the person's host-wide global rules. The person's alone.
     pub fn global_rules(&self, caller: &Caller) -> Result<cf_proto::GlobalRules, BoardError> {
+        Ok(self.global_rules_state(caller)?.rules)
+    }
+
+    /// Reads the full structured state of the person's host-wide global rules (effective rules,
+    /// legacy `advisor` origin, unresolved conflict, and archive). The person's alone.
+    pub fn global_rules_state(&self, caller: &Caller) -> Result<GlobalRulesState, BoardError> {
         Self::person_only(caller, "read the global rules")?;
-        Ok(self.ledger.global_rules()?)
+        Ok(self.ledger.global_rules_state()?)
     }
 
     /// Changes the person's host-wide global rules and gives them back in canonical form. A
     /// block left out (`all: None`, a role not in `roles`) stays as it is; one given is checked
     /// by [`cf_proto::check_rules_block`] and replaces it, and one empty or only whitespace
-    /// clears it. A role named twice, or any block over the cap, refuses the whole change:
-    /// nothing is written. The person's alone.
+    /// clears it. A retired role (`advisor`), a role named twice, an edit of `architect` while an
+    /// unresolved conflict exists, or any block over the cap refuses the whole change: nothing is
+    /// written. The person's alone.
     pub fn global_rules_set(
         &self,
         caller: &Caller,
         all: Option<&str>,
         roles: &[cf_proto::RoleRules],
     ) -> Result<cf_proto::GlobalRules, BoardError> {
+        Ok(self.global_rules_set_state(caller, all, roles)?.rules)
+    }
+
+    /// As [`Board::global_rules_set`], returning the full [`GlobalRulesState`].
+    pub fn global_rules_set_state(
+        &self,
+        caller: &Caller,
+        all: Option<&str>,
+        roles: &[cf_proto::RoleRules],
+    ) -> Result<GlobalRulesState, BoardError> {
         Self::person_only(caller, "change the global rules")?;
         let checked = |whose: &str, raw: &str| {
             cf_proto::check_rules_block(raw).map_err(|why| BoardError::Refused(format!("Rules for {whose}: {why}")))
@@ -336,6 +360,7 @@ impl Board {
         let all = all.map(|raw| checked("all roles", raw)).transpose()?;
         let mut given: Vec<cf_proto::RoleRules> = Vec::with_capacity(roles.len());
         for block in roles {
+            require_selectable_role(block.role)?;
             let word = block.role.word();
             if given.iter().any(|earlier| earlier.role == block.role) {
                 return refused(format!("{word} is named twice: give each role's rules once"));
@@ -343,7 +368,48 @@ impl Board {
             given.push(cf_proto::RoleRules { role: block.role, text: checked(word, &block.text)? });
         }
         // Only the blocks given are written; what a later build stored beside them stays.
-        Ok(self.ledger.global_rules_patch(all.as_deref(), &given)?)
+        self.ledger.global_rules_patch_state(all.as_deref(), &given).map_err(|err| match err {
+            LedgerError::RulesConflict => BoardError::Refused(ARCHITECT_RULES_CONFLICT_EDIT_REFUSAL.to_owned()),
+            LedgerError::RulesRepairRequired(why) => BoardError::Refused(why),
+            other => BoardError::Ledger(other),
+        })
+    }
+
+    /// Explicitly resolves an unresolved Architect / Advisor global rules conflict on this host.
+    /// Validates person-only access, replacement block size, active conflict, and `expected_token`
+    /// atomically without modifying state on refusal.
+    pub fn global_rules_resolve(
+        &self,
+        caller: &Caller,
+        choice: &RulesConflictChoice,
+        expected_token: &str,
+    ) -> Result<GlobalRulesState, BoardError> {
+        Self::person_only(caller, "resolve the global rules conflict")?;
+        if let RulesConflictChoice::Replace { text } = choice {
+            let normalized = cf_proto::check_rules_block(text)
+                .map_err(|why| BoardError::Refused(format!("Rules for architect: {why}")))?;
+            if normalized.is_empty() {
+                return refused(
+                    "replacement architect rules cannot be empty; choose Clear to remove the architect rules block",
+                );
+            }
+        }
+        self.ledger.global_rules_resolve(choice, expected_token, self.now()).map_err(|err| match err {
+            LedgerError::RulesConflictNotActive => {
+                BoardError::Refused("no unresolved Architect / Advisor global rules conflict exists".to_owned())
+            }
+            LedgerError::RulesConflictStale => BoardError::Refused(
+                "the Architect / Advisor global rules conflict changed since it was read; reload Global Rules and try again"
+                    .to_owned(),
+            ),
+            LedgerError::RulesReplaceEmpty => BoardError::Refused(
+                "replacement architect rules cannot be empty; choose Clear to remove the architect rules block"
+                    .to_owned(),
+            ),
+            LedgerError::RulesRepairRequired(why) => BoardError::Refused(why),
+            LedgerError::RulesBlockTooLarge(why) => BoardError::Refused(format!("Rules for architect: {why}")),
+            other => BoardError::Ledger(other),
+        })
     }
 
     fn project_again(&self, project: &Project) -> Result<Project, BoardError> {

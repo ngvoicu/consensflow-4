@@ -432,6 +432,10 @@ dialog.dialog-wide .project-section { padding: 14px 18px 16px; gap: 12px; }
 }
 .slot-card .member-name { font: 600 12px/1.35 var(--mono); min-width: 0; overflow-wrap: anywhere; }
 .slot-card .member-meta { color: var(--muted); font: 11px/1.45 var(--mono); overflow-wrap: anywhere; }
+/* What a member was hired as, where its role is called otherwise now: read, never a choice. */
+.slot-card .slot-hired-as { font-style: italic; cursor: help; }
+/* A slot over its limit keeps every member: said once under them, where Hire would be. */
+.slot-over { padding: 5px 8px; border: 1px dashed var(--line); border-radius: 6px; line-height: 1.45; }
 .slot-count {
   display: flex;
   align-items: center;
@@ -1412,6 +1416,25 @@ dialog.app-settings[open] { display: flex; flex-direction: column; }
   color: var(--amber);
 }
 .rules-recommend-confirm > span { flex: 1 1 240px; min-width: 0; }
+/* The host holds different Architect and Advisor rules: said first on the page, for as long as
+   it holds new work back, with the one press that shows them. */
+.rules-conflict-banner {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 9px 24px;
+  border-bottom: 1px solid rgba(252, 211, 77, .3);
+  background: rgba(252, 211, 77, .07);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--amber);
+}
+.rules-conflict-banner > span { flex: 1 1 320px; min-width: 0; }
+.rules-conflict-banner strong { font-weight: 600; }
+.rules-conflict-banner .quiet-button { border-color: rgba(252, 211, 77, .45); color: var(--amber); }
+.rules-conflict-banner .quiet-button:hover { background: rgba(252, 211, 77, .1); }
 .rules-rail {
   min-height: 0;
   overflow: auto;
@@ -1455,6 +1478,10 @@ dialog.app-settings[open] { display: flex; flex-direction: column; }
 .rules-entry-edited { flex: none; font: 600 9.5px/1.4 var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--amber); }
 .rules-entry-bytes { flex: none; font: 10.5px/1.4 var(--mono); font-variant-numeric: tabular-nums; color: #71717a; }
 .rules-entry-bytes b { font-weight: 600; color: var(--muted); }
+/* The block a conflict stands in for: amber, as all that waits for the person. */
+.rules-entry[data-conflict="true"] { color: var(--text); }
+.rules-entry[data-conflict="true"] .rules-entry-dot { border-color: var(--amber); background: var(--amber); box-shadow: 0 0 8px rgba(252, 211, 77, .4); }
+.rules-entry-conflict { flex: none; font: 600 9.5px/1.4 var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--amber); }
 .rules-entry[data-filled="true"] .rules-entry-bytes b { color: var(--text); }
 .rules-entry[data-over="true"] .rules-entry-bytes b { color: var(--danger); }
 .rules-rail-note { margin: 0; padding: 2px 9px 0; font-size: 11px; line-height: 1.45; color: #71717a; }
@@ -1589,6 +1616,108 @@ dialog.app-settings[open] { display: flex; flex-direction: column; }
 .rules-editor-foot { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-height: 29px; }
 .rules-editor-foot > p { flex: 1 1 240px; min-width: 0; }
 .rules-reach { flex: none; }
+/* The Architect / Advisor block while its two original texts conflict: both side by side, each
+   with a scroll of its own, read and never typed in; under them the four ways to resolve, two
+   to a line, and the one press that sends the choice. */
+.rules-conflict-tag {
+  margin-left: 6px;
+  padding: 1px 7px;
+  border: 1px solid rgba(252, 211, 77, .45);
+  border-radius: 999px;
+  font: 600 9.5px/1.7 var(--mono);
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  color: var(--amber);
+  vertical-align: 3px;
+}
+.rules-originals { flex: 0 1 auto; min-height: 112px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.rules-original {
+  min-width: 0;
+  min-height: 0;
+  max-height: 232px;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: var(--strip);
+  overflow: hidden;
+}
+.rules-original-head {
+  flex: none;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 12px;
+  font-weight: 600;
+}
+.rules-original-bytes { font: 500 10.5px/1.4 var(--mono); font-variant-numeric: tabular-nums; color: var(--muted); white-space: nowrap; }
+.rules-original-text {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 9px 12px 11px;
+  font: 12px/1.6 var(--mono);
+  color: #d4d4d8;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 2;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+.rules-original-text:focus-visible { outline-offset: -2px; border-radius: 0 0 7px 7px; }
+.rules-conflict-picks { flex: none; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 10px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.rules-conflict-picks legend { padding: 0 0 6px; font: 700 10px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--muted); }
+.rules-conflict-pick {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 9px;
+  align-items: baseline;
+  align-content: start;
+  padding: 6px 10px 7px;
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+.rules-conflict-pick:hover { background: var(--strip-hover); }
+.rules-conflict-pick[data-picked="true"] { border-color: var(--violet); background: rgba(124, 58, 237, .1); }
+.rules-conflict-pick:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 1px; }
+.rules-conflict-pick input { margin: 0; accent-color: var(--violet-strong); transform: translateY(2px); }
+.rules-conflict-pick input:focus-visible { outline: none; }
+.rules-conflict-pick-label { font-size: 13px; font-weight: 600; color: var(--text); }
+.rules-conflict-pick-does { grid-column: 2; font-size: 12px; line-height: 1.45; color: var(--muted); }
+.rules-conflict-picks:disabled .rules-conflict-pick { cursor: default; opacity: .6; }
+.rules-conflict .rules-replacement { flex: 1 0 120px; min-height: 120px; }
+.rules-replacement-meter { margin-top: -6px; padding-top: 0; }
+/* The pane in two: the texts and choices, which scroll, and under them a row of its own for the
+   press, with the question before a clear or the host's refusal above it. */
+.rules-conflict { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.rules-conflict > .rules-editor { flex: 1 1 auto; }
+.rules-conflict-act { flex: none; display: grid; gap: 8px; padding: 10px 24px 14px; border-top: 1px solid var(--line-soft); }
+.rules-conflict-refused { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
+.rules-conflict-refused > p { flex: 1 1 240px; min-width: 0; }
+.rules-conflict-act > .rules-recommend-confirm { margin: 0; }
+/* Both originals after their conflict was resolved: folded like the built-in instructions, and
+   read the same way. Whose the block's text is, where it is still the Advisor's own. */
+.rules-archive {
+  flex: 0 100 auto;
+  min-height: 128px;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: var(--strip);
+  overflow: hidden;
+  animation: rules-builtin-in 160ms ease-out;
+}
+.rules-archive > .rules-originals { flex: 1 1 auto; min-height: 0; padding: 10px; }
+.rules-archive .rules-original { max-height: 168px; background: var(--deep); }
+.rules-archive:not([hidden]) ~ .rules-text { flex-basis: 120px; min-height: 96px; }
+.rules-origin { flex: none; margin: 0; font-size: 12px; line-height: 1.6; color: var(--muted); }
 /* After a save: who was told to read their brief again, each as the board names it. */
 .rules-saved { font-size: 12px; line-height: 1.7; color: var(--muted); }
 .rules-saved strong { color: var(--ok); font-weight: 600; }
@@ -1605,5 +1734,11 @@ dialog.app-settings[open] { display: flex; flex-direction: column; }
   .rules-rail { max-height: 168px; border-right: 0; border-bottom: 1px solid var(--line-soft); }
   .rules-editor { padding: 14px 16px 12px; }
   .rules-editor-head { flex-wrap: wrap; }
+  .rules-conflict-banner { padding-left: 16px; padding-right: 16px; }
+  /* One under the other, each at a height it can be read at: the pane scrolls instead. */
+  .rules-originals, .rules-conflict-picks { grid-template-columns: minmax(0, 1fr); }
+  .rules-originals { flex: none; }
+  .rules-original { max-height: 132px; }
+  .rules-conflict-act { padding-inline: 16px; }
   .settings-state { padding: 24px 16px; }
 }

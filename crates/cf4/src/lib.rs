@@ -90,6 +90,14 @@ fn apply_text_source(invocation: &mut Invocation, cwd: &Path, input: &mut dyn Bu
                 Some(block) => block.text = RulesBlock::Role(block.role).checked_text(&text)?,
                 None => *all = Some(RulesBlock::All.checked_text(&text)?),
             },
+            // `cf4 rules resolve --replace -` (or `--file`): checked as inline text is; never an
+            // empty replacement, which would clear both blocks unasked.
+            BoardCall::GlobalRulesResolve {
+                choice: cf_proto::RulesConflictChoice::Replace { text: replacement },
+                ..
+            } => {
+                *replacement = args::replacement_rules(&text)?;
+            }
             _ => {}
         }
     }
@@ -491,15 +499,15 @@ impl Line {
         let client = self.client();
         match (client.request(request).await, again) {
             (Err(cf_host::ClientError::Closed), Some((request, reconnect))) => {
-                let fresh =
-                    match reconnect().await {
-                        Ok((fresh, capabilities)) => {
-                            check_draft_retry(&request, &client, &fresh)?;
-                            *self.capabilities.borrow_mut() = capabilities;
-                            Rc::new(fresh)
-                        }
-                        // Of the kind it could not be reached again with, in fixed words.
-                        Err(again) => return Err(match again.kind {
+                let fresh = match reconnect().await {
+                    Ok((fresh, capabilities)) => {
+                        check_draft_retry(&request, &client, &fresh)?;
+                        *self.capabilities.borrow_mut() = capabilities;
+                        Rc::new(fresh)
+                    }
+                    // Of the kind it could not be reached again with, in fixed words.
+                    Err(again) => {
+                        return Err(match again.kind {
                             CallErrorKind::Transport(kind) => lost(
                                 CallError::transport(
                                     kind,
@@ -515,8 +523,9 @@ impl Line {
                                 again,
                                 "the host did not answer: host connection closed; and a new connection was refused: ",
                             ),
-                        }),
-                    };
+                        });
+                    }
+                };
                 if let Ok(mut kept) = self.client.try_borrow_mut() {
                     *kept = Rc::clone(&fresh);
                 }
@@ -1232,8 +1241,11 @@ pub fn run(
             // that runs commands in a sandbox keeps them from the host's socket. Its tools are
             // named only to an agent that has them: not to `cf4 mcp` itself, and not to a
             // terminal the board gave the command line alone (`CF4_CHANNEL=cli`, `T-123 F18`).
-            let role =
-                env.text("CF4_ROLE").and_then(cf_proto::MemberRole::from_word).unwrap_or(cf_proto::MemberRole::Worker);
+            let role = env
+                .text("CF4_ROLE")
+                .and_then(cf_proto::MemberRole::from_stored_word)
+                .map(cf_proto::MemberRole::effective)
+                .unwrap_or(cf_proto::MemberRole::Worker);
             let has_tools = invocation.command != Command::Mcp && env.text("CF4_CHANNEL") != Some("cli");
             let instead = if has_tools {
                 format!(" Use the tools of cf-board instead: {}.", catalog::tool_names_for(role).join(", "))
@@ -1255,7 +1267,10 @@ pub fn run(
 
     // An agent's replies are worded for an agent on the command line; the person's for the person.
     let caller_role = line.member.as_ref().map(|_| {
-        env.text("CF4_ROLE").and_then(cf_proto::MemberRole::from_word).unwrap_or(cf_proto::MemberRole::Worker)
+        env.text("CF4_ROLE")
+            .and_then(cf_proto::MemberRole::from_stored_word)
+            .map(cf_proto::MemberRole::effective)
+            .unwrap_or(cf_proto::MemberRole::Worker)
     });
     let show = |call: &BoardCall, reply: &BoardReply| {
         if invocation.json {
@@ -1278,8 +1293,11 @@ pub fn run(
         | Command::Doctor
         | Command::McpMember => 0,
         Command::Mcp => {
-            let role =
-                env.text("CF4_ROLE").and_then(cf_proto::MemberRole::from_word).unwrap_or(cf_proto::MemberRole::Worker);
+            let role = env
+                .text("CF4_ROLE")
+                .and_then(cf_proto::MemberRole::from_stored_word)
+                .map(cf_proto::MemberRole::effective)
+                .unwrap_or(cf_proto::MemberRole::Worker);
             let served = mcp::Served { role, session_keys: mcp::SessionKeys::of(env) };
             // A harness that names its session in a variable started this server in it, maybe
             // before any turn: the board hears it now, so that a first turn its provider
@@ -1464,6 +1482,38 @@ mod tests {
     use cf_proto::{BoardView, MemberRole, ProjectView, TaskState, TaskView, Tier};
 
     use super::*;
+
+    /// `cf4 rules resolve --replace -` (or `--file`): the replacement as read, normalized as inline
+    /// text is; nothing read, or over a block's cap, is refused and nothing goes: an empty
+    /// replacement would clear both blocks unasked.
+    #[test]
+    fn a_rules_replacement_from_stdin_or_a_file_is_checked_as_inline_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("rules.md"), "Compare options.\r\nRecommend one.\n").unwrap();
+        let read = |line: &[&str], stdin: &str| -> Result<BoardCall, String> {
+            let words: Vec<String> = line.iter().map(|w| (*w).to_owned()).collect();
+            let mut invocation = args::parse(&words, tmp.path())?;
+            apply_text_source(&mut invocation, tmp.path(), &mut std::io::Cursor::new(stdin.as_bytes().to_vec()))?;
+            match invocation.command {
+                Command::Call(call) => Ok(call),
+                other => Err(format!("{other:?}")),
+            }
+        };
+        let replaced = |text: &str| BoardCall::GlobalRulesResolve {
+            choice: cf_proto::RulesConflictChoice::Replace { text: text.to_owned() },
+            expected_token: "tok".to_owned(),
+        };
+        let piped = ["rules", "resolve", "--replace", "-", "--token", "tok"];
+        assert_eq!(read(&piped, "  Unified.\n").unwrap(), replaced("Unified."));
+        let file = ["rules", "resolve", "--replace", "--file", "rules.md", "--token", "tok"];
+        assert_eq!(read(&file, "").unwrap(), replaced("Compare options.\nRecommend one."));
+        assert!(read(&piped, " \n\t\n").unwrap_err().contains("to clear both blocks use"));
+        let over = "é".repeat(1_251);
+        assert_eq!(
+            read(&piped, &over).unwrap_err(),
+            "Rules for architect: A rules block may hold at most 2500 bytes (UTF-8); this one holds 2502."
+        );
+    }
 
     /// `T-606`: the text of a draft revised, of the person's edit at approval and of a decline's
     /// reason, from stdin or a file, is what goes to the host; an approval given no text there

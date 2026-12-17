@@ -6,7 +6,7 @@ import type { Bridge } from "../../host/bridge";
 import { formatUtcTime } from "../boardMessages";
 import { SafeMarkdown } from "../markdown";
 import { Dialog } from "../parts";
-import { roleName } from "../projectForms";
+import { HIRED_AS_ADVISOR_TIP, hiredAs, roleName } from "../projectForms";
 import { CopyToCounselDialog } from "./CopyToCounselDialog";
 
 const CURSOR_LIMIT = 120;
@@ -383,6 +383,11 @@ export function HistoryDialog({
               <h2 id="history-title">History</h2>
               <span className="history-member-badge">@{member.name}</span>
               <span className="history-role-tag">{roleName(member.role)}</span>
+              {hiredAs(member) ? (
+                <span className="history-role-origin" title={HIRED_AS_ADVISOR_TIP}>
+                  {hiredAs(member)}
+                </span>
+              ) : null}
             </div>
             <div className="history-controls">
               <form

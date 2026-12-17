@@ -172,7 +172,7 @@ const all = <T extends Element = HTMLElement>(selector: string, within: ParentNo
  * `renamed` false keeps the connection's name as it was, as if the same one answered again.
  */
 function farBox(onSelect: () => void = () => undefined, renamed = true): MachinesApi {
-  let machine: MachinesState = { activeMachineId: "local", connectionGen: 1, appVersion: "4", minProtocol: 22, maxProtocol: 22, machines: [
+  let machine: MachinesState = { activeMachineId: "local", connectionGen: 1, appVersion: "4", minProtocol: 23, maxProtocol: 23, machines: [
     { id: "far", label: "Far Box", sshTarget: "me@far", runMode: "user", lastHostId: "h1", lastOs: "linux", lastArch: "x86_64", lastSeenMs: 0 },
   ] };
   return {

@@ -8,7 +8,7 @@ import { useCooldownNow, useStopStart } from "./hooks";
 import { MemberNote } from "./MemberNote";
 import { Icon, ICONS, IconButton, Lamp } from "./parts";
 import { HistoryDialog, SwitchDialog } from "./ProjectDialogs";
-import { outlivesTasks, takesTasks } from "./roles";
+import { effectiveRole, outlivesTasks, takesTasks } from "./roles";
 import {
   asTerminal, heldBesideLink, limitPlain, limitWords, linkNeedsAttention, memberLine, memberNow, type MoveWords, movingWords, notRunningWords,
   pendingSwitchWords, restartPending, runsNow, SWITCH_NOW_CONSEQUENCES, switchOutcomeWords, taskTerminalSlots, type TerminalSlot, terminalTitle, unsaid,
@@ -183,7 +183,7 @@ export function TerminalCard({
   return (
     <article
       className="terminal-card"
-      data-role={member.role}
+      data-role={effectiveRole(member.role)}
       data-member={member.name}
       data-task={task ?? undefined}
       data-focused={lit ? "true" : undefined}

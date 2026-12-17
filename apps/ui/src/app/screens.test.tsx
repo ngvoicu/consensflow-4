@@ -15,6 +15,7 @@ import type { Bridge } from "../host/bridge";
 import { type BoardActions, BoardPage } from "./Board";
 import { InboxDialog, StackDialog } from "./Dialogs";
 import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RemoveProjectDialog, RenameDialog, MemberFields, RoleAndTier } from "./ProjectDialogs";
+import { HIRED_AS_ADVISOR_TIP } from "./projectForms";
 import { CounselColumn } from "./CounselColumn";
 import { ProjectMenu } from "./ProjectMenu";
 import { TerminalCard } from "./TerminalCard";
@@ -110,6 +111,53 @@ describe("the board", () => {
     expect(foldedPage.querySelectorAll("tbody[data-group='worker'] tr[data-member]")).toHaveLength(0);
     expect(foldedPage.querySelectorAll("tbody[data-group='reviewer'] tr[data-member]")).toHaveLength(1);
     expect(foldedPage.querySelector("tbody[data-group='reviewer'] .fold-group")?.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("holds Architects and members hired as Advisors in one Architects / Advisors band, with tasks routed by either word in its lines", () => {
+    const team = [
+      chief(),
+      member("r1", { role: "reviewer" }),
+      member("ar1", { role: "architect" }),
+      member("ad1", { role: "advisor" }),
+      member("ad2", { role: "architect", storedRole: "advisor", tier: "light" }),
+    ];
+    const held = { slotWait: { reason: "rulesConflict" } } as const;
+    const tasks = [
+      task(1, "lined", null, { routed: { role: "architect", tier: "standard", asked: null }, ...held }),
+      task(2, "lined", null, { routed: { role: "advisor", tier: "standard", asked: null }, ...held }),
+      task(3, "lined", null, { routed: { role: "architect", tier: "light", asked: null, storedRole: "advisor" }, ...held }),
+      task(4, "working", "ad1"),
+    ];
+    const page = drawn(<BoardPage bridge={bridge} board={board(team, tasks)} actions={actions()} />);
+    // One band for the role, named in full in the plural; no band, row or accent of an Advisor's own.
+    expect(texts(page, ".group-name")).toEqual(["Architects / Advisors", "Reviewers"]);
+    expect(text(page.querySelector("tbody[data-group='architect'] .group-count"))).toBe("3 members");
+    expect(page.querySelector("[data-group='advisor'], [data-role='advisor']")).toBeNull();
+    expect(texts(page, "tbody[data-group='architect'] tr[data-member] .row-name")).toEqual(["@ar1", "@ad1", "@ad2"]);
+    expect(texts(page, "tbody[data-group='architect'] tr[data-member] .row-meta")).toEqual([
+      "standard architect / advisor · Codex · small",
+      "standard architect / advisor · Codex · small",
+      "light architect / advisor · Codex · small",
+    ]);
+    // What a member was hired as is its row's tip alone: read, never pressed.
+    const tips = [...page.querySelectorAll("tbody[data-group='architect'] tr[data-member] .row-meta")].map((one) => one.getAttribute("title"));
+    expect(tips).toEqual([null, HIRED_AS_ADVISOR_TIP, HIRED_AS_ADVISOR_TIP]);
+
+    // Both standard tasks wait in the one line the two standard members share; the light one on its lone holder's row.
+    const line = page.querySelector("tbody[data-group='architect'] tr.shared-queue")!;
+    expect(text(line.querySelector(".row-name"))).toBe("Standard architects / advisors queue");
+    expect(texts(page, "tbody[data-group='architect'] tr.shared-queue .card-number")).toEqual(["T-1", "T-2"]);
+    expect(text(page.querySelector("tr[data-member='ad2'] .card[data-state='lined'] .card-number"))).toBe("T-3");
+    // Each says it is held, and by what, in the same words; the rules themselves are nowhere on the board.
+    const waiting = [...page.querySelectorAll("tbody[data-group='architect'] .card[data-state='lined']")];
+    expect(waiting).toHaveLength(3);
+    for (const card of waiting) {
+      expect(text(card.querySelector(".card-resting"))).toBe("Held · Architect / Advisor rules conflict");
+    }
+    // Where it waits is said by the role's own word, a route kept as advisor too; the hold is the line under it.
+    expect(texts(page, "tbody[data-group='architect'] tr.shared-queue .card-mark")).toEqual(Array(2).fill("Queued for standard architectHeld · Architect / Advisor rules conflict"));
+    // A task under way is not held by it.
+    expect(page.querySelector("tr[data-member='ad1'] .card[data-state='working'] .card-resting")).toBeNull();
   });
 
   it("puts a task nobody holds on the Chief's row, and each worker's tasks in its own row's columns", () => {
@@ -681,16 +729,18 @@ describe("a project's menu and its dialogs", () => {
     expect(page.querySelector("button[aria-label='Edit w1']")).not.toBeNull();
     expect(texts(page, ".leader-empty button")).toEqual(["Hire Counsel"]);
     expect([...page.querySelectorAll("button")].some((one) => one.textContent === "Add a worker" || one.textContent === "Suggest a team")).toBe(false);
-    // Up to 2 Counsels are allowed; with 2 hired the Counsel empty well hides.
-    const twoCounsels = drawn(
-      <ProjectSettingsDialog
-        bridge={bridge}
-        board={board([chief(), member("c1", { role: "counsel", tier: null }), member("c2", { role: "counsel", tier: null })])}
-        onChanged={nothing}
-        onClose={nothing}
-      />,
-    );
-    expect(texts(twoCounsels, ".leader-empty button")).toEqual([]);
+    // Up to 3 Counsels are allowed: a third is still offered at two, and with 3 hired the Counsel empty well hides.
+    const counsels = (count: number) =>
+      drawn(
+        <ProjectSettingsDialog
+          bridge={bridge}
+          board={board([chief(), ...["c1", "c2", "c3"].slice(0, count).map((name) => member(name, { role: "counsel", tier: null }))])}
+          onChanged={nothing}
+          onClose={nothing}
+        />,
+      );
+    expect(texts(counsels(2), ".leader-empty")).toEqual(["Counsel (2/3)Hire Counsel"]);
+    expect(texts(counsels(3), ".leader-empty button")).toEqual([]);
   });
 
   it("asks for a new project's folder, mandatory Chief + optional Counsels, and team slots (incl. Leads) below", () => {
@@ -701,7 +751,7 @@ describe("a project's menu and its dialogs", () => {
     expect(folder?.hasAttribute("required")).toBe(true);
     expect(page.querySelector(".folder-pick button")).toBeNull();
     expect(texts(page, "legend")).toEqual(["Leadership", "Team slots", "Specs (Specmint)"]);
-    // Mandatory Chief cannot be removed; Counsel empty well offers Hire Counsel (0/2).
+    // Mandatory Chief cannot be removed; Counsel empty well offers Hire Counsel (0/3).
     expect(page.querySelector(".leader-card[data-role='chief'] .slot-fire")).toBeNull();
     expect(texts(page, ".leader-empty button")).toEqual(["Hire Counsel"]);
     // Team slots open in the same three parts as Project settings: Leads, the tier table from Worker down, image designer.
@@ -724,8 +774,7 @@ describe("a project's menu and its dialogs", () => {
     expect(texts(page, "select[aria-label='Role of worker 1'] option")).toEqual([
       "worker: edits project files, integrates work, and runs checks",
       "frontend designer: designs and builds UI layout, styles, and motion",
-      "architect: designs architecture, APIs, and contracts before build",
-      "advisor: researches code, docs, and web; weighs trade-offs and recommends options",
+      "architect / advisor: researches, weighs options, and recommends designs; read-only unless asked for design documents",
       "reviewer: reviews finished work and reports numbered findings",
       "tester: runs checks and writes requested tests",
       "image designer: generates images with Codex or Antigravity (no tier; max 1)",

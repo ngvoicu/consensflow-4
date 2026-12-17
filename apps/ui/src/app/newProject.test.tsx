@@ -124,7 +124,7 @@ describe("the New project form and hiring from a slot", () => {
     ]);
   });
 
-  it("supports up to 2 Counsels with model-wait gating and per-instance backups on 2× Leads", async () => {
+  it("supports up to 3 Counsels with model-wait gating and per-instance backups on 2× Leads", async () => {
     const page = document.createElement("div");
     document.body.append(page);
     root = createRoot(page);
@@ -132,24 +132,34 @@ describe("the New project form and hiring from a slot", () => {
     set(field(page, "directory"), "/work/p");
     set(field(page, "Harness for the Chief"), "pi");
 
-    // Hire 2 Counsels; empty well disappears at cap (2/2).
+    // None to start with; each Hire adds one under the next name, and the empty well goes at the cap (3/3).
+    const well = () => page.querySelector(".leader-empty .leader-empty-label")?.textContent ?? null;
+    const counselNames = () => [...page.querySelectorAll<HTMLInputElement>('.leader-card[data-role="counsel"] input[aria-label^="Name of"]')].map((one) => one.value);
+    expect(well()).toBe("Counsel (0/3)");
+    expect(counselNames()).toEqual([]);
     press(page, "Hire Counsel");
+    expect(well()).toBe("Counsel (1/3)");
+    expect(counselNames()).toEqual(["counsel"]);
     press(page, "Hire Counsel");
+    expect(well()).toBe("Counsel (2/3)");
+    expect(counselNames()).toEqual(["counsel", "counsel2"]);
+    press(page, "Hire Counsel");
+    expect(counselNames()).toEqual(["counsel", "counsel2", "counsel3"]);
     expect([...page.querySelectorAll(".leader-empty button")].length).toBe(0);
     // Each says what stays read-only: the project, not all the Counsel may keep.
     const counselCards = [...page.querySelectorAll('.leader-card[data-role="counsel"]')];
-    expect(counselCards.map((one) => one.querySelector(".leader-badge")?.textContent)).toEqual(["project read-only", "project read-only"]);
-    expect(counselCards.map((one) => one.querySelector(":scope > .leader-fields > .dialog-help")?.textContent)).toEqual([
-      "Private advisor; project stays read-only. Drafts to Chief wait for your approval.",
-      "Private advisor; project stays read-only. Drafts to Chief wait for your approval.",
-    ]);
+    expect(counselCards.map((one) => one.querySelector(".leader-badge")?.textContent)).toEqual(Array(3).fill("project read-only"));
+    expect(counselCards.map((one) => one.querySelector(":scope > .leader-fields > .dialog-help")?.textContent)).toEqual(
+      Array(3).fill("Private advisor; project stays read-only. Drafts to Chief wait for your approval."),
+    );
     expect([...page.querySelectorAll(".dialog-help")].map((one) => one.textContent)).toContain(
-      "Every project has one Chief of Staff and up to 2 optional Counsels (private advisors; project stays read-only; drafts to Chief wait for your approval).",
+      "Every project has one Chief of Staff and up to 3 optional Counsels (private advisors; project stays read-only; drafts to Chief wait for your approval).",
     );
     expect(page.textContent).not.toMatch(/read-only (advisor|counsel)/i);
     // Counsel on agy (stale/unusable models) must block submission until fixed.
     set(field(page, "Harness for Counsel 1"), "agy");
     set(field(page, "Harness for Counsel 2"), "pi");
+    set(field(page, "Harness for Counsel 3"), "pi");
     const startBtn = [...page.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Start project")!;
     expect(startBtn.disabled).toBe(true);
     set(field(page, "Harness for Counsel 1"), "pi");
@@ -170,6 +180,7 @@ describe("the New project form and hiring from a slot", () => {
       ["chief", "chief", null, null],
       ["counsel", "counsel", null, null],
       ["counsel2", "counsel", null, null],
+      ["counsel3", "counsel", null, null],
       ["lead1", "lead", null, null],
       ["lead2", "lead", null, null],
       ["lead2-backup", "lead", null, "lead2"],

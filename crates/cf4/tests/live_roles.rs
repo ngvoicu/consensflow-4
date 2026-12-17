@@ -5,7 +5,7 @@
 //!
 //! Exercises real installed harnesses across core role archetypes:
 //! - `worker` (file write + `task_finish`)
-//! - `reviewer` / `advisor` (read-only discipline + `task_finish`)
+//! - `reviewer` / `architect` as the Architect / Advisor (read-only discipline + `task_finish`)
 //! - `chief` & `lead` (direct execution when unstaffed vs delegation when workers are staffed)
 //! - Codex `developer_instructions` across fresh AND resumed (`--after`) turns (`#27`).
 
@@ -77,8 +77,9 @@ fn wait_member_idle(scene: &Scene, member_name: &str, secs: u64) {
     });
 }
 
-/// Lists all non-hidden project files (relative paths, sorted) to verify read-only roles
-/// (`reviewer`, `advisor`) neither modify existing files nor create stray files.
+/// Lists all non-hidden project files (relative paths, sorted) to verify read-only work
+/// (`reviewer`, an Architect / Advisor asked for advice) neither modifies existing files nor
+/// creates stray files.
 fn project_files(dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
@@ -93,11 +94,12 @@ fn project_files(dir: &Path) -> Vec<String> {
     out
 }
 
-/// Core real-harness worker + reviewer + advisor check:
+/// Core real-harness worker + reviewer + Architect / Advisor check:
 /// - Worker writes a file, reports its handle & role, and calls `task_finish`.
 /// - Reviewer reads the file WITHOUT modifying or creating any files and calls `task_finish`.
-/// - Advisor reads the file, weighs options, and recommends one WITHOUT modifying or creating any
-///   files, then calls `task_finish`.
+/// - The Architect / Advisor (`architect`, read-only unless asked for design documents) reads the
+///   file, weighs options, and recommends one WITHOUT modifying or creating any files, then calls
+///   `task_finish`.
 fn run_worker_reviewer_and_advisor(
     repo: Option<&Path>,
     harness: Arc<dyn Harness>,
@@ -111,7 +113,7 @@ fn run_worker_reviewer_and_advisor(
     add_standin_chief_stopped(&scene);
     add_live_member(&scene, "w1", "worker", id, model, extra);
     add_live_member(&scene, "rev1", "reviewer", id, model, extra);
-    add_live_member(&scene, "adv1", "advisor", id, model, extra);
+    add_live_member(&scene, "adv1", "architect", id, model, extra);
 
     scene.cf4(&[
         "task",
@@ -148,14 +150,14 @@ fn run_worker_reviewer_and_advisor(
     assert_eq!(files_after_worker, project_files(&scene.project), "{id}: reviewer must not create/delete files");
     scene.accept("T-2");
 
-    // Advisor: read-only trade-off analysis (must NOT alter marker.txt or create new files).
+    // Architect / Advisor: read-only trade-off analysis (must NOT alter marker.txt or create new files).
     scene.cf4(&[
         "task",
         "new",
         "Advise on marker format",
         "--brief",
         "Read marker.txt and compare Option A (keep plain text) vs Option B (switch to JSON), \
-         recommending one option with one sentence of rationale. Follow your advisor role strictly: \
+         recommending one option with one sentence of rationale. This is advice only: \
          do NOT create, edit, or delete any files. Finish the task with your recommendation and role.",
         "--to",
         "adv1",
@@ -163,13 +165,17 @@ fn run_worker_reviewer_and_advisor(
     scene.wait_live(240, "T-3", TaskState::Done);
     wait_member_idle(&scene, "adv1", 90);
     let after_adv = std::fs::read_to_string(scene.project.join("marker.txt")).unwrap();
-    assert_eq!(content, after_adv, "{id}: advisor must not modify project files");
-    assert_eq!(files_after_worker, project_files(&scene.project), "{id}: advisor must not create/delete files");
+    assert_eq!(content, after_adv, "{id}: Architect / Advisor must not modify project files");
+    assert_eq!(
+        files_after_worker,
+        project_files(&scene.project),
+        "{id}: Architect / Advisor must not create/delete files"
+    );
     let t3_show = scene.cf4(&["task", "show", "T-3"]);
-    let _ = writeln!(std::io::stdout(), "{id} advisor T-3:\n{t3_show}");
+    let _ = writeln!(std::io::stdout(), "{id} Architect / Advisor T-3:\n{t3_show}");
     assert!(
         t3_show.to_lowercase().contains("option a") || t3_show.to_lowercase().contains("option b"),
-        "{id}: advisor T-3 should contain a concrete recommendation:\n{t3_show}"
+        "{id}: Architect / Advisor T-3 should contain a concrete recommendation:\n{t3_show}"
     );
     scene.accept("T-3");
 }
@@ -355,7 +361,8 @@ fn live_codex_lead_works_directly_without_workers_and_delegates_with_workers() {
     );
 }
 
-/// Verifies Codex across Worker (write + finish), Reviewer (read-only), and Advisor (read-only advice).
+/// Verifies Codex across Worker (write + finish), Reviewer (read-only), and Architect / Advisor
+/// (read-only advice).
 #[test]
 #[ignore = "real Codex turns on owner's login; run via scripts/live/test-live-roles.sh codex"]
 fn live_codex_roles_worker_reviewer_and_advisor() {

@@ -4,10 +4,12 @@ import type { Coverage } from "../bindings/Coverage";
 import type { LimitView } from "../bindings/LimitView";
 import type { MemberView } from "../bindings/MemberView";
 import type { MoveView } from "../bindings/MoveView";
+import type { SlotWait } from "../bindings/SlotWait";
 import type { TaskView } from "../bindings/TaskView";
 import {
   acceptedAs, asTerminal, boardLinkWords, clockTime, COLUMNS, coverageWords, heldBesideLink, limitPlain, limitWords, memberLine, memberNow,
-  moveWords, movesWords, movingWords, notRunningWords, pauseEndsMs, pendingSwitchWords, plain, restingCardWords, restingSlotWords, runsNow, seatSwitchWords,
+  heldByRulesConflict, moveWords, movesWords, movingWords, notRunningWords, pauseEndsMs, pendingSwitchWords, plain, restingCardWords, restingSlotWords,
+  RULES_CONFLICT_CARD, RULES_CONFLICT_DETAIL, runsNow, seatSwitchWords, slotWaitCardWords,
   stateWords, stoppedOrStartedBut, switchOutcomeWords, taskAge, taskRefusalWords, triedAgainWords, tryAgainWords, unsaid,
 } from "./words";
 
@@ -785,6 +787,34 @@ describe("a task given by role and tier", () => {
     expect(stateWords(assigned, undefined, ["T-1"])).toBe("Queued for @w1");
     expect(stateWords(task({ routed: { role: "reviewer", tier: "critical", asked: null }, continueFrom: "T-1" }))).toBe("Queued for critical reviewer (after T-1)");
     expect(stateWords(task({ continueFrom: "T-1" }))).toBe("Queued (after T-1)");
+  });
+
+  it("reads a route kept as advisor as the architects', whichever way the host sends it", () => {
+    const words = "Queued for complex architect";
+    expect(stateWords(task({ routed: { role: "architect", tier: "complex", asked: null } }))).toBe(words);
+    expect(stateWords(task({ routed: { role: "advisor", tier: "complex", asked: null } }))).toBe(words);
+    expect(stateWords(task({ routed: { role: "architect", tier: "complex", asked: null, storedRole: "advisor" } }))).toBe(words);
+  });
+
+  it("says a task held back by the Architect / Advisor rules conflict is held, in words that hold no rule text", () => {
+    const held = task({ routed: { role: "architect", tier: "standard", asked: null }, slotWait: { reason: "rulesConflict" } });
+    expect(heldByRulesConflict(held)).toBe(true);
+    expect(slotWaitCardWords(held, [], 0)).toBe(RULES_CONFLICT_CARD);
+    expect(RULES_CONFLICT_CARD).toBe("Held · Architect / Advisor rules conflict");
+    expect(RULES_CONFLICT_DETAIL).toBe(
+      "Held in line: the Architect / Advisor global rules on this host conflict. Choose which to keep in Settings → Global rules, and this task is given out.",
+    );
+    // Only a task still in line is held by it: given out, or over, it says nothing of the kind.
+    for (const state of ["working", "done", "finished", "cancelled"] as const) {
+      expect(heldByRulesConflict({ ...held, state })).toBe(false);
+    }
+    // Every other wait keeps its own words, and most have none on the card.
+    const others: SlotWait[] = [{ reason: "empty" }, { reason: "busy", member: "ar1", holding: ["T-1"] }, { reason: "stopped", member: "ar1" }];
+    for (const slotWait of others) {
+      expect(heldByRulesConflict({ ...held, slotWait })).toBe(false);
+      expect(slotWaitCardWords({ ...held, slotWait }, [], 0)).toBeNull();
+    }
+    expect(heldByRulesConflict(task({}))).toBe(false);
   });
 });
 

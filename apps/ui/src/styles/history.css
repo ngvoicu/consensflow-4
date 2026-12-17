@@ -58,6 +58,15 @@ dialog.history-viewer:not([open]) { display: none; }
   font-size: 11px;
   color: var(--muted);
 }
+/* What it was hired as, where its role is called otherwise now: read beside its role. */
+.history-role-origin {
+  padding: 0 7px;
+  border: 1px solid var(--line-soft);
+  border-radius: 999px;
+  font: 10.5px/1.7 var(--mono);
+  color: var(--muted);
+  cursor: help;
+}
 
 .history-controls {
   display: flex;

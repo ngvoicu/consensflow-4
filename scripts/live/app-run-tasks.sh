@@ -1,6 +1,6 @@
 # shellcheck shell=sh
 # The two-task scenario of scripts/live/app-run.sh (SCENARIO=tasks), sourced by it after step 1 (the
-# team: one Lead and one standard team member of ROLE, here an advisor, made in New project).
+# team: one Lead and one standard team member of ROLE, here an architect, made in New project).
 # A terminal per task (the team spec's phase 5), in the built window:
 #   T2  two tasks given to the member at once from New task, one by role and tier, one by name:
 #       each starts in a terminal of its own, opened from its card;

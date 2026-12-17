@@ -861,11 +861,17 @@ fn two_tasks_given_to_one_worker_queue_and_run_one_at_a_time() {
 #[test]
 fn work_is_given_by_role_and_tier_to_the_member_of_each_slot() {
     let scene = Scene::new(Door::TypedLine);
-    for (name, role) in [("fd1", "frontend"), ("ar1", "architect"), ("ad1", "advisor"), ("te1", "tester")] {
+    // The Architect / Advisor is `architect`; `advisor` stays a member's name, here on another tier.
+    for (name, role, tier) in [
+        ("fd1", "frontend", "standard"),
+        ("ar1", "architect", "standard"),
+        ("advisor", "architect", "complex"),
+        ("te1", "tester", "standard"),
+    ] {
         scene.member_tiered(
             name,
             role,
-            "standard",
+            tier,
             &[&format!("cf4 inbox > {} && cf4 task finish 'done' > /dev/null", scene.o(&format!("{name}.txt")))],
         );
     }
@@ -873,22 +879,40 @@ fn work_is_given_by_role_and_tier_to_the_member_of_each_slot() {
     for line in [
         "  fd1  standard frontend  scripted",
         "  ar1  standard architect  scripted",
-        "  ad1  standard advisor  scripted",
+        "  advisor  complex architect  scripted",
         "  te1  standard tester  scripted",
     ] {
         assert!(board.contains(line), "{line:?} in {board}");
     }
-    for (title, role, name) in [
-        ("Look", "frontend", "fd1"),
-        ("Frame", "architect", "ar1"),
-        ("Find", "advisor", "ad1"),
-        ("Try", "tester", "te1"),
+    for (title, role, tier, name) in [
+        ("Look", "frontend", "standard", "fd1"),
+        ("Frame", "architect", "standard", "ar1"),
+        ("Find", "architect", "complex", "advisor"),
+        ("Try", "tester", "standard", "te1"),
     ] {
-        scene.cf4(&["task", "new", title, "--brief", &format!("{title}."), "--tier", "standard", "--role", role]);
+        scene.cf4(&["task", "new", title, "--brief", &format!("{title}."), "--tier", tier, "--role", role]);
         wait(20, &format!("{name} to read its task"), || scene.out(&format!("{name}.txt")).contains(title));
     }
     let refused = scene.cf4_fails(&["task", "new", "X", "--brief", "x", "--tier", "standard", "--role", "painter"]);
-    assert!(refused.contains("worker, frontend, architect, advisor, reviewer, tester or designer"), "{refused}");
+    assert!(refused.contains("worker, frontend, architect, reviewer, tester or designer"), "{refused}");
+    // The retired role is refused with where its work went, on each way a task or a seat is asked
+    // for, and nothing is made.
+    let tasks_before = scene.board().tasks.len();
+    for line in [
+        &["task", "new", "X", "--brief", "x", "--tier", "standard", "--role", "advisor"][..],
+        &["task", "new", "X", "--brief", "x", "--to", "ar1", "--role", "advisor"],
+        &["team", "add", "ad2", "--role", "advisor", "--harness", "scripted"],
+        &["rules", "set", "advisor", "Stay read-only."],
+    ] {
+        let refused = scene.cf4_fails(line);
+        assert!(
+            refused.contains("merged into `architect` (Architect / Advisor): use `architect` instead"),
+            "{refused}"
+        );
+    }
+    let after = scene.board();
+    assert_eq!(after.tasks.len(), tasks_before);
+    assert!(!after.members.iter().any(|member| member.name == "ad2"));
 }
 
 /// What the image designer reports of its tasks, in order: a PNG that is there, WebPs that are

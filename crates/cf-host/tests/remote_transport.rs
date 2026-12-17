@@ -180,7 +180,7 @@ async fn rm15_mandatory_hello_gate_protocol_negotiation_and_persisted_host_id() 
     };
     let (s1, info1) = HostSession::connect_local(&sock, overlap.clone()).await.unwrap();
     assert_eq!(info1.protocol_version, PROTOCOL_VERSION);
-    assert_eq!((info1.min_protocol, info1.protocol_version, info1.max_protocol), (22, 22, 22));
+    assert_eq!((info1.min_protocol, info1.protocol_version, info1.max_protocol), (23, 23, 23));
     for capability in [
         "range-negotiation",
         "chunked-replay",

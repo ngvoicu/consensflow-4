@@ -17,13 +17,14 @@ fn a_coordinator_is_told_only_of_the_roles_its_team_holds_and_when_to_ask_for_ea
             available(&brief),
             [
                 "- Worker — General implementation, bug fixes, integration, scripts and documentation.",
-                "- Advisor — Research and investigation across codebases, documentation and external sources. \
-                 Independent opinions, critical analysis, evaluation of alternatives and recommendations.",
+                "- Architect / Advisor — Research, option analysis, architecture, system design, technical \
+                 specifications, and design recommendations (read-only by default; writes design documents, \
+                 contracts or scaffolding only when explicitly requested).",
                 "- Tester — Test design, implementation, execution, regression testing and bug reproduction.",
             ],
             "{brief}"
         );
-        assert!(!brief.contains("- Architect —") && !brief.contains("- Reviewer —") && !brief.contains('{'), "{brief}");
+        assert!(!brief.contains("- Advisor —") && !brief.contains("- Reviewer —") && !brief.contains('{'), "{brief}");
     }
     // With nobody to give work to, the Chief is told to handle it directly.
     let alone = text::role_brief("chief", MemberRole::Chief, &[MemberRole::Chief], text::Channel::Cli);
@@ -104,11 +105,12 @@ fn a_project_starts_with_one_chief_whoever_else_is_on_its_team() {
         board.member_add(&you, &project, "lead6", MemberRole::Lead, "pi", None, &[], "p-6").unwrap_err().code(),
         "slot-taken"
     );
-    // Up to 2 Counsels total; 3rd returns SlotTaken.
+    // Up to 3 Counsels total; 4th returns SlotTaken.
     board.member_add(&you, &project, "counsel1", MemberRole::Counsel, "pi", None, &[], "p-c1").unwrap();
     board.member_add(&you, &project, "counsel2", MemberRole::Counsel, "pi", None, &[], "p-c2").unwrap();
+    board.member_add(&you, &project, "counsel3", MemberRole::Counsel, "pi", None, &[], "p-c3").unwrap();
     assert_eq!(
-        board.member_add(&you, &project, "counsel3", MemberRole::Counsel, "pi", None, &[], "p-c3").unwrap_err().code(),
+        board.member_add(&you, &project, "counsel4", MemberRole::Counsel, "pi", None, &[], "p-c4").unwrap_err().code(),
         "slot-taken"
     );
 }
@@ -710,7 +712,7 @@ fn a_global_rules_change_over_the_cap_or_naming_a_role_twice_writes_nothing() {
         Some("Changed."),
         &[
             role_rules(MemberRole::Reviewer, "Cite lines."),
-            role_rules(MemberRole::Advisor, "Advise."),
+            role_rules(MemberRole::Architect, "Compare options."),
             role_rules(MemberRole::Reviewer, ""),
         ],
     ));

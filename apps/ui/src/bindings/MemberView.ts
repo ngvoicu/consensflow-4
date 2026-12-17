@@ -10,6 +10,11 @@ import type { Tier } from "./Tier";
 
 export type MemberView = { name: string, role: MemberRole, 
 /**
+ * Read-only provenance when the stored role in the ledger differs from the effective projected
+ * `role` (e.g. legacy `advisor` projected onto `architect`). Omitted when equal.
+ */
+storedRole?: MemberRole, 
+/**
  * A member that takes tasks: its work tier. A Chief and a lead have none.
  */
 tier: Tier | null, 

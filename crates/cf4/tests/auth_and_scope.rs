@@ -1657,3 +1657,54 @@ fn member_mcp_never_person() {
     assert!(err.contains("cf4 mcp member takes no --project"), "{err}");
     assert_eq!(scene.board().tasks.len(), 1);
 }
+
+#[test]
+fn the_architect_advisor_rules_conflict_is_shown_resolved_and_kept_through_cf4() {
+    // `T-1479` A2 end to end: differing `architect` and old `advisor` blocks, as an earlier build
+    // left them, read whole by the person with how to resolve them; never by a member; an edit of
+    // `architect` and a stale token are refused; resolved once, both stay readable, read-only.
+    use cf_proto::{MemberRole, RoleRules};
+
+    let scene = Scene::new(Door::TypedLine);
+    scene.member_tiered("ar1", "architect", "standard", &[]);
+    let block = |role, text: &str| RoleRules { role, text: text.to_owned() };
+    let conflict = store_of(&scene)
+        .global_rules_patch_state(
+            None,
+            &[block(MemberRole::Architect, "Design first."), block(MemberRole::Advisor, "Advise only.")],
+        )
+        .unwrap()
+        .architect_conflict
+        .unwrap();
+    let token = conflict.token;
+
+    let shown = scene.cf4(&["rules"]);
+    for said in [
+        "Architect / Advisor conflict to resolve",
+        "Design first.",
+        "Advise only.",
+        &format!("cf4 rules resolve --keep-advisor --token {token}"),
+    ] {
+        assert!(shown.contains(said), "{said}: {shown}");
+    }
+    let (ok, out, err) = scene.cf4_as_raw("ar1", &["rules"]);
+    assert!(!ok && out.is_empty() && !err.contains("Design first.") && !err.contains("Advise only."), "{err}");
+    let edit = scene.cf4_fails(&["rules", "set", "architect", "Mine."]);
+    assert!(!edit.contains("Design first.") && !edit.contains("Advise only."), "{edit}");
+    let stale = scene.cf4_fails(&["rules", "resolve", "--keep-architect", "--token", "stale"]);
+    assert!(!stale.contains("Design first."), "{stale}");
+    assert_eq!(scene.cf4(&["rules"]), shown, "nothing changed");
+
+    let resolved = scene.cf4(&["rules", "resolve", "--keep-advisor", "--token", &token]);
+    assert!(
+        resolved.starts_with("Architect / Advisor conflict resolved: architect (Architect / Advisor)"),
+        "{resolved}"
+    );
+    assert!(resolved.contains("Advise only.") && resolved.contains("cf4 rules show architect"), "{resolved}");
+    let after = scene.cf4(&["rules", "show", "architect"]);
+    assert!(!after.contains("conflict to resolve"), "{after}");
+    assert!(after.contains("Kept when the Architect / Advisor conflict was resolved, read-only:"), "{after}");
+    assert!(after.contains("Design first.") && after.contains("Advise only."), "{after}");
+    let again = scene.cf4_fails(&["rules", "resolve", "--keep-architect", "--token", &token]);
+    assert!(!again.is_empty(), "a second resolve is refused");
+}

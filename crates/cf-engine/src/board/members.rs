@@ -3,8 +3,8 @@ use cf_proto::board::{message_label, task_label, BOARD, PERSON};
 use cf_proto::{MemberRole, MessageKind, TaskState, Tier};
 
 use super::{
-    image_designer_runs, kind_word, member_name_is_plain, refused, slot_taken, state_word, Board, BoardError, Caller,
-    MemberRemoval, Runs,
+    image_designer_runs, kind_word, member_name_is_plain, refused, require_selectable_role, slot_taken, state_word,
+    Board, BoardError, Caller, MemberRemoval, Runs,
 };
 use crate::text;
 
@@ -162,7 +162,10 @@ impl Board {
             if member.backup_of.is_some() {
                 return refused(format!("{name} is a backup: its tier is its member's"));
             }
-            self.require_free(project.id, Some(member.id), member.role, Some(tier))?;
+            // Allow no-op tier saves on grandfathered over-cap slots; block increases into full slots.
+            if member.tier.unwrap_or_default() != tier {
+                self.require_free(project.id, Some(member.id), member.role.effective(), Some(tier))?;
+            }
             self.ledger.member_set_tier(member.id, tier)?;
             self.give_next_in_line(member.id)?;
             self.ledger
@@ -223,6 +226,7 @@ impl Board {
     ) -> Result<Member, BoardError> {
         let Runs { harness, model, effort, model_name, args } = *runs;
         Self::person_only(caller, "add a team member")?;
+        require_selectable_role(role)?;
         if !role.has_tier() && tier.is_some() {
             return refused(format!(
                 "a {} has no work tier: a tier is a member's that takes tasks ({}), but an image designer's",
@@ -259,11 +263,33 @@ impl Board {
             if self.ledger.member_by_name(project.id, name)?.is_some() {
                 return refused(format!("a team member named {name} is already on this board"));
             }
+            self.forbid_former_counsel_reuse(project.id, name, role)?;
             self.require_free(project.id, None, role, tier)?;
             let member = self.ledger.member_add(&member, self.now())?;
             self.give_next_in_line(member.id)?;
             Ok(member)
         })
+    }
+
+    /// Refuses reusing a departed Counsel's name for any non-Counsel primary or backup seat.
+    /// `Ledger::member_add` revives a departed member row by `(project_id, name)` and rewrites its
+    /// `role`, which would expose that former Counsel's private messages to sibling Counsels.
+    fn forbid_former_counsel_reuse(&self, project_id: i64, name: &str, new_role: MemberRole) -> Result<(), BoardError> {
+        if new_role.is_counsel() {
+            return Ok(());
+        }
+        let former_counsel = self
+            .ledger
+            .all_members_in_project(project_id)?
+            .into_iter()
+            .any(|m| m.left && m.name == name && m.role.is_counsel());
+        if former_counsel {
+            return refused(format!(
+                "{name} belonged to a former Counsel on this board and cannot be reused for a {} seat; choose another name",
+                new_role.name()
+            ));
+        }
+        Ok(())
     }
 
     /// The members that hold `role` at `tier` (the image designer's slot at any), the earliest
@@ -287,6 +313,7 @@ impl Board {
         role: MemberRole,
         tier: Option<Tier>,
     ) -> Result<(), BoardError> {
+        let role = role.effective();
         let at = role.has_tier().then(|| tier.unwrap_or_default());
         let limit = role.slot_cap();
         let others: Vec<Member> =
@@ -361,11 +388,15 @@ impl Board {
         if self.ledger.member_by_name(project.id, name)?.is_some() {
             return refused(format!("a team member named {name} is already on this board"));
         }
+        let backup_role = member.role.effective();
+        self.forbid_former_counsel_reuse(project.id, name, backup_role)?;
         let Runs { harness, model, effort, model_name, args } = *runs;
         let new = NewMember {
             project_id: project.id,
             name,
-            role: member.role,
+            // Newly added backups always receive the canonical effective role (`architect` for a
+            // legacy `advisor` primary) while keeping the actual `backup_of` primary ID.
+            role: backup_role,
             harness,
             model,
             effort,
@@ -620,21 +651,29 @@ impl Board {
         Ok(self.ledger.cooldown_holding_work_until(self.now())?)
     }
 
+    /// Gives each free slot what waits in line, in one project. Returns `true` when at least one
+    /// waiting task was dispatched.
+    pub fn give_project_in_line(&self, project_id: i64) -> Result<bool, BoardError> {
+        self.ledger.atomic(|| {
+            let lined = |board: &Self| -> Result<usize, BoardError> {
+                Ok(board.ledger.tasks(project_id)?.iter().filter(|t| t.state == TaskState::Lined).count())
+            };
+            let before = lined(self)?;
+            if before == 0 {
+                return Ok(false);
+            }
+            self.dispatch_all_free_slots(project_id)?;
+            Ok(lined(self)? < before)
+        })
+    }
+
     /// Gives each free slot what waits in line, in every project: a rest that ended lets the
     /// work it held back go (`A11-06`). Returns the projects where something was given.
     pub fn give_all_in_line(&self) -> Result<Vec<Project>, BoardError> {
         self.ledger.atomic(|| {
             let mut given = Vec::new();
             for project in self.ledger.projects()? {
-                let lined = |board: &Self| -> Result<usize, BoardError> {
-                    Ok(board.ledger.tasks(project.id)?.iter().filter(|t| t.state == TaskState::Lined).count())
-                };
-                let before = lined(self)?;
-                if before == 0 {
-                    continue;
-                }
-                self.dispatch_all_free_slots(project.id)?;
-                if lined(self)? < before {
+                if self.give_project_in_line(project.id)? {
                     given.push(project);
                 }
             }

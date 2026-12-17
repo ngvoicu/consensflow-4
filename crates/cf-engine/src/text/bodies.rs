@@ -1136,7 +1136,13 @@ fn team_body(heading: &str, lines: &[String], roles: Option<&[MemberRole]>) -> S
         parts.push(format!("{heading}\n{}", lines.join("\n")));
     }
     if let Some(roles) = roles {
-        let words: Vec<&str> = roles.iter().map(|role| role.word()).collect();
+        let mut words: Vec<&str> = Vec::with_capacity(roles.len());
+        for role in roles {
+            let word = role.effective().word();
+            if !words.contains(&word) {
+                words.push(word);
+            }
+        }
         parts.push(format!(
             "Staffed roles now: {}. Your role brief changed with them: read it again.",
             words.join(", ")

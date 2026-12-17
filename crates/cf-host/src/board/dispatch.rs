@@ -20,6 +20,7 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
             | BoardCall::SpecsSet { .. }
             | BoardCall::ProjectSpecsSet { .. }
             | BoardCall::GlobalRulesSet { .. }
+            | BoardCall::GlobalRulesResolve { .. }
             | BoardCall::MemberChange { .. }
             | BoardCall::MemberTier { .. }
             | BoardCall::MemberBackup { .. }
@@ -118,12 +119,20 @@ fn format_history_filter_summary(
     parts.join(", ")
 }
 
-/// The global rules as the window and `cf4 rules` are given them, with the cap on each block
-/// and the board's own built-in prompts, for Settings to show what is given before them.
-fn global_rules_view(rules: cf_proto::GlobalRules) -> cf_proto::GlobalRulesView {
+/// The global rules as the window and `cf4 rules` are given them, with the cap on each block,
+/// the board's own built-in prompts, and any legacy Architect / Advisor origin, conflict, or
+/// read-only archive.
+fn global_rules_view(state: cf_ledger::GlobalRulesState) -> cf_proto::GlobalRulesView {
     let block_max_bytes = u32::try_from(cf_proto::GLOBAL_RULES_BLOCK_MAX_BYTES).unwrap_or(u32::MAX);
     let built_in = Some(cf_engine::text::built_in_role_prompts());
-    cf_proto::GlobalRulesView { rules, block_max_bytes, built_in }
+    cf_proto::GlobalRulesView {
+        rules: state.rules,
+        block_max_bytes,
+        built_in,
+        architect_origin: state.architect_origin,
+        architect_conflict: state.architect_conflict,
+        architect_archive: state.architect_archive,
+    }
 }
 
 /// Stable scope key for caller-scoped `op_id` receipts (`ARCH-08`).
@@ -214,6 +223,10 @@ struct Changes {
     /// Runs a held task's start took back, its hold not ended with it: ended off the turn, each
     /// alone, and settled with the turn again (`QM-06`).
     held_taken: Vec<super::held_recovery::HeldTaken>,
+    /// Projects whose watchers/delivery loop should be notified after a `GlobalRulesResolve`
+    /// commits: `(project, wake_delivery)` where `wake_delivery` is true when free slots dispatched
+    /// held tasks in an active non-paused, non-archived project.
+    resolved_projects: Vec<(Project, bool)>,
     briefs: BriefChanges,
     /// The role brief this call answers was built without the global rules, which could not be
     /// read ([`LivePane::rules_owed`]).
@@ -591,6 +604,11 @@ impl BoardRuntime {
         if matches!(call, BoardCall::CounselCopy { .. }) && caller != Caller::Person {
             return Err(BoardError::NotAllowed("only the user may send a copy to Counsel".to_owned()));
         }
+        // Global rules resolution is strictly the person's alone: refuse any member before checking
+        // terminal slots or recording a session.
+        if matches!(call, BoardCall::GlobalRulesResolve { .. }) && caller != Caller::Person {
+            return Err(BoardError::NotAllowed("only the person may resolve the global rules conflict".to_owned()));
+        }
         let looks = only_looks(&call);
         let receipt_key = (!looks)
             .then(|| op_id.filter(|id| !id.is_empty()))
@@ -821,6 +839,7 @@ impl BoardRuntime {
                     let mut checked = Vec::with_capacity(members.len());
                     let mut model_names = Vec::with_capacity(members.len());
                     for member in members {
+                        cf_engine::require_selectable_role(member.role)?;
                         self.known_harness(&member.harness)?;
                         // Any board already in the folder is another one.
                         self.check_latest_in_shared_folder(&dir, None, &member.harness, &member.args)
@@ -963,14 +982,33 @@ impl BoardRuntime {
                 // Project-less, like the specs defaults: the person's alone (the board refuses
                 // any member), for every project on this host.
                 BoardCall::GlobalRulesGet => {
-                    let rules = self.board.global_rules(&caller)?;
-                    Ok(BoardReply::GlobalRules { settings: global_rules_view(rules), notified: Vec::new() })
+                    let state = self.board.global_rules_state(&caller)?;
+                    Ok(BoardReply::GlobalRules { settings: global_rules_view(state), notified: Vec::new() })
                 }
                 BoardCall::GlobalRulesSet { all, roles } => {
                     // Only compared with what is saved, which the board saves for the person alone.
-                    let before = self.board.ledger().global_rules().unwrap_or_default();
-                    let after = self.board.global_rules_set(&caller, all.as_deref(), &roles)?;
-                    let notified = self.notify_global_rules_changed(&before, &after, &mut changes.briefs)?;
+                    let before = self.board.ledger().global_rules_state().unwrap_or_default();
+                    let after = self.board.global_rules_set_state(&caller, all.as_deref(), &roles)?;
+                    let notified =
+                        self.notify_global_rules_changed(&before.rules, &after.rules, &mut changes.briefs)?;
+                    Ok(BoardReply::GlobalRules { settings: global_rules_view(after), notified })
+                }
+                BoardCall::GlobalRulesResolve { choice, expected_token } => {
+                    let before = self.board.ledger().global_rules_state().unwrap_or_default();
+                    let after = self.board.global_rules_resolve(&caller, &choice, &expected_token)?;
+                    let notified =
+                        self.notify_global_rules_changed(&before.rules, &after.rules, &mut changes.briefs)?;
+                    for project in self.board.ledger().projects()? {
+                        if project.archived {
+                            continue;
+                        }
+                        let gave = if self.is_paused(project.id) {
+                            false
+                        } else {
+                            self.board.give_project_in_line(project.id)?
+                        };
+                        changes.resolved_projects.push((project, gave));
+                    }
                     Ok(BoardReply::GlobalRules { settings: global_rules_view(after), notified })
                 }
                 other => {
@@ -1251,6 +1289,13 @@ impl BoardRuntime {
         }
         if let Some(project) = changes.touched_after_commit {
             self.touched(&project);
+        }
+        for (project, gave) in changes.resolved_projects {
+            if gave {
+                self.touched(&project);
+            } else {
+                self.tell_watchers(&project, false);
+            }
         }
         self.briefs_changed(changes.briefs);
         // A held task the committed message woke starts again now, under the same turn and off
@@ -1538,7 +1583,8 @@ impl BoardRuntime {
             | BoardCall::SpecsGet
             | BoardCall::SpecsSet { .. }
             | BoardCall::GlobalRulesGet
-            | BoardCall::GlobalRulesSet { .. } => Err(refused("this call is not about one project")),
+            | BoardCall::GlobalRulesSet { .. }
+            | BoardCall::GlobalRulesResolve { .. } => Err(refused("this call is not about one project")),
             BoardCall::ProjectRename { name } => Ok(BoardReply::ProjectRenamed {
                 project: self.project_shown(&board.project_rename(caller, project, &name)?, caller),
                 was: project.name.clone(),
@@ -2074,6 +2120,7 @@ impl BoardRuntime {
                 })
             }
             BoardCall::MemberAdd { name, role, tier, harness, model, effort, read, args } => {
+                cf_engine::require_selectable_role(role)?;
                 self.known_harness(&harness)?;
                 self.check_latest_in_shared_folder(&project.dir, Some(project.id), &harness, &args)
                     .map_err(|why| refused(format!("{name}: {why}")))?;
@@ -2133,6 +2180,10 @@ impl BoardRuntime {
                         project.name
                     )));
                 }
+                // Routes freed while this project was closed (for instance after resolving a
+                // global rules conflict or after a cooldown expired) dispatch now so eligible
+                // slots start immediately on resume.
+                board.give_project_in_line(project.id)?;
                 self.set_paused(project.id, false);
                 let mut members = board.ledger().members(project.id)?;
                 members.sort_by_key(|member| member.role != MemberRole::Chief);
@@ -2436,6 +2487,9 @@ impl BoardRuntime {
                 }
             }
             BoardCall::TaskNew { title, brief, assignee, tier, role, needs, after, for_feature } => {
+                if let Some(role) = role {
+                    cf_engine::require_selectable_role(role)?;
+                }
                 let need_ids: Vec<i64> =
                     needs.unwrap_or_default().iter().map(|t| Self::task_id(t)).collect::<Result<_, _>>()?;
                 let for_feature = for_feature.as_deref().map(Self::task_id).transpose()?;

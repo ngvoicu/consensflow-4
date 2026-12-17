@@ -4,7 +4,7 @@ use cf_ledger::{
 use cf_proto::board::task_label;
 use cf_proto::{MemberRole, MessageKind, TaskOutcome, TaskState, Tier, Withheld};
 
-use super::{refused, state_word, Board, BoardError, Caller};
+use super::{refused, require_selectable_role, state_word, Board, BoardError, Caller};
 use crate::delivery::GaveUp;
 use crate::text;
 
@@ -397,6 +397,9 @@ impl Board {
         continue_from: Option<i64>,
         for_feature: Option<i64>,
     ) -> Result<Task, BoardError> {
+        if let Some(wanted_role) = role {
+            require_selectable_role(wanted_role)?;
+        }
         self.ledger.atomic(|| {
             let giver = match caller {
                 Caller::Member(member) => Some(member.id),
@@ -410,7 +413,7 @@ impl Board {
                 None => None,
             };
             if let (Some(target_member), Some(wanted_role)) = (&target, role) {
-                if target_member.role != wanted_role {
+                if target_member.role.effective() != wanted_role.effective() {
                     return refused(format!(
                         "{name} does not hold the {} role (omit role to assign directly to {name}, or omit recipient to \
                          route by role)",
@@ -418,6 +421,12 @@ impl Board {
                         name = target_member.name
                     ));
                 }
+            }
+            if target.as_ref().is_some_and(|m| m.role.effective() == MemberRole::Architect)
+                || role.is_some_and(|r| r.effective() == MemberRole::Architect)
+            {
+                self.lead(caller, project, "give out a task")?;
+                self.refuse_if_architect_rules_conflict()?;
             }
             let parent = self.feature_for(caller, for_feature)?;
             let same = self.ledger.tasks(project.id)?.into_iter().find(|task| {
@@ -482,6 +491,9 @@ impl Board {
         for_feature: Option<i64>,
     ) -> Result<Task, BoardError> {
         self.lead(caller, project, "give out a task")?;
+        if let Some(wanted) = role {
+            require_selectable_role(wanted)?;
+        }
         self.ledger.atomic(|| {
             let prev = self.task_in(project, after_task_id).map_err(|error| match error {
                 BoardError::NotFound(message) => BoardError::NotFound(format!("{message} (if deleted, start a fresh task)")),
@@ -524,8 +536,11 @@ impl Board {
                          member's session"
                     ));
                 }
-                if let Some(wanted) = role.filter(|wanted| *wanted != route.role) {
+                if let Some(wanted) = role.filter(|wanted| wanted.effective() != route.role.effective()) {
                     return refused(format!("{prev_label} waits for the {waits_for}, not a {}", wanted.name()));
+                }
+                if route.role.effective() == MemberRole::Architect {
+                    self.refuse_if_architect_rules_conflict()?;
                 }
                 // The same task asked for again (a retry): the one already in line after it stands.
                 let giver = match caller {
@@ -576,14 +591,17 @@ impl Board {
                 ));
             }
             if let Some(wanted) = role {
-                if member.role != wanted {
+                if member.role.effective() != wanted.effective() {
                     return refused(format!(
                         "{} (from {prev_label}) is a {}, not a {}",
                         member.name,
-                        member.role.name(),
+                        member.role.effective().name(),
                         wanted.name()
                     ));
                 }
+            }
+            if member.role.effective() == MemberRole::Architect {
+                self.refuse_if_architect_rules_conflict()?;
             }
             self.task_new_given_continuing(
                 caller,
@@ -629,8 +647,12 @@ impl Board {
         for_feature: Option<i64>,
     ) -> Result<Task, BoardError> {
         self.lead(caller, project, "give out a task")?;
+        require_selectable_role(role)?;
         if !role.holds_work() {
             return refused(format!("a task cannot be given by role to a {}", role.name()));
+        }
+        if role.effective() == MemberRole::Architect {
+            self.refuse_if_architect_rules_conflict()?;
         }
         if role == MemberRole::Lead {
             match caller {
@@ -666,9 +688,10 @@ impl Board {
                     && text::written_with(&task.brief, brief.trim())
                     && task.given_by == giver
                     && task.parent_feature_id == parent
-                    && task
-                        .route
-                        .is_some_and(|was| was.role == role && (!role.has_tier() || was.asked.or(was.tier) == asked))
+                    && task.route.is_some_and(|was| {
+                        was.role.effective() == role.effective()
+                            && (!role.has_tier() || was.asked.or(was.tier) == asked)
+                    })
                     && !matches!(
                         task.state,
                         TaskState::Backlog | TaskState::Finished | TaskState::Checked | TaskState::Cancelled
@@ -709,12 +732,13 @@ impl Board {
     /// when no member holds `role`, or its members hold it at two tiers or more. A backup, and a
     /// member that left, hold no tier.
     fn sole_tier_of(&self, project_id: i64, role: MemberRole) -> Result<Option<Tier>, BoardError> {
+        let effective = role.effective();
         let mut tiers: Vec<Tier> = self
             .ledger
             .members(project_id)?
             .iter()
             .flat_map(Member::slots)
-            .filter(|(held, _)| *held == role)
+            .filter(|(held, _)| *held == effective)
             .filter_map(|(_, tier)| tier)
             .collect();
         tiers.sort_unstable();
@@ -738,9 +762,10 @@ impl Board {
 
     /// "complex reviewers" or "leads" (tier-less): the members a route names.
     pub fn route_words(route: &Route) -> String {
+        let role = route.role.effective();
         match route.tier {
-            Some(tier) => format!("{} {}s", tier.word(), route.role.word()),
-            None => format!("{}s", route.role.word()),
+            Some(tier) => format!("{} {}s", tier.word(), role.word()),
+            None => format!("{}s", role.word()),
         }
     }
 
@@ -997,6 +1022,17 @@ impl Board {
             // A role that takes tasks.
             _ => {}
         }
+        // Refuse assigning or reassigning a task into the combined Architect / Advisor role while
+        // global rules conflict; tasks already assigned to Architect / Advisor stay allowed.
+        let already_architect = task
+            .assignee
+            .map(|id| self.ledger.member(id))
+            .transpose()?
+            .flatten()
+            .is_some_and(|current| current.role.effective() == MemberRole::Architect);
+        if !already_architect && member.role.effective() == MemberRole::Architect {
+            self.refuse_if_architect_rules_conflict()?;
+        }
         // Moved to the line it is in already: it keeps its place.
         if task.state == TaskState::Lined && task.assignee == Some(member.id) {
             return refused(format!(
@@ -1210,6 +1246,9 @@ impl Board {
                 return refused(format!("a task cannot be given to a {}", role.name()));
             }
             _ => {}
+        }
+        if holder.role.effective() != MemberRole::Architect && to.role.effective() == MemberRole::Architect {
+            self.refuse_if_architect_rules_conflict()?;
         }
         Ok((task, holder, to, sole))
     }

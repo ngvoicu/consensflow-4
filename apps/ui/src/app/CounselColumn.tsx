@@ -1,7 +1,7 @@
 import { type CSSProperties, Fragment, type KeyboardEvent, type PointerEvent, useEffect, useRef, useState } from "react";
 import type { MemberView } from "../bindings/MemberView";
 import type { Bridge } from "../host/bridge";
-import { COUNSEL_DIVIDER, dragCounselSplit, keep, keepCounselSplits, kept, keptCounselSplits } from "./layout";
+import { COUNSEL_DIVIDER, counselResizePair, dragCounselSplit, keep, keepCounselSplits, kept, keptCounselSplits } from "./layout";
 import { FoldButton } from "./parts";
 import { TerminalCard } from "./TerminalCard";
 
@@ -21,11 +21,19 @@ function readFoldedPanes(project: string): Set<string> {
   return new Set();
 }
 
+/** The two panes a divider resizes, by their place in the stack. */
+type ResizePair = NonNullable<ReturnType<typeof counselResizePair>>;
+
+/** Height, in CSS pixels, a press of an arrow key moves a divider. */
+const KEY_STEP = 24;
+
 /**
- * Optional far-left stacked Counsel column (1..2
- * independent private advisors; project stays read-only) with a vertical resize divider and
- * per-pane collapse. Collapsing hides `.col-body` via CSS `display: none` so mounted Counsel PTY
- * panes never unmount or replay (`#17`, `#30`, `CCB-20`).
+ * Optional far-left stacked Counsel column (one to three independent private advisors; project
+ * stays read-only) with per-pane collapse and a resize divider for each two open panes that
+ * follow one another, whatever is folded between them (`counselResizePair`): with the middle of
+ * three folded, the first divider resizes the top pane against the bottom one. Collapsing hides
+ * `.col-body` via CSS `display: none`, and every pane and divider stays mounted under its
+ * Counsel's name, so a Counsel PTY pane never unmounts or replays (`#17`, `#30`, `CCB-20`).
  */
 export function CounselColumn({
   bridge,
@@ -68,7 +76,7 @@ export function CounselColumn({
   const stackRef = useRef<HTMLDivElement>(null);
   const [splits, setSplits] = useState<number[]>(() => keptCounselSplits(project, counsels.length));
   const [foldedPanes, setFoldedPanes] = useState<Set<string>>(() => readFoldedPanes(project));
-  const dragRef = useRef<{ index: number; startY: number; startSplits: number[] } | null>(null);
+  const dragRef = useRef<(ResizePair & { startY: number; startSplits: number[]; pairPx: number }) | null>(null);
   const [dragging, setDragging] = useState(false);
 
   useEffect(() => {
@@ -108,33 +116,27 @@ export function CounselColumn({
   }, [reveal?.n, collapsed]);
 
   const effectiveSplits = splits.length === counsels.length ? splits : keptCounselSplits(project, counsels.length);
-  const openCount = counsels.reduce((count, c) => count + (foldedPanes.has(c.name) ? 0 : 1), 0);
+  const folded = counsels.map((counsel) => foldedPanes.has(counsel.name));
+  const openCount = folded.filter((isFolded) => !isFolded).length;
   const allCollapsed = counsels.length > 0 && openCount === 0;
-  const openSplitSum = counsels.reduce(
-    (sum, c, idx) => sum + (foldedPanes.has(c.name) ? 0 : (effectiveSplits[idx] ?? 1 / counsels.length)),
-    0,
-  );
-  const rowTracks: string[] = [];
-  counsels.forEach((counsel, idx) => {
-    const isFolded = foldedPanes.has(counsel.name);
-    if (isFolded) {
-      rowTracks.push("max-content");
-    } else {
-      const weight =
-        openSplitSum > 0
-          ? ((effectiveSplits[idx] ?? 1 / counsels.length) / openSplitSum) * 100
-          : 100 / Math.max(1, openCount);
-      rowTracks.push(`minmax(0, ${weight.toFixed(4)}fr)`);
-    }
-    if (idx < counsels.length - 1) {
-      const next = counsels[idx + 1];
-      const bothOpen = !isFolded && next !== undefined && !foldedPanes.has(next.name);
-      rowTracks.push(bothOpen ? `${COUNSEL_DIVIDER}px` : "6px");
-    }
-  });
-  const rowsTemplate = rowTracks.join(" ");
+  const openSplitSum = effectiveSplits.reduce((sum, share, idx) => sum + (folded[idx] ? 0 : share), 0);
+  // A divider under each pane but the last: one that resizes a pair of open panes, or only space.
+  const pairs = counsels.slice(0, -1).map((_, idx) => counselResizePair(folded, idx));
+  const rowsTemplate = counsels
+    .flatMap((_, idx) => [
+      folded[idx] ? "max-content" : `minmax(0, ${(((effectiveSplits[idx] ?? 0) / openSplitSum) * 100).toFixed(4)}fr)`,
+      ...(idx < counsels.length - 1 ? [pairs[idx] ? `${COUNSEL_DIVIDER}px` : "6px"] : []),
+    ])
+    .join(" ");
 
-  const startDrag = (index: number) => ({
+  /** The height two panes fill together now: the room the divider between them divides. */
+  const pairHeight = ({ upper, lower }: ResizePair) => {
+    const panes = [...(stackRef.current?.children ?? [])].filter((child) => child.classList.contains("terminal-card"));
+    return (panes[upper]?.getBoundingClientRect().height ?? 0) + (panes[lower]?.getBoundingClientRect().height ?? 0);
+  };
+
+  /** A divider's resizing of its pair: by drag, and by the arrow keys a step at a time. */
+  const resizing = (pair: ResizePair) => ({
     onPointerDown: (event: PointerEvent<HTMLDivElement>) => {
       event.preventDefault();
       try {
@@ -142,34 +144,21 @@ export function CounselColumn({
       } catch {
         // Fallback when pointer capture is unavailable.
       }
-      dragRef.current = { index, startY: event.clientY, startSplits: effectiveSplits };
+      // The pair's height stays as it is while the two trade it: measured once, at the press.
+      dragRef.current = { ...pair, startY: event.clientY, startSplits: effectiveSplits, pairPx: pairHeight(pair) };
       setDragging(true);
     },
     onPointerMove: (event: PointerEvent<HTMLDivElement>) => {
       const drag = dragRef.current;
-      if (!drag || drag.index !== index) return;
-      const height = stackRef.current?.getBoundingClientRect().height ?? 0;
-      if (height <= 0) return;
-      const dragOpenSum = counsels.reduce(
-        (sum, c, idx) => sum + (foldedPanes.has(c.name) ? 0 : (drag.startSplits[idx] ?? 0)),
-        0,
-      );
-      const scale = dragOpenSum > 0 ? dragOpenSum : 1;
-      setSplits(dragCounselSplit(drag.startSplits, index, (event.clientY - drag.startY) * scale, height));
+      if (!drag || drag.upper !== pair.upper) return;
+      setSplits(dragCounselSplit(drag.startSplits, drag.upper, drag.lower, event.clientY - drag.startY, drag.pairPx));
     },
     onPointerUp: (event: PointerEvent<HTMLDivElement>) => {
       const drag = dragRef.current;
-      if (!drag || drag.index !== index) return;
+      if (!drag || drag.upper !== pair.upper) return;
       dragRef.current = null;
       setDragging(false);
-      const height = stackRef.current?.getBoundingClientRect().height ?? 0;
-      if (height <= 0) return;
-      const dragOpenSum = counsels.reduce(
-        (sum, c, idx) => sum + (foldedPanes.has(c.name) ? 0 : (drag.startSplits[idx] ?? 0)),
-        0,
-      );
-      const scale = dragOpenSum > 0 ? dragOpenSum : 1;
-      const next = dragCounselSplit(drag.startSplits, index, (event.clientY - drag.startY) * scale, height);
+      const next = dragCounselSplit(drag.startSplits, drag.upper, drag.lower, event.clientY - drag.startY, drag.pairPx);
       setSplits(next);
       keepCounselSplits(project, counsels.length, next);
     },
@@ -178,11 +167,10 @@ export function CounselColumn({
       setDragging(false);
     },
     onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => {
-      const step = event.key === "ArrowUp" ? -24 : event.key === "ArrowDown" ? 24 : null;
+      const step = event.key === "ArrowUp" ? -KEY_STEP : event.key === "ArrowDown" ? KEY_STEP : null;
       if (step === null) return;
       event.preventDefault();
-      const height = stackRef.current?.getBoundingClientRect().height ?? 600;
-      const next = dragCounselSplit(effectiveSplits, index, step, height);
+      const next = dragCounselSplit(effectiveSplits, pair.upper, pair.lower, step, pairHeight(pair));
       setSplits(next);
       keepCounselSplits(project, counsels.length, next);
     },
@@ -216,13 +204,10 @@ export function CounselColumn({
         style={{ gridTemplateRows: rowsTemplate } as CSSProperties}
       >
         {counsels.map((counsel, idx) => {
-          const isFolded = foldedPanes.has(counsel.name);
-          const next = counsels[idx + 1];
-          const dividerEnabled = !isFolded && next !== undefined && !foldedPanes.has(next.name);
+          const pair = pairs[idx] ?? null;
           // The splitter's place, said as the upper pane's share of the two it divides (`P6`).
-          const upper = effectiveSplits[idx] ?? 1 / counsels.length;
-          const lower = effectiveSplits[idx + 1] ?? 1 / counsels.length;
-          const share = upper + lower > 0 ? Math.round((upper / (upper + lower)) * 100) : 50;
+          const upper = effectiveSplits[idx] ?? 0;
+          const lower = pair ? (effectiveSplits[pair.lower] ?? 0) : 0;
           return (
             <Fragment key={counsel.name}>
               <TerminalCard
@@ -237,7 +222,7 @@ export function CounselColumn({
                 bootId={bootId}
                 isRemote={isRemote}
                 lit={lit === counsel.name}
-                collapsed={isFolded}
+                collapsed={folded[idx]}
                 onToggleCollapse={() => togglePane(counsel.name)}
                 onKeys={() => {
                   onFocusColumn();
@@ -245,20 +230,22 @@ export function CounselColumn({
                 }}
                 onChanged={onChanged}
               />
-              {idx < counsels.length - 1 ? (
+              {idx === counsels.length - 1 ? null : pair ? (
                 <div
                   className="counsel-divider"
-                  data-disabled={dividerEnabled ? undefined : "true"}
                   role="separator"
                   aria-orientation="horizontal"
-                  aria-label={`Resize @${counsel.name} and @${next?.name ?? "counsel"}`}
-                  aria-valuenow={dividerEnabled ? share : undefined}
-                  aria-valuemin={dividerEnabled ? 0 : undefined}
-                  aria-valuemax={dividerEnabled ? 100 : undefined}
-                  tabIndex={dividerEnabled ? 0 : -1}
-                  {...(dividerEnabled ? startDrag(idx) : {})}
+                  aria-label={`Resize @${counsel.name} and @${counsels[pair.lower]?.name}`}
+                  aria-valuenow={Math.round((upper / (upper + lower)) * 100)}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  tabIndex={0}
+                  {...resizing(pair)}
                 />
-              ) : null}
+              ) : (
+                // The same element, kept in place: only space while it has no two open panes to resize.
+                <div className="counsel-divider" data-disabled="true" aria-hidden="true" />
+              )}
             </Fragment>
           );
         })}

@@ -75,7 +75,7 @@ function dialogOfProject(dialog: WindowDialog, slug: string): boolean {
 
 /**
  * The window: projects sidebar on the left and a resizable, collapsible workspace:
- *   [Counsel (0..2)] | [Chief (always)] | [Board (always)] | [Terminals (closed until clicked)]
+ *   [Counsel (0..3)] | [Chief (always)] | [Board (always)] | [Terminals (closed until clicked)]
  * Columns collapse via CSS `display: none` so mounted terminals never unmount or replay (`#17`).
  */
 export function App({
@@ -867,6 +867,7 @@ export function App({
             onChanged={refresh}
             onOpenTask={(id) => setOpenTask(id)}
             onOpenTeamInbox={(taskId) => setDialog({ kind: "teamInbox", taskId })}
+            onOpenGlobalRules={() => setDialog({ kind: "appSettings", section: "rules" })}
           />
         ) : null}
         {said ? (

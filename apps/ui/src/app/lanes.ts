@@ -4,13 +4,12 @@
 // omitted from the 6-column task table (`CCB-22`).
 
 import type { BoardView } from "../bindings/BoardView";
-import type { MemberRole } from "../bindings/MemberRole";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageView } from "../bindings/MessageView";
 import type { TaskState } from "../bindings/TaskState";
 import type { TaskView } from "../bindings/TaskView";
 import type { Tier } from "../bindings/Tier";
-import { roleName, TAKING_ROLES, TIERS } from "./projectForms";
+import { roleGroupName, type SlotRole, SLOT_ROLES, slotRoleOf, TIERS } from "./projectForms";
 import { hasTier } from "./roles";
 import { asTerminal, columnOf, gaveUpWhy, heldBesideLink, inHand, linkNeedsAttention, taskTerminals } from "./words";
 
@@ -29,7 +28,8 @@ export interface ChiefLane {
   cells: Cells;
 }
 
-export type GroupRole = Exclude<MemberRole, "chief" | "counsel">;
+/** A role with a band on the board: a legacy advisor's is the Architect / Advisor one. */
+export type GroupRole = SlotRole;
 
 /**
  * The line of a role and tier that several members hold: its routed tasks are no member's yet,
@@ -59,18 +59,12 @@ export interface LaneGroup {
   lanes: Lane[];
 }
 
-const GROUP_ORDER: readonly GroupRole[] = ["lead", ...TAKING_ROLES.map((one) => one.role)];
+const GROUP_ORDER: readonly GroupRole[] = SLOT_ROLES.map((one) => one.role);
 
-/** Display heading for a board role band: "Leads", "Workers", "Frontend designers". */
-export function groupLabel(role: GroupRole): string {
-  if (role === "lead") {
-    return "Leads";
-  }
-  const base = roleName(role);
-  return `${base[0]?.toUpperCase() ?? ""}${base.slice(1)}s`;
-}
+/** Display heading for a board role band: "Leads", "Workers", "Frontend designers", "Architects / Advisors". */
+export const groupLabel = (role: GroupRole): string => roleGroupName(role);
 
-/** A shared line's name: "Leads queue", "Complex workers queue". */
+/** A shared line's name: "Leads queue", "Complex workers queue", "Standard architects / advisors queue". */
 export function queueLabel({ role, tier }: SharedQueue): string {
   const members = groupLabel(role);
   return tier === null ? `${members} queue` : `${tier[0]?.toUpperCase() ?? ""}${tier.slice(1)} ${members.toLowerCase()} queue`;
@@ -84,10 +78,10 @@ export function queueLabel({ role, tier }: SharedQueue): string {
 export function laneGroupsOf(lanes: Lane[], queues: SharedQueue[] = []): LaneGroup[] {
   const byRole = new Map<GroupRole, Lane[]>();
   for (const lane of lanes) {
-    if (lane.member.role === "chief" || lane.member.role === "counsel") {
+    const role = slotRoleOf(lane.member.role);
+    if (role === null) {
       continue;
     }
-    const role = lane.member.role;
     const list = byRole.get(role) ?? [];
     list.push(lane);
     byRole.set(role, list);
@@ -170,12 +164,15 @@ export function lanesOf(board: BoardView): Lanes {
   const queues = new Map<string, SharedQueue>();
   // Where a task with no member yet waits, as the host lines it up: on the row of the one primary
   // that holds its role and tier, stopped or not, or in the line that several of them share.
-  const routedTo = ({ role, tier }: NonNullable<TaskView["routed"]>): Cells | undefined => {
-    if (role === "chief" || role === "counsel") {
+  const routedTo = (routed: NonNullable<TaskView["routed"]>): Cells | undefined => {
+    const role = slotRoleOf(routed.role);
+    if (role === null) {
       return undefined;
     }
+    const { tier } = routed;
+    // One pool for both words: a route kept as `advisor` waits for the same members as `architect`.
     const holders = workers.filter(
-      ({ member }) => member.backupOf === null && member.role === role && (!hasTier(role) || member.tier === tier),
+      ({ member }) => member.backupOf === null && slotRoleOf(member.role) === role && (!hasTier(role) || member.tier === tier),
     );
     if (holders.length < 2) {
       return holders[0]?.cells;

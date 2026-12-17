@@ -267,9 +267,12 @@ impl BoardRuntime {
         };
         // Last: what `off` says above is read from the terminal's own reason alone.
         let held = link_first(first.task.map(cf_proto::board::task_label).as_deref(), held, pane_id.is_some());
+        let effective_role = member.role.effective();
+        let stored_role = (member.role != effective_role).then_some(member.role);
         Ok(MemberView {
             name: member.name.clone(),
-            role: member.role,
+            role: effective_role,
+            stored_role,
             tier: member.tier,
             backup_of,
             harness: member.harness.clone(),
@@ -617,6 +620,7 @@ fn scope_member(member: MemberView) -> MemberView {
     let MemberView {
         name,
         role,
+        stored_role,
         tier,
         backup_of,
         harness,
@@ -646,6 +650,7 @@ fn scope_member(member: MemberView) -> MemberView {
     MemberView {
         name,
         role,
+        stored_role,
         tier,
         backup_of,
         harness,
@@ -716,6 +721,7 @@ fn scope_slot_wait(wait: cf_proto::SlotWait) -> cf_proto::SlotWait {
         SlotWait::Stopped { member } => SlotWait::Stopped { member },
         SlotWait::Busy { member, holding } => SlotWait::Busy { member, holding },
         SlotWait::Resting { member, until_ms: _ } => SlotWait::Resting { member, until_ms: None },
+        SlotWait::RulesConflict => SlotWait::RulesConflict,
     }
 }
 

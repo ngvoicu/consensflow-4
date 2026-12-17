@@ -2,8 +2,9 @@ import { describe, expect, it } from "vitest";
 import type { MemberView } from "../bindings/MemberView";
 import type { ProjectView } from "../bindings/ProjectView";
 import {
-  COUNSEL_CAP, designerHarness, draftOf, groupProjects, hireCountFor, imageHarnesses, isMenuKey, menuItemAfter, nameFromFolder, nextCounselName,
-  nextProjectAfterArchive, placedWithin, projectSaid, projectToShow, specOf,
+  COUNSEL_CAP, designerHarness, draftOf, groupProjects, HIRED_AS_ADVISOR_TIP, hireCountFor, hiredAs, imageHarnesses, isMenuKey, menuItemAfter,
+  nameFromFolder, nextCounselName, nextProjectAfterArchive, placedWithin, projectSaid, projectToShow, roleGroupName, roleName, ROUTED_AS_ADVISOR_TIP,
+  routedAs, SLOT_ROLES, slotRoleOf, specOf, TAKING_ROLES,
 } from "./projectForms";
 
 describe("a member in a dialog", () => {
@@ -199,10 +200,65 @@ describe("a hire into a slot, shared by New project and Project settings", () =>
     expect(hireCountFor("designer", 3, 0)).toEqual({ count: 1, most: 1 });
   });
 
-  it("offers a new Counsel a name not taken, up to the cap of two", () => {
-    expect(COUNSEL_CAP).toBe(2);
+  it("offers a new Counsel a name not taken, up to the cap of three: counsel, counsel2, counsel3", () => {
+    expect(COUNSEL_CAP).toBe(3);
     expect(nextCounselName([])).toBe("counsel");
     expect(nextCounselName(["chief", "counsel"])).toBe("counsel2");
     expect(nextCounselName(["counsel", "counsel2"])).toBe("counsel3");
+    // The first name free, where one in the middle was fired.
+    expect(nextCounselName(["counsel", "counsel3"])).toBe("counsel2");
+  });
+});
+
+describe("Architect / Advisor, one role under either word", () => {
+  const hired = (role: MemberView["role"], storedRole?: MemberView["role"]): Pick<MemberView, "role" | "storedRole"> => (storedRole ? { role, storedRole } : { role });
+
+  it("is offered once, named in full, with no Advisor to pick", () => {
+    expect(TAKING_ROLES.map((one) => one.role)).toEqual(["worker", "frontend", "architect", "reviewer", "tester", "designer"]);
+    expect(SLOT_ROLES.map((one) => one.role)).toEqual(["lead", "worker", "frontend", "architect", "reviewer", "tester", "designer"]);
+    expect(TAKING_ROLES.some((one) => /^advisors?$/i.test(one.name) || /^advisors?$/i.test(one.group))).toBe(false);
+  });
+
+  it("is named with both words in the singular and both in the plural, never one of each", () => {
+    expect(roleName("architect")).toBe("architect / advisor");
+    expect(roleGroupName("architect")).toBe("Architects / Advisors");
+    // Every heading is written out: none is its role's name with a letter added.
+    expect(SLOT_ROLES.map((one) => roleGroupName(one.role))).toEqual([
+      "Leads",
+      "Workers",
+      "Frontend designers",
+      "Architects / Advisors",
+      "Reviewers",
+      "Testers",
+      "Image designers",
+    ]);
+  });
+
+  it("reads a member the host still calls an Advisor as an Architect / Advisor, in its name, its group, its slot and its form", () => {
+    expect(roleName("advisor")).toBe("architect / advisor");
+    expect(roleGroupName("advisor")).toBe("Architects / Advisors");
+    expect(slotRoleOf("advisor")).toBe("architect");
+    expect(slotRoleOf("architect")).toBe("architect");
+    // Reviewer and Tester stay themselves; a Chief and a Counsel hold no slot.
+    expect([slotRoleOf("reviewer"), slotRoleOf("tester"), slotRoleOf("chief"), slotRoleOf("counsel")]).toEqual(["reviewer", "tester", null, null]);
+    const advisor: MemberView = { name: "ad1", role: "advisor", harness: "codex", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, atRest: false, note: null, backupOf: null, terminals: [], tier: "complex" };
+    expect(draftOf(advisor)).toMatchObject({ name: "ad1", role: "architect", tier: "complex" });
+  });
+
+  it("says what a member was hired as only where that was Advisor, from the live or the stored word", () => {
+    expect(hiredAs(hired("advisor"))).toBe("hired as advisor");
+    expect(hiredAs(hired("architect", "advisor"))).toBe("hired as advisor");
+    expect(hiredAs(hired("architect"))).toBeNull();
+    expect(hiredAs(hired("reviewer"))).toBeNull();
+    expect(HIRED_AS_ADVISOR_TIP).toContain("works as an Architect / Advisor");
+  });
+
+  it("says what a task was routed as only where that was Advisor, from the live or the stored word", () => {
+    expect(routedAs({ role: "advisor" })).toBe("routed as advisor");
+    expect(routedAs({ role: "architect", storedRole: "advisor" })).toBe("routed as advisor");
+    expect(routedAs({ role: "architect" })).toBeNull();
+    expect(routedAs({ role: "worker" })).toBeNull();
+    expect(routedAs(null)).toBeNull();
+    expect(ROUTED_AS_ADVISOR_TIP).toContain("is an Architect / Advisor task");
   });
 });

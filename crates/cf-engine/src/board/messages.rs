@@ -201,11 +201,14 @@ impl Board {
             let route_role = source.route.as_ref().map(|route| route.role);
             let meant = match &holder {
                 Some(holder) => holder.id == worker.id,
-                None => route_role == Some(worker.role),
+                None => route_role.map(MemberRole::effective) == Some(worker.role.effective()),
             };
             if !meant {
                 let waits_for = holder.as_ref().map_or_else(
-                    || route_role.map_or_else(|| "its member".to_owned(), |role| format!("a {}", role.word())),
+                    || {
+                        route_role
+                            .map_or_else(|| "its member".to_owned(), |role| format!("a {}", role.effective().word()))
+                    },
                     |holder| holder.name.clone(),
                 );
                 return refused(format!(

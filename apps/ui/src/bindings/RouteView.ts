@@ -14,4 +14,9 @@ tier: Tier | null,
  * The tier asked for, when nobody of the role holds it and it went to the nearest one
  * held.
  */
-asked: Tier | null, };
+asked: Tier | null, 
+/**
+ * Read-only provenance when the stored route role differs from the effective projected `role`
+ * (e.g. legacy `advisor` projected onto `architect`). Omitted when equal.
+ */
+storedRole?: MemberRole, };

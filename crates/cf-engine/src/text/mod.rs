@@ -131,14 +131,14 @@ pub(super) fn capitalised(words: &str) -> String {
 }
 
 pub(super) fn role_subject(role: MemberRole, name: &str) -> String {
-    match role {
+    match role.effective() {
         MemberRole::Chief => format!("The Chief ({name})"),
         other => format!("{} {name}", capitalised(other.name())),
     }
 }
 
 pub(super) fn role_object(role: MemberRole, name: &str) -> String {
-    match role {
+    match role.effective() {
         MemberRole::Chief => format!("the Chief ({name})"),
         other => format!("{} {name}", other.name()),
     }
@@ -856,7 +856,6 @@ mod tests {
             (MemberRole::Worker, "worker"),
             (MemberRole::Frontend, "frontend"),
             (MemberRole::Architect, "architect"),
-            (MemberRole::Advisor, "advisor"),
             (MemberRole::Reviewer, "reviewer"),
             (MemberRole::Tester, "tester"),
             (MemberRole::Designer, "designer"),
@@ -1205,16 +1204,18 @@ mod tests {
             let with_user_rules = with_global_rules(brief, role, "User shared.", "User own.");
             assert_eq!(with_user_rules.matches(SHARED_ALL_RULE).count(), 1, "{role:?}/{channel:?}");
         }
-        // Advisor keeps its role-specific guidance without the deduplicated line.
-        let advisor = role_brief("ad1", MemberRole::Advisor, &[], Channel::Cli);
-        for kept in [
-            "Investigate the assigned topic independently using relevant code, documentation and external sources.",
-            "Challenge existing assumptions and proposals when warranted.",
-            "Evaluate alternatives, benefits, costs and risks where relevant.",
-            "Report your findings with supporting evidence and provide recommendations when appropriate.",
-            "Do not modify project files.",
-        ] {
-            assert!(advisor.contains(kept), "Advisor lost {kept:?}:\n{advisor}");
+        // Both Architect and legacy Advisor resolve to the single unified Architect / Advisor brief.
+        for role in [MemberRole::Architect, MemberRole::Advisor] {
+            let brief = role_brief("ad1", role, &[], Channel::Cli);
+            for kept in [
+                "You are **@ad1**, an Architect / Advisor on this project.",
+                "Research the request independently using relevant code, documentation and external sources.",
+                "Compare options, challenge assumptions when warranted, and recommend a design with supporting evidence, trade-offs and risks.",
+                "Stay read-only by default: write design documents, contracts, schemas or scaffolding only when explicitly requested.",
+                "Leave implementation to Worker or Frontend.",
+            ] {
+                assert!(brief.contains(kept), "{role:?} missing {kept:?}:\n{brief}");
+            }
         }
     }
 
@@ -1389,22 +1390,23 @@ mod tests {
         let approved = [
             "- Worker — General implementation, bug fixes, integration, scripts and documentation.",
             "- Frontend — UI/UX implementation, visual design, styling and interactions.",
-            "- Architect — Software architecture, system design, technical specifications, interfaces and design reviews.",
-            "- Advisor — Research and investigation across codebases, documentation and external sources. Independent \
-             opinions, critical analysis, evaluation of alternatives and recommendations.",
+            "- Architect / Advisor — Research, option analysis, architecture, system design, technical specifications, \
+             and design recommendations (read-only by default; writes design documents, contracts or scaffolding only \
+             when explicitly requested).",
             "- Reviewer — Independent review of code, design, correctness, quality and compliance with requirements.",
             "- Tester — Test design, implementation, execution, regression testing and bug reproduction.",
             "- Image Designer — Image generation from detailed instructions, reference images or creative briefs.",
         ];
-        let (worker, advisor, tester) = (approved[0], approved[3], approved[5]);
+        let (worker, architect, tester) = (approved[0], approved[2], approved[4]);
         let full = approved.join("\n");
-        let some = [worker, advisor, tester].join("\n");
-        use MemberRole::{Advisor, Chief, Counsel, Lead, Tester, Worker};
+        let some = [worker, architect, tester].join("\n");
+        use MemberRole::{Advisor, Architect, Chief, Counsel, Lead, Tester, Worker};
         // Who is staffed, then what the Chief is told, then what a Lead is.
-        let teams: [(&[MemberRole], String, String); 6] = [
+        let teams: [(&[MemberRole], String, String); 7] = [
             (&MemberRole::ALL, format!("{LEADS}\n{full}"), full),
             (&[Chief, Lead, Worker, Advisor, Tester], format!("{LEADS}\n{some}"), some.clone()),
-            (&[Chief, Worker, Advisor, Tester], some.clone(), some),
+            (&[Chief, Worker, Advisor, Tester], some.clone(), some.clone()),
+            (&[Chief, Worker, Architect, Advisor, Tester], some.clone(), some),
             (&[Chief, Lead], LEADS.to_owned(), LEAD_ALONE.to_owned()),
             (&[Chief, Counsel], CHIEF_ALONE.to_owned(), LEAD_ALONE.to_owned()),
             (&[Chief], CHIEF_ALONE.to_owned(), LEAD_ALONE.to_owned()),

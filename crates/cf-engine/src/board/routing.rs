@@ -11,13 +11,17 @@ impl Board {
     /// The slot a task asked of a role and tier goes to: that slot when a member holds it, or
     /// the nearest held non-Critical tier, falling back to `Critical` only when no non-Critical
     /// tier holds the role (`A2-02`). Tier-less roles resolve directly to `tier: None`.
+    ///
+    /// Compares effective role pools (`Advisor` pooled with `Architect`) while returning the
+    /// **input `role`** so existing legacy `advisor` routes are never rewritten on dispatch.
     pub(super) fn route_for(
         &self,
         project_id: i64,
         role: MemberRole,
         asked: Option<Tier>,
     ) -> Result<Route, BoardError> {
-        if !role.has_tier() {
+        let effective = role.effective();
+        if !effective.has_tier() {
             return Ok(Route { role, tier: None, asked: None });
         }
         let asked = asked.unwrap_or_default();
@@ -26,7 +30,7 @@ impl Board {
             .members(project_id)?
             .iter()
             .flat_map(Member::slots)
-            .filter(|(held, _)| *held == role)
+            .filter(|(held, _)| *held == effective)
             .filter_map(|(_, tier)| tier)
             .collect();
         Ok(match asked.nearest_first().into_iter().find(|tier| held.contains(tier)) {
@@ -144,6 +148,9 @@ impl Board {
     /// backup of an instance currently on cooldown. Returns `None` when every instance is stopped
     /// or busy so the task lines up in FIFO order.
     pub(super) fn free_member_for(&self, project_id: i64, route: &Route) -> Result<Option<Member>, BoardError> {
+        if route.role.effective() == MemberRole::Architect && self.has_architect_rules_conflict()? {
+            return Ok(None);
+        }
         let holders = self.holders(project_id, route.role, route.tier)?;
         let mut fallback_backup = None;
         for primary in &holders {
@@ -223,11 +230,18 @@ impl Board {
 
         // 2. Routed tasks waiting for a slot that currently resolves to `primary`.
         if let Some(runner) = self.slot_runner(&primary)? {
+            let architect_conflict =
+                primary.role.effective() == MemberRole::Architect && self.has_architect_rules_conflict()?;
             for task in self.ledger.waiting_for_a_slot(primary.project_id)? {
                 if Some(task.id) == but || !self.ledger.task_dependencies_unfinished(task.id)?.is_empty() {
                     continue;
                 }
                 let Some(was) = task.route else { continue };
+                // Hold unassigned waiting Architect / Advisor routes in place while a global rules
+                // conflict is unresolved (preserving FIFO and `needs`).
+                if architect_conflict && was.role.effective() == MemberRole::Architect {
+                    continue;
+                }
                 let route = self.route_for(primary.project_id, was.role, was.asked.or(was.tier))?;
                 let holds_route = self
                     .holders(primary.project_id, route.role, route.tier)?
@@ -267,8 +281,12 @@ impl Board {
     /// Re-evaluates routes on all waiting routed tasks and dispatches at most one FIFO task
     /// to every free taking slot in `project_id` (`A2-01`).
     pub(super) fn dispatch_all_free_slots(&self, project_id: i64) -> Result<(), BoardError> {
+        let architect_conflict = self.has_architect_rules_conflict()?;
         for task in self.ledger.waiting_for_a_slot(project_id)? {
             let Some(was) = task.route else { continue };
+            if architect_conflict && was.role.effective() == MemberRole::Architect {
+                continue;
+            }
             let route = self.route_for(project_id, was.role, was.asked.or(was.tier))?;
             if route != was {
                 self.ledger.task_set_route(task.id, Some(route))?;

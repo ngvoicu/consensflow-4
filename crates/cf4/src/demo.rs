@@ -291,6 +291,7 @@ mod tests {
             backup_of: None,
             name: name.to_owned(),
             role,
+            stored_role: None,
             harness: "scripted".to_owned(),
             model: None,
             effort: None,

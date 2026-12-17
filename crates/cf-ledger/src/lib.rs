@@ -28,6 +28,7 @@ mod tasks;
 mod tests;
 
 pub use migrate::{inspect_readonly, LedgerHealth};
+pub use projects::GlobalRulesState;
 pub use receipts::Reservation;
 pub use refusals::{BackupHold, HeldWhy, Refusal, RefusalCoverage, RefusalKind, StopProtection, StopRun};
 pub use reminders::{Reminder, ReminderSet};
@@ -99,6 +100,18 @@ pub enum LedgerError {
     ReceiptMismatch,
     #[error("this operation is already reserved or final")]
     ReceiptExists,
+    #[error("architect and legacy advisor global rules conflict; resolve the conflict before editing architect rules")]
+    RulesConflict,
+    #[error("no unresolved Architect / Advisor global rules conflict exists")]
+    RulesConflictNotActive,
+    #[error("the Architect / Advisor global rules conflict changed since it was read; reload and try again")]
+    RulesConflictStale,
+    #[error("replacement architect rules cannot be empty; choose Clear to remove the architect rules block")]
+    RulesReplaceEmpty,
+    #[error("{0}")]
+    RulesRepairRequired(String),
+    #[error("{0}")]
+    RulesBlockTooLarge(String),
     #[error("the board's store failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("the board's store file operation failed: {0}")]
@@ -185,21 +198,24 @@ impl Member {
         self.role.outlives_tasks() && self.backup_of.is_none()
     }
 
-    /// The slot it holds: its single `role` at its `tier` (`None` for tier-less roles).
-    /// A backup and a member that left hold none.
+    /// The slot it holds: its effective `role` (projecting legacy `Advisor` onto `Architect`) at
+    /// its `tier` (`None` for tier-less roles). A backup and a member that left hold none.
     pub fn slots(&self) -> Vec<(MemberRole, Option<Tier>)> {
         if self.backup_of.is_some() || self.left {
             return Vec::new();
         }
-        vec![(self.role, self.role.has_tier().then(|| self.tier.unwrap_or_default()))]
+        let role = self.role.effective();
+        vec![(role, role.has_tier().then(|| self.tier.unwrap_or_default()))]
     }
 
-    /// Whether it holds the slot of `role` at `tier` (for tier-less roles, any `tier`).
+    /// Whether it holds the slot of `role` at `tier` (for tier-less roles, any `tier`), pooling
+    /// legacy `Advisor` and `Architect` into one effective pool.
     pub fn holds(&self, role: MemberRole, tier: Option<Tier>) -> bool {
         if self.backup_of.is_some() || self.left {
             return false;
         }
-        self.role == role && (!role.has_tier() || self.tier.unwrap_or_default() == tier.unwrap_or_default())
+        let role = role.effective();
+        self.role.effective() == role && (!role.has_tier() || self.tier.unwrap_or_default() == tier.unwrap_or_default())
     }
 }
 

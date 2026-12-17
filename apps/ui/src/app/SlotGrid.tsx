@@ -1,7 +1,7 @@
 import { type CSSProperties, Fragment, type ReactNode, useState } from "react";
 import type { Tier } from "../bindings/Tier";
 import { LimitLines, TryAgain } from "./Cooldowns";
-import { roleName, SLOT_ROLES, type SlotRole, TIERS } from "./projectForms";
+import { HIRED_AS_ADVISOR_TIP, roleGroupName, roleName, SLOT_ROLES, type SlotRole, TIERS } from "./projectForms";
 import { allowsBackup, hasTier, isCoordinator, outlivesTasks, slotCap } from "./roles";
 import type { LimitWords } from "./words";
 
@@ -13,6 +13,8 @@ export interface SlotCard {
   tier: Tier | null;
   runsOn: string;
   state: string;
+  /** What it was hired as, where that is not its role's own word (`hiredAs`): read, never picked. */
+  hiredAs?: string | null;
   backup: string | null;
   /** Whether a running terminal may be mid-turn (offers a move after the turn, or now). */
   running?: boolean;
@@ -82,8 +84,8 @@ function caretPosition(role: SlotRole, tier?: Tier | null): string {
 /** `"T-9"`, `"T-9 and T-12"`, `"T-9, T-12 and T-13"`. */
 const listed = (ids: readonly string[]) => (ids.length < 2 ? ids.join("") : `${ids.slice(0, -1).join(", ")} and ${ids[ids.length - 1]}`);
 
-/** A tier-less role's heading: `"Leads"` for the role that may hold several, else the role's name. */
-const bandTitle = (role: SlotRole) => (role === "lead" ? "Leads" : roleName(role));
+/** A tier-less role's heading: its members' where it may hold several (`"Leads"`), else the role's name. */
+const bandTitle = (role: SlotRole) => (slotCap(role) > 1 ? roleGroupName(role) : roleName(role));
 
 /** What sets a tier-less role apart from the tier table, from the role's own capabilities. */
 const bandHint = (role: SlotRole) =>
@@ -169,6 +171,11 @@ export function SlotGrid({
           </button>
         </div>
         <span className="member-meta">{card.runsOn}</span>
+        {card.hiredAs ? (
+          <span className="member-meta slot-hired-as" title={HIRED_AS_ADVISOR_TIP}>
+            {card.hiredAs}
+          </span>
+        ) : null}
         {card.state ? <span className="member-meta">{card.state}</span> : null}
         {card.limit ? <LimitLines words={card.limit} className="member-cooldown" /> : null}
         {card.backup ? <span className="member-meta">backup @{card.backup}</span> : null}
@@ -302,10 +309,15 @@ export function SlotGrid({
     );
   };
 
+  /**
+   * A slot over its limit, from before the limit covered it (Architect and Advisor seats counted
+   * apart): every member stays and can be edited, moved to a tier with room or fired, and none
+   * is hired until the slot is under its limit again.
+   */
   const overLimit = (count: number, limit: number) =>
     count > limit ? (
-      <p className="dialog-note">
-        This slot exceeds {limit} {limit === 1 ? "member" : "members"}: fire the extras.
+      <p className="dialog-note slot-over" role="note">
+        {count} here, over the limit of {limit}. All of them stay as they are; no more can be hired in this slot.
       </p>
     ) : null;
 

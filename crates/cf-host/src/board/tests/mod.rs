@@ -14,6 +14,7 @@ use cf_proto::{BoardCall, BoardReply, MemberRole, ProgramState, Tier};
 
 use super::*;
 
+mod architect_advisor;
 mod attention;
 mod auto_answer;
 #[cfg(unix)]

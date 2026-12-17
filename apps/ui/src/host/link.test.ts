@@ -238,15 +238,16 @@ describe("the window's connection to the host", () => {
       { call: "memberTier", name: "w1", tier: "light" },
       { call: "messageApprove", message_id: "m-1" },
       { call: "questionDismiss", message_id: "m-2" },
+      { call: "globalRulesResolve", choice: { kind: "keepArchitect" }, expected_token: "tok-1" },
       { call: "inbox" },
       { call: "show" },
       { call: "logPage", limit: 10 },
     ];
     for (const call of calls) await link.request({ op: "board", member: null, project: "demo", session: null, call });
     const opIds = seen.map((req) => (req.op === "board" ? req.op_id : undefined));
-    for (const [at, opId] of opIds.slice(0, 6).entries()) expect(typeof opId === "string" && opId.length > 0, calls[at]?.call).toBe(true);
-    expect(opIds.slice(6)).toEqual([undefined, undefined]);
-    expect(new Set(opIds.slice(0, 6)).size).toBe(6);
+    for (const [at, opId] of opIds.slice(0, 7).entries()) expect(typeof opId === "string" && opId.length > 0, calls[at]?.call).toBe(true);
+    expect(opIds.slice(7)).toEqual([undefined, undefined]);
+    expect(new Set(opIds.slice(0, 7)).size).toBe(7);
     link.dispose();
   });
 

@@ -42,6 +42,7 @@ fn member_with_diagnostics(role: MemberRole) -> MemberView {
     MemberView {
         name: "w1".to_owned(),
         role,
+        stored_role: None,
         tier: role.has_tier().then_some(Tier::Standard),
         backup_of: None,
         harness: "mock".to_owned(),
@@ -106,7 +107,12 @@ fn task_with_diagnostics(id: &str, hold: BackupHold, resting: bool) -> cf_proto:
         result: None,
         changed_at_ms: NOW,
         checked: None,
-        routed: Some(RouteView { role: MemberRole::Worker, tier: Some(Tier::Standard), asked: None }),
+        routed: Some(RouteView {
+            role: MemberRole::Worker,
+            tier: Some(Tier::Standard),
+            asked: None,
+            stored_role: None,
+        }),
         assignee_role: Some(MemberRole::Worker),
         parent_feature_id: None,
         needs: None,

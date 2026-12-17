@@ -5,6 +5,154 @@ use rusqlite::params;
 use crate::schema::{ms, project_row, PROJECT_COLS};
 use crate::{Ledger, LedgerError, Project};
 
+/// Structured read-only state of the person's host-wide global rules from
+/// `app_settings['global_rules']`, keeping raw `architect` and legacy `advisor` blocks intact
+/// before filtering/canonicalization.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GlobalRulesState {
+    /// Effective canonical rules for currently selectable roles (`MemberRole::ALL`).
+    /// While `architect_conflict.is_some()`, `architect` is omitted here so neither original
+    /// silently overwrites the other.
+    pub rules: cf_proto::GlobalRules,
+    /// Raw stored non-empty `roles.architect` text, if present.
+    pub architect_raw: Option<String>,
+    /// Raw stored non-empty `roles.advisor` text, if present.
+    pub advisor_raw: Option<String>,
+    /// Set to `Some(MemberRole::Advisor)` when a sole legacy `advisor` block supplies the
+    /// effective `architect` rules without having been canonically rewritten on disk.
+    pub architect_origin: Option<cf_proto::MemberRole>,
+    /// Present when distinct non-empty `roles.architect` and `roles.advisor` blocks coexist.
+    pub architect_conflict: Option<cf_proto::RoleRulesConflict>,
+    /// Read-only archive of both original blocks recorded when an `architect`/`advisor` conflict
+    /// was explicitly resolved.
+    pub architect_archive: Option<cf_proto::RoleRulesArchive>,
+}
+
+impl GlobalRulesState {
+    /// Resolves `(all, role_text)` for a member whose primary seat has raw stored role
+    /// `primary_stored_role`. During an unresolved conflict, keeps already-assigned `architect`
+    /// and `advisor` seats (and their backups) on their respective original blocks; otherwise uses
+    /// the effective canonical rules.
+    pub fn for_stored_role(&self, primary_stored_role: cf_proto::MemberRole) -> (&str, &str) {
+        if self.architect_conflict.is_some() {
+            return match primary_stored_role {
+                cf_proto::MemberRole::Architect => {
+                    (self.rules.all.as_str(), self.architect_raw.as_deref().unwrap_or(""))
+                }
+                cf_proto::MemberRole::Advisor => (self.rules.all.as_str(), self.advisor_raw.as_deref().unwrap_or("")),
+                other => self.rules.for_role(other),
+            };
+        }
+        self.rules.for_role(primary_stored_role.effective())
+    }
+}
+
+/// Deterministic SHA-256 hex token over the length-delimited `(architect, advisor)` conflict pair
+/// so stale or altered conflict resolutions are rejected without leaking private rule text.
+fn conflict_token(architect: &str, advisor: &str) -> String {
+    let mut input = Vec::with_capacity(32 + architect.len() + advisor.len());
+    input.extend_from_slice(b"cf4-arch-adv-v1:");
+    input.extend_from_slice(architect.len().to_string().as_bytes());
+    input.push(b':');
+    input.extend_from_slice(architect.as_bytes());
+    input.push(b':');
+    input.extend_from_slice(advisor.len().to_string().as_bytes());
+    input.push(b':');
+    input.extend_from_slice(advisor.as_bytes());
+    sha256_hex(&input)
+}
+
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    use sha2::{Digest as _, Sha256};
+
+    let digest = Sha256::digest(data);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn parse_global_rules_state(stored: &serde_json::Value) -> GlobalRulesState {
+    use cf_proto::{GlobalRules, MemberRole, RoleRules, RoleRulesArchive, RoleRulesConflict};
+
+    let all = stored.get("all").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
+    let roles_obj = stored.get("roles").and_then(serde_json::Value::as_object);
+
+    // Read raw `architect` and legacy `advisor` blocks BEFORE filtering/canonicalizing.
+    let architect_raw = roles_obj
+        .and_then(|m| m.get("architect"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let advisor_raw = roles_obj
+        .and_then(|m| m.get("advisor"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let mut roles: Vec<RoleRules> = roles_obj
+        .into_iter()
+        .flatten()
+        .filter_map(|(word, text)| {
+            let role = MemberRole::from_word(word)?;
+            if role == MemberRole::Architect {
+                return None;
+            }
+            Some(RoleRules { role, text: text.as_str()?.to_owned() })
+        })
+        .collect();
+
+    let (architect_origin, architect_conflict) = match (architect_raw.as_deref(), advisor_raw.as_deref()) {
+        (None, None) => (None, None),
+        (Some(arch), None) => {
+            roles.push(RoleRules { role: MemberRole::Architect, text: arch.to_owned() });
+            (None, None)
+        }
+        (None, Some(adv)) => {
+            roles.push(RoleRules { role: MemberRole::Architect, text: adv.to_owned() });
+            (Some(MemberRole::Advisor), None)
+        }
+        (Some(arch), Some(adv)) if arch == adv => {
+            roles.push(RoleRules { role: MemberRole::Architect, text: arch.to_owned() });
+            (None, None)
+        }
+        (Some(arch), Some(adv)) => {
+            let conflict = RoleRulesConflict {
+                architect: arch.to_owned(),
+                architect_bytes: u32::try_from(arch.len()).unwrap_or(u32::MAX),
+                advisor: adv.to_owned(),
+                advisor_bytes: u32::try_from(adv.len()).unwrap_or(u32::MAX),
+                token: conflict_token(arch, adv),
+            };
+            (None, Some(conflict))
+        }
+    };
+
+    let architect_archive = stored.get("architect_merge_archive").and_then(|val| {
+        let obj = val.as_object()?;
+        if obj.get("v").and_then(serde_json::Value::as_u64) != Some(1) {
+            return None;
+        }
+        Some(RoleRulesArchive {
+            resolved_at_ms: obj.get("resolved_at_ms")?.as_u64()?,
+            architect: obj.get("architect")?.as_str()?.to_owned(),
+            advisor: obj.get("advisor")?.as_str()?.to_owned(),
+        })
+    });
+
+    GlobalRulesState {
+        rules: GlobalRules { all, roles }.canonical(),
+        architect_raw,
+        advisor_raw,
+        architect_origin,
+        architect_conflict,
+        architect_archive,
+    }
+}
+
 impl Ledger {
     pub fn project_add(&self, slug: &str, name: &str, dir: &str, now_ms: u64) -> Result<Project, LedgerError> {
         let conn = self.conn();
@@ -77,39 +225,35 @@ impl Ledger {
         )
     }
 
+    /// Reads the full structured state of the person's host-wide global rules from
+    /// `app_settings['global_rules']`, preserving raw `architect`/`advisor` blocks before
+    /// canonicalizing. Never reports a valid conflict as a read error and never mutates on read.
+    pub fn global_rules_state(&self) -> Result<GlobalRulesState, LedgerError> {
+        let Some(stored) = self.global_rules_row()? else {
+            return Ok(GlobalRulesState::default());
+        };
+        Ok(parse_global_rules_state(&stored))
+    }
+
     /// Reads the person's host-wide global rules from `app_settings['global_rules']`, in
     /// canonical form ([`cf_proto::GlobalRules::canonical`]); none stored reads as empty. A role
     /// word this build does not know, or a block that is not text, is skipped, not refused: a
     /// later build may store more roles than this one has.
     pub fn global_rules(&self) -> Result<cf_proto::GlobalRules, LedgerError> {
-        let Some(stored) = self.global_rules_row()? else {
-            return Ok(cf_proto::GlobalRules::default());
-        };
-        let all = stored.get("all").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
-        let roles = stored
-            .get("roles")
-            .and_then(serde_json::Value::as_object)
-            .into_iter()
-            .flatten()
-            .filter_map(|(word, text)| {
-                let role = cf_proto::MemberRole::from_word(word)?;
-                Some(cf_proto::RoleRules { role, text: text.as_str()?.to_owned() })
-            })
-            .collect();
-        Ok(cf_proto::GlobalRules { all, roles }.canonical())
+        Ok(self.global_rules_state()?.rules)
     }
 
-    /// Changes only the blocks given in `app_settings['global_rules']`: `all` when it is given,
-    /// and each role in `roles`, a block given empty taken out. Everything else in the row stays
-    /// as it is, what this build does not know included (its `v`, other fields, the roles of a
-    /// later build): a save made here loses nothing a later build wrote. A first row is written
-    /// as `{"v":1,…}`. Gives the rules as they then read. The blocks are taken as given: the
-    /// engine checks each ([`cf_proto::check_rules_block`]) before.
-    pub fn global_rules_patch(
+    /// Changes only the blocks given in `app_settings['global_rules']` and returns the resulting
+    /// [`GlobalRulesState`]. Refuses setting/clearing `architect` while an unresolved
+    /// `architect`/`advisor` conflict exists (unrelated roles and `all` remain editable). When a
+    /// sole legacy `advisor` block (or identical pair) exists without conflict and `architect` is
+    /// explicitly patched (set or cleared), writes/removes active `roles.architect` and removes
+    /// active `roles.advisor`, preserving all unknown JSON fields.
+    pub fn global_rules_patch_state(
         &self,
         all: Option<&str>,
         roles: &[cf_proto::RoleRules],
-    ) -> Result<cf_proto::GlobalRules, LedgerError> {
+    ) -> Result<GlobalRulesState, LedgerError> {
         use serde_json::{Map, Value};
         fn put(blocks: &mut Map<String, Value>, key: &str, text: &str) {
             if text.is_empty() {
@@ -122,12 +266,26 @@ impl Ledger {
             LedgerError::Unknown(format!("app_settings.global_rules {what}: it is left as it is, not overwritten"))
         };
         self.atomic(|| {
-            let mut stored = match self.global_rules_row()? {
+            let existing = self.global_rules_row()?;
+            let current = existing.as_ref().map(parse_global_rules_state).unwrap_or_default();
+            if current.architect_conflict.is_some()
+                && roles.iter().any(|block| block.role == cf_proto::MemberRole::Architect)
+            {
+                return Err(LedgerError::RulesConflict);
+            }
+            let mut stored = match existing {
                 None => Map::from_iter([("v".to_owned(), Value::from(1))]),
                 Some(Value::Object(stored)) => stored,
                 Some(_) => return Err(not_patched("is not a JSON object")),
             };
             if let Some(all) = all {
+                if stored.get("all").is_some_and(|v| !v.is_string()) {
+                    return Err(LedgerError::RulesRepairRequired(
+                        "app_settings.global_rules has a non-string `all` block: it is left as it is, not overwritten; \
+                         repair the row before editing it"
+                            .to_owned(),
+                    ));
+                }
                 put(&mut stored, "all", all);
             }
             if !roles.is_empty() {
@@ -137,7 +295,28 @@ impl Ledger {
                     Some(_) => return Err(not_patched("has `roles` that are not a JSON object")),
                 };
                 for block in roles {
+                    let key = block.role.word();
+                    if blocks.get(key).is_some_and(|v| !v.is_string()) {
+                        return Err(LedgerError::RulesRepairRequired(format!(
+                            "app_settings.global_rules has a non-string `roles.{key}` block: it is left as it is, \
+                             not overwritten; repair the row before editing it"
+                        )));
+                    }
+                    if block.role == cf_proto::MemberRole::Architect
+                        && blocks.get("advisor").is_some_and(|v| !v.is_string())
+                    {
+                        return Err(LedgerError::RulesRepairRequired(
+                            "app_settings.global_rules has a non-string `roles.advisor` block: it is left as it is, \
+                             not overwritten; repair the row before editing architect rules"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                for block in roles {
                     put(&mut blocks, block.role.word(), &block.text);
+                    if block.role == cf_proto::MemberRole::Architect {
+                        blocks.remove("advisor");
+                    }
                 }
                 if !blocks.is_empty() {
                     stored.insert("roles".to_owned(), blocks.into());
@@ -149,7 +328,104 @@ impl Ledger {
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 params![json],
             )?;
-            self.global_rules()
+            self.global_rules_state()
+        })
+    }
+
+    /// Changes only the blocks given in `app_settings['global_rules']` and returns the effective
+    /// canonical rules ([`Self::global_rules_patch_state`]).
+    pub fn global_rules_patch(
+        &self,
+        all: Option<&str>,
+        roles: &[cf_proto::RoleRules],
+    ) -> Result<cf_proto::GlobalRules, LedgerError> {
+        Ok(self.global_rules_patch_state(all, roles)?.rules)
+    }
+
+    /// Atomically resolves an unresolved Architect / Advisor global rules conflict: verifies in
+    /// one transaction that the conflict still exists and matches `expected_token`, validates any
+    /// replacement text, writes the versioned `"architect_merge_archive"` inside the same settings
+    /// JSON object, writes the chosen active `roles.architect` (or removes on `Clear`), removes
+    /// active `roles.advisor`, and preserves all unknown JSON fields.
+    pub fn global_rules_resolve(
+        &self,
+        choice: &cf_proto::RulesConflictChoice,
+        expected_token: &str,
+        now_ms: u64,
+    ) -> Result<GlobalRulesState, LedgerError> {
+        use cf_proto::RulesConflictChoice;
+        use serde_json::{Map, Value};
+        let not_patched = |what: &str| {
+            LedgerError::Unknown(format!("app_settings.global_rules {what}: it is left as it is, not overwritten"))
+        };
+        let replacement = match choice {
+            RulesConflictChoice::Replace { text } => {
+                let normalized = cf_proto::check_rules_block(text).map_err(LedgerError::RulesBlockTooLarge)?;
+                if normalized.is_empty() {
+                    return Err(LedgerError::RulesReplaceEmpty);
+                }
+                Some(normalized)
+            }
+            _ => None,
+        };
+        self.atomic(|| {
+            let Some(existing) = self.global_rules_row()? else {
+                return Err(LedgerError::RulesConflictNotActive);
+            };
+            let current = parse_global_rules_state(&existing);
+            let Some(conflict) = current.architect_conflict else {
+                return Err(LedgerError::RulesConflictNotActive);
+            };
+            if conflict.token != expected_token {
+                return Err(LedgerError::RulesConflictStale);
+            }
+            let Value::Object(mut stored) = existing else {
+                return Err(not_patched("is not a JSON object"));
+            };
+            if stored.contains_key("architect_merge_archive") {
+                return Err(LedgerError::RulesRepairRequired(
+                    "app_settings.global_rules already contains an `architect_merge_archive` entry: it is left as it \
+                     is, not overwritten; repair or remove the existing archive before resolving this conflict"
+                        .to_owned(),
+                ));
+            }
+            let next_architect: Option<String> = match choice {
+                RulesConflictChoice::KeepArchitect => Some(conflict.architect.clone()),
+                RulesConflictChoice::KeepAdvisor => Some(conflict.advisor.clone()),
+                RulesConflictChoice::Replace { .. } => replacement.clone(),
+                RulesConflictChoice::Clear => None,
+            };
+            let mut archive = Map::new();
+            archive.insert("v".to_owned(), Value::from(1));
+            archive.insert("resolved_at_ms".to_owned(), Value::from(now_ms));
+            archive.insert("architect".to_owned(), Value::from(conflict.architect));
+            archive.insert("advisor".to_owned(), Value::from(conflict.advisor));
+            stored.insert("architect_merge_archive".to_owned(), Value::Object(archive));
+
+            let mut blocks = match stored.remove("roles") {
+                None => Map::new(),
+                Some(Value::Object(blocks)) => blocks,
+                Some(_) => return Err(not_patched("has `roles` that are not a JSON object")),
+            };
+            blocks.remove("advisor");
+            match next_architect {
+                Some(text) => {
+                    blocks.insert("architect".to_owned(), Value::from(text));
+                }
+                None => {
+                    blocks.remove("architect");
+                }
+            }
+            if !blocks.is_empty() {
+                stored.insert("roles".to_owned(), Value::Object(blocks));
+            }
+            let json = Value::Object(stored).to_string();
+            self.exec(
+                "INSERT INTO app_settings (key, value) VALUES ('global_rules', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![json],
+            )?;
+            self.global_rules_state()
         })
     }
 

@@ -1,12 +1,13 @@
 //! Tier 1 (`A2-23`): Zero-token, always-on Harness × Role × Batch-Shim test matrix.
 //!
 //! 1. Verifies every `(harness, role, via_batch_shim)` combination across all 6 built-in
-//!    harnesses and all 9 roles: exact member handle, zero worktree mentions, expected delivery
+//!    harnesses and all 8 roles a terminal is launched in: exact member handle, zero worktree mentions, expected delivery
 //!    channel (`-c developer_instructions`, `--append-system-prompt-file`, rule file, hook, or
 //!    `briefed: false`), the whole Windows command line (program, quoting and all) well under
 //!    `CreateProcess`'s 32,767 characters, and role-appropriate MCP tools.
-//! 2. Exercises all 9 roles end-to-end on a live stand-in board (`chief`, `lead`, `worker`,
-//!    `frontend`, `architect`, `advisor`, `reviewer`, `tester`, `designer`) including
+//! 2. Exercises the 8 roles end-to-end on a live stand-in board (`chief`, `lead`, `worker`,
+//!    `frontend`, `architect` — the Architect / Advisor, one of them named `@advisor` —,
+//!    `reviewer`, `tester`, `designer`) including
 //!    1-session-per-slot FIFO queuing, `--after`, `ask`/`answer`, `rework`, `task_finish`,
 //!    `task_check`, and worker `cf4 history`.
 
@@ -84,20 +85,21 @@ fn the_windows_command_line_is_counted_with_its_program_and_its_quotes() {
     assert_eq!(windows_command_line_units("x", &args(&["\u{1F600}"])), program + 1 + 2);
 }
 
-const ALL_ROLES: [MemberRole; 9] = [
+/// Every selectable role but Counsel, checked on its own below: a host launches a terminal in
+/// these alone, a seat stored as `advisor` among them as `architect`.
+const ALL_ROLES: [MemberRole; 8] = [
     MemberRole::Chief,
     MemberRole::Lead,
     MemberRole::Worker,
     MemberRole::Frontend,
     MemberRole::Architect,
-    MemberRole::Advisor,
     MemberRole::Reviewer,
     MemberRole::Tester,
     MemberRole::Designer,
 ];
 
 #[test]
-fn matrix_6_harnesses_x_9_roles_x_batch_shim() {
+fn matrix_6_harnesses_x_8_roles_x_batch_shim() {
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
@@ -270,11 +272,11 @@ fn matrix_6_harnesses_x_9_roles_x_batch_shim() {
         assert_eq!(brief.matches(shared_rule).count(), 1, "{}/counsel:\n{brief}", harness.id());
     }
 
-    assert_eq!(total_launches, 6 * 9 * 2, "expected 108 matrix cells (6 harnesses × 9 roles × 2 launch modes)");
+    assert_eq!(total_launches, 6 * 8 * 2, "expected 96 matrix cells (6 harnesses × 8 roles × 2 launch modes)");
 }
 
 #[test]
-fn standin_board_lifecycle_exercises_all_9_roles_fifo_after_ask_rework_and_worker_history() {
+fn standin_board_lifecycle_exercises_all_8_roles_fifo_after_ask_rework_and_worker_history() {
     // 1. Chief (checks T-1 when lead finishes), Lead (opens T-1, finishes T-1), and all taking roles.
     // The Chief's turns are taken by its messages in the order they reach it: w1's question may
     // come before lead1's result, as a standing seat's turn end is first looked at for a
@@ -303,12 +305,20 @@ fn standin_board_lifecycle_exercises_all_9_roles_fifo_after_ask_rework_and_worke
             "cf4 inbox && cf4 task finish 'After continuation done'",
         ],
     );
-    let other_roles =
-        [("fe1", "frontend"), ("arch1", "architect"), ("adv1", "advisor"), ("rev1", "reviewer"), ("tst1", "tester")];
-    for (handle, role) in &other_roles {
+    // Two Architect / Advisors on two tiers, one named `@advisor`: a handle like any other.
+    let other_roles = [
+        ("fe1", "frontend", "standard"),
+        ("arch1", "architect", "standard"),
+        ("advisor", "architect", "complex"),
+        ("rev1", "reviewer", "standard"),
+        ("tst1", "tester", "standard"),
+    ];
+    for (handle, role, tier) in &other_roles {
         let step = format!("cf4 inbox && cf4 task finish '{handle} verified'");
-        scene.member(handle, role, &[&step]);
+        scene.member_tiered(handle, role, tier, &[&step]);
     }
+    let retired = scene.cf4_fails(&["team", "add", "adv1", "--role", "advisor", "--harness", "scripted"]);
+    assert!(retired.contains("merged into `architect` (Architect / Advisor)"), "{retired}");
     // Designer enforces harness is Codex or Antigravity.
     let designer_err = scene.cf4_fails(&["team", "add", "des1", "--role", "designer", "--harness", "scripted"]);
     assert!(designer_err.contains("Codex or Antigravity"), "{designer_err}");
@@ -359,20 +369,21 @@ fn standin_board_lifecycle_exercises_all_9_roles_fifo_after_ask_rework_and_worke
     scene.wait_task("T-4", TaskState::Done);
     scene.accept("T-4");
 
-    // 4. Exercise all 5 remaining specialist taking roles concurrently (distinct slots run in parallel!).
+    // 4. Exercise the 5 remaining specialist slots concurrently (distinct slots run in parallel!).
     let mut role_tasks = Vec::new();
-    for (handle, role) in &other_roles {
+    for (handle, role, tier) in &other_roles {
         let out = scene.cf4(&[
             "task",
             "new",
-            &format!("Work for {role}"),
+            &format!("Work for {tier} {role}"),
             "--brief",
             "Report back.",
             "--tier",
-            "standard",
+            tier,
             "--role",
             role,
         ]);
+        assert!(out.contains(handle), "{tier} {role} goes to {handle}: {out}");
         let tid = out
             .split_whitespace()
             .find(|w| w.starts_with("T-"))

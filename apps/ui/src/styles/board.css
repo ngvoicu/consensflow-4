@@ -220,7 +220,6 @@
 .kanban tbody.role-group[data-group="worker"] { --group-accent: #a78bfa; }
 .kanban tbody.role-group[data-group="frontend"] { --group-accent: #f472b6; }
 .kanban tbody.role-group[data-group="architect"] { --group-accent: #38bdf8; }
-.kanban tbody.role-group[data-group="advisor"] { --group-accent: #c084fc; }
 .kanban tbody.role-group[data-group="reviewer"] { --group-accent: #fbbf24; }
 .kanban tbody.role-group[data-group="tester"] { --group-accent: #4ade80; }
 .kanban tbody.role-group[data-group="designer"] { --group-accent: #fb923c; }
@@ -902,6 +901,8 @@ button[data-retry] { max-width: 100%; white-space: normal; overflow-wrap: anywhe
 .drawer[data-state="checked"] { --state: var(--ok); --state-ink: var(--ink); }
 .drawer[data-state="reopened"] { --state: var(--amber); --state-ink: var(--ink); }
 .drawer-meta { margin: 8px 0 0; font: 11px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+/* What its route was called, where the role is called otherwise now: read, like a member's "hired as". */
+.drawer-route-origin { font-style: italic; cursor: help; }
 /* The refused attempt the task carries, a line each: whose it was and when, then what the host did. */
 .drawer-refusal {
   display: grid;

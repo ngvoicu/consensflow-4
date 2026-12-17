@@ -1923,7 +1923,8 @@ impl BoardRuntime {
         Some(changed)
     }
 
-    /// The roles a project's team members hold, each once.
+    /// The effective roles a project's team members hold, each once (projecting legacy `Advisor`
+    /// onto `Architect`).
     fn roles_held(&self, project_id: i64) -> Vec<MemberRole> {
         let mut held: Vec<MemberRole> = self
             .board
@@ -1932,7 +1933,7 @@ impl BoardRuntime {
             .unwrap_or_default()
             .iter()
             .filter(|member| member.backup_of.is_none())
-            .map(|member| member.role)
+            .map(|member| member.role.effective())
             .collect();
         held.sort_by_key(|role| role.word());
         held.dedup();
@@ -1949,7 +1950,7 @@ impl BoardRuntime {
             .iter()
             .filter(|member| !hidden_from(viewer, member))
             .map(|member| {
-                let mut line = member.role.word().to_owned();
+                let mut line = member.role.effective().word().to_owned();
                 if let Some(tier) = member.tier {
                     line.push_str(&format!(" ({})", tier.word()));
                 }
@@ -2116,6 +2117,21 @@ impl BoardRuntime {
         (brief, placed)
     }
 
+    /// Resolves the primary member's raw stored role for looking up role rules during an
+    /// unresolved Architect / Advisor global rules conflict (for a backup, its primary's stored
+    /// role so running primary + backup pairs keep consistent rules).
+    fn rules_source_role(&self, member: &Member, canonical_role: MemberRole) -> MemberRole {
+        if canonical_role != MemberRole::Architect {
+            return canonical_role;
+        }
+        match member.backup_of {
+            Some(primary_id) => {
+                self.board.ledger().member(primary_id).ok().flatten().map_or(member.role, |primary| primary.role)
+            }
+            None => member.role,
+        }
+    }
+
     /// [`Self::role_brief_for`], and whether the global rules could be read for it.
     fn role_brief_read(
         &self,
@@ -2126,25 +2142,29 @@ impl BoardRuntime {
         channel: text::Channel,
         place: bool,
     ) -> (String, Option<cf_harness::specmint::PlacedSpecmint>, bool) {
-        let base = text::role_brief(&member.name, role, held, channel);
-        let placed = self.resolve_member_specs(project, member, role, place);
+        let canonical = role.effective();
+        let base = text::role_brief(&member.name, canonical, held, channel);
+        let placed = self.resolve_member_specs(project, member, canonical, place);
         let brief = match &placed {
             Some(specs) => {
                 let skill_path = specs.skill_file.to_string_lossy();
-                text::with_project_specs(base, role, specs.variant, &specs.folder, &skill_path)
+                text::with_project_specs(base, canonical, specs.variant, &specs.folder, &skill_path)
             }
             None => base,
         };
         // A row that cannot be read leaves the rules out: a member is never kept from starting.
-        let (rules, rules_read) = match self.board.ledger().global_rules() {
-            Ok(rules) => (rules, true),
+        // A valid Architect / Advisor conflict is never a read error: it resolves from the
+        // primary's stored role so already-assigned work keeps its original rules block.
+        let (state, rules_read) = match self.board.ledger().global_rules_state() {
+            Ok(state) => (state, true),
             Err(why) => {
                 warn_err("global_rules", Err::<(), _>(why));
-                (cf_proto::GlobalRules::default(), false)
+                (cf_ledger::GlobalRulesState::default(), false)
             }
         };
-        let (all, own) = rules.for_role(role);
-        (text::with_global_rules(brief, role, all, own), placed, rules_read)
+        let rules_role = self.rules_source_role(member, canonical);
+        let (all, own) = state.for_stored_role(rules_role);
+        (text::with_global_rules(brief, canonical, all, own), placed, rules_read)
     }
 
     /// The role brief given to `member`'s terminal `key`, with its read or as it asks for it, in that
@@ -2305,14 +2325,17 @@ impl BoardRuntime {
         }
     }
 
-    /// The role a terminal of `member`'s works in: a task's terminal uses the role the task was
-    /// given by when it matches `member.role` or when `member` is a backup; else `member.role`.
+    /// The canonical effective role a terminal of `member`'s works in: a task's terminal uses the
+    /// effective role the task was given by when it matches `member.role.effective()` or when
+    /// `member` is a backup; else `member.role.effective()`. Used consistently for `CF4_ROLE`, MCP
+    /// env, brief, and strict link identity binding.
     fn role_in(&self, member: &Member, key: Option<PaneKey>) -> MemberRole {
+        let member_eff = member.role.effective();
         key.and_then(|key| key.task)
             .and_then(|task| self.board.ledger().task(task).ok().flatten())
-            .and_then(|task| task.route.map(|route| route.role))
-            .filter(|role| *role == member.role || member.backup_of.is_some())
-            .unwrap_or(member.role)
+            .and_then(|task| task.route.map(|route| route.role.effective()))
+            .filter(|role| *role == member_eff || member.backup_of.is_some())
+            .unwrap_or(member_eff)
     }
 
     /// What `member`'s harness runs on ([`RunsOn`]). A harness this host does not know is

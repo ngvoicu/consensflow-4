@@ -19,13 +19,13 @@ import { LinkifiedText } from "./markdown";
 import { MemberNote } from "./MemberNote";
 import { Dialog, Icon, ICONS, IconButton, Lamp, OutcomeBadge, Problem } from "./parts";
 import { PROJECT_ACTS, type ProjectAct, type ProjectActs, useProjectActs } from "./projectActs";
-import { outlivesTasks } from "./roles";
+import { effectiveRole, outlivesTasks } from "./roles";
 import {
   asTerminal, boardLinkLabels, cardNeeds, columnOf, COLUMNS, heldBesideLink, heldOnResume, inHand, limitPlain, limitWords, linkNeedsAttention,
-  memberLine, memberNow, movingWords, restartPending, restingCardWords, runsNow, satisfiesNeed, shortfall, stateWords, taskAge, taskRefusalWords,
+  memberLine, memberNow, movingWords, restartPending, runsNow, satisfiesNeed, shortfall, slotWaitCardWords, stateWords, taskAge, taskRefusalWords,
   taskTerminals, taskTerminalSlots, type TerminalSlot, terminalTitle, unsaid,
 } from "./words";
-import { roleName } from "./projectForms";
+import { HIRED_AS_ADVISOR_TIP, hiredAs, roleName } from "./projectForms";
 
 /** What the board lets the person do from it. */
 export interface BoardActions {
@@ -962,7 +962,7 @@ function WorkerRow({
   return (
     <tr
       data-shade={lane.shade}
-      data-role={member.role}
+      data-role={effectiveRole(member.role)}
       data-member={member.name}
       data-backup={isBackup ? "true" : undefined}
     >
@@ -976,7 +976,8 @@ function WorkerRow({
             </span>
           ) : null}
         </div>
-        <span className="row-meta">
+        {/* The role it works as. What it was hired as, where that differs, is a tip: Project settings shows it. */}
+        <span className="row-meta" title={hiredAs(member) ? HIRED_AS_ADVISOR_TIP : undefined}>
           {isBackup ? `backup of @${member.backupOf}` : member.tier ? `${member.tier} ${label}` : label} · {memberLine(member)}
         </span>
         {runsNow(member) ? <span className="row-runs">{runsNow(member)}</span> : null}
@@ -1085,7 +1086,7 @@ function CellsOf({ cells, cards, who, holder, actions }: { cells: Cells; cards: 
                       task={task}
                       byId={cards.byId}
                       holder={holder}
-                      resting={restingCardWords(task, cards.members, cards.nowMs)}
+                      slotWait={slotWaitCardWords(task, cards.members, cards.nowMs)}
                       nowMs={cards.nowMs}
                       onOpen={() => actions.onOpenTask(task)}
                     />
@@ -1129,8 +1130,11 @@ export function hasTerminal(holder: MemberView, task: TaskView): boolean {
  * by its lead, checked by the Chief, or sent back (`holder`: the member whose row it is in). An
  * outcome short of a success is badged beside its result or its state; a success says nothing.
  */
-export function TaskCard({ task, byId, holder, resting, nowMs, onOpen }: {
-  task: TaskView; byId?: TasksById; holder?: MemberView | null | undefined; resting?: string | null; nowMs: number; onOpen: () => void;
+export function TaskCard({ task, byId, holder, slotWait, nowMs, onOpen }: {
+  task: TaskView; byId?: TasksById; holder?: MemberView | null | undefined;
+  /** What holds its slot while it waits in line (`slotWaitCardWords`). */
+  slotWait?: string | null;
+  nowMs: number; onOpen: () => void;
 }) {
   const route = task.assignee || task.routed ? null : "unassigned";
   const age = taskAge(task, nowMs);
@@ -1159,7 +1163,7 @@ export function TaskCard({ task, byId, holder, resting, nowMs, onOpen }: {
           {showMark ? stateWords(task, holder, needs?.shown) : null}
           {showMark && marked ? " " : null}
           <OutcomeBadge outcome={marked} />
-          {resting ? <span className="card-resting">{resting}</span> : null}
+          {slotWait ? <span className="card-resting">{slotWait}</span> : null}
         </span>
       ) : null}
       {refusal ? (

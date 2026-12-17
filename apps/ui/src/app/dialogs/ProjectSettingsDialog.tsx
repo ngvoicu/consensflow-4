@@ -17,6 +17,7 @@ import {
   draftOf,
   expandInstanceNames,
   hasTier,
+  hiredAs,
   hireCountFor,
   looksModelDerivedName,
   type MemberDraft,
@@ -31,11 +32,13 @@ import {
   SLOT_ROLES,
   slotCap,
   type SlotRole,
+  slotRoleOf,
   specOf,
   suggestedModelName,
   takesTasks,
   TIERS,
 } from "../projectForms";
+import { effectiveRole } from "../roles";
 import { InstanceCount, type SlotCard, SlotGrid, slotWords } from "../SlotGrid";
 import { harnessName, limitWords, type MoveWords, movesWords, restartPending, seatSwitchWords, stoppedOrStartedBut, triedAgainWords } from "../words";
 import { emptyDraft, MemberFields, RoleAndTier, useHarnesses } from "./MemberFields";
@@ -100,7 +103,7 @@ function leadFireRefusal(board: BoardView, checked: readonly MemberView[]): stri
 }
 
 /**
- * Project settings dialog: Leadership (mandatory Chief + 0..2 Counsels) and Team slots
+ * Project settings dialog: Leadership (mandatory Chief + up to `COUNSEL_CAP` Counsels) and Team slots
  * (`1×–5×` tier-less Leads with backups first, then task-taking roles).
  */
 export function ProjectSettingsDialog({
@@ -139,17 +142,22 @@ export function ProjectSettingsDialog({
       ? 0
       : member.role === "counsel"
         ? 1
-        : 2 + SLOT_ROLES.findIndex((one) => one.role === member.role) * 4 + TIERS.indexOf(member.tier ?? "standard");
+        : 2 + SLOT_ROLES.findIndex((one) => one.role === slotRoleOf(member.role)) * 4 + TIERS.indexOf(member.tier ?? "standard");
   const members = [...board.members].sort((a, b) => order(a) - order(b));
   const chief = members.find((member) => member.role === "chief" && member.backupOf === null) ?? null;
   const counsels = members.filter((member) => member.role === "counsel" && member.backupOf === null);
   const [confirmFireCounsel, setConfirmFireCounsel] = useState<string | null>(null);
   const backupOf = (name: string) => board.members.find((member) => member.backupOf === name) ?? null;
 
-  const cards: SlotCard[] = members
-    .filter((member) => (member.role === "lead" || takesTasks(member.role)) && member.backupOf === null)
-    .map((member) => {
-      const role = member.role as SlotRole;
+  /** The primaries in a slot: one pool for a role, whatever word the ledger keeps for each of them. */
+  const primariesIn = (role: SlotRole, tier: Tier | null) =>
+    board.members.filter((member) => member.backupOf === null && slotRoleOf(member.role) === role && (!hasTier(role) || member.tier === tier));
+
+  const cards: SlotCard[] = members.flatMap((member) => {
+      const role = member.backupOf === null ? slotRoleOf(member.role) : null;
+      if (role === null) {
+        return [];
+      }
       const backup = backupOf(member.name);
       // A member leaves with its backup, so either's work holds it; a backup fired alone, only its own.
       const fireRefusal = (who: MemberView, itsBackup: MemberView | null) =>
@@ -192,6 +200,7 @@ export function ProjectSettingsDialog({
         tier: hasTier(role) ? member.tier : null,
         runsOn: runsOnLine(member),
         state,
+        hiredAs: hiredAs(member),
         backup: backup?.name ?? null,
         backupLimit: backup && limitWords(backup, nowMs),
         running: member.running,
@@ -203,7 +212,7 @@ export function ProjectSettingsDialog({
         fireDisabledReason: fireRefusal(member, backup),
         backupFireDisabledReason: backup && fireRefusal(backup, null),
       };
-    });
+  });
 
   const [open, setOpen] = useState<{
     member: string | null;
@@ -303,14 +312,14 @@ export function ProjectSettingsDialog({
   const isStandingEdit = open !== null && open.member !== null && outlivesTasks(open.role) && !isBackup;
   const isHiringMultiSlot =
     open !== null && open.member === null && open.backupOf === undefined && open.slotRole !== undefined && slotCap(open.slotRole) > 1;
-  const existingInOpenSlot = isHiringMultiSlot && open.slotRole
-    ? board.members.filter(
-        (member) =>
-          member.backupOf === null &&
-          member.role === open.slotRole &&
-          (!hasTier(open.slotRole) || member.tier === (open.slotTier ?? null)),
-      ).length
-    : 0;
+  const existingInOpenSlot = isHiringMultiSlot && open.slotRole ? primariesIn(open.slotRole, open.slotTier ?? null).length : 0;
+  // The tiers of its role with no room for one more: a member is moved only to one that has room.
+  const editedPrimary = open !== null && !isBackup ? board.members.find((member) => member.name === open.member) : undefined;
+  const editedRole = editedPrimary && slotRoleOf(editedPrimary.role);
+  const fullTiers =
+    editedPrimary && editedRole && hasTier(editedRole)
+      ? TIERS.filter((tier) => tier !== editedPrimary.tier && primariesIn(editedRole, tier).length >= slotCap(editedRole))
+      : [];
   const { count: hireCount, most: maxHireCount } =
     isHiringMultiSlot && open.slotRole ? hireCountFor(open.slotRole, open.count, existingInOpenSlot) : { count: 1, most: 1 };
   const hirePreviewNames =
@@ -517,30 +526,30 @@ export function ProjectSettingsDialog({
 
   const editFromSlot = (name: string) => {
     const member = board.members.find((one) => one.name === name);
-    if (member) {
-      const slotRole = member.role as SlotRole;
-      openForm({ member: name, draft: draftOf(member), role: member.role, slotRole, slotTier: member.tier });
+    const slotRole = member && slotRoleOf(member.role);
+    if (member && slotRole) {
+      openForm({ member: name, draft: draftOf(member), role: slotRole, slotRole, slotTier: member.tier });
     }
   };
 
   const backupFromSlot = (name: string, what: "add" | "change" | "remove") => {
     const member = board.members.find((one) => one.name === name);
     const backup = backupOf(name);
-    if (!member) {
+    const slotRole = member && slotRoleOf(member.role);
+    if (!member || !slotRole) {
       return;
     }
-    const slotRole = member.role as SlotRole;
     if (what === "add") {
       openForm({
         member: null,
         draft: { ...emptyDraft(`${name}-backup`.slice(0, 32)), role: slotRole },
-        role: member.role,
+        role: slotRole,
         backupOf: name,
         slotRole,
         slotTier: member.tier,
       });
     } else if (backup && what === "change") {
-      openForm({ member: backup.name, draft: draftOf(backup), role: backup.role, slotRole, slotTier: member.tier });
+      openForm({ member: backup.name, draft: draftOf(backup), role: effectiveRole(backup.role), slotRole, slotTier: member.tier });
     } else if (backup) {
       void actOn({ call: "memberRemove", name: backup.name }, `Removed backup @${backup.name}.`, "slots");
     }
@@ -678,7 +687,7 @@ export function ProjectSettingsDialog({
         })()
       ) : null}
       {open.member !== null && hasTier(open.role) && !isBackup ? (
-        <RoleAndTier draft={open.draft} onChange={setDraft} about={about} tierOnly />
+        <RoleAndTier draft={open.draft} onChange={setDraft} about={about} tierOnly fullTiers={fullTiers} />
       ) : null}
       <MemberFields
         draft={open.draft}

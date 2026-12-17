@@ -266,6 +266,74 @@ describe("a task's outcome in the drawer (TO-03)", () => {
     expect(line.querySelector(".outcome-badge")).toBeNull();
   });
 
+  describe("a route the ledger keeps as Advisor", () => {
+    const ARCHITECT = member("ar1", { role: "architect" });
+    const TEAM = [member("chief", { role: "chief" }), member("w1"), ARCHITECT];
+    const PROJECTED = { role: "architect", storedRole: "advisor", tier: "standard", asked: null } as const;
+    const LEGACY = { role: "advisor", tier: "standard", asked: null } as const;
+    const metaOf = (one: TaskView) => {
+      const page = mount(<TaskDrawer bridge={makeHost([]).bridge} board={makeBoard([one], TEAM)} task={one} onClose={() => undefined} onChanged={() => undefined} />);
+      return page.querySelector<HTMLElement>(".drawer-meta")!;
+    };
+
+    it.each([
+      ["projected onto architect, held by a member hired as architect", task("T-4", "working", { assignee: "ar1", routed: PROJECTED }), "Working · assigned to @ar1 (Codex) · routed as advisor"],
+      ["projected onto architect, in line with nobody", task("T-4", "lined", { assignee: null, routed: PROJECTED }), "Queued for standard architect · unassigned · routed as advisor"],
+      ["still the legacy word, held by a member hired as architect", task("T-4", "working", { assignee: "ar1", routed: LEGACY }), "Working · assigned to @ar1 (Codex) · routed as advisor"],
+      ["still the legacy word, in line with nobody", task("T-4", "lined", { assignee: null, routed: LEGACY }), "Queued for standard architect · unassigned · routed as advisor"],
+    ])("is said beside who has the task: %s", (_, one, words) => {
+      const line = metaOf(one);
+      expect(line.textContent).toBe(words);
+      // Read and never pressed: the one label, with what it means for a tip.
+      const origin = line.querySelectorAll<HTMLElement>(".drawer-route-origin");
+      expect([...origin].map((label) => [label.tagName, label.textContent, label.title])).toEqual([
+        ["SPAN", "routed as advisor", "Routed to the Advisor role before the Architect and Advisor roles became one. It is an Architect / Advisor task."],
+      ]);
+    });
+
+    it.each([
+      ["an architect route of its own", task("T-4", "lined", { assignee: null, routed: { role: "architect", tier: "standard", asked: null } }), "Queued for standard architect · unassigned"],
+      ["an architect route, held", task("T-4", "working", { assignee: "ar1", routed: { role: "architect", tier: "standard", asked: null } }), "Working · assigned to @ar1 (Codex)"],
+      ["another role's route", task("T-4", "working", { routed: { role: "worker", tier: "standard", asked: null } }), "Working · assigned to @w1 (Codex)"],
+      ["no route", task("T-4", "working"), "Working · assigned to @w1 (Codex)"],
+    ])("is not said of %s", (_, one, words) => {
+      const line = metaOf(one);
+      expect(line.textContent).toBe(words);
+      expect(line.querySelector(".drawer-route-origin")).toBeNull();
+    });
+  });
+
+  it("says a task held by the Architect / Advisor rules conflict is held, with the way to Global rules, and nothing once it is given out", () => {
+    const held = task("T-4", "lined", { assignee: null, routed: { role: "architect", tier: "standard", asked: null }, slotWait: { reason: "rulesConflict" } });
+    let opened = 0;
+    const page = mount(
+      <TaskDrawer bridge={makeHost([]).bridge} board={makeBoard([held])} task={held} onOpenGlobalRules={() => (opened += 1)} onClose={() => undefined} onChanged={() => undefined} />,
+    );
+    const line = page.querySelector<HTMLElement>(".drawer-held[data-wait='rulesConflict']")!;
+    expect(line.textContent).toBe(
+      "Held in line: the Architect / Advisor global rules on this host conflict. Choose which to keep in Settings → Global rules, and this task is given out. Open Global rules",
+    );
+    // The one press takes the person to where it is resolved.
+    act(() => button(line, "Open Global rules")?.click());
+    expect(opened).toBe(1);
+    act(() => root?.unmount());
+
+    // Where nothing can open Settings, the words stand without a press.
+    const plain = mount(<TaskDrawer bridge={makeHost([]).bridge} board={makeBoard([held])} task={held} onClose={() => undefined} onChanged={() => undefined} />);
+    expect(plain.querySelector(".drawer-held")?.textContent).toBe(
+      "Held in line: the Architect / Advisor global rules on this host conflict. Choose which to keep in Settings → Global rules, and this task is given out.",
+    );
+    expect(plain.querySelector(".drawer-held button")).toBeNull();
+    act(() => root?.unmount());
+
+    // Given out, or waiting for another reason, the drawer says nothing of it.
+    for (const other of [{ ...held, state: "working" as const, assignee: "w1" }, { ...held, slotWait: { reason: "empty" as const } }]) {
+      const quiet = mount(<TaskDrawer bridge={makeHost([]).bridge} board={makeBoard([other])} task={other} onClose={() => undefined} onChanged={() => undefined} />);
+      expect(quiet.querySelector(".drawer-held")).toBeNull();
+      act(() => root?.unmount());
+    }
+  });
+
   it("says which needs hold a task before dispatch, as the host named them, and nothing once it is over", () => {
     const prerequisites = [task("T-1", "finished", { outcome: "partial" }), task("T-2", "checked", { outcome: "blocked" }), task("T-3", "cancelled")];
     const lined = task("T-4", "lined", {

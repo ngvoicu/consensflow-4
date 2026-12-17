@@ -118,8 +118,8 @@ impl Context {
                 Ok(pass.to_owned())
             }
         });
-        let role =
-            Unusable::text(env.os("CF4_ROLE")).and_then(|word| MemberRole::from_word(word).ok_or(Unusable::NoRole));
+        let role = Unusable::text(env.os("CF4_ROLE"))
+            .and_then(|word| MemberRole::from_stored_word(word).ok_or(Unusable::NoRole));
         Self { socket, member, role }
     }
 
@@ -871,6 +871,27 @@ mod tests {
             })
             .collect();
         assert_eq!(calls, vec![(0, BoardCall::Inbox, true), (0, BoardCall::TaskShow { task_id: None }, false)]);
+    }
+
+    /// A terminal launched as `advisor` before that role became part of the Architect / Advisor
+    /// keeps its exact word: it binds as `advisor` for the host to check, never as a worker nor
+    /// as a launch that names no role, and is offered the Architect / Advisor's tools.
+    #[test]
+    fn a_launch_as_advisor_binds_its_own_word_and_never_becomes_a_worker() {
+        let host = FakeHost::new(vec![healthy(7)]);
+        let env = launch(&host, &[("CF4_ROLE", Some("advisor".into()))]);
+        let (code, answers, err) = member_mcp(&env, &[initialize(1), initialized(), list(2), inbox(3)]);
+        assert_eq!((code, err.as_str()), (0, ""));
+        went(&answers, 3);
+        let offered: Vec<&str> = by_id(&answers, 2)["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(offered, catalog::tool_names_for(MemberRole::Architect));
+        let (_, asked) = after_hello(&host.heard());
+        assert_eq!(asked[0], (0, bind(Some(PASS), Some(MemberRole::Advisor), None)));
     }
 
     /// `BC-04`: Ready on the first `tools/list` answered, when the client says no

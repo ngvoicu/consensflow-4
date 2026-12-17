@@ -6,23 +6,45 @@ import type { MemberRole } from "../bindings/MemberRole";
 import type { MemberSpec } from "../bindings/MemberSpec";
 import type { MemberView } from "../bindings/MemberView";
 import type { ProjectView } from "../bindings/ProjectView";
+import type { RouteView } from "../bindings/RouteView";
 import type { Tier } from "../bindings/Tier";
+import { effectiveRole, hasTier, type SelectableMemberRole, slotCap } from "./roles";
 
-/** The roles that take tasks from the Chief or a lead, in canonical display order. */
-export type TakingRole = "worker" | "frontend" | "architect" | "advisor" | "reviewer" | "tester" | "designer";
+export { allowsBackup, COUNSEL_CAP, hasTier, holdsWork, isCoordinator, outlivesTasks, slotCap, takesTasks } from "./roles";
+
+/**
+ * The roles that take tasks from the Chief or a lead, in canonical display order: those a person
+ * can pick. A member or a route the ledger still keeps as `advisor` is one of `architect`'s
+ * (`effectiveRole`), shown under its name and never offered by its own.
+ */
+export type TakingRole = Exclude<SelectableMemberRole, "chief" | "lead" | "counsel">;
 /** Every role configured inside `SlotGrid` (tier-less Leads first, then taking roles). */
 export type SlotRole = "lead" | TakingRole;
-export const TAKING_ROLES: Array<{ role: TakingRole; name: string; does: string }> = [
-  { role: "worker", name: "worker", does: "edits project files, integrates work, and runs checks" },
-  { role: "frontend", name: "frontend designer", does: "designs and builds UI layout, styles, and motion" },
-  { role: "architect", name: "architect", does: "designs architecture, APIs, and contracts before build" },
-  { role: "advisor", name: "advisor", does: "researches code, docs, and web; weighs trade-offs and recommends options" },
-  { role: "reviewer", name: "reviewer", does: "reviews finished work and reports numbered findings" },
-  { role: "tester", name: "tester", does: "runs checks and writes requested tests" },
-  { role: "designer", name: "image designer", does: "generates images with Codex or Antigravity (no tier; max 1)" },
+
+/** A role as it is said: one member in running words, its members as a heading, and what it does. */
+interface RoleWords<R> {
+  role: R;
+  /** "worker", "architect / advisor": one member, in running words. */
+  name: string;
+  /** "Workers", "Architects / Advisors": its members, as a heading. Written out, never built from `name`. */
+  group: string;
+  does: string;
+}
+export const TAKING_ROLES: Array<RoleWords<TakingRole>> = [
+  { role: "worker", name: "worker", group: "Workers", does: "edits project files, integrates work, and runs checks" },
+  { role: "frontend", name: "frontend designer", group: "Frontend designers", does: "designs and builds UI layout, styles, and motion" },
+  {
+    role: "architect",
+    name: "architect / advisor",
+    group: "Architects / Advisors",
+    does: "researches, weighs options, and recommends designs; read-only unless asked for design documents",
+  },
+  { role: "reviewer", name: "reviewer", group: "Reviewers", does: "reviews finished work and reports numbered findings" },
+  { role: "tester", name: "tester", group: "Testers", does: "runs checks and writes requested tests" },
+  { role: "designer", name: "image designer", group: "Image designers", does: "generates images with Codex or Antigravity (no tier; max 1)" },
 ];
-export const SLOT_ROLES: Array<{ role: SlotRole; name: string; does: string }> = [
-  { role: "lead", name: "lead", does: "owns features end-to-end and delegates subtasks (no tier; up to 5)" },
+export const SLOT_ROLES: Array<RoleWords<SlotRole>> = [
+  { role: "lead", name: "lead", group: "Leads", does: "owns features end-to-end and delegates subtasks (no tier; up to 5)" },
   ...TAKING_ROLES,
 ];
 
@@ -51,16 +73,50 @@ export function designerHarness(
   );
 }
 
-/** A role's display label: "frontend designer" for frontend, "image designer" for designer, else its word. */
+const slotWordsOf = (role: MemberRole) => SLOT_ROLES.find((one) => one.role === effectiveRole(role));
+
+/** A role's display label: "frontend designer", "image designer", "architect / advisor" (a legacy advisor's too), else its word. */
 export function roleName(role: MemberRole): string {
-  return SLOT_ROLES.find((one) => one.role === role)?.name ?? role;
+  return slotWordsOf(role)?.name ?? role;
 }
+
+/** A role's members as a heading: "Leads", "Workers", "Architects / Advisors". */
+export function roleGroupName(role: MemberRole): string {
+  return slotWordsOf(role)?.group ?? role;
+}
+
+/** The slot a member's role is configured in (`SlotGrid`); `null` for the Chief and a Counsel. */
+export function slotRoleOf(role: MemberRole): SlotRole | null {
+  return slotWordsOf(role)?.role ?? null;
+}
+
+/** Whether the ledger still keeps `advisor` for a member or a route, as its live word or beside the one it is shown by. */
+const keptAsAdvisor = (one: { role: MemberRole; storedRole?: MemberRole }) => one.role === "advisor" || one.storedRole === "advisor";
+
+/**
+ * What a member was hired as, where the ledger still keeps `advisor` for it: read beside its
+ * role, which is Architect / Advisor like any other's. Never a role to pick or to switch to.
+ */
+export function hiredAs(member: Pick<MemberView, "role" | "storedRole">): string | null {
+  return keptAsAdvisor(member) ? "hired as advisor" : null;
+}
+
+/** What `hiredAs` means, for a tip. */
+export const HIRED_AS_ADVISOR_TIP = "Hired as an Advisor before the Architect and Advisor roles became one. It works as an Architect / Advisor.";
+
+/**
+ * What a task was routed as, where the ledger still keeps `advisor` for its route: read beside
+ * who has it, whatever that member was hired as. The route itself is Architect / Advisor.
+ */
+export function routedAs(route: Pick<RouteView, "role" | "storedRole"> | null): string | null {
+  return route && keptAsAdvisor(route) ? "routed as advisor" : null;
+}
+
+/** What `routedAs` means, for a tip. */
+export const ROUTED_AS_ADVISOR_TIP = "Routed to the Advisor role before the Architect and Advisor roles became one. It is an Architect / Advisor task.";
 
 /** The four work tiers, highest first. */
 export const TIERS: Tier[] = ["critical", "complex", "standard", "light"];
-
-import { hasTier, slotCap, takesTasks } from "./roles";
-export { allowsBackup, hasTier, holdsWork, isCoordinator, outlivesTasks, slotCap, takesTasks } from "./roles";
 
 /** The first `<prefix>N` not taken, from 1. */
 export const nextName = (prefix: string, taken: readonly string[]) => {
@@ -70,9 +126,6 @@ export const nextName = (prefix: string, taken: readonly string[]) => {
   }
   return `${prefix}${n}`;
 };
-
-/** The most Counsels a project has. */
-export const COUNSEL_CAP = slotCap("counsel");
 
 /** The name a new Counsel is offered: `counsel`, or `counsel2`, `counsel3`… when that is taken. */
 export function nextCounselName(taken: readonly string[]): string {
@@ -247,7 +300,7 @@ export function draftOf(member: MemberView): MemberDraft {
     effort: member.effort ?? "",
     read: null,
     args: member.args,
-    role: member.role === "lead" || takesTasks(member.role) ? (member.role as SlotRole) : "worker",
+    role: slotRoleOf(member.role) ?? "worker",
     tier: member.tier ?? "",
   };
 }
@@ -279,7 +332,6 @@ export const NAME_PREFIX: Record<SlotRole, string> = {
   worker: "w",
   frontend: "fe",
   architect: "ar",
-  advisor: "ad",
   reviewer: "r",
   tester: "t",
   designer: "d",

@@ -81,7 +81,7 @@ fn fill(template: &str, name: &str, parts: &Parts) -> String {
         .replace("{commands}", &parts.commands)
 }
 
-/// The shared built-in rule given to all 10 roles (shown once under `builtIn.all` in Settings).
+/// The shared built-in rule given to all roles (shown once under `builtIn.all` in Settings).
 const SHARED_ALL: &str = include_str!("../../roles/shared-all.md");
 
 /// How a Chief and a Lead decide, coordinate and verify, given to both after their own role file.
@@ -98,8 +98,7 @@ fn role_template(role: MemberRole) -> &'static str {
         MemberRole::Counsel => include_str!("../../roles/counsel.md"),
         MemberRole::Worker => include_str!("../../roles/worker.md"),
         MemberRole::Frontend => include_str!("../../roles/frontend.md"),
-        MemberRole::Architect => include_str!("../../roles/architect.md"),
-        MemberRole::Advisor => include_str!("../../roles/advisor.md"),
+        MemberRole::Architect | MemberRole::Advisor => include_str!("../../roles/architect.md"),
         MemberRole::Reviewer => include_str!("../../roles/reviewer.md"),
         MemberRole::Tester => include_str!("../../roles/tester.md"),
         MemberRole::Designer => include_str!("../../roles/designer.md"),
@@ -113,7 +112,7 @@ fn available_roles(role: MemberRole, held: &[MemberRole]) -> String {
     let lines: Vec<String> = leads
         .into_iter()
         .chain(MemberRole::TAKING)
-        .filter(|available| held.contains(available))
+        .filter(|available| held.iter().any(|h| h.effective() == *available))
         .map(|available| format!("- {}", role_description(available)))
         .collect();
     if lines.is_empty() {
@@ -137,12 +136,10 @@ fn role_description(role: MemberRole) -> &'static str {
         MemberRole::Lead => "Lead — Feature ownership and end-to-end delivery (reports to the Chief).",
         MemberRole::Worker => "Worker — General implementation, bug fixes, integration, scripts and documentation.",
         MemberRole::Frontend => "Frontend — UI/UX implementation, visual design, styling and interactions.",
-        MemberRole::Architect => {
-            "Architect — Software architecture, system design, technical specifications, interfaces and design reviews."
-        }
-        MemberRole::Advisor => {
-            "Advisor — Research and investigation across codebases, documentation and external sources. Independent \
-             opinions, critical analysis, evaluation of alternatives and recommendations."
+        MemberRole::Architect | MemberRole::Advisor => {
+            "Architect / Advisor — Research, option analysis, architecture, system design, technical specifications, \
+             and design recommendations (read-only by default; writes design documents, contracts or scaffolding only \
+             when explicitly requested)."
         }
         MemberRole::Reviewer => {
             "Reviewer — Independent review of code, design, correctness, quality and compliance with requirements."

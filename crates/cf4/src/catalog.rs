@@ -277,6 +277,13 @@ pub fn tool_names_for(role: MemberRole) -> Vec<&'static str> {
     operations_for(role).into_iter().map(|op| op.mcp_name).collect()
 }
 
+/// The roles `task_new` offers `role`, from the selectable ones that take tasks: the Chief
+/// also gives features to leads.
+fn task_role_words(role: MemberRole) -> Vec<&'static str> {
+    let lead = (role == MemberRole::Chief).then_some(MemberRole::Lead);
+    lead.into_iter().chain(MemberRole::TAKING).map(MemberRole::word).collect()
+}
+
 /// Returns the JSON array of MCP tool definitions visible to `role`.
 pub fn tools_for(role: MemberRole) -> Value {
     Value::Array(operations_for(role).into_iter().map(|op| tool_schema(role, op.mcp_name)).collect())
@@ -394,7 +401,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                         "title": text_prop("A short title"),
                         "brief": text_prop("What to do, complete enough to be done alone"),
                         "tier": { "type": "string", "enum": ["critical", "complex", "standard", "light"], "description": "The work tier it needs. Cannot be combined with `to` or `after`." },
-                        "role": { "type": "string", "enum": if role == MemberRole::Chief { json!(["lead", "worker", "frontend", "architect", "advisor", "reviewer", "tester", "designer"]) } else { json!(["worker", "frontend", "architect", "advisor", "reviewer", "tester", "designer"]) }, "description": "Who does it: lead owns a feature end-to-end (Chief only, no tier); worker changes files; frontend builds UI; architect designs before building; advisor researches and advises; reviewer reviews and reports; tester tests; designer generates images (no tier). Defaults to worker." },
+                        "role": { "type": "string", "enum": task_role_words(role), "description": "Who does it: lead owns a feature end-to-end (Chief only, no tier); worker changes files; frontend builds UI; architect is the Architect / Advisor: researches, compares options and recommends a design, read-only unless asked for design documents, contracts or scaffolding; reviewer reviews and reports; tester tests; designer generates images (no tier). Defaults to worker." },
                         "to": text_prop("A member's name, to give it to that member instead. Cannot be combined with `tier` or `after`."),
                         "needs": { "type": "array", "items": { "type": "string" }, "description": "Optional prerequisite tasks (e.g. [\"T-12\", \"T-19\"]) that must finish before this task starts: IDs returned by the board, which are not consecutive; create prerequisite tasks in an earlier call" },
                         "after": text_prop(&after)
@@ -585,11 +592,15 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }),
         "ask" => {
             let description = match role {
-                MemberRole::Chief => "Ask the user a question. The reply arrives in your inbox after your current turn ends.",
+                MemberRole::Chief => {
+                    "Ask the user a question. The reply arrives in your inbox after your current turn ends."
+                }
                 MemberRole::Lead => {
                     "Ask the Chief a question when you are blocked. The reply arrives in your inbox after your current turn ends."
                 }
-                _ => "Ask whoever gave you your task a question when you are blocked, then end your turn to wait for the answer.",
+                _ => {
+                    "Ask whoever gave you your task a question when you are blocked, then end your turn to wait for the answer."
+                }
             };
             let schema = if role == MemberRole::Lead {
                 json!({
@@ -739,7 +750,7 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
                         return Err(CatalogError::new(
                             CatalogError::INVALID_ARGUMENT,
                             format!("{name}'s {key} must be an array of task IDs like [\"T-1\"]; got {item}."),
-                        ))
+                        ));
                     }
                 }
             }
@@ -836,12 +847,10 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
                 .transpose()?,
             role: may("role")?
                 .map(|word| {
-                    MemberRole::from_word(&word).filter(|r| r.holds_work()).ok_or_else(|| {
-                        CatalogError::new(
-                            CatalogError::INVALID_ARGUMENT,
-                            format!("a task's role is lead, {}, not {word}", MemberRole::taking_words()),
-                        )
-                    })
+                    let unknown = || format!("a task's role is lead, {}, not {word}", MemberRole::taking_words());
+                    crate::args::selectable_role(&word, unknown)
+                        .and_then(|role| if role.holds_work() { Ok(role) } else { Err(unknown()) })
+                        .map_err(|why| CatalogError::new(CatalogError::INVALID_ARGUMENT, why))
                 })
                 .transpose()?,
             needs: may_string_list("needs")?,
@@ -885,7 +894,7 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
             return Err(CatalogError::new(
                 CatalogError::UNKNOWN_TOOL,
                 format!("the board has no tool named {other} for this team member"),
-            ))
+            ));
         }
     })
 }
@@ -1550,5 +1559,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `task_new` offers the roles a task may be given by, from the selectable ones alone: the
+    /// Architect / Advisor once, as `architect`, and `lead` to the Chief. A call that names
+    /// `advisor` all the same is refused with where its work went, and nothing is sent.
+    #[test]
+    fn task_new_offers_the_selectable_roles_and_refuses_advisor_with_where_it_went() {
+        let offered = |role: MemberRole| -> Vec<String> {
+            let tools = tools_for(role);
+            let task_new = tools.as_array().unwrap().iter().find(|tool| tool["name"] == "task_new").unwrap().clone();
+            let words = task_new["inputSchema"]["properties"]["role"]["enum"].as_array().unwrap().clone();
+            let description = task_new["inputSchema"]["properties"]["role"]["description"].as_str().unwrap().to_owned();
+            assert!(description.contains("architect is the Architect / Advisor"), "{description}");
+            assert!(!description.contains("advisor researches"), "{description}");
+            words.iter().map(|word| word.as_str().unwrap().to_owned()).collect()
+        };
+        let taking: Vec<String> = MemberRole::TAKING.iter().map(|role| role.word().to_owned()).collect();
+        assert_eq!(taking, ["worker", "frontend", "architect", "reviewer", "tester", "designer"]);
+        assert_eq!(offered(MemberRole::Chief), [vec!["lead".to_owned()], taking.clone()].concat());
+        assert_eq!(offered(MemberRole::Lead), taking);
+
+        let asked =
+            |role: &str| call_for(MemberRole::Chief, "task_new", &json!({"title": "t", "brief": "b", "role": role}));
+        let refused = asked("advisor").unwrap_err();
+        assert_eq!(refused.code, CatalogError::INVALID_ARGUMENT);
+        assert_eq!(
+            refused.message,
+            "the `advisor` role has been merged into `architect` (Architect / Advisor): use `architect` instead"
+        );
+        for not_a_task_role in ["chief", "counsel", "painter"] {
+            let refused = asked(not_a_task_role).unwrap_err();
+            assert_eq!(
+                refused.message,
+                format!("a task's role is lead, {}, not {not_a_task_role}", MemberRole::taking_words())
+            );
+        }
+        assert!(matches!(asked("architect"), Ok(BoardCall::TaskNew { role: Some(MemberRole::Architect), .. })));
+        // `@advisor` stays a name a task may be given to.
+        let named = call_for(MemberRole::Lead, "task_new", &json!({"title": "t", "brief": "b", "to": "advisor"}));
+        assert!(matches!(named, Ok(BoardCall::TaskNew { assignee: Some(ref to), role: None, .. }) if to == "advisor"));
     }
 }

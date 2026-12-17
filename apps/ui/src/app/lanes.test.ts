@@ -464,6 +464,32 @@ describe("a line that several members share (BUC-A2)", () => {
     expect(groups.map((group) => groupMarks(view, group.lanes))).toEqual([[], [{ mark: "done", text: "1 done" }]]);
     expect(laneGroupsOf(rows.workers).every((group) => group.queues.length === 0)).toBe(true);
   });
+
+  it("holds Architects and members hired as Advisors in one group and one line a tier, whichever word a task was routed by", () => {
+    const architect = { ...member("ar1", "architect"), tier: "complex" as const };
+    const advisor = { ...member("ad1", "advisor"), tier: "complex" as const };
+    const stored = { ...member("ad2", "architect"), storedRole: "advisor" as const, tier: "light" as const };
+    const members = [member("chief", "chief"), architect, member("r1", "reviewer"), advisor, stored, member("t1", "tester")];
+    const tasks = [routed(1, "architect", "complex"), routed(2, "advisor", "complex"), routed(3, "advisor", "light"), task(4, "working", "ad1")];
+    const view = board(members, tasks);
+    // Two hold the complex slot between them, so its line is shared; the light slot has one holder.
+    expect(placed(view)).toEqual({
+      "T-1": "Complex architects / advisors queue",
+      "T-2": "Complex architects / advisors queue",
+      "T-3": "@ad2",
+      "T-4": "@ad1",
+    });
+    const rows = lanesOf(view);
+    expect(rows.queues).toHaveLength(1);
+    expect(rows.queues[0]).toMatchObject({ role: "architect", tier: "complex", holders: ["ar1", "ad1"] });
+    const groups = laneGroupsOf(rows.workers, rows.queues);
+    expect(groups.map((group) => [group.role, group.label, group.lanes.map((lane) => lane.member.name)])).toEqual([
+      ["architect", "Architects / Advisors", ["ar1", "ad1", "ad2"]],
+      ["reviewer", "Reviewers", ["r1"]],
+      ["tester", "Testers", ["t1"]],
+    ]);
+    expect(groups.some((group) => (group.role as string) === "advisor" || /^advisors?$/i.test(group.label))).toBe(false);
+  });
 });
 
 describe("what waits for the person", () => {
