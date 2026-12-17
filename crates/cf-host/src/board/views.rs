@@ -1010,6 +1010,7 @@ mod tests {
                 kind: cf_proto::MessageKind::Note,
                 body: "Read me.",
                 reply_to: None,
+                subject_member_id: None,
             };
             self.rt.board.ledger().message_add(&message, 1).unwrap();
         }

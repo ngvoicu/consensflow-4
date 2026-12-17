@@ -198,7 +198,7 @@ fn start_host(program: &Path, socket: &Path, env: &Env, login: &cf_host::login::
 }
 
 async fn connect_local_host(shell: &Shell) -> Result<(HostSession, cf_host::session::HostHelloInfo), String> {
-    let connect = || HostSession::connect_local(&shell.socket, HelloOptions::local("the window"));
+    let connect = || HostSession::connect_local(&shell.socket, HelloOptions::local("the window").with_events(true));
     match connect().await {
         Ok(pair) => Ok(pair),
         Err(SessionError::Protocol(why)) => Err(format!(

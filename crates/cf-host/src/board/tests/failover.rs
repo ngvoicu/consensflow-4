@@ -624,6 +624,7 @@ mod qm04 {
                         kind: cf_proto::MessageKind::Note,
                         body,
                         reply_to: None,
+                        subject_member_id: None,
                     },
                     NOW,
                 )
@@ -3183,6 +3184,7 @@ mod qm05 {
             kind: cf_proto::MessageKind::Task,
             body: &body,
             reply_to: None,
+            subject_member_id: None,
         };
         ledger.message_add(&message, 4).unwrap();
         task.id

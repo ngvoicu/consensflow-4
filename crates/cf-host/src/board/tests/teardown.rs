@@ -353,6 +353,7 @@ impl Ends {
             kind: cf_proto::MessageKind::Note,
             body,
             reply_to: None,
+            subject_member_id: None,
         };
         self.rt.board.ledger().message_add(&message, 1).unwrap().id
     }

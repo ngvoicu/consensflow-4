@@ -61,6 +61,7 @@ async fn recover_cut_turn_requeues_coordinator_host_cut_message_once() {
                 kind: cf_proto::MessageKind::Result,
                 body: "done",
                 reply_to: None,
+                subject_member_id: None,
             },
             5,
         )
@@ -92,6 +93,7 @@ async fn recover_cut_turn_requeues_coordinator_host_cut_message_once() {
                 kind: cf_proto::MessageKind::Note,
                 body: "Are you there?",
                 reply_to: None,
+                subject_member_id: None,
             },
             8,
         )
@@ -131,6 +133,7 @@ async fn recover_cut_turn_requeues_coordinator_host_cut_message_once() {
                 kind: cf_proto::MessageKind::Question,
                 body: "which port?",
                 reply_to: None,
+                subject_member_id: None,
             },
             12,
         )
@@ -146,6 +149,7 @@ async fn recover_cut_turn_requeues_coordinator_host_cut_message_once() {
                 kind: cf_proto::MessageKind::Answer,
                 body: "8080",
                 reply_to: Some(q.id),
+                subject_member_id: None,
             },
             14,
         )
@@ -207,6 +211,7 @@ async fn recover_cut_turn_requeues_worker_message_only_when_task_matches_and_wor
                 kind: cf_proto::MessageKind::Task,
                 body: "do t1",
                 reply_to: None,
+                subject_member_id: None,
             },
             5,
         )
@@ -229,6 +234,7 @@ async fn recover_cut_turn_requeues_worker_message_only_when_task_matches_and_wor
                 kind: cf_proto::MessageKind::Answer,
                 body: "use port 8080",
                 reply_to: None,
+                subject_member_id: None,
             },
             7,
         )
@@ -262,6 +268,7 @@ async fn recover_cut_turn_requeues_worker_message_only_when_task_matches_and_wor
                 kind: cf_proto::MessageKind::Nudge,
                 body: "Your terminal was started again.",
                 reply_to: None,
+                subject_member_id: None,
             },
             9,
         )
@@ -342,6 +349,7 @@ fn unread_in(rt: &BoardRuntime, p: &cf_ledger::Project, key: PaneKey) {
         kind: cf_proto::MessageKind::Note,
         body: "go on",
         reply_to: None,
+        subject_member_id: None,
     };
     rt.board.ledger().message_add(&note, 4).unwrap();
     assert!(rt.next_unread(key).is_some());
@@ -1380,6 +1388,7 @@ mod held_restart {
                 kind: cf_proto::MessageKind::Note,
                 body,
                 reply_to: None,
+                subject_member_id: None,
             };
             self.rt.board.ledger().message_add(&message, 1).unwrap().id
         }
@@ -1812,6 +1821,7 @@ fn message_in(
         kind,
         body: "news",
         reply_to: None,
+        subject_member_id: None,
     };
     rt.board.ledger().message_add(&message, 5).unwrap();
     assert!(rt.next_unread(key).is_some());
@@ -1958,6 +1968,7 @@ async fn recover_cut_turn_leaves_a_question_whose_task_is_over_or_deleted() {
                         kind: cf_proto::MessageKind::Question,
                         body: "which port?",
                         reply_to: None,
+                        subject_member_id: None,
                     },
                     4,
                 )
@@ -1982,6 +1993,7 @@ async fn recover_cut_turn_leaves_a_question_whose_task_is_over_or_deleted() {
                             kind: cf_proto::MessageKind::Note,
                             body: "Are you there?",
                             reply_to: None,
+                            subject_member_id: None,
                         },
                         7,
                     )
@@ -2033,6 +2045,7 @@ async fn a_question_left_unread_on_an_accepted_task_is_not_counted_nor_holds_bac
             kind,
             body,
             reply_to: None,
+            subject_member_id: None,
         };
         ledger.message_add(&new, 4).unwrap()
     };
@@ -2080,6 +2093,7 @@ async fn notes_and_a_result_read_together_are_given_again_together_and_a_cut_tur
                     kind,
                     body,
                     reply_to: None,
+                    subject_member_id: None,
                 },
                 4,
             )

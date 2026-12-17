@@ -536,6 +536,7 @@ impl Board {
                 kind: MessageKind::Handover,
                 body: &body,
                 reply_to: None,
+                subject_member_id: Some(member.id),
             },
             now,
         )?;
@@ -1062,6 +1063,7 @@ impl Board {
                     kind: MessageKind::Note,
                     body: &person_body,
                     reply_to: None,
+                    subject_member_id: Some(member.id),
                 },
                 now,
             )?;
@@ -1077,6 +1079,7 @@ impl Board {
                         kind: MessageKind::Note,
                         body: &owner_body,
                         reply_to: None,
+                        subject_member_id: Some(member.id),
                     },
                     now,
                 )?;
@@ -1178,6 +1181,7 @@ impl Board {
                     kind: MessageKind::Task,
                     body: &body,
                     reply_to: None,
+                    subject_member_id: None,
                 },
                 now,
             )?;
@@ -1207,6 +1211,7 @@ impl Board {
                     kind: MessageKind::Note,
                     body: &notice,
                     reply_to: None,
+                    subject_member_id: Some(member.id),
                 },
                 now,
             )?;
@@ -1590,6 +1595,7 @@ impl Board {
                     kind: MessageKind::Note,
                     body: &line,
                     reply_to: self.ledger.instructions(from.id, task.id)?.last().map(|told| told.id),
+                    subject_member_id: Some(from.id),
                 },
                 now,
             )?;
@@ -1606,6 +1612,7 @@ impl Board {
                         kind: MessageKind::Task,
                         body: &self.held_moved_brief(&task, &from, record.id)?,
                         reply_to: None,
+                        subject_member_id: None,
                     },
                     now,
                 )?;
@@ -1622,6 +1629,7 @@ impl Board {
                         kind: MessageKind::Note,
                         body: &line,
                         reply_to: None,
+                        subject_member_id: Some(from.id),
                     },
                     now,
                 )?;
@@ -1788,6 +1796,7 @@ impl Board {
                         hold,
                     ),
                     reply_to: None,
+                    subject_member_id: Some(member.id),
                 },
                 self.now(),
             )?;
@@ -1846,6 +1855,7 @@ impl Board {
                         hold,
                     ),
                     reply_to: None,
+                    subject_member_id: Some(member.id),
                 },
                 self.now(),
             )?;
@@ -1892,6 +1902,7 @@ impl Board {
                     task.map(|task| task_label(task.id)).as_deref(),
                 ),
                 reply_to: None,
+                subject_member_id: Some(member.id),
             },
             self.now(),
         )?;
@@ -1936,6 +1947,7 @@ impl Board {
                             kind: MessageKind::Note,
                             body: &owner_body,
                             reply_to: None,
+                            subject_member_id: Some(member.id),
                         },
                         now,
                     )?;
@@ -1953,6 +1965,7 @@ impl Board {
                                 kind: MessageKind::Note,
                                 body: &person_body,
                                 reply_to: None,
+                                subject_member_id: Some(member.id),
                             },
                             now,
                         )?;
@@ -1989,6 +2002,7 @@ impl Board {
                     hold,
                 ),
                 reply_to: None,
+                subject_member_id: Some(member.id),
             },
             now,
         )?;
@@ -2025,6 +2039,7 @@ impl Board {
                     kind: MessageKind::Note,
                     body: &person_body,
                     reply_to: None,
+                    subject_member_id: Some(member.id),
                 },
                 now,
             )?;
@@ -2135,6 +2150,7 @@ impl Board {
                     kind: MessageKind::Nudge,
                     body: &text::started_again_body(&task_label(task.id)),
                     reply_to: None,
+                    subject_member_id: Some(member.id),
                 },
                 self.now(),
             )?;
@@ -2230,6 +2246,7 @@ impl Board {
                     kind: MessageKind::Note,
                     body: &make_body(owner_reader),
                     reply_to: None,
+                    subject_member_id: Some(member.id),
                 },
                 now,
             )?;
@@ -2246,6 +2263,7 @@ impl Board {
                         kind: MessageKind::Note,
                         body: &make_body(text::Reader::Person),
                         reply_to: None,
+                        subject_member_id: Some(member.id),
                     },
                     now,
                 )?;
@@ -2298,6 +2316,7 @@ impl Board {
                     kind: MessageKind::Note,
                     body: &body(&member, &project, task.as_deref()),
                     reply_to: None,
+                    subject_member_id: Some(member.id),
                 },
                 self.now(),
             )?;
@@ -2417,6 +2436,7 @@ impl Board {
                     kind: MessageKind::Nudge,
                     body: &text::finished_yet_body(&names),
                     reply_to: None,
+                    subject_member_id: Some(lead.id),
                 },
                 self.now(),
             )?;
@@ -2440,6 +2460,7 @@ impl Board {
                 kind: MessageKind::Note,
                 body: &text::lead_silent_escalation_body(&lead.name, &names),
                 reply_to: None,
+                subject_member_id: Some(lead.id),
             },
             self.now(),
         )?;
@@ -2499,6 +2520,7 @@ impl Board {
                 kind: MessageKind::Nudge,
                 body: &text::nudge_body(&task_label(task.id)),
                 reply_to: None,
+                subject_member_id: Some(member.id),
             },
             self.now(),
         )?;

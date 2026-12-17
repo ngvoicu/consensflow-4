@@ -1005,6 +1005,7 @@ async fn itcs04_filtered_history_board_show_and_empty_search_feedback_parity() {
                     kind: MessageKind::Nudge,
                     body: "Board reminder nudge marker.",
                     reply_to: None,
+                    subject_member_id: Some(chief_row.id),
                 },
                 2_000,
             )

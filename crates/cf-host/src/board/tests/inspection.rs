@@ -433,6 +433,7 @@ async fn history_participant_dialogue_filters_counsel_isolation_and_empty_result
                 kind: MessageKind::Handover,
                 body: "Handover notice from board",
                 reply_to: None,
+                subject_member_id: None,
             },
             250,
         )
@@ -447,6 +448,7 @@ async fn history_participant_dialogue_filters_counsel_isolation_and_empty_result
                 kind: MessageKind::Note,
                 body: "Lead1 status update",
                 reply_to: None,
+                subject_member_id: None,
             },
             300,
         )
@@ -510,6 +512,7 @@ async fn history_participant_dialogue_filters_counsel_isolation_and_empty_result
                 kind: MessageKind::Note,
                 body: "User board note for chief",
                 reply_to: None,
+                subject_member_id: None,
             },
             850,
         )
@@ -1192,6 +1195,7 @@ async fn history_find_matches_board_messages_past_600_chars_in_text_items_and_cu
                 kind: MessageKind::Note,
                 body: &body_1,
                 reply_to: None,
+                subject_member_id: None,
             },
             200,
         )
@@ -1206,6 +1210,7 @@ async fn history_find_matches_board_messages_past_600_chars_in_text_items_and_cu
                 kind: MessageKind::Note,
                 body: &body_2,
                 reply_to: None,
+                subject_member_id: None,
             },
             300,
         )
@@ -1328,6 +1333,7 @@ async fn history_participant_prefers_explicit_at_handle_member_over_user_alias()
                 kind: MessageKind::Note,
                 body: "Human user note",
                 reply_to: None,
+                subject_member_id: None,
             },
             200,
         )
@@ -1342,6 +1348,7 @@ async fn history_participant_prefers_explicit_at_handle_member_over_user_alias()
                 kind: MessageKind::Note,
                 body: "Worker named user note",
                 reply_to: None,
+                subject_member_id: None,
             },
             300,
         )
@@ -1422,6 +1429,7 @@ async fn history_find_handles_greek_final_sigma_past_600_and_never_matches_synth
                 kind: MessageKind::Note,
                 body: &body,
                 reply_to: None,
+                subject_member_id: None,
             },
             200,
         )

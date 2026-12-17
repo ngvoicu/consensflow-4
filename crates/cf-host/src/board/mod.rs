@@ -2295,6 +2295,7 @@ impl BoardRuntime {
                 kind: cf_proto::MessageKind::Note,
                 body: &body,
                 reply_to: None,
+                subject_member_id: Some(coord_id),
             };
             self.board.ledger().message_add(&note, now)?;
             notified.push(coord_name);

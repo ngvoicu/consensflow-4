@@ -41,13 +41,21 @@ pub struct HostClient {
 }
 
 impl HostClient {
-    /// Connects to the host at `socket_path`, of this protocol: one of another is refused
-    /// ([`ClientError::Protocol`]), for what is asked of it may be taken otherwise.
+    /// Connects to the host at `socket_path`, of this protocol, subscribing to global host events
+    /// (honored only when verified as a Person session outside team member terminals).
     pub async fn connect(
         socket_path: impl AsRef<Path>,
         client_name: impl Into<String>,
     ) -> Result<(Self, HostResponse), ClientError> {
-        let (session, info) = HostSession::connect_local(socket_path, HelloOptions::local(client_name)).await?;
+        Self::connect_with(socket_path, HelloOptions::local(client_name).with_events(true)).await
+    }
+
+    /// Connects to the host at `socket_path`, of this protocol, using explicit [`HelloOptions`].
+    pub async fn connect_with(
+        socket_path: impl AsRef<Path>,
+        opts: HelloOptions,
+    ) -> Result<(Self, HostResponse), ClientError> {
+        let (session, info) = HostSession::connect_local(socket_path, opts).await?;
         let hello = info.to_response();
         Ok((Self { session }, hello))
     }
@@ -189,6 +197,7 @@ mod tests {
                 max_protocol: Some(16),
                 client_version: None,
                 session_mode: None,
+                subscribe_events: None,
             })
             .await
             .unwrap();
@@ -235,6 +244,7 @@ mod tests {
                 max_protocol: None,
                 client_version: None,
                 session_mode: None,
+                subscribe_events: None,
             })
             .await
             .unwrap();
@@ -764,6 +774,7 @@ mod tests {
                 max_protocol: None,
                 client_version: None,
                 session_mode: None,
+                subscribe_events: None,
             },
         };
         let attach =
@@ -862,6 +873,7 @@ mod tests {
                 max_protocol: None,
                 client_version: None,
                 session_mode: None,
+                subscribe_events: None,
             },
         };
         let req = WireFrame::Request {

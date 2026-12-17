@@ -797,50 +797,13 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
         }
     });
 
-    let mut lease_rx = leases.subscribe();
-    let lease_out = ctrl_tx.clone();
-    let lease_now = Arc::clone(&leases);
-    let lease_task = tokio::spawn(async move {
-        loop {
-            let snapshot = match lease_rx.recv().await {
-                Ok(snapshot) => snapshot,
-                // A client that fell behind gets the lease as it stands now.
-                Err(broadcast::error::RecvError::Lagged(_)) => lease_now.snapshot(),
-                Err(broadcast::error::RecvError::Closed) => break,
-            };
-            if lease_out.send(WireFrame::Event { ev: HostEvent::DesktopLeaseChanged { snapshot } }).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    // Each client is told when a board changes; what changed, it asks for.
-    let board_task = board.as_ref().map(|board| {
-        let mut changes = board.subscribe();
-        let board = Arc::clone(board);
-        let out = ctrl_tx.clone();
-        tokio::spawn(async move {
-            loop {
-                let changed = match changes.recv().await {
-                    Ok(one) => vec![one],
-                    // A client that fell behind missed changes it will never be told of one
-                    // by one: it is told the latest number for every board instead.
-                    Err(broadcast::error::RecvError::Lagged(_)) => board.all_changed(),
-                    Err(broadcast::error::RecvError::Closed) => break,
-                };
-                for (project, change, listed) in changed {
-                    let ev = HostEvent::BoardChanged { project, change, listed };
-                    if out.send(WireFrame::Event { ev }).await.is_err() {
-                        return;
-                    }
-                }
-            }
-        })
-    });
-
     let _writer = member::AbortOnDrop(writer_task.abort_handle());
-    let _lease = member::AbortOnDrop(lease_task.abort_handle());
-    let _changes = board_task.as_ref().map(|t| member::AbortOnDrop(t.abort_handle()));
+    // Global board/lease subscriptions are NEVER started on socket accept or before `Hello`.
+    // They are started only after successful `Hello` for verified Person sessions outside any
+    // team member's terminal (`T-1512`), and immediately aborted if the connection becomes
+    // member-scoped.
+    let mut global_subs = GlobalSubscriptions::default();
+    let mut member_scoped = false;
     let mut attached: HashMap<String, (u64, tokio::task::JoinHandle<()>)> = HashMap::new();
     let mut lease_waiters: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut reader = BufReader::new(read_half);
@@ -918,10 +881,7 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
                 HostErrorCode::InvalidFrame
             } else if let (Some(board), Some(pid)) = (board.as_ref(), peer) {
                 // A dedicated connection has no display, lease or board subscriptions.
-                lease_task.abort();
-                if let Some(task) = &board_task {
-                    task.abort();
-                }
+                global_subs.abort();
                 tokio::select! {
                     biased;
                     _ = stopping.wait_for(|stop| *stop) => writer_task.abort(),
@@ -982,8 +942,18 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
             }
         }
 
+        let mut start_global_subs = false;
         let response = match req {
-            HostRequest::Hello { protocol_version, min_protocol, max_protocol, session_mode, client_name, .. } => {
+            HostRequest::Hello {
+                protocol_version,
+                min_protocol,
+                max_protocol,
+                session_mode,
+                client_name,
+                subscribe_events,
+                ..
+            } => {
+                global_subs.abort();
                 hello_seen = true;
                 dedicated = client_name == MEMBER_CLIENT;
                 local = matches!(principal, CallerPrincipal::LocalPeer { .. })
@@ -1014,6 +984,18 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
                         HostResponse::Error { code: HostErrorCode::NotAllowed.as_str().to_owned(), message }
                     } else {
                         hello_ok = true;
+                        let wants_global = !dedicated
+                            && !member_scoped
+                            && subscribe_events.unwrap_or(matches!(session_mode, Some(SessionMode::RemoteDesktop)));
+                        if wants_global {
+                            let inside = check_peer_inside_pane(from_a_pane, peer, board.as_ref()).await;
+                            if let Some(known) = inside {
+                                from_a_pane = Some(known);
+                            }
+                            if inside == Some(false) {
+                                start_global_subs = true;
+                            }
+                        }
                         HostResponse::Hello {
                             protocol_version: negotiated,
                             min_protocol: MIN_PROTOCOL_VERSION,
@@ -1229,6 +1211,14 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
             HostRequest::DesktopLeaseForceStop => HostResponse::DesktopLeaseStatus { snapshot: leases.force_stop() },
             HostRequest::DesktopLeaseStatus => HostResponse::DesktopLeaseStatus { snapshot: leases.snapshot() },
             HostRequest::Board { member, project, call, session, op_id } => {
+                // Keep multiplexed `RemoteDesktop` upstream subscriptions alive because desktop UI
+                // shares one verified `RemoteDesktop` session with `LocalCliProxy`, which isolates
+                // each downstream CLI client independently (`T-1515`). Direct `LocalPeer` sessions
+                // still permanently drop global subscriptions once member-scoped.
+                if member.is_some() && !matches!(principal, CallerPrincipal::RemoteDesktop { .. }) {
+                    member_scoped = true;
+                    global_subs.abort();
+                }
                 let Some(board) = board.clone() else {
                     let res = HostResponse::Error {
                         code: HostErrorCode::NoBoard.as_str().to_owned(),
@@ -1379,6 +1369,9 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
         if ctrl_tx.send(WireFrame::Response { id, res: response }).await.is_err() {
             break;
         }
+        if start_global_subs {
+            global_subs.start(&leases, board.as_ref(), &ctrl_tx);
+        }
     }
 
     for waiter in lease_waiters {
@@ -1388,13 +1381,82 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
         forwarder.abort();
         panes.detach(&pane_id);
     }
-    lease_task.abort();
-    if let Some(task) = board_task {
-        task.abort();
-    }
+    global_subs.abort();
     drop(ctrl_tx);
     drop(disp_tx);
     let _ = writer_task.await;
+}
+
+/// Global host-wide event subscriptions (`DesktopLeaseChanged` and `BoardChanged`, including
+/// `all_changed()` lag recovery) started exclusively for verified Person connections (`T-1512`).
+#[derive(Default)]
+struct GlobalSubscriptions {
+    lease: Option<tokio::task::JoinHandle<()>>,
+    board: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl GlobalSubscriptions {
+    fn start(
+        &mut self,
+        leases: &Arc<DesktopLeaseManager>,
+        board: Option<&Arc<BoardRuntime>>,
+        ctrl_tx: &mpsc::Sender<WireFrame>,
+    ) {
+        self.abort();
+        let mut lease_rx = leases.subscribe();
+        let lease_out = ctrl_tx.clone();
+        let lease_now = Arc::clone(leases);
+        self.lease = Some(tokio::spawn(async move {
+            loop {
+                let snapshot = match lease_rx.recv().await {
+                    Ok(snapshot) => snapshot,
+                    // A client that fell behind gets the lease as it stands now.
+                    Err(broadcast::error::RecvError::Lagged(_)) => lease_now.snapshot(),
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                if lease_out.send(WireFrame::Event { ev: HostEvent::DesktopLeaseChanged { snapshot } }).await.is_err() {
+                    break;
+                }
+            }
+        }));
+        self.board = board.map(|board| {
+            let mut changes = board.subscribe();
+            let board = Arc::clone(board);
+            let out = ctrl_tx.clone();
+            tokio::spawn(async move {
+                loop {
+                    let changed = match changes.recv().await {
+                        Ok(one) => vec![one],
+                        // A client that fell behind missed changes it will never be told of one
+                        // by one: it is told the latest number for every board instead.
+                        Err(broadcast::error::RecvError::Lagged(_)) => board.all_changed(),
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
+                    for (project, change, listed) in changed {
+                        let ev = HostEvent::BoardChanged { project, change, listed };
+                        if out.send(WireFrame::Event { ev }).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            })
+        });
+    }
+
+    fn abort(&mut self) {
+        if let Some(task) = self.lease.take() {
+            task.abort();
+        }
+        if let Some(task) = self.board.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for GlobalSubscriptions {
+    fn drop(&mut self) {
+        self.abort();
+    }
 }
 
 #[cfg(test)]

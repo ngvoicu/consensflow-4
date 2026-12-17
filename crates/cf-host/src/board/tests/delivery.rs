@@ -516,6 +516,7 @@ async fn no_stopped_retrying_note_is_written_while_a_first_turn_may_still_begin(
                 kind: cf_proto::MessageKind::Task,
                 body: "Build it.",
                 reply_to: None,
+                subject_member_id: None,
             },
             NOW,
         )
@@ -613,6 +614,7 @@ async fn sibling_conflict_leaves_an_enter_owed_before_the_hold() {
                 kind: cf_proto::MessageKind::Answer,
                 body: "A",
                 reply_to: None,
+                subject_member_id: None,
             },
             3,
         )
@@ -802,6 +804,7 @@ mod member_calls {
                     kind: next.kind,
                     body: &next.body,
                     reply_to: None,
+                    subject_member_id: None,
                 },
                 2,
             )
@@ -1133,6 +1136,7 @@ mod links {
                         kind: MessageKind::Note,
                         body,
                         reply_to: None,
+                        subject_member_id: None,
                     },
                     1,
                 )
@@ -4446,6 +4450,7 @@ mod links {
                     kind: cf_proto::MessageKind::Note,
                     body: "hello",
                     reply_to: None,
+                    subject_member_id: None,
                 },
                 1,
             )
@@ -4830,6 +4835,7 @@ mod links {
                 kind,
                 body,
                 reply_to: None,
+                subject_member_id: None,
             };
             r.rt.board.ledger().message_add(&message, 1).unwrap().id
         }
@@ -5066,6 +5072,7 @@ async fn cid09_views_shows_see_terminal_guidance_for_all_four_new_holds() {
                 kind: cf_proto::MessageKind::Note,
                 body: "hello",
                 reply_to: None,
+                subject_member_id: None,
             },
             1,
         )

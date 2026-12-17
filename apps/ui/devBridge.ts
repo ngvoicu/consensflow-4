@@ -43,7 +43,12 @@ export class HostSocket {
       // No host there: the try failed, and no page is told that a host is gone.
       socket.once("error", (why) => refused(why));
       socket.once("connect", () => {
-        void this.ask(socket, { op: "hello", protocol_version: PROTOCOL, client_name: "the dev bridge" }).then((answer) => {
+        void this.ask(socket, {
+          op: "hello",
+          protocol_version: PROTOCOL,
+          client_name: "the dev bridge",
+          subscribe_events: true,
+        }).then((answer) => {
           const said = answer as { kind?: string; message?: string; capabilities?: unknown };
           // A host of another protocol says so here, and that is the reason to show.
           if (said.kind === "error") {

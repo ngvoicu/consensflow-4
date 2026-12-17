@@ -1,7 +1,10 @@
 -- Layout 45. Project-scoped CF4 Memory (`project_memory`), optional non-blocking check
--- references (`task_checks`), and persisted blind-review isolation (`tasks.blind`, NULL on
--- pre-upgrade rows, explicitly 0 or 1 on new tasks).
+-- references (`task_checks`), persisted blind-review isolation (`tasks.blind`, NULL on
+-- pre-upgrade rows, explicitly 0 or 1 on new tasks), and subject-member attribution on
+-- board diagnostic messages (`messages.subject_member_id`, NULL on pre-upgrade rows).
 ALTER TABLE tasks ADD COLUMN blind INTEGER CHECK (blind IS NULL OR blind IN (0, 1));
+ALTER TABLE messages ADD COLUMN subject_member_id INTEGER REFERENCES members(id);
+CREATE INDEX messages_by_subject ON messages (subject_member_id);
 CREATE TABLE task_checks (
     task_id   INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
     target_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,

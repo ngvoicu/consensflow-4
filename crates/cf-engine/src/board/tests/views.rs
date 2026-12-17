@@ -63,6 +63,7 @@ fn a_waiting_tasks_answer_is_shown_queued_until_its_worker_reads_it() {
             kind,
             body,
             reply_to: None,
+            subject_member_id: None,
         };
         demo.board.ledger().message_add(&new, 1_000).unwrap();
     };
@@ -208,6 +209,7 @@ fn counsel_is_read_only_and_gates_messages_to_chief_and_leads_for_approval() {
                 kind: MessageKind::Note,
                 body: "Old draft to lead",
                 reply_to: None,
+                subject_member_id: None,
             },
             2_000,
         )
@@ -278,7 +280,16 @@ fn seed_log_message(
     board
         .ledger()
         .message_add(
-            &cf_ledger::NewMessage { project_id, to, from, task_id, kind: MessageKind::Note, body, reply_to: None },
+            &cf_ledger::NewMessage {
+                project_id,
+                to,
+                from,
+                task_id,
+                kind: MessageKind::Note,
+                body,
+                reply_to: None,
+                subject_member_id: None,
+            },
             1_000,
         )
         .unwrap()
@@ -718,6 +729,7 @@ fn counsel_revises_its_own_waiting_draft_in_place_and_approval_sends_only_the_re
                 kind: MessageKind::Note,
                 body: "An old draft to a worker.",
                 reply_to: None,
+                subject_member_id: None,
             },
             2_000,
         )

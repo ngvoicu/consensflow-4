@@ -621,6 +621,7 @@ impl Board {
                 kind: MessageKind::Handover,
                 body: &body,
                 reply_to: None,
+                subject_member_id: Some(member.id),
             },
             self.now(),
         )?;

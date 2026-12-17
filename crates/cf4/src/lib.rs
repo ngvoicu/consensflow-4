@@ -417,7 +417,7 @@ fn check_host_identity_retry(
 }
 
 /// A [`Reconnect`] to the host on `socket`: of this protocol, or of any where `any` (`cf4 host stop`).
-fn reconnect_local(socket: &Path, any: bool) -> Reconnect {
+fn reconnect_local(socket: &Path, any: bool, subscribe_events: bool) -> Reconnect {
     let socket = socket.to_path_buf();
     Box::new(move || {
         let socket = socket.clone();
@@ -425,7 +425,7 @@ fn reconnect_local(socket: &Path, any: bool) -> Reconnect {
             let connected = if any {
                 HostClient::connect_any(&socket, "cf4").await
             } else {
-                HostClient::connect(&socket, "cf4").await
+                HostClient::connect_with(&socket, HelloOptions::local("cf4").with_events(subscribe_events)).await
             };
             connected.map(|(client, hello)| (client, capabilities_of(&hello))).map_err(|e| {
                 let (kind, what) = TransportKind::of(&e);
@@ -436,14 +436,14 @@ fn reconnect_local(socket: &Path, any: bool) -> Reconnect {
 }
 
 /// A [`Reconnect`] to a saved remote machine, the way it was first reached.
-fn reconnect_remote(machine: RemoteMachine) -> Reconnect {
+fn reconnect_remote(machine: RemoteMachine, subscribe_events: bool) -> Reconnect {
     Box::new(move || {
         let machine = machine.clone();
         Box::pin(async move {
             // Why it could not be reached is said in words alone, which name the machine: not
             // passed on, and not read for a kind.
             machine
-                .connect()
+                .connect(subscribe_events)
                 .await
                 .map(|(client, hello)| (client, capabilities_of(&hello)))
                 .map_err(|_| CallError::transport(TransportKind::Unavailable, "the saved machine could not be reached"))
@@ -1098,13 +1098,16 @@ impl RemoteMachine {
 
     /// Connects: reuses its running local proxy socket if available, otherwise opens a direct
     /// hardened SSH session.
-    async fn connect(&self) -> Result<(HostClient, cf_proto::HostResponse), String> {
-        if let Ok((client, hello)) = HostClient::connect(&self.proxy_sock, "cf4").await {
+    async fn connect(&self, subscribe_events: bool) -> Result<(HostClient, cf_proto::HostResponse), String> {
+        if let Ok((client, hello)) =
+            HostClient::connect_with(&self.proxy_sock, HelloOptions::local("cf4").with_events(subscribe_events)).await
+        {
             return Ok((client, hello));
         }
-        let (session, info) = HostSession::connect_ssh(&self.ssh, HelloOptions::remote_cli("cf4"))
-            .await
-            .map_err(|e| format!("could not reach {} ({}): {e}", self.label, self.ssh_target))?;
+        let (session, info) =
+            HostSession::connect_ssh(&self.ssh, HelloOptions::remote_cli("cf4").with_events(subscribe_events))
+                .await
+                .map_err(|e| format!("could not reach {} ({}): {e}", self.label, self.ssh_target))?;
         Ok((HostClient::from_session(session), info.to_response()))
     }
 }
@@ -1140,7 +1143,12 @@ fn versions(invocation: &Invocation, env: &Env) -> String {
 fn local_host_version(socket: &Path) -> Option<Result<String, String>> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
     runtime.block_on(async {
-        match tokio::time::timeout(VERSION_PROBE, HostClient::connect(socket, "cf4 --version")).await {
+        match tokio::time::timeout(
+            VERSION_PROBE,
+            HostClient::connect_with(socket, HelloOptions::local("cf4 --version")),
+        )
+        .await
+        {
             Ok(Ok((_, HostResponse::Hello { host_version, .. }))) => Some(Ok(host_version)),
             Ok(Err(cf_host::ClientError::Protocol(why))) => Some(Err(why)),
             _ => None,
@@ -1258,14 +1266,20 @@ pub fn run(
             }
             return 0;
         }
+        Command::Board { watch: true, .. } if env.text("CF4_MEMBER").is_some() => {
+            let _ = writeln!(err, "cf4: board --watch is for the person alone, from outside a team member's terminal");
+            return 1;
+        }
         _ => {}
     }
+    let subscribe_events =
+        matches!(invocation.command, Command::Board { watch: true, .. }) && env.text("CF4_MEMBER").is_none();
     // Stopping is asked of a host whatever ConsensFlow 4 it is of, so that one of another can
     // be ended and started anew; nothing else is asked of one.
     let (connected, reconnect) = if let Some(machine_name) = remote_machine.as_deref() {
         let machine = RemoteMachine::find(machine_name, env);
-        match machine.and_then(|machine| Ok((runtime.block_on(machine.connect())?, machine))) {
-            Ok((pair, machine)) => (Ok(pair), reconnect_remote(machine)),
+        match machine.and_then(|machine| Ok((runtime.block_on(machine.connect(subscribe_events))?, machine))) {
+            Ok((pair, machine)) => (Ok(pair), reconnect_remote(machine, subscribe_events)),
             Err(why) => {
                 let _ = writeln!(err, "cf4: {why}");
                 return 2;
@@ -1276,9 +1290,10 @@ pub fn run(
         let connected = if any {
             runtime.block_on(HostClient::connect_any(&socket, "cf4"))
         } else {
-            runtime.block_on(HostClient::connect(&socket, "cf4"))
+            runtime
+                .block_on(HostClient::connect_with(&socket, HelloOptions::local("cf4").with_events(subscribe_events)))
         };
-        (connected, reconnect_local(&socket, any))
+        (connected, reconnect_local(&socket, any, subscribe_events))
     };
     let line = match connected {
         Err(cf_host::ClientError::Protocol(why)) => {

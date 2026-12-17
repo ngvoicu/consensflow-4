@@ -263,6 +263,11 @@ pub enum HostRequest {
         #[serde(default)]
         #[ts(optional)]
         session_mode: Option<SessionMode>,
+        /// Requests global host-wide event pushes (`BoardChanged`, `DesktopLeaseChanged`).
+        /// Honored only for verified Person sessions outside team member terminals.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        subscribe_events: Option<bool>,
     },
     Ping,
     PaneSpawn {
@@ -591,6 +596,7 @@ mod tests {
             max_protocol: Some(16),
             client_version: Some("4.0.0-alpha.1".into()),
             session_mode: Some(SessionMode::RemoteDesktop),
+            subscribe_events: Some(true),
         };
         let encoded = serde_json::to_string(&req).unwrap();
         let decoded: HostRequest = serde_json::from_str(&encoded).unwrap();
@@ -601,7 +607,13 @@ mod tests {
             serde_json::from_str(r#"{"op":"hello","protocol_version":15,"client_name":"cf4"}"#).unwrap();
         assert!(matches!(
             minimal,
-            HostRequest::Hello { protocol_version: 15, min_protocol: None, max_protocol: None, .. }
+            HostRequest::Hello {
+                protocol_version: 15,
+                min_protocol: None,
+                max_protocol: None,
+                subscribe_events: None,
+                ..
+            }
         ));
 
         let res: HostResponse =

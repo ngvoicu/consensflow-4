@@ -298,6 +298,7 @@ fn nothing_is_brought_together_across_tasks_about_no_task_from_the_person_or_to_
             kind,
             body,
             reply_to: None,
+            subject_member_id: None,
         };
         demo.board.ledger().message_add(&new, 1_000).unwrap();
     };
@@ -379,6 +380,7 @@ fn a_run_brought_together_stops_at_its_byte_and_count_limits_and_the_rest_waits(
             kind,
             body,
             reply_to: None,
+            subject_member_id: None,
         };
         demo.board.ledger().message_add(&new, 1_000).unwrap().id
     };
@@ -462,6 +464,7 @@ fn an_answer_goes_ahead_of_notes_a_nudge_behind_them_and_the_person_ahead_of_an_
                     kind,
                     body,
                     reply_to: None,
+                    subject_member_id: None,
                 },
                 1_000,
             )
@@ -979,6 +982,7 @@ fn a1_mid_turn_unread_blocks_task_finish_and_closed_task_messages_never_leak_and
                 kind: MessageKind::Note,
                 body: "late note on T-1",
                 reply_to: None,
+                subject_member_id: None,
             },
             2_000,
         )
@@ -998,6 +1002,7 @@ fn a1_mid_turn_unread_blocks_task_finish_and_closed_task_messages_never_leak_and
                 kind: MessageKind::Note,
                 body: "legacy ghost from T-1",
                 reply_to: None,
+                subject_member_id: None,
             },
             3_000,
         )

@@ -139,6 +139,9 @@ CREATE TABLE tasks (
 -- archived_task_id: the task it was about, once that task is deleted (its task_id is then none):
 -- read by its history alone, never by what is still to deliver, read or answer. Not a key: the
 -- task is gone. None for every message of a task deleted before layout 40: never guessed.
+-- subject_member_id: the member a board diagnostic/alert message is about (none for regular
+-- person/member messages or pre-layout-45 rows), so sibling Counsels never read another
+-- Counsel's board-to-person alerts.
 CREATE TABLE messages (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id     INTEGER NOT NULL REFERENCES projects(id),
@@ -154,7 +157,8 @@ CREATE TABLE messages (
     said_unreached INTEGER NOT NULL DEFAULT 0,
     withheld       INTEGER NOT NULL DEFAULT 0,
     revision       INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
-    archived_task_id INTEGER
+    archived_task_id INTEGER,
+    subject_member_id INTEGER REFERENCES members(id)
 );
 -- What a harness calls the conversation a member is in, so that it comes back to it after
 -- its terminal, or the host, is gone: a member that outlives its tasks (the Chief) has one
@@ -292,6 +296,7 @@ CREATE INDEX messages_by_reply_to ON messages (reply_to);
 CREATE INDEX messages_of_project ON messages (project_id, id);
 CREATE INDEX messages_of_project_task ON messages (project_id, coalesce(task_id, archived_task_id), id);
 CREATE INDEX messages_by_task ON messages (task_id);
+CREATE INDEX messages_by_subject ON messages (subject_member_id);
 CREATE INDEX members_by_backup_of ON members (backup_of);
 CREATE INDEX earlier_conversations_of_member ON earlier_conversations (member_id, id);
 CREATE INDEX earlier_conversations_by_task ON earlier_conversations (member_id, task_id, id);
@@ -470,7 +475,7 @@ macro_rules! message_cols {
         concat!(
             "id, project_id, to_member, from_member, from_board, ",
             $task,
-            ", kind, body, reply_to, created_at_ms, read_at_ms, said_unreached, withheld, revision"
+            ", kind, body, reply_to, created_at_ms, read_at_ms, said_unreached, withheld, revision, subject_member_id"
         )
     };
 }
@@ -718,6 +723,7 @@ pub(crate) fn message_row(row: &Row<'_>) -> Raw<Message> {
     let said_unreached: i64 = row.get(11)?;
     let withheld: i64 = row.get(12)?;
     let revision: i64 = row.get(13)?;
+    let subject_member_id: Option<i64> = row.get(14)?;
     let (id, project_id, task_id, body, reply_to) = (row.get(0)?, row.get(1)?, row.get(5)?, row.get(7)?, row.get(8)?);
     let from = match (from_member, from_board != 0) {
         (Some(member), _) => Party::Member(member),
@@ -744,5 +750,6 @@ pub(crate) fn message_row(row: &Row<'_>) -> Raw<Message> {
             _ => None,
         },
         revision: u32::try_from(revision).unwrap_or(u32::MAX),
+        subject_member_id,
     }))
 }

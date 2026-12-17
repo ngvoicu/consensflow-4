@@ -572,6 +572,7 @@ fn a_deleted_task_keeps_its_log_alone_or_with_every_finished_one() {
             kind: MessageKind::Note,
             body: "Sibling only",
             reply_to: None,
+            subject_member_id: None,
         };
         let private = ledger.message_add(&private, 1_001).unwrap();
 
@@ -1048,6 +1049,7 @@ fn the_person_is_shown_a_question_about_a_cancelled_task_once() {
             kind: MessageKind::Question,
             body: "Which file?",
             reply_to: None,
+            subject_member_id: None,
         };
         (task.id, board.ledger().message_add(&asked, 1_000).unwrap().id)
     });
@@ -2489,6 +2491,7 @@ fn bcc01_exhausted_unread_reassignment_control_and_refusals() {
                 kind: MessageKind::Note,
                 body: "Also check edge cases.",
                 reply_to: None,
+                subject_member_id: None,
             },
             1_000,
         )

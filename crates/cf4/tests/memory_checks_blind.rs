@@ -1028,3 +1028,307 @@ async fn oe07_mcp_counsel_and_blind_isolation_across_cli_mcp_remote_proxy_and_ra
     drop(rev1_restarted);
     host.stop().await;
 }
+
+/// Regression for T-1512 Finding 2: global `BoardChanged` (including `all_changed()` lag recovery)
+/// and `DesktopLeaseChanged` pushes MUST be restricted to verified Person connections and MUST
+/// NEVER leak to blind/member CLI sessions — reproducing `@r1`'s exact same-folder `"privatebeta"`
+/// creation scenario plus broadcast lag and member `cf4 board --watch` refusal.
+#[tokio::test]
+async fn global_host_events_never_leak_to_blind_cli_or_member_sessions_including_under_lag() {
+    let host = MiniHost::start().await;
+    let (person, _) = HostClient::connect(&host.socket, "tester").await.unwrap();
+    let mut person_sub = person.subscribe();
+
+    let chief = ("chief", MemberRole::Chief, None, "cli-idle");
+    let a = start_project(
+        &person,
+        &host.project_dir,
+        "review",
+        &[chief, ("r1", MemberRole::Reviewer, Some(Tier::Standard), "cli-idle")],
+    )
+    .await;
+    let created = board_call(
+        &person,
+        None,
+        Some(&a),
+        BoardCall::TaskNew {
+            title: "review".into(),
+            brief: "neutral".into(),
+            assignee: Some("r1".into()),
+            role: None,
+            tier: None,
+            after: None,
+            needs: None,
+            for_feature: None,
+            checks: None,
+            blind: true,
+        },
+    )
+    .await;
+    assert!(matches!(created, HostResponse::Board { .. }), "{created:?}");
+    let grant = host.live_grant(&a, "r1", Some(1)).await;
+
+    // 1. Exact `@r1` CLI member connection (`HelloOptions::local("cli")`).
+    let (cli, _) = HostSession::connect_local(&host.socket, HelloOptions::local("cli")).await.unwrap();
+    let mut cli_sub = cli.subscribe();
+    let show = cli
+        .request(HostRequest::Board {
+            member: Some(grant.clone()),
+            project: Some(a.clone()),
+            call: BoardCall::Show { tasks: None },
+            session: None,
+            op_id: None,
+        })
+        .await
+        .unwrap();
+    let HostResponse::Board { reply } = show else { panic!("expected Show reply, got {show:?}") };
+    let BoardReply::Board { board } = *reply else { panic!("expected Board, got {reply:?}") };
+    assert!(board.tasks[0].blind && board.members.is_empty());
+    let plist = cli
+        .request(HostRequest::Board {
+            member: Some(grant.clone()),
+            project: Some(a.clone()),
+            call: BoardCall::ProjectList,
+            session: None,
+            op_id: None,
+        })
+        .await
+        .unwrap();
+    assert_board_not_allowed(plist, "blind reviewer ProjectList");
+
+    // 2. Connection that initially opted into events (`with_events(true)`) then became member-scoped:
+    //    must stop receiving global events immediately after `Board { member: Some(grant), .. }`.
+    let (cli_optin, _) =
+        HostSession::connect_local(&host.socket, HelloOptions::local("cli-optin").with_events(true)).await.unwrap();
+    let mut optin_sub = cli_optin.subscribe();
+    let _ = cli_optin
+        .request(HostRequest::Board {
+            member: Some(grant.clone()),
+            project: Some(a.clone()),
+            call: BoardCall::Show { tasks: None },
+            session: None,
+            op_id: None,
+        })
+        .await
+        .unwrap();
+    while optin_sub.try_recv().is_ok() {}
+    while person_sub.try_recv().is_ok() {}
+
+    // 3. Create another same-folder project `"privatebeta"`, churn desktop lease, and burst >80
+    //    board mutations to force broadcast lag (`all_changed()`).
+    let b = start_project(&person, &host.project_dir, "privatebeta", &[chief]).await;
+    let lease_id = match person
+        .request(HostRequest::DesktopLeaseAcquire {
+            task_id: "T-lease".into(),
+            participant: "person".into(),
+            ttl_ms: Some(15_000),
+        })
+        .await
+        .unwrap()
+    {
+        HostResponse::DesktopLeaseGranted { lease_id, .. } => lease_id,
+        other => panic!("expected lease grant, got {other:?}"),
+    };
+    let _ = person.request(HostRequest::DesktopLeaseRelease { lease_id }).await.unwrap();
+    for i in 0..80 {
+        let _ = board_call(
+            &person,
+            None,
+            Some(&b),
+            BoardCall::TaskNew {
+                title: format!("lag-{i}"),
+                brief: "burst".into(),
+                assignee: None,
+                role: None,
+                tier: None,
+                after: None,
+                needs: None,
+                for_feature: None,
+                checks: None,
+                blind: false,
+            },
+        )
+        .await;
+    }
+
+    // Verified Person receives BOTH `"privatebeta"` `BoardChanged` and `DesktopLeaseChanged`.
+    let mut saw_privatebeta = false;
+    let mut saw_lease = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !(saw_privatebeta && saw_lease) {
+        match tokio::time::timeout_at(deadline, person_sub.recv()).await {
+            Ok(Ok(cf_proto::HostEvent::BoardChanged { project, listed, .. })) if project == b && listed => {
+                saw_privatebeta = true;
+            }
+            Ok(Ok(cf_proto::HostEvent::DesktopLeaseChanged { .. })) => {
+                saw_lease = true;
+            }
+            Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+            _ => break,
+        }
+    }
+    assert!(saw_privatebeta, "verified Person must receive BoardChanged for privatebeta");
+    assert!(saw_lease, "verified Person must receive DesktopLeaseChanged");
+
+    // Neither member CLI connection receives ANY `BoardChanged` or `DesktopLeaseChanged` frame!
+    for (name, sub) in [("cli", &mut cli_sub), ("cli_optin", &mut optin_sub)] {
+        let mut leaked = Vec::new();
+        let until = tokio::time::Instant::now() + Duration::from_millis(400);
+        while let Ok(Ok(ev)) = tokio::time::timeout_at(until, sub.recv()).await {
+            if matches!(ev, cf_proto::HostEvent::BoardChanged { .. } | cf_proto::HostEvent::DesktopLeaseChanged { .. })
+            {
+                leaked.push(ev);
+            }
+        }
+        assert!(leaked.is_empty(), "{name} leaked global events: {leaked:?}");
+    }
+
+    // 4. `cf4 board --watch` with `CF4_MEMBER` set is cleanly refused (never hangs or subscribes).
+    let (code, _, stderr) =
+        host.run_cf4(&["board", "--watch"], &[("CF4_MEMBER", grant.as_str()), ("CF4_PROJECT", a.as_str())], "").await;
+    assert_eq!(code, 1, "member board --watch must exit 1, stderr={stderr}");
+    assert!(stderr.contains("--watch"), "unexpected stderr: {stderr}");
+
+    cli.close();
+    cli_optin.close();
+    host.stop().await;
+}
+
+/// Regression for T-1515: a verified `RemoteDesktop` session multiplexed with `LocalCliProxy`
+/// must keep receiving `BoardChanged` / `DesktopLeaseChanged` for both the desktop UI and verified
+/// Person watchers even after a blind CLI member sends member-scoped calls through the proxy,
+/// while the blind CLI member receives ZERO foreign global events.
+#[tokio::test]
+async fn remote_desktop_multiplexed_proxy_preserves_person_events_after_blind_member_calls() {
+    let host = MiniHost::start().await;
+    let (admin, _) = HostClient::connect(&host.socket, "admin").await.unwrap();
+
+    let chief = ("chief", MemberRole::Chief, None, "cli-idle");
+    let a = start_project(
+        &admin,
+        &host.project_dir,
+        "review",
+        &[chief, ("r1", MemberRole::Reviewer, Some(Tier::Standard), "cli-idle")],
+    )
+    .await;
+    let created = board_call(
+        &admin,
+        None,
+        Some(&a),
+        BoardCall::TaskNew {
+            title: "review".into(),
+            brief: "neutral".into(),
+            assignee: Some("r1".into()),
+            role: None,
+            tier: None,
+            after: None,
+            needs: None,
+            for_feature: None,
+            checks: None,
+            blind: true,
+        },
+    )
+    .await;
+    assert!(matches!(created, HostResponse::Board { .. }), "{created:?}");
+    let grant = host.live_grant(&a, "r1", Some(1)).await;
+
+    // Shared upstream verified `RemoteDesktop` session + `LocalCliProxy` (as `apps/desktop` runs).
+    let proxy_sock = host.home.join("remotes").join("t1515-proxy.sock");
+    let (desktop, _) =
+        HostSession::connect_local(&host.socket, HelloOptions::remote_desktop("the window")).await.unwrap();
+    let desktop = Arc::new(desktop);
+    let mut desktop_sub = desktop.subscribe();
+    let proxy = LocalCliProxy::new(&proxy_sock, Arc::clone(&desktop));
+    let proxy_stop = proxy.shutdown_handle();
+    let proxy_task = tokio::spawn(async move {
+        let _ = proxy.run().await;
+    });
+    for _ in 0..80 {
+        if wire::connect(&proxy_sock).await.is_ok() {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    // Verified Person watcher connected through `LocalCliProxy`.
+    let (watcher, _) =
+        HostSession::connect_local(&proxy_sock, HelloOptions::local("cf4-watch").with_events(true)).await.unwrap();
+    let mut watcher_sub = watcher.subscribe();
+
+    // Blind CLI member connected through the same `LocalCliProxy`.
+    let (blind_cli, _) = HostSession::connect_local(&proxy_sock, HelloOptions::remote_cli("blind-cli")).await.unwrap();
+    let mut blind_sub = blind_cli.subscribe();
+
+    async fn wait_board_changed(sub: &mut tokio::sync::broadcast::Receiver<cf_proto::HostEvent>, wanted: &str) -> bool {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout_at(deadline, sub.recv()).await {
+                Ok(Ok(cf_proto::HostEvent::BoardChanged { project, listed, .. })) if project == wanted && listed => {
+                    return true;
+                }
+                Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                _ => break,
+            }
+        }
+        false
+    }
+
+    // 1. BEFORE blind CLI member call: both desktop and Person watcher receive `BoardChanged`;
+    //    blind CLI member receives ZERO events.
+    let before_proj = start_project(&admin, &host.project_dir, "beforebeta", &[chief]).await;
+    assert!(
+        wait_board_changed(&mut desktop_sub, &before_proj).await,
+        "desktop must receive BoardChanged before blind member call"
+    );
+    assert!(
+        wait_board_changed(&mut watcher_sub, &before_proj).await,
+        "Person watcher over LocalCliProxy must receive BoardChanged before blind member call"
+    );
+
+    // 2. Blind CLI member runs `BoardCall::Show` through `LocalCliProxy` (forwarded over shared
+    //    `RemoteDesktop` upstream) and sees ONLY its own neutral blind task.
+    let show = blind_cli
+        .request(HostRequest::Board {
+            member: Some(grant.clone()),
+            project: Some(a.clone()),
+            call: BoardCall::Show { tasks: None },
+            session: None,
+            op_id: None,
+        })
+        .await
+        .unwrap();
+    let HostResponse::Board { reply } = show else { panic!("expected Show reply, got {show:?}") };
+    let BoardReply::Board { board } = *reply else { panic!("expected Board, got {reply:?}") };
+    assert_eq!(board.tasks.len(), 1);
+    assert!(board.tasks[0].blind && board.members.is_empty());
+
+    // 3. AFTER blind CLI member call: create another same-folder project; both desktop and Person
+    //    watcher STILL receive `BoardChanged`, while blind CLI member receives ZERO global events.
+    while desktop_sub.try_recv().is_ok() {}
+    while watcher_sub.try_recv().is_ok() {}
+    let after_proj = start_project(&admin, &host.project_dir, "afterbeta", &[chief]).await;
+    assert!(
+        wait_board_changed(&mut desktop_sub, &after_proj).await,
+        "RemoteDesktop upstream must keep receiving BoardChanged after proxied member call"
+    );
+    assert!(
+        wait_board_changed(&mut watcher_sub, &after_proj).await,
+        "Person watcher over LocalCliProxy must keep receiving BoardChanged after proxied member call"
+    );
+
+    let mut leaked = Vec::new();
+    let until = tokio::time::Instant::now() + Duration::from_millis(400);
+    while let Ok(Ok(ev)) = tokio::time::timeout_at(until, blind_sub.recv()).await {
+        if matches!(ev, cf_proto::HostEvent::BoardChanged { .. } | cf_proto::HostEvent::DesktopLeaseChanged { .. }) {
+            leaked.push(ev);
+        }
+    }
+    assert!(leaked.is_empty(), "blind CLI member over proxy leaked global events: {leaked:?}");
+
+    blind_cli.close();
+    watcher.close();
+    let _ = proxy_stop.send(true);
+    let _ = proxy_task.await;
+    desktop.close();
+    host.stop().await;
+}

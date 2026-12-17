@@ -536,3 +536,253 @@ fn visible_history_messages_hides_unread_and_withheld_incoming_for_non_counsel_m
         Err(BoardError::Refused(ref why)) if why == "Counsel does not read another Counsel"
     ));
 }
+
+#[test]
+fn board_to_person_alerts_isolate_sibling_counsels_across_three_seats_rename_removal_and_legacy_null() {
+    let t = counsel_team();
+    let c1_m = member_of(&t.counsel1).clone();
+    let c2_m = member_of(&t.counsel2).clone();
+    let c3_m = t
+        .board
+        .member_add(&Caller::Person, &t.project, "counsel3", MemberRole::Counsel, "pi", None, &[], "p-c3")
+        .unwrap();
+    let c3 = Caller::Member(c3_m.clone());
+    let chief_m = member_of(&t.chief).clone();
+    let lead_m = member_of(&t.lead).clone();
+    let worker_m = member_of(&t.worker).clone();
+
+    // Public project traffic to interleave around Counsel alerts for paging tests.
+    let before_pub = t.board.say(&Caller::Person, &t.project, "chief", "Public anchor before").unwrap();
+
+    // Every Board -> Person diagnostic path about Counsel c1 must tag `subject_member_id = Some(c1.id)`.
+    let alert_err = t
+        .board
+        .alert_coordinator(
+            c1_m.id,
+            Attention::TurnFailed(Cause::HarnessError { said: Some("PRIVATE C1 HARNESS DETAILS"), rested_note: None }),
+        )
+        .unwrap()
+        .unwrap();
+    let alert_refusal = t
+        .board
+        .alert_coordinator(
+            c1_m.id,
+            Attention::Blocked(Cause::ProviderRefusal {
+                kind: RefusalCause::Usage,
+                detail: "PRIVATE C1 QUOTA DETAIL",
+                said: Some("PRIVATE C1 RAW REFUSAL"),
+                backup_why: None,
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(t.board.tell_of_board_link(c1_m.id, None, crate::text::BoardLinkNotice::Lost, None).unwrap());
+    let _to_c1 = t.board.say(&Caller::Person, &t.project, "counsel1", "Check this private point").unwrap();
+    assert!(t.board.tell_of_member(c1_m.id, None, "PRIVATE C1 UNREACHED", GaveUp::NotRead).unwrap());
+    // Reading inbox after `said_unreached` emits `read_after_all` (`Board -> Person` naming c1).
+    t.board.inbox(&t.counsel1, &t.project).unwrap();
+    assert!(t.board.tell_folder_trust_needed(c1_m.id, None).unwrap());
+    assert!(t
+        .board
+        .tell_member_blocked(c1_m.id, None, Some(cf_proto::BlockedKind::Permission), Some("PRIVATE C1 BLOCKED"))
+        .unwrap());
+    let c1_alert_ids: Vec<i64> = t
+        .board
+        .for_you(&Caller::Person, &t.project)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.from == Party::Board)
+        .map(|m| {
+            assert_eq!(m.subject_member_id, Some(c1_m.id), "every c1 board alert must tag c1: {m:?}");
+            m.id
+        })
+        .collect();
+    assert_eq!(c1_alert_ids.len(), 7, "all 7 Board -> Person diagnostics about c1 recorded");
+    assert!(c1_alert_ids.contains(&alert_err) && c1_alert_ids.contains(&alert_refusal));
+
+    // Legitimate non-Counsel Board -> Person diagnostics (Chief, Lead, Worker) stay visible to all Counsels!
+    let chief_alert = t
+        .board
+        .alert_coordinator(
+            chief_m.id,
+            Attention::TurnFailed(Cause::HarnessError { said: Some("CHIEF HARNESS DIAGNOSTIC"), rested_note: None }),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(t.board.ledger().message(chief_alert).unwrap().unwrap().subject_member_id, Some(chief_m.id));
+    let _lead_alert = t
+        .board
+        .alert_coordinator(
+            lead_m.id,
+            Attention::TurnFailed(Cause::HarnessError { said: Some("LEAD HARNESS DIAGNOSTIC"), rested_note: None }),
+        )
+        .unwrap()
+        .unwrap();
+    let lead_person_diag = t
+        .board
+        .for_you(&Caller::Person, &t.project)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.body.contains("LEAD HARNESS DIAGNOSTIC"))
+        .expect("Lead failure emits Person diagnostic");
+    assert_eq!(lead_person_diag.subject_member_id, Some(lead_m.id));
+    let w_task = t.board.task_new_given(&t.chief, &t.project, "Work", "Run it", "w1").unwrap();
+    t.board
+        .tell_of(
+            worker_m.id,
+            Some(w_task.id),
+            &Trouble::HarnessError(Cause::HarnessError { said: Some("WORKER HARNESS DIAGNOSTIC"), rested_note: None }),
+        )
+        .unwrap();
+    let worker_person_diag = t
+        .board
+        .for_you(&Caller::Person, &t.project)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.body.contains("WORKER HARNESS DIAGNOSTIC"))
+        .expect("Worker failure emits Person diagnostic");
+    assert_eq!(worker_person_diag.subject_member_id, Some(worker_m.id));
+
+    // Legacy pre-45 unscoped Board -> Person alert (`subject_member_id = None`): MUST fail closed for EVERY Counsel.
+    let legacy_unscoped = t
+        .board
+        .ledger()
+        .message_add(
+            &cf_ledger::NewMessage {
+                project_id: t.project.id,
+                to: Party::Person,
+                from: Party::Board,
+                task_id: None,
+                kind: MessageKind::Note,
+                body: "LEGACY PRE-45 PRIVATE COUNSEL ALERT",
+                reply_to: None,
+                subject_member_id: None,
+            },
+            5_000,
+        )
+        .unwrap();
+
+    let after_pub = t.board.say(&Caller::Person, &t.project, "chief", "Public anchor after").unwrap();
+
+    // Person sees EVERY alert in `for_you`, `log_page`, `log_page --find`, and `authorize_message_by_id`.
+    let person_for_you = t.board.for_you(&Caller::Person, &t.project).unwrap();
+    for &id in &c1_alert_ids {
+        assert!(person_for_you.iter().any(|m| m.id == id));
+        assert_eq!(
+            t.board.authorize_message_by_id(&Caller::Person, &t.project, None, id, "the project").unwrap().id,
+            id
+        );
+    }
+    assert!(person_for_you.iter().any(|m| m.id == legacy_unscoped.id));
+    assert_eq!(
+        t.board
+            .authorize_message_by_id(&Caller::Person, &t.project, None, legacy_unscoped.id, "the project")
+            .unwrap()
+            .id,
+        legacy_unscoped.id
+    );
+    let (person_find, _) =
+        t.board.log_page(&Caller::Person, &t.project, None, None, Some(50), Some("PRIVATE")).unwrap();
+    assert!(person_find.iter().any(|m| m.id == alert_err));
+    assert!(person_find.iter().any(|m| m.id == legacy_unscoped.id));
+
+    // Sibling Counsels c2 and c3 CANNOT read any of c1's alerts OR the legacy unscoped alert through ANY path,
+    // while STILL reading Chief/Lead/Worker Board -> Person diagnostics and public traffic!
+    let missing_err =
+        t.board.authorize_message_by_id(&t.counsel2, &t.project, None, 99_999, "the project").unwrap_err();
+    for sibling in [&t.counsel2, &c3] {
+        let sib_other = t.board.sibling_counsel_ids(sibling, t.project.id).unwrap();
+        assert!(sib_other.contains(&c1_m.id));
+        let (log_all, _) = t.board.log_page(sibling, &t.project, None, None, Some(50), None).unwrap();
+        for &hidden_id in c1_alert_ids.iter().chain(std::iter::once(&legacy_unscoped.id)) {
+            assert!(!log_all.iter().any(|m| m.id == hidden_id), "sibling log leaked m-{hidden_id}");
+            let msg_row = t.board.ledger().history_message(hidden_id).unwrap().unwrap();
+            assert!(!Board::is_message_visible_in_log(sibling, &t.project, &msg_row, &sib_other));
+            let err = t.board.authorize_message_by_id(sibling, &t.project, None, hidden_id, "the project").unwrap_err();
+            assert!(
+                matches!(err, BoardError::NotFound(_)),
+                "sibling by-ID must return indistinguishable NotFound (like {missing_err:?}), got {err:?}"
+            );
+        }
+        // `log_page --find` returns zero hits for any private c1 or legacy token.
+        for needle in ["PRIVATE", "counsel1", "LEGACY PRE-45"] {
+            let (hits, has_more) = t.board.log_page(sibling, &t.project, None, None, Some(50), Some(needle)).unwrap();
+            assert!(hits.is_empty() && !has_more, "find({needle:?}) leaked to sibling: {hits:?}");
+        }
+        // Legitimate non-Counsel diagnostics stay visible to sibling Counsels!
+        for allowed_id in [chief_alert, lead_person_diag.id, worker_person_diag.id, before_pub.id, after_pub.id] {
+            assert!(log_all.iter().any(|m| m.id == allowed_id), "sibling must still see m-{allowed_id}");
+            assert_eq!(
+                t.board.authorize_message_by_id(sibling, &t.project, None, allowed_id, "the project").unwrap().id,
+                allowed_id
+            );
+        }
+        // Tight page-by-page walk (`limit = 1`) yields the exact same visible sequence with no short pages.
+        let mut walked = Vec::new();
+        let mut cursor = None;
+        loop {
+            let (page, has_more) = t.board.log_page(sibling, &t.project, None, cursor, Some(1), None).unwrap();
+            if has_more {
+                assert_eq!(page.len(), 1, "paging must never return a short page while has_more is true");
+            }
+            if page.is_empty() {
+                assert!(!has_more);
+                break;
+            }
+            cursor = Some(page[0].id);
+            walked.extend(page.into_iter().rev());
+            if !has_more {
+                break;
+            }
+        }
+        walked.reverse();
+        let walked_ids: Vec<i64> = walked.iter().map(|m| m.id).collect();
+        let full_ids: Vec<i64> = log_all.iter().map(|m| m.id).collect();
+        assert_eq!(walked_ids, full_ids, "paged walk must match full filtered log 1:1");
+    }
+
+    // c1 CAN still see its own attributed alerts and non-Counsel diagnostics,
+    // while STILL failing closed on the legacy unscoped `subject_member_id = None` alert!
+    for &own_id in &c1_alert_ids {
+        assert_eq!(
+            t.board.authorize_message_by_id(&t.counsel1, &t.project, None, own_id, "the project").unwrap().id,
+            own_id
+        );
+    }
+    assert!(matches!(
+        t.board.authorize_message_by_id(&t.counsel1, &t.project, None, legacy_unscoped.id, "the project"),
+        Err(BoardError::NotFound(_))
+    ));
+    let (c1_log, _) = t.board.log_page(&t.counsel1, &t.project, None, None, Some(50), None).unwrap();
+    assert!(c1_log.iter().any(|m| m.id == alert_err));
+    assert!(c1_log.iter().any(|m| m.id == chief_alert));
+    assert!(!c1_log.iter().any(|m| m.id == legacy_unscoped.id));
+
+    // Rename c1 -> c1_renamed, emit another alert, then remove c1_renamed: c2 and c3 STILL see none of c1's alerts.
+    t.board.ledger().member_rename(c1_m.id, "counsel1_renamed").unwrap();
+    let after_rename_alert = t
+        .board
+        .alert_coordinator(
+            c1_m.id,
+            Attention::TurnFailed(Cause::HarnessError { said: Some("PRIVATE POST-RENAME ALERT"), rested_note: None }),
+        )
+        .unwrap()
+        .unwrap();
+    t.board.member_remove(&Caller::Person, &t.project, "counsel1_renamed").unwrap();
+    for sibling in [&t.counsel2, &c3] {
+        for hidden_id in [alert_err, after_rename_alert, legacy_unscoped.id] {
+            assert!(matches!(
+                t.board.authorize_message_by_id(sibling, &t.project, None, hidden_id, "the project"),
+                Err(BoardError::NotFound(_))
+            ));
+        }
+        let (hits, _) = t.board.log_page(sibling, &t.project, None, None, Some(50), Some("PRIVATE")).unwrap();
+        assert!(hits.is_empty(), "renamed/removed sibling alerts must never leak: {hits:?}");
+    }
+    // Single remaining Counsel after c2 is also removed STILL fails closed on legacy unscoped alert.
+    t.board.member_remove(&Caller::Person, &t.project, &c2_m.name).unwrap();
+    assert!(matches!(
+        t.board.authorize_message_by_id(&c3, &t.project, None, legacy_unscoped.id, "the project"),
+        Err(BoardError::NotFound(_))
+    ));
+}

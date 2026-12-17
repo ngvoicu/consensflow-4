@@ -72,6 +72,7 @@ impl Terminal {
             kind: cf_proto::MessageKind::Note,
             body: "next",
             reply_to: None,
+            subject_member_id: None,
         };
         rt.board.ledger().message_add(&note, 1).unwrap();
         let mut cfg = PaneConfig::new("/bin/cat", tmp.path().to_string_lossy().into_owned());

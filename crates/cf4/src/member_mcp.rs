@@ -201,7 +201,12 @@ fn handshake_says(code: &'static str) -> Option<&'static str> {
 
 /// The host on `socket`, within `bounds`: its connection, and what it advertised at hello.
 async fn connect(socket: &Path, bounds: Bounds) -> Result<(HostClient, Vec<String>), CallError> {
-    match tokio::time::timeout(bounds.connect, HostClient::connect(socket, CLIENT_NAME)).await {
+    match tokio::time::timeout(
+        bounds.connect,
+        HostClient::connect_with(socket, cf_host::HelloOptions::local(CLIENT_NAME)),
+    )
+    .await
+    {
         Err(_) => Err(CallError::transport(TransportKind::Timeout, "the host did not greet this connection in time")),
         Ok(Err(e)) => {
             let (kind, what) = TransportKind::of(&e);

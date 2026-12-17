@@ -407,6 +407,7 @@ impl Board {
                 kind: MessageKind::Note,
                 body,
                 reply_to: None,
+                subject_member_id: None,
             },
             self.now(),
         )?;
@@ -644,6 +645,7 @@ impl Board {
                 kind: MessageKind::Question,
                 body: question,
                 reply_to: None,
+                subject_member_id: None,
             },
             now,
         )
@@ -853,6 +855,7 @@ impl Board {
                 kind: MessageKind::Answer,
                 body: &said,
                 reply_to: Some(question.id),
+                subject_member_id: None,
             },
             now,
         )?;
@@ -1053,6 +1056,7 @@ impl Board {
                             kind: MessageKind::Note,
                             body: &note,
                             reply_to: Some(msg.id),
+                            subject_member_id: Some(from_id),
                         },
                         self.now(),
                     );
@@ -1126,20 +1130,23 @@ impl Board {
         Ok((visible, has_more))
     }
 
-    /// `messages` of a project as a Counsel caller may read them: none to or from another
-    /// Counsel of the project, nor any draft of one (`CCB-10` / §5). Whole for anyone else.
+    /// `messages` of a project as a Counsel caller may read them: none to, from, or about another
+    /// Counsel of the project, no draft of one (`CCB-10` / §5), and no legacy pre-45 unscoped
+    /// `Board -> Person` alert (`T-1512`). Whole for anyone else.
     pub fn without_sibling_counsels(
         &self,
         caller: &Caller,
         project_id: i64,
         messages: Vec<Message>,
     ) -> Result<Vec<Message>, BoardError> {
-        let other_counsels = self.sibling_counsel_ids(caller, project_id)?;
-        if other_counsels.is_empty() {
+        let Caller::Member(c) = caller else {
+            return Ok(messages);
+        };
+        if !c.role.is_counsel() {
             return Ok(messages);
         }
-        let is_sibling = |p: Party| matches!(p, Party::Member(id) if other_counsels.contains(&id));
-        Ok(messages.into_iter().filter(|m| !is_sibling(m.from) && !is_sibling(m.to)).collect())
+        let other_counsels = self.sibling_counsel_ids(caller, project_id)?;
+        Ok(messages.into_iter().filter(|m| !Self::hidden_from_counsel(caller, m, &other_counsels)).collect())
     }
 
     /// Every message written to the person in a project, read or not, oldest first.

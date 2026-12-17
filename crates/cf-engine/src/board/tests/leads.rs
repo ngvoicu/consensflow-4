@@ -857,6 +857,7 @@ fn cancelling_a_feature_cancels_its_unfinished_tasks_in_one_change_and_tells_its
                 kind: MessageKind::Note,
                 body: "for the person",
                 reply_to: None,
+                subject_member_id: None,
             },
             1_000,
         )
@@ -1398,7 +1399,16 @@ fn fired(board: &Board, project: &Project, name: &str) -> Member {
 /// A message written straight to the ledger, as a store of before (or a board call this crate
 /// does not make) left it.
 fn seeded(board: &Board, project: &Project, to: Party, from: Party, kind: MessageKind, body: &str) -> Message {
-    let new = NewMessage { project_id: project.id, to, from, task_id: None, kind, body, reply_to: None };
+    let new = NewMessage {
+        project_id: project.id,
+        to,
+        from,
+        task_id: None,
+        kind,
+        body,
+        reply_to: None,
+        subject_member_id: None,
+    };
     board.ledger().message_add(&new, 1_000).unwrap()
 }
 

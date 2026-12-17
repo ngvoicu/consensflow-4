@@ -20,8 +20,8 @@ impl Ledger {
         conn.prepare_cached(
             "INSERT INTO messages
                  (project_id, to_member, from_member, from_board, task_id, kind, body, reply_to,
-                  created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                  created_at_ms, subject_member_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?
         .execute(params![
             new.project_id,
@@ -32,7 +32,8 @@ impl Ledger {
             kind_text(new.kind),
             new.body,
             new.reply_to,
-            ms(now_ms)
+            ms(now_ms),
+            new.subject_member_id
         ])?;
         Ok(Message {
             id: conn.last_insert_rowid(),
@@ -48,6 +49,7 @@ impl Ledger {
             said_unreached: false,
             withheld: None,
             revision: 0,
+            subject_member_id: new.subject_member_id,
         })
     }
 

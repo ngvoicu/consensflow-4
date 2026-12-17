@@ -237,23 +237,11 @@ async fn handle_proxy_client(
         }
     });
 
-    // Forward board/lease events from the remote session to CLI watchers (e.g. `cf4 --machine x board --watch`).
-    let mut events_rx = session.subscribe();
-    let events_out = out_tx.clone();
-    let events_task = tokio::spawn(async move {
-        loop {
-            match events_rx.recv().await {
-                Ok(ev @ (HostEvent::BoardChanged { .. } | HostEvent::DesktopLeaseChanged { .. })) => {
-                    if events_out.send(WireFrame::Event { ev }).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
+    // Global remote board/lease events are forwarded ONLY after a successful `Hello` from a
+    // verified Person client outside any local team member terminal (`T-1512`), and aborted
+    // immediately if the connection becomes member-scoped or this client task ends.
+    let mut events_task = AbortTask::default();
+    let mut member_scoped = false;
 
     let mut reader = BufReader::new(read_half);
     let mut line_buf = Vec::new();
@@ -291,6 +279,7 @@ async fn handle_proxy_client(
         };
 
         if dedicated || matches!(req, HostRequest::MemberMcpBind { .. } | HostRequest::MemberMcpReady) {
+            events_task.abort();
             let res = HostResponse::Error {
                 code: HostErrorCode::PeerUnverified.as_str().into(),
                 message: "member board connections require a local host".into(),
@@ -330,15 +319,38 @@ async fn handle_proxy_client(
             }
         }
 
-        if let HostRequest::Hello { protocol_version, min_protocol, max_protocol, client_name, .. } = req {
+        if let HostRequest::Hello {
+            protocol_version,
+            min_protocol,
+            max_protocol,
+            session_mode,
+            client_name,
+            subscribe_events,
+            ..
+        } = req
+        {
+            events_task.abort();
             dedicated = client_name == crate::server::MEMBER_CLIENT;
             let c_min = min_protocol.unwrap_or(protocol_version);
             let c_max = max_protocol.unwrap_or(protocol_version);
             let (h_min, h_max) = cached_hello
                 .as_ref()
                 .map_or((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), |h| (h.min_protocol, h.max_protocol));
+            let mut start_events = false;
             let res = if let Some(negotiated) = negotiate_protocol(c_min, c_max, h_min, h_max) {
                 hello_ok = true;
+                let wants_events = !dedicated
+                    && !member_scoped
+                    && subscribe_events.unwrap_or(matches!(session_mode, Some(cf_proto::SessionMode::RemoteDesktop)));
+                if wants_events {
+                    let inside = local.peer_inside_pane(from_local_pane, peer_pid).await;
+                    if let Some(known) = inside {
+                        from_local_pane = Some(known);
+                    }
+                    if inside == Some(false) {
+                        start_events = true;
+                    }
+                }
                 if let Some(info) = &cached_hello {
                     let mut reply = info.clone();
                     reply.protocol_version = negotiated;
@@ -375,7 +387,30 @@ async fn handle_proxy_client(
             if out_tx.send(WireFrame::Response { id, res }).await.is_err() {
                 break;
             }
+            if start_events {
+                let mut events_rx = session.subscribe();
+                let events_out = out_tx.clone();
+                events_task.replace(tokio::spawn(async move {
+                    loop {
+                        match events_rx.recv().await {
+                            Ok(ev @ (HostEvent::BoardChanged { .. } | HostEvent::DesktopLeaseChanged { .. })) => {
+                                if events_out.send(WireFrame::Event { ev }).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }));
+            }
             continue;
+        }
+
+        if matches!(&req, HostRequest::Board { member: Some(_), .. }) {
+            member_scoped = true;
+            events_task.abort();
         }
 
         // Forward every non-Hello request concurrently over the shared persistent HostSession.
@@ -393,6 +428,28 @@ async fn handle_proxy_client(
     events_task.abort();
     drop(out_tx);
     let _ = writer.await;
+}
+
+#[derive(Default)]
+struct AbortTask(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortTask {
+    fn replace(&mut self, handle: tokio::task::JoinHandle<()>) {
+        self.abort();
+        self.0 = Some(handle);
+    }
+
+    fn abort(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for AbortTask {
+    fn drop(&mut self) {
+        self.abort();
+    }
 }
 
 #[cfg(test)]
@@ -530,6 +587,164 @@ mod tests {
             assert!(matches!(reply, HostResponse::Error { code, .. } if code == "peer-unverified"));
             tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
         }
+        upstream.close();
+    }
+
+    #[tokio::test]
+    async fn proxy_restricts_global_events_to_verified_person_subscribers() {
+        use super::{handle_proxy_client, HelloOptions, HostSession, LocalSide};
+        use cf_proto::{BoardCall, HostEvent, HostRequest, SessionMode};
+        use std::{sync::Arc, time::Duration};
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch");
+        std::fs::create_dir_all(&root).unwrap();
+        let tmp = tempfile::tempdir_in(cf_base::paths::canonical(root).unwrap()).unwrap();
+        let up_sock = tmp.path().join("up");
+        let (push_tx, _) = tokio::sync::broadcast::channel::<HostEvent>(16);
+        let push_up = push_tx.clone();
+        let mut up_listener = Listener::bind(&up_sock).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = up_listener.accept().await.unwrap();
+            let (read, mut write) = tokio::io::split(stream);
+            let mut lines = BufReader::new(read).lines();
+            let mut rx = push_up.subscribe();
+            loop {
+                tokio::select! {
+                    line = lines.next_line() => match line {
+                        Ok(Some(line)) => {
+                            let asked: serde_json::Value = serde_json::from_str(&line).unwrap();
+                            let id = asked["id"].as_u64().unwrap();
+                            let res = if asked["op"] == "hello" {
+                                HostResponse::Hello {
+                                    protocol_version: PROTOCOL_VERSION,
+                                    min_protocol: PROTOCOL_VERSION,
+                                    max_protocol: PROTOCOL_VERSION,
+                                    host_id: "remote".to_owned(),
+                                    boot_id: "boot".to_owned(),
+                                    host_version: env!("CARGO_PKG_VERSION").to_owned(),
+                                    host_pid: std::process::id(),
+                                    os: std::env::consts::OS.to_owned(),
+                                    arch: std::env::consts::ARCH.to_owned(),
+                                    hostname: String::new(),
+                                    home_dir: String::new(),
+                                    path_sep: std::path::MAIN_SEPARATOR_STR.to_owned(),
+                                    capabilities: Vec::new(),
+                                    max_frame_bytes: MAX_FRAME_BYTES as u64,
+                                }
+                            } else {
+                                HostResponse::Ok
+                            };
+                            let mut out = serde_json::to_string(&WireFrame::Response { id, res }).unwrap();
+                            out.push('\n');
+                            if write.write_all(out.as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    },
+                    Ok(ev) = rx.recv() => {
+                        let mut out = serde_json::to_string(&WireFrame::Event { ev }).unwrap();
+                        out.push('\n');
+                        if write.write_all(out.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let (upstream, cached) =
+            HostSession::connect_local(&up_sock, HelloOptions::remote_desktop("desktop")).await.unwrap();
+        let upstream = Arc::new(upstream);
+
+        let local_host_sock = tmp.path().join("local-host");
+        a_local_host(&local_host_sock, std::process::id());
+        let mut child = a_sleeper();
+
+        let near = tmp.path().join("near");
+        let mut near_listener = Listener::bind(&near).unwrap();
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+
+        let emit = || {
+            let _ = push_tx.send(HostEvent::BoardChanged { project: "privatebeta".into(), change: 1, listed: true });
+        };
+
+        // 1. Default `HelloOptions::local("cli")` (`subscribe_events: false`) gets ZERO global events.
+        let c_task = tokio::spawn(HostSession::connect_local(near.clone(), HelloOptions::local("cli")));
+        let (sock, pid) = near_listener.accept().await.unwrap();
+        let h1 = tokio::spawn(handle_proxy_client(
+            sock,
+            pid,
+            upstream.clone(),
+            LocalSide { board: None, host_sockets: Vec::new() },
+            Some(cached.clone()),
+            shutdown.clone(),
+        ));
+        let (cli_default, _) = c_task.await.unwrap().unwrap();
+        let mut rx_default = cli_default.subscribe();
+        emit();
+        assert!(tokio::time::timeout(Duration::from_millis(200), rx_default.recv()).await.is_err());
+        cli_default.close();
+        let _ = h1.await;
+
+        // 2. Peer descended from local host (inside a local member terminal) requesting
+        //    `subscribe_events: true` gets ZERO global events.
+        let c_task =
+            tokio::spawn(HostSession::connect_local(near.clone(), HelloOptions::local("in-pane").with_events(true)));
+        let (sock, _) = near_listener.accept().await.unwrap();
+        let h2 = tokio::spawn(handle_proxy_client(
+            sock,
+            Some(child.id()),
+            upstream.clone(),
+            LocalSide { board: None, host_sockets: vec![local_host_sock.clone()] },
+            Some(cached.clone()),
+            shutdown.clone(),
+        ));
+        let (cli_in_pane, _) = c_task.await.unwrap().unwrap();
+        let mut rx_in_pane = cli_in_pane.subscribe();
+        emit();
+        assert!(tokio::time::timeout(Duration::from_millis(200), rx_in_pane.recv()).await.is_err());
+        cli_in_pane.close();
+        let _ = h2.await;
+
+        // 3. Verified Person outside local host with `subscribe_events: true` DOES receive
+        //    `BoardChanged`, and stops receiving once it sends a member-scoped Board call.
+        let c_task = tokio::spawn(HostSession::connect_local(
+            near.clone(),
+            HelloOptions { session_mode: SessionMode::Local, ..HelloOptions::local("person-watch").with_events(true) },
+        ));
+        let (sock, pid) = near_listener.accept().await.unwrap();
+        let h3 = tokio::spawn(handle_proxy_client(
+            sock,
+            pid,
+            upstream.clone(),
+            LocalSide { board: None, host_sockets: Vec::new() },
+            Some(cached.clone()),
+            shutdown.clone(),
+        ));
+        let (person, _) = c_task.await.unwrap().unwrap();
+        let mut rx_person = person.subscribe();
+        emit();
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx_person.recv()).await.unwrap().unwrap();
+        assert!(matches!(ev, HostEvent::BoardChanged { project, listed: true, .. } if project == "privatebeta"));
+
+        let _ = person
+            .request(HostRequest::Board {
+                member: Some("rg-grant".into()),
+                project: Some("review".into()),
+                call: BoardCall::Show { tasks: None },
+                session: None,
+                op_id: None,
+            })
+            .await
+            .unwrap();
+        while rx_person.try_recv().is_ok() {}
+        emit();
+        assert!(tokio::time::timeout(Duration::from_millis(200), rx_person.recv()).await.is_err());
+        person.close();
+        let _ = h3.await;
+
+        let _ = child.kill();
+        let _ = child.wait();
         upstream.close();
     }
 }

@@ -1604,6 +1604,7 @@ impl Board {
                     kind: MessageKind::Note,
                     body: &line,
                     reply_to: Some(sole.id),
+                    subject_member_id: Some(holder.id),
                 },
                 now,
             )?;
@@ -1619,6 +1620,7 @@ impl Board {
                         kind: MessageKind::Note,
                         body: &line,
                         reply_to: None,
+                        subject_member_id: Some(holder.id),
                     },
                     now,
                 )?;
@@ -1732,6 +1734,7 @@ impl Board {
                 kind: MessageKind::Task,
                 body: &self.given_body(task)?,
                 reply_to: None,
+                subject_member_id: None,
             },
             now,
         )?;
@@ -1958,6 +1961,7 @@ impl Board {
                     text::result_body_with_outcome(&task_label(task.id), result.trim(), recorded_outcome)
                 },
                 reply_to: None,
+                subject_member_id: None,
             },
             now,
         )?;
@@ -2251,6 +2255,7 @@ impl Board {
                 kind: MessageKind::Task,
                 body: &body,
                 reply_to: None,
+                subject_member_id: None,
             },
             now,
         )?;
@@ -2465,6 +2470,7 @@ impl Board {
                     kind: MessageKind::Note,
                     body: &body,
                     reply_to: None,
+                    subject_member_id: prereq.assignee,
                 },
                 now,
             )?;
@@ -2543,6 +2549,7 @@ impl Board {
                         kind: MessageKind::Note,
                         body: &note,
                         reply_to: None,
+                        subject_member_id: one.assignee,
                     },
                     now,
                 )?;
@@ -2566,6 +2573,7 @@ impl Board {
                     kind: MessageKind::Note,
                     body: &note,
                     reply_to: None,
+                    subject_member_id: task.assignee,
                 },
                 now,
             )?;

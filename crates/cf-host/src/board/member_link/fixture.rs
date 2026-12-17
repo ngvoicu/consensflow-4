@@ -54,6 +54,7 @@ impl Team {
                     kind: cf_proto::MessageKind::Note,
                     body: "read me",
                     reply_to: None,
+                    subject_member_id: None,
                 },
                 1,
             )

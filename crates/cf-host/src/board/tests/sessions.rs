@@ -106,6 +106,7 @@ async fn a_fresh_switch_writes_no_handover_and_starts_its_running_pane_again_at_
                     kind,
                     body,
                     reply_to: None,
+                    subject_member_id: None,
                 },
                 2_000,
             )
@@ -2522,6 +2523,7 @@ pub(super) mod standing_resume {
                     kind: cf_proto::MessageKind::Handover,
                     body: "Continue the handover",
                     reply_to: None,
+                    subject_member_id: None,
                 },
                 10_000,
             )
@@ -3072,6 +3074,7 @@ mod codex_thread_proof {
                     kind: cf_proto::MessageKind::Note,
                     body: "after read",
                     reply_to: None,
+                    subject_member_id: None,
                 },
                 2,
             )

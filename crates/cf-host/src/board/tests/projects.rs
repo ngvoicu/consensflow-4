@@ -492,6 +492,7 @@ fn note_for_person(rt: &BoardRuntime, p: &cf_ledger::Project, body: &str) -> cf_
         kind: cf_proto::MessageKind::Note,
         body,
         reply_to: None,
+        subject_member_id: None,
     };
     rt.board.ledger().message_add(&note, NOW).unwrap()
 }

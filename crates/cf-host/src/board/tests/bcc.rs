@@ -37,6 +37,7 @@ impl Scene {
                     kind: MessageKind::Task,
                     body: &format!("T-{task_id}: Build\n\nBuild it."),
                     reply_to: None,
+                    subject_member_id: None,
                 },
                 1,
             )

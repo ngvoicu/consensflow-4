@@ -18,6 +18,8 @@ class StandIn {
   private readonly sockets = new Set<Socket>();
   /** Every request it was sent, by its `op`. */
   readonly heard: string[] = [];
+  /** Every raw request frame it received. */
+  readonly frames: Array<Record<string, unknown>> = [];
   hello: Record<string, unknown> = { kind: "hello", protocol_version: 2, host_version: "stand-in", host_pid: 1 };
 
   constructor(readonly path: string) {}
@@ -32,10 +34,11 @@ class StandIn {
           buffered += chunk;
           let end = buffered.indexOf("\n");
           while (end >= 0) {
-            const frame = JSON.parse(buffered.slice(0, end)) as { id: number; op: string };
+            const frame = JSON.parse(buffered.slice(0, end)) as { id: number; op: string } & Record<string, unknown>;
             buffered = buffered.slice(end + 1);
             end = buffered.indexOf("\n");
             this.heard.push(frame.op);
+            this.frames.push(frame);
             const answer = frame.op === "hello" ? this.hello : { kind: "ok" };
             socket.write(`${JSON.stringify({ ...answer, frame: "response", id: frame.id })}\n`);
           }
@@ -97,11 +100,17 @@ afterEach(async () => {
 });
 
 describe("the dev bridge's connection to the host", () => {
-  it("answers a page's requests through one connection", async () => {
+  it("answers a page's requests through one connection and opts into global host events", async () => {
     const bridge = new HostSocket(host.path);
     expect(await bridge.hello()).toMatchObject({ kind: "hello" });
     expect(await bridge.request({ op: "ping" })).toEqual({ kind: "ok" });
     expect(host.heard).toEqual(["hello", "ping"]);
+    expect(host.frames[0]).toMatchObject({
+      op: "hello",
+      protocol_version: PROTOCOL_VERSION,
+      client_name: "the dev bridge",
+      subscribe_events: true,
+    });
     bridge.end();
   });
 

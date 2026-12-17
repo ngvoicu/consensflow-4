@@ -431,6 +431,9 @@ pub struct Message {
     /// How many times its Counsel wrote this draft again while it waited for the person's
     /// approval (`T-606`); 0 as first written, and for every other message.
     pub revision: u32,
+    /// The member a board diagnostic/alert message is about (`None` for regular person/member
+    /// messages and pre-layout-45 rows).
+    pub subject_member_id: Option<i64>,
 }
 
 /// A Chief's or a lead's conversation that a Switch ended (or a worker's archived task
@@ -575,6 +578,7 @@ pub struct NewMessage<'a> {
     pub kind: MessageKind,
     pub body: &'a str,
     pub reply_to: Option<i64>,
+    pub subject_member_id: Option<i64>,
 }
 
 pub struct Ledger {

@@ -103,6 +103,7 @@ fn hello(mode: SessionMode) -> HostRequest {
         max_protocol: None,
         client_version: None,
         session_mode: Some(mode),
+        subscribe_events: None,
     }
 }
 
@@ -676,4 +677,135 @@ async fn verified_board_frames_recheck_scope_before_looks_and_replay() {
     scene.team.rt.closing();
     child.refused(inbox(Some(&pane.pass)), "pane-gone").await;
     child.close().await;
+}
+
+#[tokio::test]
+async fn global_events_restricted_to_verified_person_sessions() {
+    use tokio::io::AsyncBufReadExt as _;
+
+    let mut scene = Scene::new();
+    let pane = scene.team.spawn("worker", MemberRole::Worker);
+
+    let trigger_events = |ctx: &Arc<ClientContext>, leases: &Arc<DesktopLeaseManager>, label: &str| {
+        let leases = Arc::clone(leases);
+        let board = ctx.board.clone().unwrap();
+        let label = label.to_owned();
+        async move {
+            let (lease_id, _) = leases.acquire(label.clone(), "tester".into(), Some(10_000)).await.unwrap();
+            leases.release(&lease_id).unwrap();
+            board
+                .handle(
+                    None,
+                    Some("fixture"),
+                    None,
+                    None,
+                    BoardCall::TaskNew {
+                        title: label,
+                        brief: "trigger board change".into(),
+                        assignee: None,
+                        role: None,
+                        tier: None,
+                        after: None,
+                        needs: None,
+                        for_feature: None,
+                        checks: None,
+                        blind: false,
+                    },
+                )
+                .unwrap();
+        }
+    };
+
+    async fn read_event_kinds(stream: &mut BufReader<UnixStream>) -> Vec<&'static str> {
+        let mut kinds = Vec::new();
+        let until = tokio::time::Instant::now() + Duration::from_millis(250);
+        loop {
+            let mut line = String::new();
+            match tokio::time::timeout_at(until, stream.read_line(&mut line)).await {
+                Ok(Ok(n)) if n > 0 => {
+                    if let Ok(WireFrame::Event { ev }) = serde_json::from_str::<WireFrame>(line.trim()) {
+                        match ev {
+                            HostEvent::BoardChanged { .. } => kinds.push("board"),
+                            HostEvent::DesktopLeaseChanged { .. } => kinds.push("lease"),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        kinds
+    }
+
+    // 1. Socket accepted BEFORE `Hello` receives ZERO global events.
+    let mut pre_hello = scene.external().await;
+    trigger_events(&scene.ctx, &scene.ctx.leases, "pre-hello").await;
+    assert!(read_event_kinds(&mut pre_hello.stream).await.is_empty(), "pre-Hello must receive zero global events");
+    pre_hello.close().await;
+
+    // 2. Process running INSIDE a team member's PTY pane requesting `subscribe_events: Some(true)`:
+    //    `Hello` succeeds (member CLIs must still connect), yet receives ZERO global events!
+    pane.handle.write_input(b"child\n").unwrap();
+    let (control, _) = timeout(LIMIT, scene.control.accept()).await.unwrap().unwrap();
+    let mut inside_pane = scene.accept(control).await;
+    let hello_sub = HostRequest::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        client_name: "in-pane-cli".into(),
+        min_protocol: None,
+        max_protocol: None,
+        client_version: None,
+        session_mode: Some(SessionMode::Local),
+        subscribe_events: Some(true),
+    };
+    assert!(matches!(inside_pane.request(hello_sub.clone()).await, HostResponse::Hello { .. }));
+    trigger_events(&scene.ctx, &scene.ctx.leases, "in-pane").await;
+    assert!(
+        read_event_kinds(&mut inside_pane.stream).await.is_empty(),
+        "in-pane peer must receive zero global events even when asking for subscribe_events"
+    );
+    inside_pane.close().await;
+
+    // 3. External peer with `subscribe_events: None` or `Some(false)` receives ZERO global events.
+    let mut no_sub = scene.external().await;
+    let hello_no_sub = HostRequest::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        client_name: "external-cli".into(),
+        min_protocol: None,
+        max_protocol: None,
+        client_version: None,
+        session_mode: Some(SessionMode::Local),
+        subscribe_events: None,
+    };
+    assert!(matches!(no_sub.request(hello_no_sub).await, HostResponse::Hello { .. }));
+    trigger_events(&scene.ctx, &scene.ctx.leases, "no-sub").await;
+    assert!(
+        read_event_kinds(&mut no_sub.stream).await.is_empty(),
+        "default Local Hello must receive zero global events"
+    );
+    no_sub.close().await;
+
+    // 4. Verified Person peer (outside any member pane) with `subscribe_events: Some(true)`
+    //    receives BOTH `BoardChanged` and `DesktopLeaseChanged` — AND immediately stops once it
+    //    sends a member-scoped `HostRequest::Board { member: Some(_), .. }` (even after re-Hello).
+    let mut person = scene.external().await;
+    assert!(matches!(person.request(hello_sub.clone()).await, HostResponse::Hello { .. }));
+    trigger_events(&scene.ctx, &scene.ctx.leases, "person-ok").await;
+    let seen = read_event_kinds(&mut person.stream).await;
+    assert!(
+        seen.contains(&"board") && seen.contains(&"lease"),
+        "verified Person must receive board & lease events: {seen:?}"
+    );
+
+    // Transitioning to a member-scoped request immediately aborts global subscriptions permanently.
+    let _ = person.request(inbox(Some(&pane.pass))).await;
+    // Drain any events already enqueued before the member-scoped request landed.
+    let _ = read_event_kinds(&mut person.stream).await;
+    // Even re-sending `Hello { subscribe_events: Some(true) }` cannot revive global subscriptions.
+    assert!(matches!(person.request(hello_sub).await, HostResponse::Hello { .. }));
+    trigger_events(&scene.ctx, &scene.ctx.leases, "after-member-scoped").await;
+    assert!(
+        read_event_kinds(&mut person.stream).await.is_empty(),
+        "connection that issued member-scoped Board call must receive zero global events thereafter"
+    );
+    person.close().await;
 }

@@ -252,6 +252,7 @@ fn seed_upgraded_second_open_task(demo: &Demo) -> Task {
                 kind: MessageKind::Task,
                 body: &text::task_body(&task_label(second.id), &second.title, &second.brief),
                 reply_to: None,
+                subject_member_id: None,
             },
             1_000,
         )

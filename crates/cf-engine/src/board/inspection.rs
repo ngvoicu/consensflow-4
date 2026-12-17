@@ -205,7 +205,7 @@ impl Board {
                 if msg.from != target_party && msg.to != target_party {
                     return false;
                 }
-                if party_in(msg.from, &other_counsels) || party_in(msg.to, &other_counsels) {
+                if Self::hidden_from_counsel(caller, msg, &other_counsels) {
                     return false;
                 }
                 if must_have_read
@@ -220,6 +220,31 @@ impl Board {
             .collect())
     }
 
+    /// Single source of truth for hiding sibling-Counsel traffic and unscoped legacy
+    /// `Board -> Person` alerts from a Counsel caller (`T-1512`).
+    ///
+    /// Always `false` for `Caller::Person` and non-Counsel members. For a Counsel caller:
+    /// - Hides any message to or from a sibling Counsel (`other_counsels`).
+    /// - Hides any message whose `subject_member_id` names a sibling Counsel (active, renamed,
+    ///   or former/removed).
+    /// - Fails closed on legacy pre-45 unscoped `Board -> Person` alerts
+    ///   (`subject_member_id.is_none()`) whose subject cannot be proven safe.
+    pub(crate) fn hidden_from_counsel(caller: &Caller, msg: &Message, other_counsels: &[i64]) -> bool {
+        let Caller::Member(c) = caller else {
+            return false;
+        };
+        if !c.role.is_counsel() {
+            return false;
+        }
+        if party_in(msg.from, other_counsels) || party_in(msg.to, other_counsels) {
+            return true;
+        }
+        if msg.subject_member_id.is_some_and(|sid| other_counsels.contains(&sid)) {
+            return true;
+        }
+        msg.from == Party::Board && msg.to == Party::Person && msg.subject_member_id.is_none()
+    }
+
     /// Whether `msg` is visible to `caller` in `project`'s message log given `other_counsels`
     /// (from [`Board::sibling_counsel_ids`]).
     pub fn is_message_visible_in_log(
@@ -230,8 +255,7 @@ impl Board {
     ) -> bool {
         msg.project_id == project.id
             && Self::can_read_project_log(caller, project)
-            && !party_in(msg.from, other_counsels)
-            && !party_in(msg.to, other_counsels)
+            && !Self::hidden_from_counsel(caller, msg, other_counsels)
     }
 
     /// Authorizes and fetches a single board message by `id` (preserving deleted-task metadata
@@ -274,7 +298,7 @@ impl Board {
                     return Err(missing());
                 }
             }
-            if party_in(msg.from, &other_counsels) || party_in(msg.to, &other_counsels) {
+            if Self::hidden_from_counsel(caller, &msg, &other_counsels) {
                 return Err(missing());
             }
         } else if !Self::is_message_visible_in_log(caller, project, &msg, &other_counsels) {
@@ -335,6 +359,7 @@ impl Board {
                     kind: MessageKind::Note,
                     body: &formatted,
                     reply_to: None,
+                    subject_member_id: None,
                 },
                 self.now(),
             )

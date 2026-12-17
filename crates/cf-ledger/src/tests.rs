@@ -104,6 +104,7 @@ fn a_features_tasks_are_read_oldest_first_and_its_members_unread_on_a_task_are_r
                     kind: MessageKind::Note,
                     body: "about it",
                     reply_to: None,
+                    subject_member_id: None,
                 },
                 4,
             )
@@ -136,6 +137,7 @@ fn a_message_is_unread_until_its_member_reads_it() {
                 kind: MessageKind::Note,
                 body: "hello",
                 reply_to: None,
+                subject_member_id: None,
             },
             5,
         )
@@ -164,6 +166,7 @@ fn a_message_is_unread_until_its_member_reads_it() {
                 kind: MessageKind::Note,
                 body: "for you",
                 reply_to: None,
+                subject_member_id: None,
             },
             8,
         )
@@ -194,6 +197,7 @@ fn a_tasks_brief_and_a_messages_body_are_rewritten_in_place() {
         kind: MessageKind::Task,
         body: "T-1: Say hi",
         reply_to: None,
+        subject_member_id: None,
     };
     let sent = ledger.message_add(&given, 3).unwrap();
     ledger.message_set_body(sent.id, "T-1: Say hi, and bye").unwrap();
@@ -961,12 +965,14 @@ fn as_layout_44(
 }
 
 /// Rows of a store before layout 45, as that layout has them: pre-upgrade tasks have `blind = NULL`,
-/// and `project_memory` / `task_checks` begin empty.
+/// pre-upgrade messages have `subject_member_id = NULL`, and `project_memory` / `task_checks` begin empty.
 fn as_layout_45(
     mut rows: Vec<(String, Vec<Vec<rusqlite::types::Value>>)>,
 ) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
     let (_, tasks) = rows.iter_mut().find(|(table, _)| table == "tasks").unwrap();
     tasks.iter_mut().for_each(|task| task.push(rusqlite::types::Value::Null));
+    let (_, messages) = rows.iter_mut().find(|(table, _)| table == "messages").unwrap();
+    messages.iter_mut().for_each(|msg| msg.push(rusqlite::types::Value::Null));
     rows.push(("project_memory".to_owned(), Vec::new()));
     rows.push(("task_checks".to_owned(), Vec::new()));
     rows.sort_by(|(one, _), (other, _)| one.cmp(other));
@@ -1098,6 +1104,7 @@ fn a_populated_store_of_layout_39_brought_up_keeps_every_row_and_lets_projects_s
         kind: MessageKind::Note,
         body: "For the twin's Chief.",
         reply_to: None,
+        subject_member_id: None,
     };
     let twin_note = store.message_add(&twin_note, 104).unwrap();
     // Taking one board away leaves the other in its folder, and the third, as they were.
@@ -1141,7 +1148,8 @@ fn a_deleted_task_is_named_by_its_history_alone() {
     let kept = ledger.task_add(project.id, "Kept", "Stays", 3).unwrap();
     let (chief_, worker_) = (Party::Member(chief.id), Party::Member(worker.id));
     let say = |to, from, task_id, kind, body: &str, reply_to| {
-        let new = NewMessage { project_id: project.id, to, from, task_id, kind, body, reply_to };
+        let new =
+            NewMessage { project_id: project.id, to, from, task_id, kind, body, reply_to, subject_member_id: None };
         ledger.message_add(&new, 4).unwrap()
     };
     let given = say(worker_, chief_, Some(task.id), MessageKind::Task, "Review", None);
@@ -2091,7 +2099,21 @@ fn a_deleted_task_closes_its_unanswered_questions_and_keeps_them_in_the_log() {
             MessageKind::Answer => (Party::Member(worker.id), Party::Member(lead.id)),
             _ => (Party::Member(lead.id), Party::Member(worker.id)),
         };
-        ledger.message_add(&NewMessage { project_id: project.id, to, from, task_id, kind, body, reply_to }, 3).unwrap()
+        ledger
+            .message_add(
+                &NewMessage {
+                    project_id: project.id,
+                    to,
+                    from,
+                    task_id,
+                    kind,
+                    body,
+                    reply_to,
+                    subject_member_id: None,
+                },
+                3,
+            )
+            .unwrap()
     };
     let open = put(Some(gone.id), MessageKind::Question, "Which file?", None);
     let answered = put(Some(gone.id), MessageKind::Question, "Which port?", None);
@@ -2144,6 +2166,7 @@ fn a_draft_waiting_for_approval_is_left_unread_by_a_closed_tasks_cleanup_and_rel
             kind: MessageKind::Note,
             body,
             reply_to: None,
+            subject_member_id: None,
         };
         let id = ledger.message_add(&new, 3).unwrap().id;
         ledger.message_set_withheld(id, withheld).unwrap();
@@ -4519,5 +4542,78 @@ fn project_memory_check_rejects_null_attempt_and_verdict_on_fresh_and_upgraded_4
             [p.id],
         );
         assert!(bad_verdict.is_err(), "{label}: kind='verification' with verdict=NULL must fail SQLite CHECK");
+    }
+}
+
+#[test]
+fn message_subject_member_id_persists_enforces_fk_and_upgrades_from_44_to_45() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fresh = tmp.path().join("fresh45.sqlite3");
+    let upgraded = tmp.path().join("upgraded45.sqlite3");
+    a_store_of_layout(&upgraded, 44);
+    // Insert a pre-45 Board -> Person alert into layout 44 before upgrading.
+    {
+        let conn = Connection::open(&upgraded).unwrap();
+        conn.execute(
+            "INSERT INTO messages (project_id, to_member, from_member, from_board, task_id, kind, body, created_at_ms)
+             VALUES (1, NULL, NULL, 1, NULL, 'note', 'Legacy pre-45 alert', 50)",
+            [],
+        )
+        .unwrap();
+    }
+
+    for (label, path, had_legacy) in [("fresh", fresh, false), ("upgraded-44-to-45", upgraded, true)] {
+        let store = Ledger::open(&path).unwrap();
+        if had_legacy {
+            let legacy = store
+                .messages_for_person(1)
+                .unwrap()
+                .into_iter()
+                .find(|m| m.body == "Legacy pre-45 alert")
+                .expect("legacy alert preserved across 44->45 upgrade");
+            assert_eq!(legacy.subject_member_id, None, "{label}: pre-45 alert must decode with subject_member_id=None");
+        }
+        let p = store.project_add("subj45", "Subject 45", "/subj45", 10).unwrap();
+        let c1 = store.member_add(&member(p.id, "c1", MemberRole::Counsel, "p-c1"), 11).unwrap();
+        let msg = store
+            .message_add(
+                &NewMessage {
+                    project_id: p.id,
+                    to: Party::Person,
+                    from: Party::Board,
+                    task_id: None,
+                    kind: MessageKind::Note,
+                    body: "Counsel c1 diagnostic",
+                    reply_to: None,
+                    subject_member_id: Some(c1.id),
+                },
+                12,
+            )
+            .unwrap();
+        assert_eq!(msg.subject_member_id, Some(c1.id), "{label}");
+        assert_eq!(store.message(msg.id).unwrap().unwrap().subject_member_id, Some(c1.id), "{label}");
+        assert_eq!(store.history_message(msg.id).unwrap().unwrap().subject_member_id, Some(c1.id), "{label}");
+        assert_eq!(store.messages_for_person(p.id).unwrap()[0].subject_member_id, Some(c1.id), "{label}");
+
+        // FK enforces that subject_member_id references a real members(id).
+        let bad_fk = store.message_add(
+            &NewMessage {
+                project_id: p.id,
+                to: Party::Person,
+                from: Party::Board,
+                task_id: None,
+                kind: MessageKind::Note,
+                body: "Bad FK",
+                reply_to: None,
+                subject_member_id: Some(999_999),
+            },
+            13,
+        );
+        assert!(bad_fk.is_err(), "{label}: invalid subject_member_id must fail FK check");
+        assert_eq!(
+            store.conn().prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(),
+            0,
+            "{label}"
+        );
     }
 }

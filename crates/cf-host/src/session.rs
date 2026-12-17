@@ -65,6 +65,9 @@ pub struct HelloOptions {
     pub min_protocol: u32,
     pub max_protocol: u32,
     pub session_mode: SessionMode,
+    /// Whether to request global `BoardChanged` / `DesktopLeaseChanged` pushes (honored only
+    /// for verified Person connections outside team member terminals).
+    pub subscribe_events: bool,
 }
 
 impl HelloOptions {
@@ -75,6 +78,7 @@ impl HelloOptions {
             min_protocol: MIN_PROTOCOL_VERSION,
             max_protocol: PROTOCOL_VERSION,
             session_mode: SessionMode::Local,
+            subscribe_events: false,
         }
     }
 
@@ -85,6 +89,7 @@ impl HelloOptions {
             min_protocol: MIN_PROTOCOL_VERSION,
             max_protocol: PROTOCOL_VERSION,
             session_mode: SessionMode::RemoteDesktop,
+            subscribe_events: true,
         }
     }
 
@@ -95,7 +100,14 @@ impl HelloOptions {
             min_protocol: MIN_PROTOCOL_VERSION,
             max_protocol: PROTOCOL_VERSION,
             session_mode: SessionMode::RemoteCli,
+            subscribe_events: false,
         }
+    }
+
+    /// Sets whether this session requests global `BoardChanged` / `DesktopLeaseChanged` pushes.
+    pub fn with_events(mut self, subscribe_events: bool) -> Self {
+        self.subscribe_events = subscribe_events;
+        self
     }
 }
 
@@ -311,6 +323,7 @@ impl HostSession {
                     max_protocol: Some(opts.max_protocol),
                     client_version: Some(opts.client_version),
                     session_mode: Some(opts.session_mode),
+                    subscribe_events: Some(opts.subscribe_events),
                 },
                 HELLO_TIMEOUT,
             )

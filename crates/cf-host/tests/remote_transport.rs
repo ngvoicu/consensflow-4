@@ -166,6 +166,7 @@ async fn rm15_mandatory_hello_gate_protocol_negotiation_and_persisted_host_id() 
         min_protocol: 1,
         max_protocol: 2,
         session_mode: SessionMode::Local,
+        subscribe_events: false,
     };
     let err = HostSession::connect_local(&sock, bad_opts).await.err().unwrap();
     assert!(matches!(err, SessionError::Protocol(_)), "got {err:?}");
@@ -177,6 +178,7 @@ async fn rm15_mandatory_hello_gate_protocol_negotiation_and_persisted_host_id() 
         min_protocol: MIN_PROTOCOL_VERSION.saturating_sub(2),
         max_protocol: PROTOCOL_VERSION + 3,
         session_mode: SessionMode::Local,
+        subscribe_events: false,
     };
     let (s1, info1) = HostSession::connect_local(&sock, overlap.clone()).await.unwrap();
     assert_eq!(info1.protocol_version, PROTOCOL_VERSION);
