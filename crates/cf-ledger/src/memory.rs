@@ -7,7 +7,7 @@ use cf_proto::{
     MemoryAttempt, MemoryBasis, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryScope, MemoryTopic, MemoryVerdict,
     TaskOutcome,
 };
-use rusqlite::{params, ErrorCode, Row};
+use rusqlite::{params, ErrorCode, OptionalExtension as _, Row};
 
 use crate::schema::{from_ms, ms, outcome_from, Raw};
 use crate::{Ledger, LedgerError};
@@ -62,8 +62,19 @@ pub struct MemoryRecord {
     pub supersedes_seq: Option<i64>,
     /// Project-local `seq` of the newer record that superseded this one (strictly same-project).
     pub superseded_by_seq: Option<i64>,
-    /// Whether `source_task_id` currently points to a `Cancelled` task in the same project.
+    /// Author name of the newer record that superseded this one, if superseded.
+    pub superseded_by_author: Option<String>,
+    /// Author role word of the newer record that superseded this one, if superseded.
+    pub superseded_by_role: Option<String>,
+    /// Whether this record's source task was cancelled (persisted in `source_cancelled` across task
+    /// deletion, or live `tasks.state = 'cancelled'`).
     pub source_task_cancelled: bool,
+    /// Timestamp (ms since Unix epoch) when this record was explicitly withdrawn, if any.
+    pub withdrawn_at_ms: Option<u64>,
+    /// Actor name who withdrew this record, if any.
+    pub withdrawn_by_name: Option<String>,
+    /// Actor role word who withdrew this record, if any.
+    pub withdrawn_by_role: Option<String>,
 }
 
 const MEMORY_SELECT: &str = "
@@ -89,7 +100,12 @@ SELECT
     m.supersedes_id,
     prev.seq AS supersedes_seq,
     next.seq AS superseded_by_seq,
-    CASE WHEN src.state = 'cancelled' THEN 1 ELSE 0 END AS source_task_cancelled
+    next.author_name AS superseded_by_author,
+    next.author_role AS superseded_by_role,
+    CASE WHEN m.source_cancelled != 0 OR src.state = 'cancelled' THEN 1 ELSE 0 END AS source_task_cancelled,
+    m.withdrawn_at_ms,
+    m.withdrawn_by_name,
+    m.withdrawn_by_role
 FROM project_memory AS m
 LEFT JOIN members AS auth
     ON auth.id = m.author_id AND auth.project_id = m.project_id
@@ -129,7 +145,12 @@ fn memory_row(row: &Row<'_>) -> Raw<MemoryRecord> {
     let supersedes_id: Option<i64> = row.get(18)?;
     let supersedes_seq: Option<i64> = row.get(19)?;
     let superseded_by_seq: Option<i64> = row.get(20)?;
-    let source_task_cancelled: i64 = row.get(21)?;
+    let superseded_by_author: Option<String> = row.get(21)?;
+    let superseded_by_role: Option<String> = row.get(22)?;
+    let source_task_cancelled: i64 = row.get(23)?;
+    let withdrawn_at_ms: Option<i64> = row.get(24)?;
+    let withdrawn_by_name: Option<String> = row.get(25)?;
+    let withdrawn_by_role: Option<String> = row.get(26)?;
 
     Ok((|| {
         let origin = MemoryOrigin::from_word(&origin_raw)
@@ -174,7 +195,12 @@ fn memory_row(row: &Row<'_>) -> Raw<MemoryRecord> {
             supersedes_id,
             supersedes_seq,
             superseded_by_seq,
+            superseded_by_author,
+            superseded_by_role,
             source_task_cancelled: source_task_cancelled != 0,
+            withdrawn_at_ms: withdrawn_at_ms.map(from_ms),
+            withdrawn_by_name,
+            withdrawn_by_role,
         })
     })())
 }
@@ -200,20 +226,31 @@ impl Ledger {
                     return Err(LedgerError::MemoryCrossProject("author"));
                 }
             }
+            let mut source_cancelled = 0_i64;
             if let Some(task_id) = new.source_task_id {
-                let same_project: bool = conn
-                    .prepare_cached("SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND project_id = ?2)")?
-                    .query_row(params![task_id, new.project_id], |row| row.get(0))?;
-                if !same_project {
+                let state: Option<String> = conn
+                    .prepare_cached("SELECT state FROM tasks WHERE id = ?1 AND project_id = ?2")?
+                    .query_row(params![task_id, new.project_id], |row| row.get(0))
+                    .optional()?;
+                let Some(state) = state else {
                     return Err(LedgerError::MemoryCrossProject("source task"));
+                };
+                if state == "cancelled" {
+                    source_cancelled = 1;
                 }
             }
             if let Some(supersedes_id) = new.supersedes_id {
-                let same_project: bool = conn
-                    .prepare_cached("SELECT EXISTS(SELECT 1 FROM project_memory WHERE id = ?1 AND project_id = ?2)")?
-                    .query_row(params![supersedes_id, new.project_id], |row| row.get(0))?;
-                if !same_project {
+                let target_withdrawn: Option<bool> = conn
+                    .prepare_cached(
+                        "SELECT withdrawn_at_ms IS NOT NULL FROM project_memory WHERE id = ?1 AND project_id = ?2",
+                    )?
+                    .query_row(params![supersedes_id, new.project_id], |row| row.get(0))
+                    .optional()?;
+                let Some(is_withdrawn) = target_withdrawn else {
                     return Err(LedgerError::MemoryCrossProject("supersedes target"));
+                };
+                if is_withdrawn {
+                    return Err(LedgerError::MemoryAlreadyWithdrawn);
                 }
                 let already_superseded: bool = conn
                     .prepare_cached("SELECT EXISTS(SELECT 1 FROM project_memory WHERE supersedes_id = ?1)")?
@@ -230,11 +267,11 @@ impl Ledger {
                     "INSERT INTO project_memory (
                          project_id, seq, author_id, author_name, author_role, created_at_ms,
                          origin, scope, source_task_id, kind, topic, summary, limitation, basis,
-                         task_outcome, attempt, verdict, supersedes_id
+                         task_outcome, attempt, verdict, supersedes_id, source_cancelled
                      ) VALUES (
                          ?1, ?2, ?3, ?4, ?5, ?6,
                          ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                         ?15, ?16, ?17, ?18
+                         ?15, ?16, ?17, ?18, ?19
                      )",
                 )?
                 .execute(params![
@@ -256,6 +293,7 @@ impl Ledger {
                     new.attempt.map(MemoryAttempt::word),
                     new.verdict.map(MemoryVerdict::word),
                     new.supersedes_id,
+                    source_cancelled,
                 ]);
             if let Err(err) = insert_res {
                 if let rusqlite::Error::SqliteFailure(sqlite_err, ref msg) = err {
@@ -271,6 +309,70 @@ impl Ledger {
             self.memory_get_by_seq(new.project_id, seq)?
                 .ok_or_else(|| LedgerError::Unknown(format!("memory record M-{seq} vanished immediately after insert")))
         })
+    }
+
+    /// Atomically withdraws one same-project memory record (`[OE-11]`), stamping
+    /// `(withdrawn_at_ms, withdrawn_by_name, withdrawn_by_role)` while preserving the immutable
+    /// original author and summary. Rejects cross-project targets, already-superseded targets, and
+    /// already-withdrawn targets cleanly.
+    pub fn memory_withdraw(
+        &self,
+        project_id: i64,
+        memory_id: i64,
+        withdrawn_at_ms: u64,
+        withdrawn_by_name: &str,
+        withdrawn_by_role: &str,
+    ) -> Result<MemoryRecord, LedgerError> {
+        self.atomic(|| {
+            let conn = self.conn();
+            let row: Option<(i64, bool)> = conn
+                .prepare_cached(
+                    "SELECT seq, withdrawn_at_ms IS NOT NULL FROM project_memory WHERE id = ?1 AND project_id = ?2",
+                )?
+                .query_row(params![memory_id, project_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?;
+            let Some((seq, already_withdrawn)) = row else {
+                return Err(LedgerError::MemoryCrossProject("withdraw target"));
+            };
+            let already_superseded: bool = conn
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM project_memory WHERE supersedes_id = ?1)")?
+                .query_row([memory_id], |row| row.get(0))?;
+            if already_superseded {
+                return Err(LedgerError::MemoryAlreadySuperseded);
+            }
+            if already_withdrawn {
+                return Err(LedgerError::MemoryAlreadyWithdrawn);
+            }
+            let updated = conn
+                .prepare_cached(
+                    "UPDATE project_memory
+                     SET withdrawn_at_ms = ?3, withdrawn_by_name = ?4, withdrawn_by_role = ?5
+                     WHERE id = ?1 AND project_id = ?2 AND withdrawn_at_ms IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM project_memory WHERE supersedes_id = ?1)",
+                )?
+                .execute(params![memory_id, project_id, ms(withdrawn_at_ms), withdrawn_by_name, withdrawn_by_role])?;
+            if updated == 0 {
+                let superseded_now: bool = conn
+                    .prepare_cached("SELECT EXISTS(SELECT 1 FROM project_memory WHERE supersedes_id = ?1)")?
+                    .query_row([memory_id], |row| row.get(0))?;
+                return Err(if superseded_now {
+                    LedgerError::MemoryAlreadySuperseded
+                } else {
+                    LedgerError::MemoryAlreadyWithdrawn
+                });
+            }
+            drop(conn);
+            self.memory_get_by_seq(project_id, seq)?.ok_or_else(|| {
+                LedgerError::Unknown(format!("memory record M-{seq} vanished immediately after withdraw"))
+            })
+        })
+    }
+
+    /// Stamps `source_cancelled = 1` on every `project_memory` row citing `task_id` so deleting a
+    /// cancelled task (`ON DELETE SET NULL`) can never resurrect its memory entries into default
+    /// search (`[OE-10]`).
+    pub fn memory_mark_source_cancelled(&self, task_id: i64) -> Result<(), LedgerError> {
+        self.exec("UPDATE project_memory SET source_cancelled = 1 WHERE source_task_id = ?1", [task_id])
     }
 
     /// Resolves one memory record strictly by `(project_id, seq)`, suppressing any row with

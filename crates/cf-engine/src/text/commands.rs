@@ -112,13 +112,13 @@ pub fn commands_for(role: MemberRole, has_leads: bool, browser_enabled: bool) ->
         out.push(if role == MemberRole::Lead {
             Command {
                 op: "task_finish",
-                cli: "cf4 task finish [T-n] [--outcome success|partial|blocked] [--memory <kind> --topic <t> [--summary \"...\"] [--basis ...] [--limitation ...] [--verdict ...] [--attempt ...]] \"<result>\"",
+                cli: "cf4 task finish [T-n] [--outcome success|partial|blocked] [--memory <kind> --topic <t> [--summary \"...\"] [--basis ...] [--limitation ...] [--verdict ...] [--attempt ...] [--supersedes M-n]] \"<result>\"",
                 what: "Finish your feature and send its single result to the Chief (name T-n when finishing a reworked feature; optional outcome and optional atomic project-memory entry).",
             }
         } else {
             Command {
                 op: "task_finish",
-                cli: "cf4 task finish [--outcome success|partial|blocked] [--memory <kind> --topic <t> [--summary \"...\"] [--basis ...] [--limitation ...] [--verdict ...] [--attempt ...]] \"<result>\"",
+                cli: "cf4 task finish [--outcome success|partial|blocked] [--memory <kind> --topic <t> [--summary \"...\"] [--basis ...] [--limitation ...] [--verdict ...] [--attempt ...] [--supersedes M-n]] \"<result>\"",
                 what: "Report your finished result to your delegator (optional outcome and optional atomic project-memory entry).",
             }
         });
@@ -142,7 +142,7 @@ pub fn commands_for(role: MemberRole, has_leads: bool, browser_enabled: bool) ->
     if role == MemberRole::Chief && has_leads {
         out.push(Command {
             op: "task_check",
-            cli: "cf4 task check <T-n> [--outcome success|partial|blocked] [--memory <kind> --topic <t> [--summary \"...\"] [--basis ...] [--limitation ...] [--verdict ...] [--attempt ...]] \"<what you verified>\"",
+            cli: "cf4 task check <T-n> [--outcome success|partial|blocked] [--memory <kind> --topic <t> [--summary \"...\"] [--basis ...] [--limitation ...] [--verdict ...] [--attempt ...] [--supersedes M-n]] \"<what you verified>\"",
             what: "Record what you verified of a lead's finished feature (optional outcome override and optional atomic project-memory entry).",
         });
     }
@@ -212,9 +212,9 @@ pub fn commands_for(role: MemberRole, has_leads: bool, browser_enabled: bool) ->
         op: "memory_search",
         cli: "cf4 memory search [query] [--task T-n] [--kind <k>] [--topic <t>] [--id M-n] [--history] [--limit N]",
         what: "Search this project's CF4 Memory for prior decisions, conventions, failure causes, or earlier findings \
-               when relevant to your current work (lexical search with strict filters; history includes superseded \
-               and cancelled memory entries alongside current memory, never raw board history; denied on blind or \
-               unclassified tasks).",
+               when relevant to your current work (lexical search with strict filters; history includes superseded, \
+               withdrawn, and cancelled memory entries alongside current memory, never raw board history; denied on \
+               blind or unclassified tasks).",
     });
     if !role.is_counsel() {
         out.push(Command {
@@ -223,6 +223,12 @@ pub fn commands_for(role: MemberRole, has_leads: bool, browser_enabled: bool) ->
             what: "Save a project-scoped CF4 Memory entry for reusable decisions, verified findings, constraints, or \
                    failed attempts worth remembering across tasks (plain-text summary <= 1024 bytes; keep secrets and \
                    diagnostics out).",
+        });
+        out.push(Command {
+            op: "memory_withdraw",
+            cli: "cf4 memory withdraw <M-n>",
+            what: "Withdraw an outdated or mistaken CF4 Memory entry from default search while keeping it auditable \
+                   in history (never deletes history; denied on blind or unclassified tasks).",
         });
     }
     // Native Specs: every member reads them on demand; the Chief and leads keep them.

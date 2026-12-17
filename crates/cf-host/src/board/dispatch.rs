@@ -42,6 +42,7 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
             | BoardCall::MessageDecline { .. }
             | BoardCall::CounselCopy { .. }
             | BoardCall::MemorySave { .. }
+            | BoardCall::MemoryWithdraw { .. }
             | BoardCall::NativeSpecCreate { .. }
             | BoardCall::NativeSpecUpdate { .. }
             | BoardCall::NativeSpecSetStatus { .. }
@@ -57,6 +58,7 @@ fn is_incarnation_scoped_receipt(call: &BoardCall) -> bool {
     matches!(
         call,
         BoardCall::MemorySave { .. }
+            | BoardCall::MemoryWithdraw { .. }
             | BoardCall::NativeSpecCreate { .. }
             | BoardCall::NativeSpecUpdate { .. }
             | BoardCall::NativeSpecSetStatus { .. }
@@ -176,9 +178,10 @@ pub(super) fn request_digest(project: Option<&str>, call: &BoardCall) -> String 
     request_digest_with_incarnation(project, None, call)
 }
 
-/// SHA-256 hex digest of `(project, incarnation, call)` — binds `MemorySave` digests to the exact
-/// project incarnation `(project.id, project.created_at_ms)` so deleting and recreating a project
-/// with the same slug can never replay an earlier incarnation's receipt.
+/// SHA-256 hex digest of `(project, incarnation, call)` — binds `MemorySave`/`MemoryWithdraw`
+/// and Native Spec digests to the exact project incarnation `(project.id, project.created_at_ms)`
+/// so deleting and recreating a project with the same slug can never replay an earlier
+/// incarnation's receipt.
 fn request_digest_with_incarnation(project: Option<&str>, incarnation: Option<(i64, u64)>, call: &BoardCall) -> String {
     use sha2::{Digest, Sha256};
     use std::fmt::Write as _;
@@ -370,9 +373,10 @@ impl BoardRuntime {
     }
 
     /// Computes the `(caller_scope, op_id, digest)` receipt key for `call`.
-    /// For `BoardCall::MemorySave`, binds the scope and digest to the resolved project incarnation
-    /// `(project.id, project.created_at_ms)` so deleting and recreating a project with the same
-    /// slug can never replay an earlier incarnation's receipt.
+    /// For incarnation-scoped calls (`MemorySave`, `MemoryWithdraw`, Native Specs), binds the
+    /// scope and digest to the resolved project incarnation `(project.id, project.created_at_ms)`
+    /// so deleting and recreating a project with the same slug can never replay an earlier
+    /// incarnation's receipt.
     fn receipt_key_for(
         &self,
         caller: &Caller,
@@ -414,11 +418,20 @@ impl BoardRuntime {
             | BoardCall::NativeSpecGet { .. }
             | BoardCall::BrowserRun { target: cf_proto::BrowserTarget::Isolated, .. }
             | BoardCall::BrowserDiagnose { target: cf_proto::BrowserTarget::Isolated, .. } => Ok(Some(own_blind)),
-            BoardCall::TaskShow { task_id }
-            | BoardCall::TaskFinish { task_id, .. }
-            | BoardCall::Ask { task_id, .. }
-            | BoardCall::MemorySave { task_id, .. } => {
+            BoardCall::TaskShow { task_id } | BoardCall::Ask { task_id, .. } => {
                 if !own_task_ok(task_id) {
+                    return deny();
+                }
+                Ok(Some(own_blind))
+            }
+            BoardCall::TaskFinish { task_id, memory, .. } => {
+                if !own_task_ok(task_id) || memory.as_ref().is_some_and(|m| m.supersedes.is_some()) {
+                    return deny();
+                }
+                Ok(Some(own_blind))
+            }
+            BoardCall::MemorySave { task_id, supersedes, .. } => {
+                if !own_task_ok(task_id) || supersedes.is_some() {
                     return deny();
                 }
                 Ok(Some(own_blind))
@@ -451,6 +464,7 @@ impl BoardRuntime {
             // for_you, team_news, project lookup/list, specs, global rules, coordinator/person
             // mutations) with a uniform content-free error before any lookup or receipt replay.
             BoardCall::MemorySearch { .. }
+            | BoardCall::MemoryWithdraw { .. }
             | BoardCall::History { .. }
             | BoardCall::LogPage { .. }
             | BoardCall::Screen { .. }
@@ -894,8 +908,11 @@ impl BoardRuntime {
         }
         let looks = only_looks(&call);
         let is_explicit_task_read = matches!(call, BoardCall::Show { .. } | BoardCall::TaskShow { .. });
-        let saving_memory = matches!(call, BoardCall::MemorySave { .. });
-        let is_memory_call = matches!(call, BoardCall::MemorySearch { .. } | BoardCall::MemorySave { .. });
+        let mutating_memory = matches!(call, BoardCall::MemorySave { .. } | BoardCall::MemoryWithdraw { .. });
+        let is_memory_call = matches!(
+            call,
+            BoardCall::MemorySearch { .. } | BoardCall::MemorySave { .. } | BoardCall::MemoryWithdraw { .. }
+        );
         let caller_is_blind_task =
             matches!(&caller, Caller::Member(member) if self.key_is_blind_task(self.key_of_caller(member).task));
         let skip_session_side_effects = is_memory_call || caller_is_blind_task;
@@ -1049,9 +1066,9 @@ impl BoardRuntime {
         let is_started = matches!(call, BoardCall::Started);
         let mut woke_proof = false;
         let mut hear_session = || {
-            // `MemorySearch` and `MemorySave` NEVER persist sessions, prove threads, or wake
-            // delivery; persisted `--blind` tasks NEVER adopt arbitrary client-supplied session
-            // strings (`B2` / T-1500).
+            // `MemorySearch`, `MemorySave`, and `MemoryWithdraw` NEVER persist sessions, prove
+            // threads, or wake delivery; persisted `--blind` tasks NEVER adopt arbitrary
+            // client-supplied session strings (`B2` / T-1500).
             if skip_session_side_effects {
                 return;
             }
@@ -1309,8 +1326,8 @@ impl BoardRuntime {
                             | BoardCall::MemberSwitchNow { .. }
                             | BoardCall::MemberToBackup { .. }
                     );
-                    // Archiving, restoring, or saving project memory starts nothing: none of them
-                    // rearms failed terminal starts or wakes terminals/delivery.
+                    // Archiving, restoring, or maintaining project memory starts nothing: none of
+                    // them rearms failed terminal starts or wakes terminals/delivery.
                     let archiving = matches!(other, BoardCall::ProjectArchive | BoardCall::ProjectRestore);
                     // Reading what waits for the person is no act on the team either.
                     if caller == Caller::Person
@@ -1320,7 +1337,7 @@ impl BoardRuntime {
                         && !starting
                         && !inbox
                         && !archiving
-                        && !saving_memory
+                        && !mutating_memory
                     {
                         // Reset failed_starts ONLY for this project's members (`ARCH-09`).
                         let member_ids: HashSet<i64> =
@@ -1356,7 +1373,7 @@ impl BoardRuntime {
                         // Publish the new unread count, or the draft's new text, only once its
                         // receipt is saved.
                         changes.touched_after_commit = Some(project);
-                    } else if !looks && !saving_memory {
+                    } else if !looks && !mutating_memory {
                         self.touched(&project);
                     }
                     Ok(reply)
@@ -1623,8 +1640,8 @@ impl BoardRuntime {
         drop(claim);
         // Release `self.turn` BEFORE notifying the delivery loop so any `try_lock()` in `deliver()`
         // that raced with this mutation is guaranteed a fresh pass after `_turn` is free.
-        // `MemorySave` NEVER wakes terminals or the delivery loop.
-        let wake = (_turn.is_some() && !saving_memory) || woke_proof;
+        // `MemorySave` and `MemoryWithdraw` NEVER wake terminals or the delivery loop.
+        let wake = (_turn.is_some() && !mutating_memory) || woke_proof;
         drop(_turn);
         if wake {
             self.wake.notify_one();
@@ -2979,14 +2996,19 @@ impl BoardRuntime {
             BoardCall::TaskRework { task_id, note } => {
                 task(board.rework(caller, project, Self::task_id(&task_id)?, &note)?)
             }
-            BoardCall::TaskCheck { task_id, what, outcome, memory } => task(board.task_check_with_memory(
-                caller,
-                project,
-                Self::task_id(&task_id)?,
-                &what,
-                outcome,
-                memory.as_ref(),
-            )?),
+            BoardCall::TaskCheck { task_id, what, outcome, memory } => {
+                if let Some(raw) = memory.as_ref().and_then(|m| m.supersedes.as_deref()) {
+                    Self::memory_handle_no_echo(raw)?;
+                }
+                task(board.task_check_with_memory(
+                    caller,
+                    project,
+                    Self::task_id(&task_id)?,
+                    &what,
+                    outcome,
+                    memory.as_ref(),
+                )?)
+            }
             BoardCall::TaskCancel { task_id, reason } => {
                 let id = Self::task_id(&task_id)?;
                 // Read under the board's turn, before cancel archives them: whether it was
@@ -3046,6 +3068,9 @@ impl BoardRuntime {
                 Ok(BoardReply::TasksDeleted { deleted, kept })
             }
             BoardCall::TaskFinish { task_id, result, outcome, memory } => {
+                if let Some(raw) = memory.as_ref().and_then(|m| m.supersedes.as_deref()) {
+                    Self::memory_handle_no_echo(raw)?;
+                }
                 let id = task_id.as_deref().map(Self::task_id).transpose()?;
                 match board.task_finish_with_memory(caller, id, &result, outcome, memory.as_ref()) {
                     Ok(done) => {
@@ -3508,6 +3533,11 @@ impl BoardRuntime {
                     },
                 )?;
                 Ok(BoardReply::MemorySaved { saved })
+            }
+            BoardCall::MemoryWithdraw { handle } => {
+                let handle_seq = Self::memory_handle_no_echo(&handle)?;
+                let withdrawn = board.memory_withdraw(caller, project, handle_seq)?;
+                Ok(BoardReply::MemoryWithdrawn { withdrawn })
             }
             call @ (BoardCall::BrowserRun { .. } | BoardCall::BrowserDiagnose { .. }) => {
                 self.handle_browser_call(caller, project, call)

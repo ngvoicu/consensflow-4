@@ -979,10 +979,18 @@ fn as_layout_45(
     rows
 }
 
-/// Rows of a store before layout 46, as that layout has them: the four Native Specs tables begin empty.
+/// Rows of a store before layout 46, as that layout has them: existing `project_memory` rows gain
+/// `(source_cancelled = 0, withdrawn_at_ms = NULL, withdrawn_by_name = NULL, withdrawn_by_role = NULL)`
+/// and the four Native Specs tables begin empty.
 fn as_layout_46(
     mut rows: Vec<(String, Vec<Vec<rusqlite::types::Value>>)>,
 ) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
+    use rusqlite::types::Value;
+    if let Some((_, memory_rows)) = rows.iter_mut().find(|(table, _)| table == "project_memory") {
+        for row in memory_rows {
+            row.extend_from_slice(&[Value::Integer(0), Value::Null, Value::Null, Value::Null]);
+        }
+    }
     for table in ["project_specs", "spec_criteria", "spec_memory_links", "spec_task_links"] {
         rows.push((table.to_owned(), Vec::new()));
     }
@@ -4514,12 +4522,13 @@ fn project_memory_and_task_checks_enforce_project_isolation_supersession_and_cle
     assert_eq!(list_a[1].superseded_by_seq, Some(2));
     assert!(!list_a[1].source_task_cancelled);
 
-    // Deleting a_t1 detaches m_a2's source_task_id via ON DELETE SET NULL while keeping m_a2.
+    // Deleting cancelled a_t1 detaches m_a2's source_task_id via ON DELETE SET NULL while
+    // keeping m_a2 AND preserving `source_task_cancelled = true` (`[OE-10]`, `m-5035`).
     store.task_delete(a_t1.id, 130).unwrap();
     let detached = store.memory_get_by_seq(a.id, 2).unwrap().unwrap();
     assert_eq!(
         (detached.scope, detached.source_task_id, detached.source_task_cancelled),
-        (MemoryScope::Task, None, false)
+        (MemoryScope::Task, None, true)
     );
 
     // task_checks: self-ref and cross-project targets rejected atomically; valid links cascade on task delete.
@@ -5286,4 +5295,288 @@ fn t1549_neutral_spec_queries_never_read_unlinked_or_non_allowlisted_columns() {
     );
     let criteria = store.spec_criteria_neutral_list(project.id, linked.id).unwrap();
     assert_eq!(criteria, vec![NeutralCriterion { seq: 1, text: "Neutral criterion".into() }]);
+}
+
+/// Layout 45 -> 46 upgrade backfills `source_cancelled = 1` for existing `project_memory` rows
+/// citing a cancelled task while keeping finished/project entries at `0`, preserves `supersedes_id`
+/// FKs and row IDs, matches fresh layout 46 DDL, and enforces the all-NULL/all-NOT-NULL withdrawal
+/// CHECK invariant (`[OE-10]`, `[OE-11]`).
+#[test]
+fn layout_45_upgrade_to_46_backfills_source_cancelled_and_enforces_withdraw_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("layout-45-memory.sqlite3");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(concat!(include_str!("../layouts/45.sql"), "PRAGMA user_version = 45;")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (1, 'alpha', 'Alpha', '/tmp/a', 100);
+             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms)
+             VALUES (1, 1, 'w1', 'worker', 'pi', '[]', 'p-w1', 101);
+             INSERT INTO tasks (id, project_id, title, brief, state, assignee, created_at_ms, updated_at_ms, blind)
+             VALUES
+               (10, 1, 'Cancelled task', 'Aborted', 'cancelled', 1, 110, 111, 0),
+               (11, 1, 'Finished task', 'Done', 'finished', 1, 112, 113, 0);
+             INSERT INTO project_memory (
+               id, project_id, seq, author_id, author_name, author_role, created_at_ms,
+               origin, scope, source_task_id, kind, topic, summary, limitation, basis,
+               task_outcome, attempt, verdict, supersedes_id
+             ) VALUES
+               (1, 1, 1, 1, 'w1', 'worker', 120, 'save', 'task', 10, 'finding', 'risk', 'From cancelled task.', 'unknown', 'observed', NULL, NULL, NULL, NULL),
+               (2, 1, 2, 1, 'w1', 'worker', 121, 'finish', 'task', 11, 'decision', 'choice', 'From finished task.', 'none_stated', 'observed', 'success', NULL, NULL, NULL),
+               (3, 1, 3, NULL, 'you', 'person', 122, 'save', 'project', NULL, 'decision', 'requirement', 'Project rule.', 'none_stated', 'observed', NULL, NULL, NULL, 2);",
+        )
+        .unwrap();
+    }
+
+    let store = Ledger::open(&path).unwrap();
+    {
+        let conn = store.conn();
+        assert_eq!(layout_of(&conn), layout_of(&Ledger::in_memory().unwrap().conn()));
+        assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
+        let integrity: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0)).unwrap();
+        assert_eq!(integrity, "ok");
+    }
+
+    let m1 = store.memory_get_by_seq(1, 1).unwrap().unwrap();
+    let m2 = store.memory_get_by_seq(1, 2).unwrap().unwrap();
+    let m3 = store.memory_get_by_seq(1, 3).unwrap().unwrap();
+    assert!(m1.source_task_cancelled, "cancelled task memory must be backfilled source_cancelled = 1");
+    assert!(!m2.source_task_cancelled, "finished task memory stays source_cancelled = 0");
+    assert!(!m3.source_task_cancelled, "project memory stays source_cancelled = 0");
+    assert_eq!(m2.superseded_by_seq, Some(3));
+    assert_eq!(m2.superseded_by_author.as_deref(), Some("you"));
+    assert_eq!(m2.superseded_by_role.as_deref(), Some("person"));
+    assert_eq!(m3.supersedes_seq, Some(2));
+    assert_eq!(
+        (m1.withdrawn_at_ms, m1.withdrawn_by_name.as_deref(), m1.withdrawn_by_role.as_deref()),
+        (None, None, None)
+    );
+
+    // Deleting the cancelled task (`ON DELETE SET NULL`) MUST preserve `source_task_cancelled = true`!
+    store.task_delete(10, 200).unwrap();
+    let m1_after_delete = store.memory_get_by_seq(1, 1).unwrap().unwrap();
+    assert_eq!(m1_after_delete.source_task_id, None);
+    assert!(
+        m1_after_delete.source_task_cancelled,
+        "deleted cancelled task MUST NOT resurrect memory into active search"
+    );
+
+    // Deleting the finished task detaches `source_task_id` while keeping `source_task_cancelled = false`!
+    store.task_delete(11, 201).unwrap();
+    let m2_after_delete = store.memory_get_by_seq(1, 2).unwrap().unwrap();
+    assert_eq!(m2_after_delete.source_task_id, None);
+    assert!(!m2_after_delete.source_task_cancelled);
+    assert_eq!(m2_after_delete.superseded_by_seq, Some(3));
+
+    // Schema CHECK rejects partial withdrawal columns (must be all NULL or all NOT NULL).
+    let partial_err = store.conn().execute(
+        "UPDATE project_memory SET withdrawn_at_ms = 300, withdrawn_by_name = 'you', withdrawn_by_role = NULL WHERE id = 3",
+        [],
+    );
+    assert!(partial_err.is_err(), "partial withdrawal metadata must violate schema CHECK");
+}
+
+/// Verifies `task_set_state(Cancelled)` + `task_delete` cancellation preservation, atomic
+/// `memory_withdraw` / `supersedes` conflict rejection, and `spec_current_memory_seqs` exclusion
+/// of cancelled-deleted, withdrawn, and superseded entries (`[OE-10]`, `[OE-11]`).
+#[test]
+fn memory_cancel_delete_withdraw_conflicts_and_spec_current_memory_links() {
+    use cf_proto::{
+        MemoryBasis, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryScope, MemoryTopic, NativeSpecPriority,
+        NativeSpecStatus,
+    };
+
+    let store = Ledger::in_memory().unwrap();
+    let p = store.project_add("mem-maint", "Mem Maint", "/tmp/mm", 10).unwrap();
+    let w1 = store.member_add(&member(p.id, "w1", MemberRole::Worker, "p-w1"), 11).unwrap();
+    let t_cancel = store.task_add(p.id, "Will cancel", "brief", 12).unwrap();
+    let t_done = store.task_add(p.id, "Will finish", "brief", 13).unwrap();
+    store.task_set_state(t_done.id, TaskState::Finished, 14).unwrap();
+
+    let add = |task_id: Option<i64>, scope: MemoryScope, summary: &str, sup: Option<i64>| {
+        store.memory_add(&NewMemoryRecord {
+            project_id: p.id,
+            author_id: Some(w1.id),
+            author_name: "w1",
+            author_role: "worker",
+            created_at_ms: 20,
+            origin: MemoryOrigin::Save,
+            scope,
+            source_task_id: task_id,
+            kind: MemoryKind::Finding,
+            topic: MemoryTopic::Risk,
+            summary: Some(summary),
+            limitation: MemoryLimitation::Unknown,
+            basis: MemoryBasis::Observed,
+            task_outcome: None,
+            attempt: None,
+            verdict: None,
+            supersedes_id: sup,
+        })
+    };
+
+    let m_cancel = add(Some(t_cancel.id), MemoryScope::Task, "Cancelled work note", None).unwrap();
+    let m_done = add(Some(t_done.id), MemoryScope::Task, "Completed work note", None).unwrap();
+    let m_withdraw = add(None, MemoryScope::Project, "Outdated note", None).unwrap();
+    let m_sup_old = add(None, MemoryScope::Project, "Old rule", None).unwrap();
+    let m_sup_new = add(None, MemoryScope::Project, "New rule", Some(m_sup_old.id)).unwrap();
+
+    let spec = store
+        .spec_create(&NewProjectSpec {
+            project_id: p.id,
+            slug: "maint-spec",
+            title: "Maint",
+            status: NativeSpecStatus::Active,
+            priority: NativeSpecPriority::Medium,
+            objective: "Check current memory links",
+            body_md: "",
+            milestones_json: "[]",
+            criteria: &[],
+            now_ms: 25,
+        })
+        .unwrap();
+    for rec in [&m_cancel, &m_done, &m_withdraw, &m_sup_old, &m_sup_new] {
+        store.spec_link_memory(p.id, spec.id, rec.seq).unwrap();
+    }
+
+    // Cancel `t_cancel` -> stamps `source_cancelled = 1` immediately, and stays 1 after `task_delete`!
+    store.task_set_state(t_cancel.id, TaskState::Cancelled, 30).unwrap();
+    assert!(store.memory_get_by_seq(p.id, m_cancel.seq).unwrap().unwrap().source_task_cancelled);
+    store.task_delete(t_cancel.id, 31).unwrap();
+    let m_cancel_del = store.memory_get_by_seq(p.id, m_cancel.seq).unwrap().unwrap();
+    assert_eq!(m_cancel_del.source_task_id, None);
+    assert!(m_cancel_del.source_task_cancelled);
+
+    // Delete `t_done` -> `source_task_id` becomes None, `source_task_cancelled` stays false!
+    store.task_delete(t_done.id, 32).unwrap();
+    let m_done_del = store.memory_get_by_seq(p.id, m_done.seq).unwrap().unwrap();
+    assert_eq!(m_done_del.source_task_id, None);
+    assert!(!m_done_del.source_task_cancelled);
+
+    // Withdraw `m_withdraw` -> stamps actor & time; second withdraw OR superseding it fails!
+    let withdrawn = store.memory_withdraw(p.id, m_withdraw.id, 40, "chief", "chief").unwrap();
+    assert_eq!(withdrawn.withdrawn_at_ms, Some(40));
+    assert_eq!(withdrawn.withdrawn_by_name.as_deref(), Some("chief"));
+    assert_eq!(withdrawn.withdrawn_by_role.as_deref(), Some("chief"));
+    assert!(matches!(
+        store.memory_withdraw(p.id, m_withdraw.id, 41, "chief", "chief"),
+        Err(LedgerError::MemoryAlreadyWithdrawn)
+    ));
+    assert!(matches!(
+        add(None, MemoryScope::Project, "Cannot supersede withdrawn", Some(m_withdraw.id)),
+        Err(LedgerError::MemoryAlreadyWithdrawn)
+    ));
+
+    // Withdrawing an already-superseded entry fails with `MemoryAlreadySuperseded`!
+    assert!(matches!(
+        store.memory_withdraw(p.id, m_sup_old.id, 42, "you", "person"),
+        Err(LedgerError::MemoryAlreadySuperseded)
+    ));
+
+    // `spec_current_memory_seqs` returns ONLY active non-superseded, non-withdrawn, non-cancelled
+    // linked entries (`m_done` detached-from-completed and `m_sup_new`), excluding `m_cancel`
+    // (deleted cancelled task), `m_withdraw`, and `m_sup_old`!
+    assert_eq!(store.spec_current_memory_seqs(p.id, spec.id).unwrap(), vec![m_done.seq, m_sup_new.seq]);
+}
+
+/// Rebuilding `project_memory` during the layout 45 -> 46 upgrade MUST preserve the prior
+/// `sqlite_sequence` high-water mark so internal `project_memory.id` values are never reused when
+/// either the newest project or all projects were deleted before upgrade (`T-1636` finding #3).
+#[test]
+fn layout_45_upgrade_to_46_preserves_project_memory_sqlite_sequence_high_water_mark() {
+    use cf_proto::{MemoryBasis, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryScope, MemoryTopic};
+
+    let seed_two_projects = |path: &std::path::Path| {
+        let conn = Connection::open(path).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(concat!(include_str!("../layouts/45.sql"), "PRAGMA user_version = 45;")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES
+               (1, 'p1', 'P1', '/tmp/p1', 100),
+               (2, 'p2', 'P2', '/tmp/p2', 101);
+             INSERT INTO project_memory (
+               project_id, seq, author_id, author_name, author_role, created_at_ms,
+               origin, scope, source_task_id, kind, topic, summary, limitation, basis
+             ) VALUES
+               (1, 1, NULL, 'you', 'person', 110, 'save', 'project', NULL, 'finding', 'risk', 'P1 note', 'unknown', 'observed'),
+               (2, 1, NULL, 'you', 'person', 111, 'save', 'project', NULL, 'finding', 'risk', 'P2 note', 'unknown', 'observed');",
+        )
+        .unwrap();
+        conn
+    };
+
+    // Case 1: delete the newest project (`p2`, id = 2) -> surviving row has id = 1, sequence was 2.
+    let tmp = tempfile::tempdir().unwrap();
+    let case1_path = tmp.path().join("case1.sqlite3");
+    {
+        let conn = seed_two_projects(&case1_path);
+        conn.execute("DELETE FROM projects WHERE id = 2", []).unwrap();
+    }
+    let store1 = Ledger::open(&case1_path).unwrap();
+    let seq1: i64 = store1
+        .conn()
+        .query_row("SELECT seq FROM sqlite_sequence WHERE name = 'project_memory'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(seq1, 2, "high-water mark 2 must survive deletion of newest project across 45->46");
+    let next1 = store1
+        .memory_add(&NewMemoryRecord {
+            project_id: 1,
+            author_id: None,
+            author_name: "you",
+            author_role: "person",
+            created_at_ms: 200,
+            origin: MemoryOrigin::Save,
+            scope: MemoryScope::Project,
+            source_task_id: None,
+            kind: MemoryKind::Decision,
+            topic: MemoryTopic::Choice,
+            summary: Some("After upgrade"),
+            limitation: MemoryLimitation::Unknown,
+            basis: MemoryBasis::Observed,
+            task_outcome: None,
+            attempt: None,
+            verdict: None,
+            supersedes_id: None,
+        })
+        .unwrap();
+    assert_eq!(next1.id, 3, "next internal id must be 3, never reusing deleted id 2");
+    assert_eq!(next1.seq, 2);
+
+    // Case 2: delete BOTH projects -> 0 surviving rows, sequence was 2.
+    let case2_path = tmp.path().join("case2.sqlite3");
+    {
+        let conn = seed_two_projects(&case2_path);
+        conn.execute("DELETE FROM projects", []).unwrap();
+    }
+    let store2 = Ledger::open(&case2_path).unwrap();
+    let seq2: i64 = store2
+        .conn()
+        .query_row("SELECT seq FROM sqlite_sequence WHERE name = 'project_memory'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(seq2, 2, "high-water mark 2 must survive empty project_memory across 45->46");
+    let p3 = store2.project_add("p3", "P3", "/tmp/p3", 300).unwrap();
+    let next2 = store2
+        .memory_add(&NewMemoryRecord {
+            project_id: p3.id,
+            author_id: None,
+            author_name: "you",
+            author_role: "person",
+            created_at_ms: 301,
+            origin: MemoryOrigin::Save,
+            scope: MemoryScope::Project,
+            source_task_id: None,
+            kind: MemoryKind::Decision,
+            topic: MemoryTopic::Choice,
+            summary: Some("Fresh project after wipe"),
+            limitation: MemoryLimitation::Unknown,
+            basis: MemoryBasis::Observed,
+            task_outcome: None,
+            attempt: None,
+            verdict: None,
+            supersedes_id: None,
+        })
+        .unwrap();
+    assert_eq!(next2.id, 3, "next internal id must be 3 even when all prior rows were deleted");
+    assert_eq!(next2.seq, 1);
 }

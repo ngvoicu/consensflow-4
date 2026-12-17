@@ -705,6 +705,9 @@ describe("a board change cut off by a dropped connection", () => {
     await expect(
       link.request(board({ call: "memorySave", kind: "finding", topic: "gap", summary: "Missing check." })),
     ).rejects.toThrow(/does not support project memory\. Nothing was sent/);
+    await expect(link.request(board({ call: "memoryWithdraw", handle: "M-1" }))).rejects.toThrow(
+      /does not support project memory\. Nothing was sent/,
+    );
     expect(fake.sent).toEqual([]);
     link.dispose();
 
@@ -729,15 +732,45 @@ describe("a board change cut off by a dropped connection", () => {
     expect(opIdOf(ok.sent[1])).toMatch(/.+/);
     expect(opIdOf(ok.sent[2])).toBe(opIdOf(ok.sent[1]));
 
-    // Reconnect without project-memory refuses replay cleanly.
+    // Durable memoryWithdraw gets an op_id and replays once with the same op_id if project-memory persists.
+    ok.answer(
+      () => {
+        ok.say({ kind: "gone" });
+        return Promise.reject(new Error("host connection closed"));
+      },
+      () => Promise.resolve({ kind: "ok" }),
+    );
+    const withdrawCall: BoardCall = { call: "memoryWithdraw", handle: "M-1" };
+    expect(await link2.request(board(withdrawCall))).toEqual({ kind: "ok" });
+    expect(ok.sent).toHaveLength(5);
+    expect(opIdOf(ok.sent[3])).toMatch(/.+/);
+    expect(opIdOf(ok.sent[4])).toBe(opIdOf(ok.sent[3]));
+
+    // Reconnect without project-memory refuses replay cleanly for save.
     ok.answer(() => {
       ok.advertise("task-checks");
       ok.say({ kind: "gone" });
       return Promise.reject(new Error("host connection closed"));
     });
     await expect(link2.request(board(saveCall))).rejects.toThrow(/could not confirm whether the memory entry was saved/i);
-    expect(ok.sent).toHaveLength(4);
+    expect(ok.sent).toHaveLength(6);
     link2.dispose();
+
+    // Reconnect without project-memory refuses replay cleanly for withdraw.
+    const ok3 = machine(["mac-a"]);
+    ok3.advertise("project-memory");
+    const link3 = new ShellLink(ok3.calls, 5);
+    await settle();
+    ok3.answer(() => {
+      ok3.advertise("task-checks");
+      ok3.say({ kind: "gone" });
+      return Promise.reject(new Error("host connection closed"));
+    });
+    await expect(link3.request(board(withdrawCall))).rejects.toThrow(
+      /could not confirm whether the memory entry was withdrawn/i,
+    );
+    expect(ok3.sent).toHaveLength(1);
+    link3.dispose();
   });
 
   it("gates taskNew checks/blind and taskEdit checks on task-checks before send and replay", async () => {

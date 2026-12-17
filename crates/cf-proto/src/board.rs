@@ -9,7 +9,7 @@ use crate::capabilities::{
 pub use crate::memory::{
     memory_label, parse_memory_label, MemoryAttempt, MemoryBasis, MemoryContribution, MemoryFreshness, MemoryKind,
     MemoryLimitation, MemoryOrigin, MemoryRecordView, MemorySavedAck, MemoryScope, MemorySearchHit, MemoryTopic,
-    MemoryVerdict,
+    MemoryVerdict, MemoryWithdrawnAck,
 };
 use crate::osc7501::Osc7501Record;
 use crate::rules::{GlobalRulesView, RoleRules};
@@ -1743,6 +1743,11 @@ pub enum BoardCall {
         #[ts(optional)]
         supersedes: Option<String>,
     },
+    /// Explicitly withdraws one project-scoped CF4 Memory entry (`[OE-11]`).
+    /// Durable mutation (returns non-sensitive [`MemoryWithdrawnAck`] with no `summary`).
+    MemoryWithdraw {
+        handle: String,
+    },
     /// Runs one action through the single host-managed CF4 Browser adapter (`BCU-08`).
     /// Ephemeral tool call (`is_read_only == false`, `is_durable_mutation == false`).
     BrowserRun {
@@ -1901,6 +1906,7 @@ impl BoardCall {
             | Self::MessageDecline { .. }
             | Self::CounselCopy { .. }
             | Self::MemorySave { .. }
+            | Self::MemoryWithdraw { .. }
             | Self::NativeSpecCreate { .. }
             | Self::NativeSpecUpdate { .. }
             | Self::NativeSpecSetStatus { .. }
@@ -2015,6 +2021,7 @@ impl BoardCall {
             | Self::MessageDecline { .. }
             | Self::CounselCopy { .. }
             | Self::MemorySave { .. }
+            | Self::MemoryWithdraw { .. }
             | Self::BrowserRun { .. }
             | Self::BrowserDiagnose { .. }
             | Self::NativeSpecCreate { .. }
@@ -2323,6 +2330,10 @@ pub enum BoardReply {
     MemorySaved {
         saved: MemorySavedAck,
     },
+    /// Non-sensitive acknowledgment for `BoardCall::MemoryWithdraw` (never contains `summary`).
+    MemoryWithdrawn {
+        withdrawn: MemoryWithdrawnAck,
+    },
     /// Reply from `BoardCall::BrowserRun` (`BCU-08`).
     BrowserAction {
         result: BrowserActionResult,
@@ -2589,6 +2600,7 @@ mod tests {
                 task_id: None,
                 supersedes: None,
             },
+            BoardCall::MemoryWithdraw { handle: s() },
             BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::Inspect },
             BoardCall::BrowserDiagnose {
                 target: BrowserTarget::Isolated,
@@ -3696,6 +3708,7 @@ mod tests {
             limitation: Some(MemoryLimitation::Sample),
             attempt: None,
             verdict: Some(MemoryVerdict::Pass),
+            supersedes: Some("M-1".to_owned()),
         };
         let finish_mem = BoardCall::TaskFinish {
             task_id: Some("T-5".to_owned()),
@@ -3705,6 +3718,7 @@ mod tests {
         };
         let finish_wire = to_value(&finish_mem).unwrap();
         assert_eq!(finish_wire["memory"]["kind"], json!("verification"));
+        assert_eq!(finish_wire["memory"]["supersedes"], json!("M-1"));
         assert_eq!(from_value::<BoardCall>(finish_wire).unwrap(), finish_mem);
 
         let check_mem = BoardCall::TaskCheck {
@@ -3715,6 +3729,7 @@ mod tests {
         };
         let check_wire = to_value(&check_mem).unwrap();
         assert_eq!(check_wire["memory"]["verdict"], json!("pass"));
+        assert_eq!(check_wire["memory"]["supersedes"], json!("M-1"));
         assert_eq!(from_value::<BoardCall>(check_wire).unwrap(), check_mem);
 
         // MemorySearch is read-only; MemorySave is a durable mutation.
@@ -3745,6 +3760,12 @@ mod tests {
         };
         assert!(save.is_durable_mutation() && !save.is_read_only());
         assert_eq!(from_value::<BoardCall>(to_value(&save).unwrap()).unwrap(), save);
+
+        let withdraw = BoardCall::MemoryWithdraw { handle: "M-2".to_owned() };
+        assert!(withdraw.is_durable_mutation() && !withdraw.is_read_only());
+        let withdraw_wire = to_value(&withdraw).unwrap();
+        assert_eq!(withdraw_wire, json!({"call": "memoryWithdraw", "handle": "M-2"}));
+        assert_eq!(from_value::<BoardCall>(withdraw_wire).unwrap(), withdraw);
 
         // TaskView additive checks & blind omit when empty/false.
         let legacy_task = json!({
@@ -3777,6 +3798,19 @@ mod tests {
         assert!(saved_wire["saved"].get("summary").is_none());
         assert_eq!(from_value::<BoardReply>(saved_wire).unwrap(), saved_reply);
 
+        let withdrawn_reply = BoardReply::MemoryWithdrawn {
+            withdrawn: MemoryWithdrawnAck {
+                handle: "M-2".to_owned(),
+                withdrawn_at_ms: 1_700_000_000_000,
+                withdrawn_by_name: "chief".to_owned(),
+                withdrawn_by_role: "chief".to_owned(),
+            },
+        };
+        let withdrawn_wire = to_value(&withdrawn_reply).unwrap();
+        assert_eq!(withdrawn_wire["reply"], json!("memoryWithdrawn"));
+        assert!(withdrawn_wire["withdrawn"].get("summary").is_none());
+        assert_eq!(from_value::<BoardReply>(withdrawn_wire).unwrap(), withdrawn_reply);
+
         let search_reply = BoardReply::MemorySearch { hits: Vec::new(), total_matched: 0, truncated: false };
         let search_reply_wire = to_value(&search_reply).unwrap();
         assert_eq!(
@@ -3789,6 +3823,7 @@ mod tests {
         let call_ts = BoardCall::decl(&config);
         assert!(call_ts.contains("\"call\": \"memorySearch\""), "{call_ts}");
         assert!(call_ts.contains("\"call\": \"memorySave\""), "{call_ts}");
+        assert!(call_ts.contains("\"call\": \"memoryWithdraw\""), "{call_ts}");
         assert!(call_ts.contains("checks?: Array<string>"), "{call_ts}");
         assert!(call_ts.contains("blind?: boolean"), "{call_ts}");
         assert!(call_ts.contains("memory?: MemoryContribution"), "{call_ts}");

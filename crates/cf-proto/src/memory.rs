@@ -339,6 +339,11 @@ pub struct MemoryContribution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub verdict: Option<MemoryVerdict>,
+    /// Optional project-local handle (`M-<seq>`) of an earlier authorized memory record that this
+    /// contribution atomically supersedes in the same transaction (`[OE-11]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub supersedes: Option<String>,
 }
 
 /// One authorized project-scoped memory record returned by `BoardCall::MemorySearch`.
@@ -393,6 +398,26 @@ pub struct MemoryRecordView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub superseded_by: Option<String>,
+    /// Author name of the superseding record (`superseded_by`), when superseded (`[OE-10]`, `[OE-11]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub superseded_by_author: Option<String>,
+    /// Author role word of the superseding record (`superseded_by`), when superseded (`[OE-10]`, `[OE-11]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub superseded_by_role: Option<String>,
+    /// Timestamp (ms since Unix epoch) when this record was explicitly withdrawn (`[OE-11]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub withdrawn_at_ms: Option<u64>,
+    /// Actor name who explicitly withdrew this record (`"you"` for the person) (`[OE-11]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub withdrawn_by_name: Option<String>,
+    /// Actor role word who explicitly withdrew this record (`"person"` for the person) (`[OE-11]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub withdrawn_by_role: Option<String>,
     /// Always `MemoryFreshness::Unknown` — never `"verified_current"`.
     #[serde(default)]
     pub freshness: MemoryFreshness,
@@ -427,6 +452,23 @@ pub struct MemorySavedAck {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub supersedes: Option<String>,
+}
+
+/// Non-sensitive acknowledgment returned by `BoardCall::MemoryWithdraw` (safe to persist in
+/// `operation_receipts`): NEVER includes `summary` or any free-text content (`[OE-11]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct MemoryWithdrawnAck {
+    /// Project-local handle (`M-<seq>`).
+    pub handle: String,
+    /// Timestamp (ms since Unix epoch) when this record was withdrawn.
+    #[ts(type = "number")]
+    pub withdrawn_at_ms: u64,
+    /// Actor name who withdrew this record (`"you"` for the person).
+    pub withdrawn_by_name: String,
+    /// Actor role word who withdrew this record (`"person"` for the person).
+    pub withdrawn_by_role: String,
 }
 
 /// `M-<seq>` for a project-local memory sequence number.
@@ -503,6 +545,7 @@ mod tests {
             limitation: Some(MemoryLimitation::Sample),
             attempt: None,
             verdict: Some(MemoryVerdict::Fail),
+            supersedes: None,
         };
         let wire = serde_json::json!({
             "kind": "verification",
@@ -514,12 +557,39 @@ mod tests {
         assert_eq!(serde_json::to_value(&minimal).unwrap(), wire);
         assert_eq!(serde_json::from_value::<MemoryContribution>(wire).unwrap(), minimal);
 
+        let with_supersedes = MemoryContribution { supersedes: Some("M-4".to_owned()), ..minimal };
+        let sup_wire = serde_json::to_value(&with_supersedes).unwrap();
+        assert_eq!(sup_wire["supersedes"], serde_json::json!("M-4"));
+        assert_eq!(serde_json::from_value::<MemoryContribution>(sup_wire).unwrap(), with_supersedes);
+
         let with_unknown = serde_json::json!({
             "kind": "finding",
             "topic": "gap",
             "unexpected": true
         });
         assert!(serde_json::from_value::<MemoryContribution>(with_unknown).is_err());
+    }
+
+    #[test]
+    fn memory_withdrawn_ack_round_trips_without_summary() {
+        let ack = MemoryWithdrawnAck {
+            handle: "M-5".to_owned(),
+            withdrawn_at_ms: 1_700_000_005_000,
+            withdrawn_by_name: "lead1".to_owned(),
+            withdrawn_by_role: "lead".to_owned(),
+        };
+        let val = serde_json::to_value(&ack).unwrap();
+        assert_eq!(
+            val,
+            serde_json::json!({
+                "handle": "M-5",
+                "withdrawnAtMs": 1_700_000_005_000_u64,
+                "withdrawnByName": "lead1",
+                "withdrawnByRole": "lead"
+            })
+        );
+        assert!(val.get("summary").is_none());
+        assert_eq!(serde_json::from_value::<MemoryWithdrawnAck>(val).unwrap(), ack);
     }
 
     #[test]
@@ -573,6 +643,11 @@ mod tests {
                 verdict: None,
                 supersedes: None,
                 superseded_by: None,
+                superseded_by_author: None,
+                superseded_by_role: None,
+                withdrawn_at_ms: None,
+                withdrawn_by_name: None,
+                withdrawn_by_role: None,
                 freshness: MemoryFreshness::Unknown,
             },
             matched_terms: Vec::new(),
@@ -582,6 +657,8 @@ mod tests {
         assert_eq!(val["record"]["freshness"], serde_json::json!("unknown"));
         assert!(val["record"].get("sourceRemoved").is_none());
         assert!(val["record"].get("sourceCancelled").is_none());
+        assert!(val["record"].get("supersededByAuthor").is_none());
+        assert!(val["record"].get("withdrawnAtMs").is_none());
         assert_eq!(serde_json::from_value::<MemorySearchHit>(val).unwrap(), hit);
     }
 }

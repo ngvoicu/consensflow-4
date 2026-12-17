@@ -11,10 +11,10 @@ use std::collections::HashSet;
 use cf_ledger::{Member, MemoryRecord, NewMemoryRecord, Party, Project, Task};
 use cf_proto::board::{task_label, PERSON};
 use cf_proto::memory::{
-    memory_label, MemoryAttempt, MemoryBasis, MemoryContribution, MemoryFreshness, MemoryKind, MemoryLimitation,
-    MemoryOrigin, MemoryRecordView, MemorySavedAck, MemoryScope, MemorySearchHit, MemoryTopic, MemoryVerdict,
-    MEMORY_QUERY_MAX_BYTES, MEMORY_QUERY_MAX_TERMS, MEMORY_SEARCH_DEFAULT_LIMIT, MEMORY_SEARCH_MAX_LIMIT,
-    MEMORY_SUMMARY_MAX_BYTES,
+    memory_label, parse_memory_label, MemoryAttempt, MemoryBasis, MemoryContribution, MemoryFreshness, MemoryKind,
+    MemoryLimitation, MemoryOrigin, MemoryRecordView, MemorySavedAck, MemoryScope, MemorySearchHit, MemoryTopic,
+    MemoryVerdict, MemoryWithdrawnAck, MEMORY_QUERY_MAX_BYTES, MEMORY_QUERY_MAX_TERMS, MEMORY_SEARCH_DEFAULT_LIMIT,
+    MEMORY_SEARCH_MAX_LIMIT, MEMORY_SUMMARY_MAX_BYTES,
 };
 use cf_proto::{BoardView, MemberRole, TaskOutcome, TaskState, TaskView};
 
@@ -70,6 +70,27 @@ pub(super) struct PreparedTaskMemory {
     pub basis: MemoryBasis,
     pub attempt: Option<MemoryAttempt>,
     pub verdict: Option<MemoryVerdict>,
+    pub supersedes_id: Option<i64>,
+}
+
+/// Which maintenance mutation is being authorized by [`Board::authorize_memory_maintenance`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemoryMaintenanceOp {
+    Supersede,
+    Withdraw,
+}
+
+fn map_memory_ledger_err(err: cf_ledger::LedgerError, cross_project_msg: &str) -> BoardError {
+    match err {
+        cf_ledger::LedgerError::MemoryAlreadySuperseded => {
+            BoardError::Refused("this memory record has already been superseded".to_owned())
+        }
+        cf_ledger::LedgerError::MemoryAlreadyWithdrawn => {
+            BoardError::Refused("this memory record has already been withdrawn".to_owned())
+        }
+        cf_ledger::LedgerError::MemoryCrossProject(_) => BoardError::Refused(cross_project_msg.to_owned()),
+        other => BoardError::Ledger(other),
+    }
 }
 
 /// Returns `true` if `ch` is a Unicode combining diacritical mark that should be stripped during
@@ -791,6 +812,11 @@ pub fn memory_record_view(rec: &MemoryRecord) -> MemoryRecordView {
         verdict: rec.verdict,
         supersedes: rec.supersedes_seq.map(memory_label),
         superseded_by: rec.superseded_by_seq.map(memory_label),
+        superseded_by_author: rec.superseded_by_author.clone(),
+        superseded_by_role: rec.superseded_by_role.clone(),
+        withdrawn_at_ms: rec.withdrawn_at_ms,
+        withdrawn_by_name: rec.withdrawn_by_name.clone(),
+        withdrawn_by_role: rec.withdrawn_by_role.clone(),
         freshness: MemoryFreshness::Unknown,
     }
 }
@@ -982,30 +1008,33 @@ impl Board {
         Ok(live)
     }
 
-    /// Checks whether a Lead has save/supersede authority over `task_id` in `project`.
-    fn lead_can_save_for_task(&self, lead: &Member, project: &Project, task_id: i64) -> Result<bool, BoardError> {
+    /// Returns `true` when `task_id` belongs to one of `lead`'s own open (`in_hand`) or `Reopened`
+    /// features in `project`. Checks `parent_feature_id` FIRST so subtasks under a reassigned or
+    /// closed feature never leak back to the previous Lead via historical `given_by`.
+    fn task_in_lead_open_feature(&self, lead: &Member, project: &Project, task_id: i64) -> Result<bool, BoardError> {
         let Some(task) = self.ledger.task(task_id)?.filter(|t| t.project_id == project.id) else {
             return Ok(false);
         };
-        // Lead's own held or reopened feature.
-        if task.assignee == Some(lead.id) && (in_hand(task.state) || task.state == TaskState::Reopened) {
-            return Ok(true);
-        }
-        // Task owned by this lead.
-        if self.owner_of(&task).is_ok_and(|owner| owner == Party::Member(lead.id)) {
-            return Ok(true);
-        }
-        // Task under one of this lead's features.
+        let is_lead_open_feature = |t: &Task| {
+            t.project_id == project.id
+                && t.assignee == Some(lead.id)
+                && (in_hand(t.state) || t.state == TaskState::Reopened)
+        };
         if let Some(parent_id) = task.parent_feature_id {
-            if self
-                .ledger
-                .task(parent_id)?
-                .is_some_and(|parent| parent.project_id == project.id && parent.assignee == Some(lead.id))
-            {
-                return Ok(true);
-            }
+            return Ok(self.ledger.task(parent_id)?.is_some_and(|parent| is_lead_open_feature(&parent)));
         }
-        Ok(false)
+        Ok(is_lead_open_feature(&task))
+    }
+
+    /// Checks whether a Lead has save authority over `task_id` in `project`.
+    fn lead_can_save_for_task(&self, lead: &Member, project: &Project, task_id: i64) -> Result<bool, BoardError> {
+        if self.task_in_lead_open_feature(lead, project, task_id)? {
+            return Ok(true);
+        }
+        let Some(task) = self.ledger.task(task_id)?.filter(|t| t.project_id == project.id) else {
+            return Ok(false);
+        };
+        Ok(task.parent_feature_id.is_none() && self.owner_of(&task).is_ok_and(|owner| owner == Party::Member(lead.id)))
     }
 
     /// Resolves `(scope, source_task_id)` for [`Board::memory_save`] according to locked `B1`
@@ -1111,50 +1140,124 @@ impl Board {
         }
     }
 
-    /// Validates an optional `supersedes_seq` (`M-<seq>`) for `caller` in `project`, returning the
-    /// internal `project_memory.id` of the target row. Uses a uniform content-free refusal whenever
-    /// the target is absent, cross-project, or outside the caller's current authority (including
-    /// blind-worker scoping), revealing "already superseded" ONLY to an authorized caller.
-    fn authorize_supersedes(
+    /// Pre-lookup eligibility gate for memory maintenance (`m-5044` steps 1–2): hard-refuses
+    /// `Counsel`, `--blind` tasks, and unclassified/unscoped taking callers BEFORE reading any
+    /// memory row or parsing any handle (zero existence oracle).
+    fn require_memory_maintenance_eligible(&self, caller: &Caller) -> Result<(), BoardError> {
+        if matches!(caller, Caller::Member(m) if m.role.is_counsel()) {
+            return Err(BoardError::NotAllowed("Counsel cannot supersede or withdraw project memory".to_owned()));
+        }
+        if self.is_blind_caller(caller)? {
+            return Err(BoardError::NotAllowed("blind tasks cannot supersede or withdraw project memory".to_owned()));
+        }
+        if matches!(caller, Caller::Member(m) if m.role.takes_tasks()) && self.memory_reads_blocked(caller)? {
+            return Err(BoardError::NotAllowed(
+                "project memory maintenance is unavailable for unclassified or unscoped tasks; start a fresh task"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resolves a taking contributor's single currently scoped open task in `project`, or `None`
+    /// when not holding a matching open task.
+    fn taking_caller_current_task_id(
+        &self,
+        member: &Member,
+        project: &Project,
+        resolved_task_id: Option<i64>,
+    ) -> Result<Option<i64>, BoardError> {
+        if let Some(scoped) = member.scope {
+            if let Some(resolved) = resolved_task_id {
+                if resolved != scoped {
+                    return Ok(None);
+                }
+            }
+            let ok = self
+                .ledger
+                .task(scoped)?
+                .is_some_and(|t| t.project_id == project.id && t.assignee == Some(member.id) && in_hand(t.state));
+            return Ok(ok.then_some(scoped));
+        }
+        let open: Vec<Task> =
+            self.ledger.open_tasks_of(member.id)?.into_iter().filter(|t| t.project_id == project.id).collect();
+        match resolved_task_id {
+            Some(resolved) => Ok(open.iter().any(|t| t.id == resolved).then_some(resolved)),
+            None => match open.as_slice() {
+                [sole] => Ok(Some(sole.id)),
+                _ => Ok(None),
+            },
+        }
+    }
+
+    /// Unified `[OE-11]` (`m-5044`) authorization and state-conflict helper enforced identically
+    /// for BOTH supersession (`memory_save`, `task_finish`, `task_check`) AND withdrawal
+    /// (`memory_withdraw`). Returns the target row's internal `project_memory.id`.
+    ///
+    /// Uses a uniform content-free `Refused` whenever the target is invalid, absent, cross-project,
+    /// or outside the caller's authority, revealing "already superseded" / "already withdrawn" ONLY
+    /// AFTER authorization succeeds.
+    fn authorize_memory_maintenance(
         &self,
         caller: &Caller,
         project: &Project,
         resolved_task_id: Option<i64>,
-        supersedes_seq: i64,
+        target_seq: i64,
+        op: MemoryMaintenanceOp,
     ) -> Result<i64, BoardError> {
-        let denied = || refused("cannot supersede the specified memory record");
-        if supersedes_seq <= 0 {
+        // 1–2. Counsel, `--blind`, and unclassified/unscoped taking callers refused BEFORE any read.
+        self.require_memory_maintenance_eligible(caller)?;
+
+        // 3. Uniform content-free refusal for invalid/missing/cross-project/unauthorized targets.
+        let denied = || match op {
+            MemoryMaintenanceOp::Supersede => refused("cannot supersede the specified memory record"),
+            MemoryMaintenanceOp::Withdraw => refused("cannot withdraw the specified memory record"),
+        };
+        if target_seq <= 0 {
             return denied();
         }
-        let Some(target) = self.ledger.memory_get_by_seq(project.id, supersedes_seq)? else {
+        let Some(target) = self.ledger.memory_get_by_seq(project.id, target_seq)? else {
             return denied();
         };
+
+        // 4. Locked `m-5044` permission matrix.
         let authorized = match caller {
             Caller::Person => true,
-            Caller::Member(member) => {
-                if target.author_id != Some(member.id) {
+            Caller::Member(member) if member.standing() && member.role == MemberRole::Chief => {
+                target.author_id.is_some() && !target.author_role.eq_ignore_ascii_case("person")
+            }
+            Caller::Member(member) if member.standing() && member.role == MemberRole::Lead => {
+                if target.scope != MemoryScope::Task {
                     false
-                } else if member.standing() && member.role == MemberRole::Chief {
-                    true
-                } else if member.standing() && member.role == MemberRole::Lead {
-                    match target.source_task_id {
-                        Some(tid) => self.lead_can_save_for_task(member, project, tid)?,
-                        None => false,
-                    }
-                } else if member.role.takes_tasks() {
-                    // Taking contributors (including blind workers) may ONLY supersede their own
-                    // record from their own current scoped task.
-                    resolved_task_id.is_some() && target.source_task_id == resolved_task_id
+                } else if let Some(tid) = target.source_task_id {
+                    let is_own = target.author_id == Some(member.id);
+                    let is_taking_contrib = target.author_id.is_some()
+                        && MemberRole::from_stored_word(&target.author_role).is_some_and(MemberRole::takes_tasks);
+                    (is_own || is_taking_contrib) && self.task_in_lead_open_feature(member, project, tid)?
                 } else {
                     false
                 }
             }
+            Caller::Member(member) if member.role.takes_tasks() => {
+                let current_task_id = self.taking_caller_current_task_id(member, project, resolved_task_id)?;
+                target.author_id == Some(member.id)
+                    && target.scope == MemoryScope::Task
+                    && target.source_task_id.is_some()
+                    && current_task_id.is_some()
+                    && target.source_task_id == current_task_id
+            }
+            Caller::Member(_) => false,
         };
         if !authorized {
             return denied();
         }
+
+        // 5. State conflict rejection (ONLY after authorization succeeds).
         if target.superseded_by_seq.is_some() {
             return refused("this memory record has already been superseded");
+        }
+        if target.withdrawn_at_ms.is_some() {
+            return refused("this memory record has already been withdrawn");
         }
         Ok(target.id)
     }
@@ -1174,6 +1277,9 @@ impl Board {
         if matches!(caller, Caller::Member(m) if m.role.is_counsel()) {
             return Err(BoardError::NotAllowed("Counsel cannot publish to project memory".to_owned()));
         }
+        if input.supersedes_seq.is_some() && self.is_blind_caller(caller)? {
+            return Err(BoardError::NotAllowed("blind tasks cannot supersede or withdraw project memory".to_owned()));
+        }
         validate_kind_fields(input.kind, input.attempt, input.verdict)?;
         let summary = input.summary.map(validate_memory_summary).transpose()?;
         let basis = input.basis.unwrap_or_default();
@@ -1192,9 +1298,18 @@ impl Board {
                 Caller::Person => Caller::Person,
                 Caller::Member(m) => Caller::Member(self.revalidate_active_member(m, &live_project)?),
             };
+            if input.supersedes_seq.is_some() {
+                self.require_memory_maintenance_eligible(&live_caller)?;
+            }
             let (scope, source_task_id) = self.resolve_save_scope(&live_caller, &live_project, input.task_id)?;
             let supersedes_id = match input.supersedes_seq {
-                Some(seq) => Some(self.authorize_supersedes(&live_caller, &live_project, source_task_id, seq)?),
+                Some(seq) => Some(self.authorize_memory_maintenance(
+                    &live_caller,
+                    &live_project,
+                    source_task_id,
+                    seq,
+                    MemoryMaintenanceOp::Supersede,
+                )?),
                 None => None,
             };
             let (author_id, author_name, author_role) = author_snapshot(&live_caller);
@@ -1219,16 +1334,58 @@ impl Board {
                     verdict: input.verdict,
                     supersedes_id,
                 })
-                .map_err(|err| match err {
-                    cf_ledger::LedgerError::MemoryAlreadySuperseded => {
-                        BoardError::Refused("this memory record has already been superseded".to_owned())
-                    }
-                    cf_ledger::LedgerError::MemoryCrossProject(_) => {
-                        BoardError::Refused("cannot save memory referencing another project".to_owned())
-                    }
-                    other => BoardError::Ledger(other),
-                })?;
+                .map_err(|err| map_memory_ledger_err(err, "cannot save memory referencing another project"))?;
             Ok(saved_ack(&record))
+        })
+    }
+
+    /// Explicitly withdraws one project-scoped CF4 Memory entry (`BoardCall::MemoryWithdraw`,
+    /// `[OE-11]`), hiding it from default search while preserving immutable original author and
+    /// modifier identity in `--history`. Returns a non-sensitive [`MemoryWithdrawnAck`] (NEVER
+    /// containing `summary`).
+    pub fn memory_withdraw(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        handle_seq: i64,
+    ) -> Result<MemoryWithdrawnAck, BoardError> {
+        if project.archived {
+            return refused("this project is archived: memory cannot be withdrawn while a project is archived");
+        }
+        if matches!(caller, Caller::Member(m) if m.role.is_counsel()) {
+            return Err(BoardError::NotAllowed("Counsel cannot supersede or withdraw project memory".to_owned()));
+        }
+        self.ledger.atomic(|| {
+            let live_project = self
+                .ledger
+                .project(project.id)?
+                .ok_or_else(|| BoardError::NotFound("this project is no longer on this board".to_owned()))?;
+            if live_project.archived {
+                return refused("this project is archived: memory cannot be withdrawn while a project is archived");
+            }
+            let live_caller = match caller {
+                Caller::Person => Caller::Person,
+                Caller::Member(m) => Caller::Member(self.revalidate_active_member(m, &live_project)?),
+            };
+            let target_id = self.authorize_memory_maintenance(
+                &live_caller,
+                &live_project,
+                None,
+                handle_seq,
+                MemoryMaintenanceOp::Withdraw,
+            )?;
+            let (_, actor_name, actor_role) = author_snapshot(&live_caller);
+            let now = self.now();
+            let record = self
+                .ledger
+                .memory_withdraw(live_project.id, target_id, now, &actor_name, &actor_role)
+                .map_err(|err| map_memory_ledger_err(err, "cannot withdraw the specified memory record"))?;
+            Ok(MemoryWithdrawnAck {
+                handle: memory_label(record.seq),
+                withdrawn_at_ms: record.withdrawn_at_ms.unwrap_or(now),
+                withdrawn_by_name: record.withdrawn_by_name.unwrap_or(actor_name),
+                withdrawn_by_role: record.withdrawn_by_role.unwrap_or(actor_role),
+            })
         })
     }
 
@@ -1238,6 +1395,7 @@ impl Board {
         &self,
         caller: &Caller,
         project_id: i64,
+        source_task_id: i64,
         origin: MemoryOrigin,
         contrib: &MemoryContribution,
     ) -> Result<PreparedTaskMemory, BoardError> {
@@ -1261,8 +1419,25 @@ impl Board {
                 Caller::Member(live)
             }
         };
+        if contrib.supersedes.is_some() {
+            self.require_memory_maintenance_eligible(&live_caller)?;
+        }
         validate_kind_fields(contrib.kind, contrib.attempt, contrib.verdict)?;
         let summary = contrib.summary.as_deref().map(validate_memory_summary).transpose()?;
+        let supersedes_id = match contrib.supersedes.as_deref() {
+            Some(raw) => {
+                let seq = parse_memory_label(raw)
+                    .ok_or_else(|| BoardError::Refused("invalid memory handle; expected M-<n>".to_owned()))?;
+                Some(self.authorize_memory_maintenance(
+                    &live_caller,
+                    &project,
+                    Some(source_task_id),
+                    seq,
+                    MemoryMaintenanceOp::Supersede,
+                )?)
+            }
+            None => None,
+        };
         let (author_id, author_name, author_role) = author_snapshot(&live_caller);
         Ok(PreparedTaskMemory {
             project_id: project.id,
@@ -1277,6 +1452,7 @@ impl Board {
             basis: contrib.basis.unwrap_or_default(),
             attempt: contrib.attempt,
             verdict: contrib.verdict,
+            supersedes_id,
         })
     }
 
@@ -1289,25 +1465,27 @@ impl Board {
         task_outcome: TaskOutcome,
         now_ms: u64,
     ) -> Result<MemoryRecord, BoardError> {
-        Ok(self.ledger.memory_add(&NewMemoryRecord {
-            project_id: prepared.project_id,
-            author_id: prepared.author_id,
-            author_name: &prepared.author_name,
-            author_role: &prepared.author_role,
-            created_at_ms: now_ms,
-            origin: prepared.origin,
-            scope: MemoryScope::Task,
-            source_task_id: Some(source_task_id),
-            kind: prepared.kind,
-            topic: prepared.topic,
-            summary: prepared.summary.as_deref(),
-            limitation: prepared.limitation,
-            basis: prepared.basis,
-            task_outcome: Some(task_outcome),
-            attempt: prepared.attempt,
-            verdict: prepared.verdict,
-            supersedes_id: None,
-        })?)
+        self.ledger
+            .memory_add(&NewMemoryRecord {
+                project_id: prepared.project_id,
+                author_id: prepared.author_id,
+                author_name: &prepared.author_name,
+                author_role: &prepared.author_role,
+                created_at_ms: now_ms,
+                origin: prepared.origin,
+                scope: MemoryScope::Task,
+                source_task_id: Some(source_task_id),
+                kind: prepared.kind,
+                topic: prepared.topic,
+                summary: prepared.summary.as_deref(),
+                limitation: prepared.limitation,
+                basis: prepared.basis,
+                task_outcome: Some(task_outcome),
+                attempt: prepared.attempt,
+                verdict: prepared.verdict,
+                supersedes_id: prepared.supersedes_id,
+            })
+            .map_err(|err| map_memory_ledger_err(err, "cannot save memory referencing another project"))
     }
 
     /// Pre-authorized project-local search over CF4 Memory (`m-4627`).
@@ -1463,7 +1641,9 @@ impl Board {
             if rec.project_id != live_project.id || !seen_ids.insert(rec.id) {
                 continue;
             }
-            if !query.history && (rec.superseded_by_seq.is_some() || rec.source_task_cancelled) {
+            if !query.history
+                && (rec.superseded_by_seq.is_some() || rec.source_task_cancelled || rec.withdrawn_at_ms.is_some())
+            {
                 continue;
             }
             if let Some(seq) = query.handle_seq {

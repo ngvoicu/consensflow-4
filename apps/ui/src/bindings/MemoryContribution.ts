@@ -30,4 +30,9 @@ attempt?: MemoryAttempt,
 /**
  * Required iff `kind == MemoryKind::Verification`.
  */
-verdict?: MemoryVerdict, };
+verdict?: MemoryVerdict, 
+/**
+ * Optional project-local handle (`M-<seq>`) of an earlier authorized memory record that this
+ * contribution atomically supersedes in the same transaction (`[OE-11]`).
+ */
+supersedes?: string, };

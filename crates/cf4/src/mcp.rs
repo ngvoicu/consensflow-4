@@ -398,6 +398,7 @@ mod tests {
                 "say",
                 "memory_search",
                 "memory_save",
+                "memory_withdraw",
                 "spec_list",
                 "spec_get"
             ]
@@ -760,6 +761,7 @@ mod tests {
                 "say",
                 "memory_search",
                 "memory_save",
+                "memory_withdraw",
                 "spec_list",
                 "spec_get",
                 "spec_create",
@@ -822,6 +824,7 @@ mod tests {
                 "say",
                 "memory_search",
                 "memory_save",
+                "memory_withdraw",
                 "spec_list",
                 "spec_get",
                 "spec_create",
@@ -1410,6 +1413,11 @@ mod tests {
             json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"memory_save","arguments":{"kind":"finding","topic":"risk","task_id":"VALUE_CANARY"}}}),
             json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"task_new","arguments":{"title":"t","brief":"b","checks":["VALUE_CANARY"]}}}),
             json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"task_edit","arguments":{"task_id":"T-1","checks":["VALUE_CANARY"]}}}),
+            json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"memory_withdraw","arguments":{"handle":"VALUE_CANARY"}}}),
+            json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"memory_withdraw","arguments":{"handle":"M-1","PRIVATE_KEY_CANARY":"VALUE_CANARY"}}}),
+            json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"memory_withdraw","arguments":["VALUE_CANARY"]}}),
+            json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"memory_withdraw","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"task_check","arguments":{"task_id":"T-1","what":"ok","memory":{"kind":"finding","topic":"risk","supersedes":"VALUE_CANARY"}}}}),
         ];
         let answers = talk_as(MemberRole::Chief, &lines, &mut |call| {
             panic!("invalid W2B MCP call should fail before reaching board: {call:?}");
@@ -1421,6 +1429,56 @@ mod tests {
             for canary in canaries {
                 assert!(!text.contains(canary), "MCP error {idx} leaked canary {canary:?}: {text}");
             }
+        }
+
+        // Counsel MCP server hides and refuses `memory_withdraw` locally before reaching the board.
+        let counsel_answers = talk_as(
+            MemberRole::Counsel,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_withdraw","arguments":{"handle":"M-1"}}}),
+            ],
+            &mut |call| panic!("Counsel memory_withdraw must fail before reaching board: {call:?}"),
+        );
+        let counsel_names: Vec<&str> = counsel_answers[0]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(!counsel_names.contains(&"memory_withdraw"), "Counsel must hide memory_withdraw: {counsel_names:?}");
+        assert_eq!(counsel_answers[1]["result"]["isError"], json!(true));
+        assert_eq!(counsel_answers[1]["result"]["_meta"]["errorCode"], json!("UNKNOWN_TOOL"));
+
+        // Explicit `memory.supersedes: null` and misplaced top-level `supersedes` on BOTH
+        // `task_finish` and `task_check` MUST fail before reaching the board (0 calls) with zero echo.
+        let finish_rejected = talk_as(
+            MemberRole::Worker,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"task_finish","arguments":{"result":"done","memory":{"kind":"finding","topic":"risk","supersedes":null}}}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_finish","arguments":{"result":"done","supersedes":"M-1","memory":{"kind":"finding","topic":"risk"}}}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_finish","arguments":{"result":"done","supersedes":"VALUE_CANARY"}}}),
+            ],
+            &mut |call| panic!("invalid task_finish supersedes must fail before reaching board: {call:?}"),
+        );
+        for ans in &finish_rejected {
+            assert_eq!(ans["result"]["isError"], json!(true), "{ans}");
+            assert_eq!(ans["result"]["_meta"]["errorCode"], json!("INVALID_ARGUMENT"), "{ans}");
+            assert!(!ans.to_string().contains("VALUE_CANARY"), "{ans}");
+        }
+        let check_rejected = talk_as(
+            MemberRole::Chief,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"task_check","arguments":{"task_id":"T-1","what":"ok","memory":{"kind":"finding","topic":"risk","supersedes":null}}}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_check","arguments":{"task_id":"T-1","what":"ok","supersedes":"M-1","memory":{"kind":"finding","topic":"risk"}}}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_check","arguments":{"task_id":"T-1","what":"ok","supersedes":"VALUE_CANARY"}}}),
+            ],
+            &mut |call| panic!("invalid task_check supersedes must fail before reaching board: {call:?}"),
+        );
+        for ans in &check_rejected {
+            assert_eq!(ans["result"]["isError"], json!(true), "{ans}");
+            assert_eq!(ans["result"]["_meta"]["errorCode"], json!("INVALID_ARGUMENT"), "{ans}");
+            assert!(!ans.to_string().contains("VALUE_CANARY"), "{ans}");
         }
     }
 

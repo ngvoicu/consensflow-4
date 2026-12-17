@@ -30,7 +30,7 @@ pub use lease::{DesktopLeaseHolder, DesktopLeaseSnapshot, DesktopLeaseWaiter};
 pub use memory::{
     memory_label, parse_memory_label, MemoryAttempt, MemoryBasis, MemoryContribution, MemoryFreshness, MemoryKind,
     MemoryLimitation, MemoryOrigin, MemoryRecordView, MemorySavedAck, MemoryScope, MemorySearchHit, MemoryTopic,
-    MemoryVerdict, MEMORY_QUERY_MAX_BYTES, MEMORY_QUERY_MAX_TERMS, MEMORY_SEARCH_DEFAULT_LIMIT,
+    MemoryVerdict, MemoryWithdrawnAck, MEMORY_QUERY_MAX_BYTES, MEMORY_QUERY_MAX_TERMS, MEMORY_SEARCH_DEFAULT_LIMIT,
     MEMORY_SEARCH_MAX_LIMIT, MEMORY_SUMMARY_MAX_BYTES, TASK_CHECKS_MAX,
 };
 pub use models::{Freshness, ModelChoice, ModelListing};

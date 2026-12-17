@@ -2098,6 +2098,15 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             out.push_str(").\n");
             out
         }
+        BoardReply::MemoryWithdrawn { withdrawn } => {
+            format!(
+                "Withdrew {} (at {} by {} ({})).\n",
+                withdrawn.handle,
+                cf_engine::history::utc_seconds(withdrawn.withdrawn_at_ms),
+                withdrawn.withdrawn_by_name,
+                withdrawn.withdrawn_by_role,
+            )
+        }
         BoardReply::MemorySearch { hits, total_matched, truncated } => {
             if hits.is_empty() {
                 return "No matching project memory.\n".to_owned();
@@ -2110,8 +2119,9 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
                     cf_proto::MemoryScope::Task => match &r.source_task_id {
                         Some(tid) if r.source_cancelled => format!("{tid} (cancelled)"),
                         Some(tid) => tid.clone(),
-                        None if r.source_removed => "task (removed)".to_owned(),
-                        None => "task".to_owned(),
+                        None if r.source_cancelled => "detached (cancelled task removed)".to_owned(),
+                        None if r.source_removed => "detached (removed)".to_owned(),
+                        None => "detached".to_owned(),
                     },
                 };
                 let _ = writeln!(
@@ -2130,7 +2140,8 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
                 };
                 let _ = writeln!(
                     out,
-                    "  origin: {} · basis: {basis_label} · limitation: {} · freshness: {}",
+                    "  saved: {} · origin: {} · basis: {basis_label} · limitation: {} · freshness: {}",
+                    cf_engine::history::utc_seconds(r.created_at_ms),
                     r.origin.word(),
                     r.limitation.word(),
                     r.freshness.word(),
@@ -2149,7 +2160,21 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
                     status_parts.push(format!("supersedes: {prev}"));
                 }
                 if let Some(next) = &r.superseded_by {
-                    status_parts.push(format!("superseded by: {next}"));
+                    match (r.superseded_by_author.as_deref(), r.superseded_by_role.as_deref()) {
+                        (Some(author), Some(role)) => {
+                            status_parts.push(format!("superseded by: {next} ({author}, {role})"))
+                        }
+                        (Some(author), None) => status_parts.push(format!("superseded by: {next} ({author})")),
+                        _ => status_parts.push(format!("superseded by: {next}")),
+                    }
+                }
+                if let Some(at_ms) = r.withdrawn_at_ms {
+                    let at = cf_engine::history::utc_seconds(at_ms);
+                    match (r.withdrawn_by_name.as_deref(), r.withdrawn_by_role.as_deref()) {
+                        (Some(name), Some(role)) => status_parts.push(format!("withdrawn: {at} by {name} ({role})")),
+                        (Some(name), None) => status_parts.push(format!("withdrawn: {at} by {name}")),
+                        _ => status_parts.push(format!("withdrawn: {at}")),
+                    }
                 }
                 if !status_parts.is_empty() {
                     let _ = writeln!(out, "  {}", status_parts.join(" · "));
@@ -6831,7 +6856,7 @@ mod tests {
     fn memory_search_saved_ack_and_task_checks_blind_render_honestly() {
         use cf_proto::{
             MemoryBasis, MemoryFreshness, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryRecordView, MemorySavedAck,
-            MemoryScope, MemorySearchHit, MemoryTopic, MemoryVerdict,
+            MemoryScope, MemorySearchHit, MemoryTopic, MemoryVerdict, MemoryWithdrawnAck,
         };
 
         let search_reply = BoardReply::MemorySearch {
@@ -6841,7 +6866,7 @@ mod tests {
                         handle: "M-3".to_owned(),
                         author: "r1".to_owned(),
                         author_role: "reviewer".to_owned(),
-                        created_at_ms: 1_000,
+                        created_at_ms: 1_764_672_069_000,
                         origin: MemoryOrigin::Finish,
                         scope: MemoryScope::Task,
                         source_task_id: Some("T-5".to_owned()),
@@ -6857,6 +6882,11 @@ mod tests {
                         verdict: Some(MemoryVerdict::Pass),
                         supersedes: Some("M-1".to_owned()),
                         superseded_by: None,
+                        superseded_by_author: None,
+                        superseded_by_role: None,
+                        withdrawn_at_ms: None,
+                        withdrawn_by_name: None,
+                        withdrawn_by_role: None,
                         freshness: MemoryFreshness::Unknown,
                     },
                     matched_terms: vec!["auth".to_owned(), "suite".to_owned()],
@@ -6866,7 +6896,7 @@ mod tests {
                         handle: "M-2".to_owned(),
                         author: "chief".to_owned(),
                         author_role: "chief".to_owned(),
-                        created_at_ms: 900,
+                        created_at_ms: 1_764_672_000_000,
                         origin: MemoryOrigin::Save,
                         scope: MemoryScope::Task,
                         source_task_id: None,
@@ -6882,6 +6912,71 @@ mod tests {
                         verdict: None,
                         supersedes: None,
                         superseded_by: Some("M-4".to_owned()),
+                        superseded_by_author: Some("lead1".to_owned()),
+                        superseded_by_role: Some("lead".to_owned()),
+                        withdrawn_at_ms: None,
+                        withdrawn_by_name: None,
+                        withdrawn_by_role: None,
+                        freshness: MemoryFreshness::Unknown,
+                    },
+                    matched_terms: Vec::new(),
+                },
+                MemorySearchHit {
+                    record: MemoryRecordView {
+                        handle: "M-5".to_owned(),
+                        author: "w1".to_owned(),
+                        author_role: "worker".to_owned(),
+                        created_at_ms: 1_764_672_010_000,
+                        origin: MemoryOrigin::Finish,
+                        scope: MemoryScope::Task,
+                        source_task_id: None,
+                        source_removed: true,
+                        source_cancelled: true,
+                        kind: MemoryKind::Finding,
+                        topic: MemoryTopic::Gap,
+                        summary: Some("Cancelled task finding".to_owned()),
+                        limitation: MemoryLimitation::Partial,
+                        basis: MemoryBasis::Reported,
+                        task_outcome: None,
+                        attempt: None,
+                        verdict: None,
+                        supersedes: None,
+                        superseded_by: None,
+                        superseded_by_author: None,
+                        superseded_by_role: None,
+                        withdrawn_at_ms: Some(1_764_672_120_000),
+                        withdrawn_by_name: Some("you".to_owned()),
+                        withdrawn_by_role: Some("person".to_owned()),
+                        freshness: MemoryFreshness::Unknown,
+                    },
+                    matched_terms: Vec::new(),
+                },
+                MemorySearchHit {
+                    record: MemoryRecordView {
+                        handle: "M-6".to_owned(),
+                        author: "w2".to_owned(),
+                        author_role: "worker".to_owned(),
+                        created_at_ms: 0,
+                        origin: MemoryOrigin::Save,
+                        scope: MemoryScope::Task,
+                        source_task_id: None,
+                        source_removed: false,
+                        source_cancelled: false,
+                        kind: MemoryKind::Decision,
+                        topic: MemoryTopic::Choice,
+                        summary: None,
+                        limitation: MemoryLimitation::Unknown,
+                        basis: MemoryBasis::Reported,
+                        task_outcome: None,
+                        attempt: None,
+                        verdict: None,
+                        supersedes: None,
+                        superseded_by: None,
+                        superseded_by_author: None,
+                        superseded_by_role: None,
+                        withdrawn_at_ms: None,
+                        withdrawn_by_name: None,
+                        withdrawn_by_role: None,
                         freshness: MemoryFreshness::Unknown,
                     },
                     matched_terms: Vec::new(),
@@ -6892,6 +6987,7 @@ mod tests {
         };
         let rendered = reply(&search_reply);
         assert!(rendered.contains("M-3  verification · test  by r1 (reviewer)  scope: T-5 (cancelled)"), "{rendered}");
+        assert!(rendered.contains("saved: 2025-12-02 10:41:09 UTC"), "{rendered}");
         assert!(rendered.contains("basis: author observed"), "{rendered}");
         assert!(!rendered.to_ascii_lowercase().contains("host verified"), "{rendered}");
         assert!(rendered.contains("freshness: unknown"), "{rendered}");
@@ -6899,10 +6995,14 @@ mod tests {
         assert!(rendered.contains("outcome: partial · verdict: pass · supersedes: M-1"), "{rendered}");
         assert!(rendered.contains("matched: auth, suite"), "{rendered}");
         assert!(rendered.contains("Auth suite passed locally on macOS."), "{rendered}");
-        assert!(rendered.contains("scope: task (removed)"), "{rendered}");
+        assert!(rendered.contains("scope: detached (removed)"), "{rendered}");
         assert!(rendered.contains("basis: reported"), "{rendered}");
-        assert!(rendered.contains("superseded by: M-4"), "{rendered}");
-        assert!(rendered.contains("Showing 2 of 7 matching entries"), "{rendered}");
+        assert!(rendered.contains("superseded by: M-4 (lead1, lead)"), "{rendered}");
+        assert!(rendered.contains("scope: detached (cancelled task removed)"), "{rendered}");
+        assert!(rendered.contains("withdrawn: 2025-12-02 10:42:00 UTC by you (person)"), "{rendered}");
+        assert!(rendered.contains("M-6  decision · choice  by w2 (worker)  scope: detached\n"), "{rendered}");
+        assert!(rendered.contains("saved: 1970-01-01 00:00:00 UTC"), "{rendered}");
+        assert!(rendered.contains("Showing 4 of 7 matching entries"), "{rendered}");
 
         // `MemorySaved` confirmation NEVER echoes any summary.
         let saved_reply = BoardReply::MemorySaved {
@@ -6917,6 +7017,17 @@ mod tests {
             },
         };
         assert_eq!(reply(&saved_reply), "Saved M-9 (decision · choice · T-2 · supersedes M-8).\n");
+
+        // `MemoryWithdrawn` confirmation renders UTC time and actor identity cleanly without any summary.
+        let withdrawn_reply = BoardReply::MemoryWithdrawn {
+            withdrawn: MemoryWithdrawnAck {
+                handle: "M-5".to_owned(),
+                withdrawn_at_ms: 1_764_672_120_000,
+                withdrawn_by_name: "lead1".to_owned(),
+                withdrawn_by_role: "lead".to_owned(),
+            },
+        };
+        assert_eq!(reply(&withdrawn_reply), "Withdrew M-5 (at 2025-12-02 10:42:00 UTC by lead1 (lead)).\n");
 
         // `TaskView` keeps `Needs:` and `Checks:` distinct when an ID is in both, and shows blind status.
         let tv = TaskView {

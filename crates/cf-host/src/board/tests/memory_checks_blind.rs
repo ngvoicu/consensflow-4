@@ -105,6 +105,13 @@ fn saved_ack(reply: BoardReply) -> cf_proto::MemorySavedAck {
     }
 }
 
+fn withdrawn_ack(reply: BoardReply) -> cf_proto::MemoryWithdrawnAck {
+    match reply {
+        BoardReply::MemoryWithdrawn { withdrawn } => withdrawn,
+        other => panic!("expected MemoryWithdrawn reply, got {other:?}"),
+    }
+}
+
 fn expect_task(reply: BoardReply) -> cf_proto::TaskView {
     match reply {
         BoardReply::Task { task } => task,
@@ -563,6 +570,7 @@ async fn oe07_locked_b1_permissions_secret_and_prose_validation_atomicity_and_hy
         limitation: None,
         attempt: None,
         verdict: None,
+        supersedes: None,
     };
     assert!(matches!(
         rt.handle(
@@ -702,6 +710,7 @@ async fn oe07_locked_b1_permissions_secret_and_prose_validation_atomicity_and_hy
                     limitation: None,
                     attempt: None,
                     verdict: None,
+                    supersedes: None,
                 }),
             },
         )
@@ -722,6 +731,7 @@ async fn oe07_locked_b1_permissions_secret_and_prose_validation_atomicity_and_hy
             limitation: Some(MemoryLimitation::Partial),
             attempt: Some(MemoryAttempt::Succeeded),
             verdict: None,
+            supersedes: None,
         }),
     };
     let fin1 = rt.handle(Some(&w1_grant), Some("b1"), None, Some("op-good-finish"), finish_call.clone()).unwrap();
@@ -775,6 +785,7 @@ async fn oe07_locked_b1_permissions_secret_and_prose_validation_atomicity_and_hy
                     limitation: None,
                     attempt: None,
                     verdict: None,
+                    supersedes: None,
                 }),
             },
         ),
@@ -795,6 +806,7 @@ async fn oe07_locked_b1_permissions_secret_and_prose_validation_atomicity_and_hy
             limitation: Some(MemoryLimitation::Sample),
             attempt: None,
             verdict: Some(MemoryVerdict::Pass),
+            supersedes: None,
         }),
     };
     let chk1 = rt.handle(Some(&chief_grant), Some("b1"), None, Some("op-good-check"), check_call.clone()).unwrap();
@@ -1755,17 +1767,18 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
             first_err_msg = Some(msg);
         }
     }
-    // Blind worker cannot supersede Chief's M-1 (content-free refusal).
-    assert!(matches!(
-        rt.handle(
-            Some(&rev1_grant),
-            Some("blindproj"),
-            None,
-            None,
-            memory_save_call(MemoryKind::Finding, MemoryTopic::Gap, Some("probe M-1"), None, Some("M-1")),
-        ),
-        Err(BoardError::Refused(_))
-    ));
+    // Blind worker cannot supersede Chief's M-1 or withdraw ANY handle (hard-denied with uniform
+    // BLIND_DENIED NotAllowed BEFORE lookup or receipt replay, `m-5044` rule #6).
+    for probe in [
+        memory_save_call(MemoryKind::Finding, MemoryTopic::Gap, Some("probe M-1"), None, Some("M-1")),
+        BoardCall::MemoryWithdraw { handle: "M-1".to_owned() },
+    ] {
+        let err = rt.handle(Some(&rev1_grant), Some("blindproj"), None, None, probe).unwrap_err();
+        let BoardError::NotAllowed(msg) = err else {
+            panic!("expected NotAllowed for blind maintenance probe, got {err:?}");
+        };
+        assert_eq!(Some(msg), first_err_msg, "blind maintenance denial must match uniform BLIND_DENIED");
+    }
 
     // Allowed calls for blind worker: Show (strict neutral blind_board_view), own TaskShow (neutral),
     // Say strictly to own owner (chief), and MemorySave on own blind task.
@@ -1913,6 +1926,7 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
                     limitation: Some(MemoryLimitation::NoneStated),
                     attempt: None,
                     verdict: Some(MemoryVerdict::Pass),
+                    supersedes: None,
                 }),
             },
         )
@@ -2881,6 +2895,37 @@ async fn t1507_b5_host_w2b_string_handle_and_id_errors_never_echo_canaries() {
             task_id: Some(canary.to_owned()),
             supersedes: None,
         },
+        BoardCall::MemoryWithdraw { handle: canary.to_owned() },
+        BoardCall::TaskFinish {
+            task_id: Some(existing.id.clone()),
+            result: "done".to_owned(),
+            outcome: None,
+            memory: Some(MemoryContribution {
+                kind: MemoryKind::Finding,
+                topic: MemoryTopic::Risk,
+                summary: Some("safe note".to_owned()),
+                basis: None,
+                limitation: None,
+                attempt: None,
+                verdict: None,
+                supersedes: Some(canary.to_owned()),
+            }),
+        },
+        BoardCall::TaskCheck {
+            task_id: existing.id.clone(),
+            what: "checked".to_owned(),
+            outcome: None,
+            memory: Some(MemoryContribution {
+                kind: MemoryKind::Finding,
+                topic: MemoryTopic::Risk,
+                summary: Some("safe note".to_owned()),
+                basis: None,
+                limitation: None,
+                attempt: None,
+                verdict: None,
+                supersedes: Some(canary.to_owned()),
+            }),
+        },
         BoardCall::TaskNew {
             title: "Check".to_owned(),
             brief: "Brief".to_owned(),
@@ -2903,4 +2948,516 @@ async fn t1507_b5_host_w2b_string_handle_and_id_errors_never_echo_canaries() {
         let msg = err.to_string();
         assert!(!msg.contains(canary), "host error {idx} leaked canary {canary:?}: {msg}");
     }
+}
+
+/// `[OE-11]` execution-safe deduplication invariants over real `BoardRuntime`:
+/// 1. Exact `op_id` retry of `MemorySave`, `MemoryWithdraw`, `TaskFinish(memory)`, and
+///    `TaskCheck(memory)` replays the exact same `M-n`/ack with zero duplicate rows.
+/// 2. Rework re-run on the same `T-n` with identical author, task, summary, and verdict creates a
+///    DISTINCT `M-n`.
+/// 3. Independent verification with identical summary and verdict creates a DISTINCT `M-n`.
+/// 4. Changed outcome, verdict, or limitation creates a DISTINCT `M-n`.
+/// 5. Missing/uncertain `op_id` (`None`) creates DISTINCT `M-n` records (never collapses).
+#[tokio::test]
+async fn oe11_five_execution_safe_deduplication_invariants_over_board_runtime() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::at(NOW));
+    let rt = make_runtime(tmp.path(), Arc::clone(&clock));
+    let p = project_with_chief(&rt, tmp.path(), "dedup");
+    let chief = rt.board.ledger().member_by_name(p.id, "chief").unwrap().unwrap();
+    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let rev1 = member_on(&rt, &p, "rev1", MemberRole::Reviewer, "mock", None, None);
+    let chief_grant = issue_grant(&rt, &chief, None, "dedup-chief");
+    let lead_grant = issue_grant(&rt, &lead, None, "dedup-lead");
+
+    // Invariant 1: Exact `op_id` retry of MemorySave, MemoryWithdraw, TaskFinish(memory), TaskCheck(memory).
+    let save_call =
+        memory_save_call(MemoryKind::Decision, MemoryTopic::Choice, Some("Use deterministic op_id replay"), None, None);
+    let s1 =
+        saved_ack(rt.handle(Some(&chief_grant), Some("dedup"), None, Some("op-save-1"), save_call.clone()).unwrap());
+    clock.advance(25);
+    let s2 = saved_ack(rt.handle(Some(&chief_grant), Some("dedup"), None, Some("op-save-1"), save_call).unwrap());
+    assert_eq!(s1, s2, "MemorySave op_id retry must return identical ack");
+    assert_eq!(rt.board.ledger().memory_list_project(p.id).unwrap().len(), 1);
+
+    let wd_call = BoardCall::MemoryWithdraw { handle: s1.handle.clone() };
+    let w_ack1 =
+        withdrawn_ack(rt.handle(Some(&chief_grant), Some("dedup"), None, Some("op-wd-1"), wd_call.clone()).unwrap());
+    clock.advance(25);
+    let w_ack2 = withdrawn_ack(rt.handle(Some(&chief_grant), Some("dedup"), None, Some("op-wd-1"), wd_call).unwrap());
+    assert_eq!(w_ack1, w_ack2, "MemoryWithdraw op_id retry must return identical ack instead of already-withdrawn");
+
+    // Invariant 2: Rework re-run on same T-n with IDENTICAL author, task, summary, and verdict -> DISTINCT M-n!
+    let feat = expect_task(
+        rt.handle(
+            Some(&chief_grant),
+            Some("dedup"),
+            None,
+            None,
+            task_new_call("Feature", "Build", Some("lead1"), None, None, None, None, false),
+        )
+        .unwrap(),
+    );
+    let t1 = expect_task(
+        rt.handle(
+            Some(&lead_grant),
+            Some("dedup"),
+            None,
+            None,
+            task_new_call("Run check", "Verify cache", Some("w1"), None, None, None, None, false),
+        )
+        .unwrap(),
+    );
+    let t1_id = parse_label('T', &t1.id).unwrap();
+    let w1_grant = issue_grant(&rt, &w1, Some(t1_id), "dedup-w1");
+
+    let identical_contrib = MemoryContribution {
+        kind: MemoryKind::Verification,
+        topic: MemoryTopic::Test,
+        summary: Some("Cache suite verified on staging".to_owned()),
+        basis: Some(MemoryBasis::Observed),
+        limitation: Some(MemoryLimitation::Sample),
+        attempt: None,
+        verdict: Some(MemoryVerdict::Pass),
+        supersedes: None,
+    };
+    let fin_call_1 = BoardCall::TaskFinish {
+        task_id: Some(t1.id.clone()),
+        result: "Run 1 complete".to_owned(),
+        outcome: Some(TaskOutcome::Success),
+        memory: Some(identical_contrib.clone()),
+    };
+    let fin_r1 = rt.handle(Some(&w1_grant), Some("dedup"), None, Some("op-fin-1"), fin_call_1.clone()).unwrap();
+    let fin_r1_retry = rt.handle(Some(&w1_grant), Some("dedup"), None, Some("op-fin-1"), fin_call_1).unwrap();
+    assert_eq!(fin_r1, fin_r1_retry, "TaskFinish(memory) op_id retry must replay cleanly");
+    let count_after_run1 = rt.board.ledger().memory_list_project(p.id).unwrap().len();
+
+    // Send T-1 back for rework and finish AGAIN with identical author, task, summary, and verdict!
+    let _ = rt
+        .handle(
+            Some(&lead_grant),
+            Some("dedup"),
+            None,
+            None,
+            BoardCall::TaskRework { task_id: t1.id.clone(), note: "Re-run after config change".to_owned() },
+        )
+        .unwrap();
+    clock.advance(25);
+    let _ = rt
+        .handle(
+            Some(&w1_grant),
+            Some("dedup"),
+            None,
+            Some("op-fin-2"),
+            BoardCall::TaskFinish {
+                task_id: Some(t1.id.clone()),
+                result: "Run 2 complete".to_owned(),
+                outcome: Some(TaskOutcome::Success),
+                memory: Some(identical_contrib.clone()),
+            },
+        )
+        .unwrap();
+    let rows_after_rework = rt.board.ledger().memory_list_project(p.id).unwrap();
+    assert_eq!(rows_after_rework.len(), count_after_run1 + 1, "rework re-run must create a DISTINCT M-n");
+    assert_ne!(rows_after_rework[0].seq, rows_after_rework[1].seq);
+    assert_eq!(rows_after_rework[0].source_task_id, Some(t1_id));
+    assert_eq!(rows_after_rework[1].source_task_id, Some(t1_id));
+    assert_eq!(rows_after_rework[0].author_id, rows_after_rework[1].author_id);
+    assert_eq!(rows_after_rework[0].summary, rows_after_rework[1].summary);
+    assert_eq!(rows_after_rework[0].verdict, rows_after_rework[1].verdict);
+
+    // Finish feature + TaskCheck(memory) op_id retry.
+    let _ = rt
+        .handle(Some(&lead_grant), Some("dedup"), None, None, BoardCall::TaskAccept { task_id: t1.id, outcome: None })
+        .unwrap();
+    let _ = rt
+        .handle(
+            Some(&lead_grant),
+            Some("dedup"),
+            None,
+            None,
+            BoardCall::TaskFinish {
+                task_id: Some(feat.id.clone()),
+                result: "Feature done".to_owned(),
+                outcome: Some(TaskOutcome::Success),
+                memory: None,
+            },
+        )
+        .unwrap();
+    let count_before_chk = rt.board.ledger().memory_list_project(p.id).unwrap().len();
+    let chk_call = BoardCall::TaskCheck {
+        task_id: feat.id.clone(),
+        what: "Verified feature".to_owned(),
+        outcome: Some(TaskOutcome::Success),
+        memory: Some(identical_contrib.clone()),
+    };
+    let chk1 = rt.handle(Some(&chief_grant), Some("dedup"), None, Some("op-chk-1"), chk_call.clone()).unwrap();
+    let chk2 = rt.handle(Some(&chief_grant), Some("dedup"), None, Some("op-chk-1"), chk_call).unwrap();
+    assert_eq!(chk1, chk2, "TaskCheck(memory) op_id retry must replay cleanly");
+    assert_eq!(rt.board.ledger().memory_list_project(p.id).unwrap().len(), count_before_chk + 1);
+
+    // Invariant 3: Independent verification (distinct reviewer on its own task, identical summary & verdict) -> DISTINCT M-n!
+    let t_rev = expect_task(
+        rt.handle(
+            Some(&chief_grant),
+            Some("dedup"),
+            None,
+            None,
+            task_new_call(
+                "Independent verify",
+                "Verify cache independently",
+                Some("rev1"),
+                None,
+                None,
+                None,
+                None,
+                false,
+            ),
+        )
+        .unwrap(),
+    );
+    let t_rev_id = parse_label('T', &t_rev.id).unwrap();
+    let rev1_grant = issue_grant(&rt, &rev1, Some(t_rev_id), "dedup-rev1");
+    let count_before_indep = rt.board.ledger().memory_list_project(p.id).unwrap().len();
+    clock.advance(25);
+    let _ = rt
+        .handle(
+            Some(&rev1_grant),
+            Some("dedup"),
+            None,
+            Some("op-indep-1"),
+            BoardCall::TaskFinish {
+                task_id: Some(t_rev.id),
+                result: "Independent check passed".to_owned(),
+                outcome: Some(TaskOutcome::Success),
+                memory: Some(identical_contrib.clone()),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        rt.board.ledger().memory_list_project(p.id).unwrap().len(),
+        count_before_indep + 1,
+        "independent verification must create a DISTINCT M-n"
+    );
+
+    // Invariant 4: Changed outcome/verdict/limitation with identical summary -> DISTINCT M-n each!
+    let v_pass = saved_ack(
+        rt.handle(
+            Some(&chief_grant),
+            Some("dedup"),
+            None,
+            Some("op-var-1"),
+            BoardCall::MemorySave {
+                kind: MemoryKind::Verification,
+                topic: MemoryTopic::Test,
+                summary: Some("Same verification summary".to_owned()),
+                basis: Some(MemoryBasis::Observed),
+                limitation: Some(MemoryLimitation::Sample),
+                attempt: None,
+                verdict: Some(MemoryVerdict::Pass),
+                task_id: None,
+                supersedes: None,
+            },
+        )
+        .unwrap(),
+    );
+    let v_fail = saved_ack(
+        rt.handle(
+            Some(&chief_grant),
+            Some("dedup"),
+            None,
+            Some("op-var-2"),
+            BoardCall::MemorySave {
+                kind: MemoryKind::Verification,
+                topic: MemoryTopic::Test,
+                summary: Some("Same verification summary".to_owned()),
+                basis: Some(MemoryBasis::Observed),
+                limitation: Some(MemoryLimitation::Sample),
+                attempt: None,
+                verdict: Some(MemoryVerdict::Fail),
+                task_id: None,
+                supersedes: None,
+            },
+        )
+        .unwrap(),
+    );
+    let v_env = saved_ack(
+        rt.handle(
+            Some(&chief_grant),
+            Some("dedup"),
+            None,
+            Some("op-var-3"),
+            BoardCall::MemorySave {
+                kind: MemoryKind::Verification,
+                topic: MemoryTopic::Test,
+                summary: Some("Same verification summary".to_owned()),
+                basis: Some(MemoryBasis::Observed),
+                limitation: Some(MemoryLimitation::Environment),
+                attempt: None,
+                verdict: Some(MemoryVerdict::Pass),
+                task_id: None,
+                supersedes: None,
+            },
+        )
+        .unwrap(),
+    );
+    assert_ne!(v_pass.handle, v_fail.handle);
+    assert_ne!(v_pass.handle, v_env.handle);
+    assert_ne!(v_fail.handle, v_env.handle);
+    // Also TaskCheck with changed outcome (`Partial` vs earlier `Success`) -> DISTINCT M-n!
+    let count_before_chk_outcome = rt.board.ledger().memory_list_project(p.id).unwrap().len();
+    let _ = rt
+        .handle(
+            Some(&chief_grant),
+            Some("dedup"),
+            None,
+            Some("op-chk-partial"),
+            BoardCall::TaskCheck {
+                task_id: feat.id,
+                what: "Re-checked with partial outcome".to_owned(),
+                outcome: Some(TaskOutcome::Partial),
+                memory: Some(identical_contrib),
+            },
+        )
+        .unwrap();
+    assert_eq!(rt.board.ledger().memory_list_project(p.id).unwrap().len(), count_before_chk_outcome + 1);
+
+    // Invariant 5: Missing / uncertain `op_id` (`None`) creates DISTINCT M-n records!
+    let no_op_1 = saved_ack(
+        rt.handle(
+            Some(&chief_grant),
+            Some("dedup"),
+            None,
+            None,
+            memory_save_call(MemoryKind::Finding, MemoryTopic::Gap, Some("Unkeyed observation"), None, None),
+        )
+        .unwrap(),
+    );
+    let no_op_2 = saved_ack(
+        rt.handle(
+            Some(&chief_grant),
+            Some("dedup"),
+            None,
+            None,
+            memory_save_call(MemoryKind::Finding, MemoryTopic::Gap, Some("Unkeyed observation"), None, None),
+        )
+        .unwrap(),
+    );
+    assert_ne!(no_op_1.handle, no_op_2.handle, "calls without op_id must never silently collapse");
+}
+
+/// `[OE-11]` host-level `--blind` oracle-free refusal for `MemoryWithdraw`,
+/// `MemorySave { supersedes: Some(_) }`, and `TaskFinish { memory: Some(supersedes) }` BEFORE any
+/// lookup or receipt replay, plus incarnation-scoped `op_id` receipt isolation and non-disruptive
+/// delivery/session behavior for `MemoryWithdraw`.
+#[tokio::test]
+async fn oe11_host_blind_pre_receipt_denial_and_withdraw_incarnation_receipt_isolation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::at(NOW));
+    let rt = make_runtime(tmp.path(), Arc::clone(&clock));
+    let p = project_with_chief(&rt, tmp.path(), "oe11host");
+    let chief = rt.board.ledger().member_by_name(p.id, "chief").unwrap().unwrap();
+    let rev1 = member_on(&rt, &p, "rev1", MemberRole::Reviewer, "claude", None, None);
+    let chief_grant = issue_grant(&rt, &chief, None, "oe11-chief");
+
+    // Seed Chief's M-1 and create a blind task for rev1.
+    let m1 = saved_ack(
+        rt.handle(
+            Some(&chief_grant),
+            Some("oe11host"),
+            None,
+            None,
+            memory_save_call(MemoryKind::Finding, MemoryTopic::Risk, Some("Chief baseline finding"), None, None),
+        )
+        .unwrap(),
+    );
+    assert_eq!(m1.handle, "M-1");
+
+    let blind = expect_task(
+        rt.handle(
+            Some(&chief_grant),
+            Some("oe11host"),
+            None,
+            None,
+            task_new_call("Blind audit", "Inspect neutrally", Some("rev1"), None, None, None, None, true),
+        )
+        .unwrap(),
+    );
+    let blind_tid = parse_label('T', &blind.id).unwrap();
+    let rev1_grant = issue_grant(&rt, &rev1, Some(blind_tid), "oe11-rev1-blind");
+
+    // Blind caller saves its own fresh M-2 with `op-blind-fresh` (committing a receipt for that op_id).
+    let m2 = saved_ack(
+        rt.handle(
+            Some(&rev1_grant),
+            Some("oe11host"),
+            None,
+            Some("op-blind-fresh"),
+            memory_save_call(MemoryKind::Finding, MemoryTopic::Gap, Some("Blind own note"), None, None),
+        )
+        .unwrap(),
+    );
+    assert_eq!(m2.handle, "M-2");
+
+    // Every blind maintenance call — across M-1 (other), M-2 (own!), M-99999 (missing), and a
+    // malformed canary — MUST return the EXACT SAME uniform `NotAllowed(BLIND_DENIED)` BEFORE
+    // handle parsing, DB lookup, OR receipt replay (even when reusing `op-blind-fresh`!).
+    let mut blind_calls = Vec::new();
+    for handle in ["M-1", "M-2", "M-99999", "MALFORMED_BLIND_CANARY"] {
+        blind_calls.push(BoardCall::MemoryWithdraw { handle: handle.to_owned() });
+        blind_calls.push(memory_save_call(
+            MemoryKind::Finding,
+            MemoryTopic::Gap,
+            Some("Blind supersede attempt"),
+            None,
+            Some(handle),
+        ));
+        blind_calls.push(BoardCall::TaskFinish {
+            task_id: Some(blind.id.clone()),
+            result: "Blind finish with supersedes".to_owned(),
+            outcome: Some(TaskOutcome::Success),
+            memory: Some(MemoryContribution {
+                kind: MemoryKind::Verification,
+                topic: MemoryTopic::Test,
+                summary: Some("Blind finish supersede".to_owned()),
+                basis: Some(MemoryBasis::Observed),
+                limitation: None,
+                attempt: None,
+                verdict: Some(MemoryVerdict::Pass),
+                supersedes: Some(handle.to_owned()),
+            }),
+        });
+    }
+    let mut expected_blind_msg: Option<String> = None;
+    for (idx, call) in blind_calls.into_iter().enumerate() {
+        let err = rt
+            .handle(Some(&rev1_grant), Some("oe11host"), None, Some("op-blind-fresh"), call)
+            .expect_err(&format!("blind maintenance call {idx} must be denied"));
+        let BoardError::NotAllowed(msg) = err else {
+            panic!("call {idx}: expected NotAllowed before lookup/receipt replay, got {err:?}");
+        };
+        assert!(!msg.contains("MALFORMED_BLIND_CANARY"), "leaked canary: {msg}");
+        if let Some(ref exp) = expected_blind_msg {
+            assert_eq!(&msg, exp, "blind denial message diverged on call {idx}");
+        } else {
+            expected_blind_msg = Some(msg);
+        }
+    }
+    // Blind task and M-2 remain completely untouched.
+    assert_eq!(rt.board.ledger().task(blind_tid).unwrap().unwrap().state, TaskState::Queued);
+    let m2_rec = rt.board.ledger().memory_get_by_seq(p.id, 2).unwrap().unwrap();
+    assert!(m2_rec.withdrawn_at_ms.is_none() && m2_rec.superseded_by_seq.is_none());
+
+    // Non-disruptive `MemoryWithdraw`: never wakes delivery, never persists sessions, never bumps
+    // `board.change`, never rearms `failed_starts`.
+    let chief_key = PaneKey::own(chief.id);
+    {
+        let mut slots = rt.slots();
+        let slot = slots.entry(chief_key).or_default();
+        slot.failed_starts = 3;
+        if let Some(live) = slot.live.as_mut() {
+            live.named_by_the_agent = Some((None, "claude".to_owned()));
+            live.session_slot = Some((None, "claude".to_owned()));
+        }
+    }
+    let _ = tokio::time::timeout(Duration::from_millis(5), rt.wake.notified()).await;
+    let change_before = rt.view(&p, &Caller::Person).unwrap().change;
+    let wake_wd = rt.wake.notified();
+    let wd_ack = withdrawn_ack(
+        rt.handle(
+            Some(&chief_grant),
+            Some("oe11host"),
+            Some("forged-withdraw-session"),
+            Some("op-quiet-wd"),
+            BoardCall::MemoryWithdraw { handle: "M-1".to_owned() },
+        )
+        .unwrap(),
+    );
+    assert_eq!(wd_ack.handle, "M-1");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), wake_wd).await.is_err(),
+        "MemoryWithdraw must NEVER wake delivery"
+    );
+    assert_eq!(rt.view(&p, &Caller::Person).unwrap().change, change_before, "MemoryWithdraw must not bump change");
+    assert_eq!(rt.slots().get(&chief_key).unwrap().failed_starts, 3, "MemoryWithdraw must not rearm failed_starts");
+    assert_eq!(
+        rt.board.ledger().conversation_of(chief.id, None).unwrap(),
+        None,
+        "MemoryWithdraw must NEVER persist session state"
+    );
+
+    // Incarnation-scoped `op_id` receipt isolation for `MemoryWithdraw`:
+    // 1. Same-`op_id` retry succeeds idempotently within the same incarnation.
+    // 2. Deleting and recreating the project with the EXACT same slug never replays the old receipt.
+    let reuse_dir = tmp.path().join("wd-reuse");
+    std::fs::create_dir_all(&reuse_dir).unwrap();
+    let reuse_path = reuse_dir.to_string_lossy().into_owned();
+    let _p1 = rt.board.ledger().project_add("wd-reuse", "WD Reuse 1", &reuse_path, clock.now_ms()).unwrap();
+    let _ = saved_ack(
+        rt.handle(
+            None,
+            Some("wd-reuse"),
+            None,
+            None,
+            memory_save_call(MemoryKind::Decision, MemoryTopic::Choice, Some("Incarnation 1 entry"), None, None),
+        )
+        .unwrap(),
+    );
+    clock.advance(100);
+    let inc1_wd1 = withdrawn_ack(
+        rt.handle(
+            None,
+            Some("wd-reuse"),
+            None,
+            Some("op-wd-inc"),
+            BoardCall::MemoryWithdraw { handle: "M-1".to_owned() },
+        )
+        .unwrap(),
+    );
+    clock.advance(50);
+    let inc1_wd2 = withdrawn_ack(
+        rt.handle(
+            None,
+            Some("wd-reuse"),
+            None,
+            Some("op-wd-inc"),
+            BoardCall::MemoryWithdraw { handle: "M-1".to_owned() },
+        )
+        .unwrap(),
+    );
+    assert_eq!(inc1_wd1, inc1_wd2, "same-incarnation op_id retry on MemoryWithdraw must replay cleanly");
+
+    // Remove and recreate project with the exact same slug.
+    let _ = rt.handle(None, Some("wd-reuse"), None, None, BoardCall::ProjectRemove).unwrap();
+    clock.advance(500);
+    let p2 = rt.board.ledger().project_add("wd-reuse", "WD Reuse 2", &reuse_path, clock.now_ms()).unwrap();
+    let _ = saved_ack(
+        rt.handle(
+            None,
+            Some("wd-reuse"),
+            None,
+            None,
+            memory_save_call(MemoryKind::Finding, MemoryTopic::Gap, Some("Incarnation 2 entry"), None, None),
+        )
+        .unwrap(),
+    );
+    clock.advance(500);
+    let inc2_wd = withdrawn_ack(
+        rt.handle(
+            None,
+            Some("wd-reuse"),
+            None,
+            Some("op-wd-inc"),
+            BoardCall::MemoryWithdraw { handle: "M-1".to_owned() },
+        )
+        .unwrap(),
+    );
+    assert_eq!(inc2_wd.handle, "M-1");
+    assert_ne!(
+        inc2_wd.withdrawn_at_ms, inc1_wd1.withdrawn_at_ms,
+        "recreated project must execute fresh MemoryWithdraw instead of replaying old incarnation receipt"
+    );
+    let p2_m1 = rt.board.ledger().memory_get_by_seq(p2.id, 1).unwrap().unwrap();
+    assert_eq!(p2_m1.withdrawn_at_ms, Some(inc2_wd.withdrawn_at_ms));
 }

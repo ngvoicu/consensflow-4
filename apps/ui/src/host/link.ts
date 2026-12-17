@@ -103,6 +103,7 @@ const DURABLE_BOARD_MUTATIONS = new Set([
   "messageDecline",
   "counselCopy",
   "memorySave",
+  "memoryWithdraw",
   "nativeSpecCreate",
   "nativeSpecUpdate",
   "nativeSpecSetStatus",
@@ -128,6 +129,7 @@ const NON_REPLAYABLE_BOARD_CALLS = new Set(["browserRun", "browserDiagnose"]);
 function requiresStrictHostId(call: BoardCall): boolean {
   switch (call.call) {
     case "memorySave":
+    case "memoryWithdraw":
     case "nativeSpecCreate":
     case "nativeSpecUpdate":
     case "nativeSpecSetStatus":
@@ -198,6 +200,13 @@ const PROJECT_MEMORY_SAVE: Need = {
   refused: "This host does not support project memory. Nothing was sent.",
   refusedAgain:
     "The reconnected host does not support project memory. It was not sent again; we could not confirm whether the memory entry was saved.",
+};
+
+const PROJECT_MEMORY_WITHDRAW: Need = {
+  capability: "project-memory",
+  refused: "This host does not support project memory. Nothing was sent.",
+  refusedAgain:
+    "The reconnected host does not support project memory. It was not sent again; we could not confirm whether the memory entry was withdrawn.",
 };
 
 const projectMemoryAttached = (done: "finished" | "checked"): Need => ({
@@ -273,6 +282,8 @@ function needsOf(call: BoardCall): Need[] {
       return [PROJECT_MEMORY_SEARCH];
     case "memorySave":
       return [PROJECT_MEMORY_SAVE];
+    case "memoryWithdraw":
+      return [PROJECT_MEMORY_WITHDRAW];
     case "taskNew":
       return call.checks !== undefined || call.blind === true ? [taskChecksNeed("created")] : [];
     case "taskEdit":

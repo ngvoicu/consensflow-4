@@ -768,6 +768,33 @@ impl Ledger {
         )
     }
 
+    /// Returns currently active project-local memory `seq` handles linked to `spec_id` strictly
+    /// within `project_id`, ascending — excluding superseded entries, explicitly withdrawn entries,
+    /// and entries whose source task is cancelled or was cancelled prior to deletion (`[OE-10]`,
+    /// `[OE-11]`).
+    pub fn spec_current_memory_seqs(&self, project_id: i64, spec_id: i64) -> Result<Vec<i64>, LedgerError> {
+        self.many(
+            "SELECT m.seq
+             FROM spec_memory_links AS l
+             JOIN project_specs AS s ON s.id = l.spec_id
+             JOIN project_memory AS m ON m.id = l.memory_id
+             LEFT JOIN tasks AS src ON src.id = m.source_task_id AND src.project_id = m.project_id
+             WHERE s.id = ?1
+               AND s.project_id = ?2
+               AND m.project_id = ?2
+               AND m.source_cancelled = 0
+               AND m.withdrawn_at_ms IS NULL
+               AND (src.id IS NULL OR src.state != 'cancelled')
+               AND NOT EXISTS (
+                   SELECT 1 FROM project_memory AS next
+                   WHERE next.supersedes_id = m.id AND next.project_id = m.project_id
+               )
+             ORDER BY m.seq ASC",
+            params![spec_id, project_id],
+            |row| Ok(Ok(row.get(0)?)),
+        )
+    }
+
     /// Returns the sorted slugs of any `paused` specs linked to `task_id` within `project_id`.
     /// Enforces locked trade-off #1 (`m-4662`): "Pause wins if any linked spec is paused."
     pub fn project_task_blocked_by_paused_spec(

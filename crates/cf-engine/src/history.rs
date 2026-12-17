@@ -19,6 +19,14 @@ pub fn utc(ms: u64) -> String {
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
 }
 
+/// "2026-12-02 10:01:09 UTC".
+pub fn utc_seconds(ms: u64) -> String {
+    let secs = ms / 1000;
+    let (hour, minute, second) = ((secs % 86_400) / 3600, (secs % 3600) / 60, secs % 60);
+    let (year, month, day) = utc_ymd(ms);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
 /// The UTC day `ms` falls on: year, month, day.
 pub fn utc_ymd(ms: u64) -> (i64, i64, i64) {
     let days = i64::try_from(ms / 1000 / 86_400).unwrap_or(0);
@@ -185,6 +193,13 @@ mod tests {
         assert_eq!(utc(0), "1970-01-01 00:00 UTC");
         assert_eq!(utc(1_764_672_060_000), "2025-12-02 10:41 UTC");
         assert_eq!(utc(951_782_400_000), "2000-02-29 00:00 UTC");
+    }
+
+    #[test]
+    fn a_time_is_told_with_seconds_in_utc() {
+        assert_eq!(utc_seconds(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(utc_seconds(1_764_672_069_999), "2025-12-02 10:41:09 UTC");
+        assert_eq!(utc_seconds(951_782_459_000), "2000-02-29 00:00:59 UTC");
     }
 
     #[test]

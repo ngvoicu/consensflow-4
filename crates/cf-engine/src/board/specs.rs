@@ -681,15 +681,15 @@ impl Board {
         }
 
         let linked_memory = if include_memory {
-            let memory_seqs = self.ledger.spec_memory_seqs(project.id, spec.id)?;
+            let memory_seqs = self.ledger.spec_current_memory_seqs(project.id, spec.id)?;
             let mut rows = Vec::with_capacity(memory_seqs.len());
             for seq in memory_seqs {
-                // As Memory search shows by default: a superseded record, or one whose source
-                // task was cancelled, is history, and this view has no field to mark it so.
-                let current = self
-                    .ledger
-                    .memory_get_by_seq(project.id, seq)?
-                    .filter(|rec| rec.superseded_by_seq.is_none() && !rec.source_task_cancelled);
+                // As Memory search shows by default: a superseded, withdrawn, or cancelled-source
+                // record (including a cancelled task deleted since) is history, and this view has
+                // no field to mark it so.
+                let current = self.ledger.memory_get_by_seq(project.id, seq)?.filter(|rec| {
+                    rec.superseded_by_seq.is_none() && !rec.source_task_cancelled && rec.withdrawn_at_ms.is_none()
+                });
                 if let Some(rec) = current {
                     rows.push(SpecLinkedMemoryView {
                         handle: memory_label(rec.seq),
@@ -1579,6 +1579,53 @@ mod tests {
         let flags: Vec<(bool, bool)> = view.criteria.iter().map(|c| (c.accepted, c.needs_recheck)).collect();
         assert_eq!(flags, [(true, false), (true, true), (false, false)]);
         assert_eq!(view.progress.criteria_accepted, 1);
+    }
+
+    #[test]
+    fn linked_memory_excludes_cancelled_then_deleted_and_withdrawn_while_retaining_completed_deleted() {
+        let t = team();
+        t.spec("maintenance");
+
+        let t_done = t.given("Completed source", "w1");
+        t.board.inbox(&t.w1, &t.project).unwrap();
+        let m_completed = memory_record(&t.board, t.project.id, "Completed task finding.", Some(t_done.id), None);
+        t.board.task_finish(&t.w1, Some(t_done.id), "Done.").unwrap();
+        t.board.accepted(t_done.id).unwrap();
+
+        let t_cancel_single = t.given("Cancelled single source", "w2");
+        let m_cancel_single =
+            memory_record(&t.board, t.project.id, "Cancelled single finding.", Some(t_cancel_single.id), None);
+        t.board.task_cancel(&t.chief, &t.project, t_cancel_single.id, Some("dropped")).unwrap();
+
+        let t_cancel_bulk = t.board.task_new(&t.chief, &t.project, "Cancelled bulk source", "b").unwrap();
+        let m_cancel_bulk =
+            memory_record(&t.board, t.project.id, "Cancelled bulk finding.", Some(t_cancel_bulk.id), None);
+        t.board.task_cancel(&t.chief, &t.project, t_cancel_bulk.id, Some("dropped")).unwrap();
+
+        let m_withdrawn = seed_memory(&t.board, t.project.id, "Withdrawn finding.");
+        let m_current = seed_memory(&t.board, t.project.id, "Active finding.");
+
+        for rec in [&m_completed, &m_cancel_single, &m_cancel_bulk, &m_withdrawn, &m_current] {
+            t.board.native_spec_link_memory(&t.chief, &t.project, "maintenance", rec.seq).unwrap();
+        }
+
+        // Delete completed task (single), cancelled task (single), cancelled task (bulk), and withdraw `m_withdrawn`.
+        t.board.task_delete(&Caller::Person, &t.project, t_done.id).unwrap();
+        t.board.task_delete(&Caller::Person, &t.project, t_cancel_single.id).unwrap();
+        t.board.tasks_delete_finished(&Caller::Person, &t.project).unwrap();
+        t.board.memory_withdraw(&Caller::Person, &t.project, m_withdrawn.seq).unwrap();
+
+        // Confirm DB state of detached rows: completed has source_cancelled = false, cancelled-deleted have true.
+        let rec_done = t.board.ledger().memory_get_by_seq(t.project.id, m_completed.seq).unwrap().unwrap();
+        assert_eq!((rec_done.source_task_id, rec_done.source_task_cancelled), (None, false));
+        for seq in [m_cancel_single.seq, m_cancel_bulk.seq] {
+            let rec = t.board.ledger().memory_get_by_seq(t.project.id, seq).unwrap().unwrap();
+            assert_eq!((rec.source_task_id, rec.source_task_cancelled), (None, true));
+        }
+
+        let view = t.board.native_spec_get(&t.chief, &t.project, "maintenance").unwrap();
+        let handles: Vec<&str> = view.linked_memory.iter().map(|m| m.handle.as_str()).collect();
+        assert_eq!(handles, [memory_label(m_completed.seq), memory_label(m_current.seq)]);
     }
 
     #[test]

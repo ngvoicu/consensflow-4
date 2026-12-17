@@ -2191,6 +2191,7 @@ mod tests {
                     );
                     assert!(
                         brief.contains("lexical search with strict filters")
+                            && brief.contains("superseded, withdrawn, and cancelled")
                             && brief.contains("never raw board history")
                             && brief.contains("denied on blind or unclassified tasks"),
                         "{role:?}/{channel:?} lost memory_search facts:\n{brief}"
@@ -2199,6 +2200,25 @@ mod tests {
                         assert!(
                             brief.contains("plain-text summary <= 1024 bytes; keep secrets and diagnostics out"),
                             "{role:?}/{channel:?} lost memory_save facts:\n{brief}"
+                        );
+                        let withdraw_marker = match channel {
+                            Channel::Cli => "cf4 memory withdraw <M-n>",
+                            Channel::Mcp => "- `memory_withdraw` — ",
+                        };
+                        assert!(
+                            brief.contains(withdraw_marker),
+                            "{role:?}/{channel:?} missing memory_withdraw:\n{brief}"
+                        );
+                    } else {
+                        assert!(
+                            !brief.contains("memory withdraw") && !brief.contains("memory_withdraw"),
+                            "Counsel must never receive memory_withdraw:\n{brief}"
+                        );
+                    }
+                    if channel == Channel::Cli && (role.holds_work() || role == MemberRole::Chief) {
+                        assert!(
+                            brief.contains("[--supersedes M-n]"),
+                            "{role:?} CLI brief missing [--supersedes M-n]:\n{brief}"
                         );
                     }
                     // Guardrails: never mandate searching before acting or skipping verification.

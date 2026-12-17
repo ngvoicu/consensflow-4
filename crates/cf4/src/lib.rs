@@ -346,7 +346,9 @@ fn needs_of(call: &BoardCall) -> Vec<Need> {
             refused_again: "it was reached again, but no longer takes revised drafts: nothing was sent again, and \
                             whether the first try was done is not known (see cf4 board)",
         }),
-        BoardCall::MemorySearch { .. } | BoardCall::MemorySave { .. } => needs.push(project_memory()),
+        BoardCall::MemorySearch { .. } | BoardCall::MemorySave { .. } | BoardCall::MemoryWithdraw { .. } => {
+            needs.push(project_memory());
+        }
         BoardCall::TaskFinish { outcome, memory, .. } | BoardCall::TaskCheck { outcome, memory, .. } => {
             if matches!(outcome, Some(TaskOutcome::Partial | TaskOutcome::Blocked)) {
                 needs.push(task_outcomes());
@@ -412,6 +414,7 @@ fn check_host_identity_retry(
         | BoardCall::MessageRevise { message_id, .. } => Kind::Draft(message_id),
         BoardCall::MemorySearch { .. } => Kind::MemoryRead,
         BoardCall::MemorySave { .. }
+        | BoardCall::MemoryWithdraw { .. }
         | BoardCall::TaskFinish { memory: Some(_), .. }
         | BoardCall::TaskCheck { memory: Some(_), .. }
         | BoardCall::TaskNew { checks: Some(_), .. }
@@ -2348,6 +2351,7 @@ mod tests {
             limitation: None,
             attempt: None,
             verdict: None,
+            supersedes: None,
         };
         let mem_search = BoardCall::MemorySearch {
             query: Some("edge".to_owned()),
@@ -2369,6 +2373,7 @@ mod tests {
             task_id: None,
             supersedes: None,
         };
+        let mem_withdraw = BoardCall::MemoryWithdraw { handle: "M-1".to_owned() };
         let task_new_checks = BoardCall::TaskNew {
             title: "Review".to_owned(),
             brief: "Check".to_owned(),
@@ -2412,10 +2417,10 @@ mod tests {
             memory: Some(contrib),
         };
 
-        // 1. Host lacking `project-memory` refuses `MemorySearch`, `MemorySave`, and combined calls.
+        // 1. Host lacking `project-memory` refuses `MemorySearch`, `MemorySave`, `MemoryWithdraw`, and combined calls.
         let (line, _, mut heard) =
             line_advertising((Does::Answers, &["task-outcomes", "task-checks"]), (Does::Answers, &[])).await;
-        for call in [&mem_search, &mem_save, &finish_both, &check_both] {
+        for call in [&mem_search, &mem_save, &mem_withdraw, &finish_both, &check_both] {
             let err = within_typed(&line, call.clone()).await.unwrap_err();
             assert_eq!(err.code(), "HOST_UNSUPPORTED", "{call:?}");
             assert!(err.message().contains("project memory") && err.message().contains("nothing was sent"));
@@ -2440,22 +2445,28 @@ mod tests {
             assert!(err.message().contains("partial or blocked task outcomes"));
         }
         assert!(all(&mut heard).is_empty());
-        // Standalone memory calls succeed on this host (`MemorySearch` has no op_id; `MemorySave` has op_id).
+        // Standalone memory calls succeed on this host (`MemorySearch` has no op_id; `MemorySave` & `MemoryWithdraw` have op_id).
         assert_eq!(within(&line, mem_search.clone()).await, Ok(BoardReply::Heard));
         assert_eq!(within(&line, mem_save.clone()).await, Ok(BoardReply::Heard));
+        assert_eq!(within(&line, mem_withdraw.clone()).await, Ok(BoardReply::Heard));
         let sent = all(&mut heard);
         assert!(matches!(
             &sent[..],
-            [HostRequest::Board { op_id: None, .. }, HostRequest::Board { op_id: Some(_), .. }]
+            [
+                HostRequest::Board { op_id: None, .. },
+                HostRequest::Board { op_id: Some(_), .. },
+                HostRequest::Board { op_id: Some(_), .. },
+            ]
         ));
 
         // 3. Reconnect downgrade dropping either `project-memory` OR `task-outcomes` blocks replay
-        //    of combined `TaskFinish`/`TaskCheck`, and dropping `project-memory` blocks `MemorySearch`/`MemorySave`,
+        //    of combined `TaskFinish`/`TaskCheck`, and dropping `project-memory` blocks `MemorySearch`/`MemorySave`/`MemoryWithdraw`,
         //    and dropping `task-checks` blocks `TaskNew(blind)`/`TaskEdit(checks)`.
         for (call, after_caps, expect_substr) in [
             (finish_both.clone(), &["task-outcomes"][..], "no longer supports project memory"),
             (check_both.clone(), &["project-memory"][..], "no longer records partial or blocked task outcomes"),
             (mem_save.clone(), &[][..], "no longer supports project memory"),
+            (mem_withdraw.clone(), &[][..], "no longer supports project memory"),
             (mem_search.clone(), &[][..], "no longer supports project memory"),
             (task_new_blind.clone(), &["project-memory"][..], "no longer supports task checks or blind tasks"),
             (task_edit_checks.clone(), &["project-memory"][..], "no longer supports task checks or blind tasks"),
@@ -2503,6 +2514,7 @@ mod tests {
             limitation: None,
             attempt: None,
             verdict: None,
+            supersedes: None,
         };
         let w2b_calls = [
             BoardCall::MemorySearch {
@@ -2525,6 +2537,7 @@ mod tests {
                 task_id: None,
                 supersedes: None,
             },
+            BoardCall::MemoryWithdraw { handle: "M-1".to_owned() },
             BoardCall::TaskFinish {
                 task_id: None,
                 result: "Done".to_owned(),

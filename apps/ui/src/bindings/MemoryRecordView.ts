@@ -51,6 +51,26 @@ supersedes?: string,
  */
 supersededBy?: string, 
 /**
+ * Author name of the superseding record (`superseded_by`), when superseded (`[OE-10]`, `[OE-11]`).
+ */
+supersededByAuthor?: string, 
+/**
+ * Author role word of the superseding record (`superseded_by`), when superseded (`[OE-10]`, `[OE-11]`).
+ */
+supersededByRole?: string, 
+/**
+ * Timestamp (ms since Unix epoch) when this record was explicitly withdrawn (`[OE-11]`).
+ */
+withdrawnAtMs?: number, 
+/**
+ * Actor name who explicitly withdrew this record (`"you"` for the person) (`[OE-11]`).
+ */
+withdrawnByName?: string, 
+/**
+ * Actor role word who explicitly withdrew this record (`"person"` for the person) (`[OE-11]`).
+ */
+withdrawnByRole?: string, 
+/**
  * Always `MemoryFreshness::Unknown` — never `"verified_current"`.
  */
 freshness: MemoryFreshness, };

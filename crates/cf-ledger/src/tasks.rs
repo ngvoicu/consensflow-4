@@ -286,10 +286,18 @@ impl Ledger {
     }
 
     pub fn task_set_state(&self, id: i64, state: TaskState, now_ms: u64) -> Result<(), LedgerError> {
-        self.exec(
-            "UPDATE tasks SET state = ?2, updated_at_ms = ?3 WHERE id = ?1",
-            params![id, state_text(state), ms(now_ms)],
-        )
+        self.atomic(|| {
+            self.exec(
+                "UPDATE tasks SET state = ?2, updated_at_ms = ?3 WHERE id = ?1",
+                params![id, state_text(state), ms(now_ms)],
+            )?;
+            if state == TaskState::Cancelled {
+                // Stamp `source_cancelled = 1` atomically on cancellation so later task deletion
+                // (`ON DELETE SET NULL`) never resurrects cancelled-task memory (`[OE-10]`).
+                self.memory_mark_source_cancelled(id)?;
+            }
+            Ok(())
+        })
     }
 
     /// Gives a task to a member; the first member it is given to is kept as that.
@@ -825,6 +833,15 @@ impl Ledger {
             conn.prepare_cached("DELETE FROM conversations WHERE task_id = ?1")?.execute([task_id])?;
             conn.prepare_cached("DELETE FROM reminders WHERE task_id = ?1")?.execute([task_id])?;
         }
+        // Preserve cancelled-source status before `ON DELETE SET NULL` detaches `source_task_id`
+        // (`[OE-10]`, `m-5035`). Completed tasks leave `source_cancelled = 0` untouched.
+        conn.prepare_cached(
+            "UPDATE project_memory
+             SET source_cancelled = 1
+             WHERE source_task_id = ?1
+               AND EXISTS (SELECT 1 FROM tasks WHERE id = ?1 AND state = 'cancelled')",
+        )?
+        .execute([task_id])?;
         conn.prepare_cached("DELETE FROM tasks WHERE id = ?1")?.execute([task_id])?;
         Ok(())
     }

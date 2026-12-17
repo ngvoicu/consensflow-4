@@ -272,6 +272,7 @@ pub const OPERATIONS: &[Operation] = &[
     Operation { mcp_name: "message_revise", cli_verb: &["message", "revise"], visibility: Visibility::CounselOnly },
     Operation { mcp_name: "memory_search", cli_verb: &["memory", "search"], visibility: Visibility::All },
     Operation { mcp_name: "memory_save", cli_verb: &["memory", "save"], visibility: Visibility::NotCounsel },
+    Operation { mcp_name: "memory_withdraw", cli_verb: &["memory", "withdraw"], visibility: Visibility::NotCounsel },
     // Native Specs (`[NS-02]`, `[NS-04]`): every member reads them on demand; the Chief and leads
     // keep them. Their schemas and arguments are `specs_cmd`'s.
     Operation { mcp_name: "spec_list", cli_verb: &["spec", "list"], visibility: Visibility::All },
@@ -399,7 +400,8 @@ fn memory_contribution_prop() -> Value {
                 "type": "string",
                 "enum": ["pass", "fail", "inconclusive", "not_run"],
                 "description": "Verification verdict (required when kind is verification; omitted for other kinds)"
-            }
+            },
+            "supersedes": text_prop("Optional earlier memory handle (M-<n>) that this record atomically supersedes")
         },
         "required": ["kind", "topic"]
     })
@@ -816,7 +818,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                     "id": text_prop("Optional exact memory record handle (M-<n>)"),
                     "history": {
                         "type": "boolean",
-                        "description": "Include superseded and cancelled memory entries alongside current memory (never raw board history; default false)"
+                        "description": "Include superseded, withdrawn, and cancelled memory entries alongside current memory (never raw board history; default false)"
                     },
                     "limit": {
                         "type": "integer",
@@ -868,6 +870,18 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                     "supersedes": text_prop("Optional earlier memory handle (M-<n>) that this record supersedes")
                 },
                 "required": ["kind", "topic"]
+            }
+        }),
+        "memory_withdraw" => json!({
+            "name": "memory_withdraw",
+            "description": "Withdraw an outdated or mistaken CF4 Memory entry from default search while keeping it auditable in history (never deletes history; denied on blind or unclassified tasks).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "handle": text_prop("Memory record handle to withdraw (M-<n>)")
+                },
+                "required": ["handle"]
             }
         }),
         spec if spec.starts_with("spec_") => crate::specs_cmd::tool_schema(spec),
@@ -1091,6 +1105,17 @@ pub fn call_for_with(
             format!("{name}'s {key} must be a valid memory handle like M-1. Nothing was done."),
         )),
     };
+    let need_memory_handle_no_echo = |key: &str| {
+        let text = need_no_echo(key)?;
+        if cf_proto::parse_memory_label(text.trim()).is_some() {
+            Ok(text.trim().to_owned())
+        } else {
+            Err(CatalogError::new(
+                CatalogError::INVALID_ARGUMENT,
+                format!("{name}'s {key} must be a valid memory handle like M-1. Nothing was done."),
+            ))
+        }
+    };
     let parse_kind = |word: &str| {
         MemoryKind::from_word(word).ok_or_else(|| {
             CatalogError::new(
@@ -1148,12 +1173,15 @@ pub fn call_for_with(
             }
         };
         for key in obj.keys() {
-            if !matches!(key.as_str(), "kind" | "topic" | "summary" | "basis" | "limitation" | "attempt" | "verdict") {
+            if !matches!(
+                key.as_str(),
+                "kind" | "topic" | "summary" | "basis" | "limitation" | "attempt" | "verdict" | "supersedes"
+            ) {
                 return Err(CatalogError::new(
                     CatalogError::INVALID_ARGUMENT,
                     format!(
                         "{name}'s memory has an unknown field (allowed fields: kind, topic, summary, basis, \
-                         limitation, attempt, verdict). Nothing was done."
+                         limitation, attempt, verdict, supersedes). Nothing was done."
                     ),
                 ));
             }
@@ -1170,6 +1198,27 @@ pub fn call_for_with(
             .ok_or_else(|| CatalogError::new(CatalogError::MISSING_ARGUMENT, format!("{name}'s memory needs kind")))?;
         let topic_word = field_str("topic")?
             .ok_or_else(|| CatalogError::new(CatalogError::MISSING_ARGUMENT, format!("{name}'s memory needs topic")))?;
+        let supersedes = match obj.get("supersedes") {
+            None => None,
+            Some(Value::String(text)) if cf_proto::parse_memory_label(text.trim()).is_some() => {
+                Some(text.trim().to_owned())
+            }
+            Some(Value::String(_)) => {
+                return Err(CatalogError::new(
+                    CatalogError::INVALID_ARGUMENT,
+                    format!("{name}'s memory.supersedes must be a valid memory handle like M-1. Nothing was done."),
+                ));
+            }
+            Some(other) => {
+                return Err(CatalogError::new(
+                    CatalogError::INVALID_ARGUMENT,
+                    format!(
+                        "{name}'s memory.supersedes must be a string; got {}. Nothing was done.",
+                        json_type_name(other)
+                    ),
+                ));
+            }
+        };
         Ok(Some(MemoryContribution {
             kind: parse_kind(&kind_word)?,
             topic: parse_topic(&topic_word)?,
@@ -1178,6 +1227,7 @@ pub fn call_for_with(
             limitation: field_str("limitation")?.as_deref().map(parse_limitation).transpose()?,
             attempt: field_str("attempt")?.as_deref().map(parse_attempt).transpose()?,
             verdict: field_str("verdict")?.as_deref().map(parse_verdict).transpose()?,
+            supersedes,
         }))
     };
 
@@ -1289,20 +1339,38 @@ pub fn call_for_with(
             };
             BoardCall::TaskShow { task_id }
         }
-        "task_finish" => BoardCall::TaskFinish {
-            task_id: may("task_id")?,
-            result: need("result")?,
-            outcome: may_outcome()?,
-            memory: may_memory_contribution()?,
-        },
+        "task_finish" => {
+            if arguments.get("supersedes").is_some() {
+                return Err(CatalogError::new(
+                    CatalogError::INVALID_ARGUMENT,
+                    "task_finish does not accept top-level supersedes; pass memory.supersedes inside the memory \
+                     object. Nothing was done.",
+                ));
+            }
+            BoardCall::TaskFinish {
+                task_id: may("task_id")?,
+                result: need("result")?,
+                outcome: may_outcome()?,
+                memory: may_memory_contribution()?,
+            }
+        }
         "task_accept" => BoardCall::TaskAccept { task_id: need("task_id")?, outcome: may_outcome()? },
         "task_rework" => BoardCall::TaskRework { task_id: need("task_id")?, note: need("note")? },
-        "task_check" => BoardCall::TaskCheck {
-            task_id: need("task_id")?,
-            what: need("what")?,
-            outcome: may_outcome()?,
-            memory: may_memory_contribution()?,
-        },
+        "task_check" => {
+            if arguments.get("supersedes").is_some() {
+                return Err(CatalogError::new(
+                    CatalogError::INVALID_ARGUMENT,
+                    "task_check does not accept top-level supersedes; pass memory.supersedes inside the memory \
+                     object. Nothing was done.",
+                ));
+            }
+            BoardCall::TaskCheck {
+                task_id: need("task_id")?,
+                what: need("what")?,
+                outcome: may_outcome()?,
+                memory: may_memory_contribution()?,
+            }
+        }
         "task_cancel" => BoardCall::TaskCancel { task_id: need("task_id")?, reason: may("reason")? },
         "team_use_backup" => BoardCall::MemberToBackup { name: need("name")?, now: may_bool("now")? },
         "answer" => BoardCall::Answer { message_id: need("message_id")?, body: need("body")? },
@@ -1329,6 +1397,26 @@ pub fn call_for_with(
             task_id: may_task_id_no_echo("task_id")?,
             supersedes: may_memory_handle_no_echo("supersedes")?,
         },
+        "memory_withdraw" => {
+            let Some(obj) = arguments.as_object() else {
+                return Err(CatalogError::new(
+                    CatalogError::INVALID_ARGUMENT,
+                    format!(
+                        "memory_withdraw arguments must be a JSON object; got {}. Nothing was done.",
+                        json_type_name(arguments)
+                    ),
+                ));
+            };
+            for key in obj.keys() {
+                if key != "handle" {
+                    return Err(CatalogError::new(
+                        CatalogError::INVALID_ARGUMENT,
+                        "memory_withdraw has an unknown field (allowed fields: handle). Nothing was done.",
+                    ));
+                }
+            }
+            BoardCall::MemoryWithdraw { handle: need_memory_handle_no_echo("handle")? }
+        }
         spec if spec.starts_with("spec_") => crate::specs_cmd::call_for(spec, arguments)?,
         "browser" => crate::browser_cmd::call_for(arguments)?,
         other => {
@@ -1592,6 +1680,7 @@ mod tests {
                     "supersedes": "M-1"
                 }),
             ),
+            ("memory_withdraw", MemberRole::Chief, vec!["memory", "withdraw", "M-2"], json!({ "handle": "M-2" })),
             (
                 "task_new",
                 MemberRole::Chief,
@@ -1650,6 +1739,8 @@ mod tests {
                     "sample",
                     "--attempt",
                     "failed",
+                    "--supersedes",
+                    "M-2",
                     "Partial progress recorded",
                 ],
                 json!({
@@ -1661,7 +1752,8 @@ mod tests {
                         "summary": "Retry loop timed out on mock",
                         "basis": "observed",
                         "limitation": "sample",
-                        "attempt": "failed"
+                        "attempt": "failed",
+                        "supersedes": "M-2"
                     }
                 }),
             ),
@@ -1686,6 +1778,8 @@ mod tests {
                     "none_stated",
                     "--verdict",
                     "pass",
+                    "--supersedes",
+                    "M-3",
                     "Verified feature T-9",
                 ],
                 json!({
@@ -1698,7 +1792,8 @@ mod tests {
                         "summary": "Integration tests green",
                         "basis": "observed",
                         "limitation": "none_stated",
-                        "verdict": "pass"
+                        "verdict": "pass",
+                        "supersedes": "M-3"
                     }
                 }),
             ),
@@ -2106,6 +2201,7 @@ mod tests {
                 assert!(!list.iter().any(|t| t["name"] == "message_revise"), "{role:?} must not expose message_revise");
                 assert!(list.iter().any(|t| t["name"] == "memory_search"), "{role:?} must expose memory_search");
                 assert!(list.iter().any(|t| t["name"] == "memory_save"), "{role:?} must expose memory_save");
+                assert!(list.iter().any(|t| t["name"] == "memory_withdraw"), "{role:?} must expose memory_withdraw");
             }
             for browser_use in [false, true] {
                 for tool in tools_for_with(role, browser_use).as_array().unwrap() {
@@ -2658,6 +2754,26 @@ mod tests {
                 "task_check",
                 json!({ "task_id": "T-1", "what": "ok", "memory": { "kind": "verification", "topic": "test", "verdict": sentinel } }),
             ),
+            (
+                MemberRole::Worker,
+                "task_finish",
+                json!({ "result": "done", "memory": { "kind": "finding", "topic": "risk", "supersedes": sentinel } }),
+            ),
+            (
+                MemberRole::Worker,
+                "task_finish",
+                json!({ "result": "done", "memory": { "kind": "finding", "topic": "risk", "supersedes": [sentinel] } }),
+            ),
+            (
+                MemberRole::Chief,
+                "task_check",
+                json!({ "task_id": "T-1", "what": "ok", "memory": { "kind": "verification", "topic": "test", "verdict": "pass", "supersedes": sentinel } }),
+            ),
+            (MemberRole::Chief, "memory_withdraw", json!(sentinel)),
+            (MemberRole::Chief, "memory_withdraw", json!([sentinel])),
+            (MemberRole::Chief, "memory_withdraw", json!({ "handle": sentinel })),
+            (MemberRole::Chief, "memory_withdraw", json!({ "handle": [sentinel] })),
+            (MemberRole::Chief, "memory_withdraw", json!({ "handle": "M-1", "SECRET_KEY_CANARY": sentinel })),
         ];
         for (role, tool, args) in bad_calls {
             let err = call_for(role, tool, &args).unwrap_err();
@@ -2665,16 +2781,28 @@ mod tests {
             assert!(!err.message.contains(sentinel), "{tool} echoed malformed value: {}", err.message);
             assert!(!err.message.contains("SECRET_KEY_CANARY"), "{tool} echoed unknown key: {}", err.message);
         }
+        // Missing or null `handle` on `memory_withdraw` is rejected cleanly with `MISSING_ARGUMENT`.
+        for missing in [json!({}), json!({ "handle": null })] {
+            let err = call_for(MemberRole::Chief, "memory_withdraw", &missing).unwrap_err();
+            assert_eq!(err.code, CatalogError::MISSING_ARGUMENT, "{missing}: {err:?}");
+        }
+        // Counsel is refused `memory_withdraw` as `UNKNOWN_TOOL`.
+        let counsel_err = call_for(MemberRole::Counsel, "memory_withdraw", &json!({ "handle": "M-1" })).unwrap_err();
+        assert_eq!(counsel_err.code, CatalogError::UNKNOWN_TOOL, "{counsel_err:?}");
 
         // Verify `memory_search` MCP schema explicitly states `--history` semantics.
         let tools = tools_for(MemberRole::Chief);
         let mem_search = tools.as_array().unwrap().iter().find(|t| t["name"] == "memory_search").unwrap();
         let hist_desc = mem_search["inputSchema"]["properties"]["history"]["description"].as_str().unwrap();
         assert!(
-            hist_desc.contains("superseded and cancelled memory entries alongside current memory")
+            hist_desc.contains("superseded, withdrawn, and cancelled memory entries alongside current memory")
                 && hist_desc.contains("never raw board history"),
             "unexpected history schema description: {hist_desc}"
         );
+        // Verify `memory_withdraw` schema enforces `additionalProperties: false` and required `handle`.
+        let mem_withdraw = tools.as_array().unwrap().iter().find(|t| t["name"] == "memory_withdraw").unwrap();
+        assert_eq!(mem_withdraw["inputSchema"]["additionalProperties"], json!(false));
+        assert_eq!(mem_withdraw["inputSchema"]["required"], json!(["handle"]));
     }
 
     /// Finding 3 (`T-1506`): ALL W2B MCP arguments (`memory_search.{history,limit}`,
@@ -2720,6 +2848,45 @@ mod tests {
             ),
             (MemberRole::Chief, "task_new", json!({ "title": "t", "brief": "b", "checks": ["VALUE_CANARY"] })),
             (MemberRole::Chief, "task_edit", json!({ "task_id": "T-1", "checks": ["VALUE_CANARY"] })),
+            (MemberRole::Chief, "memory_withdraw", json!({ "handle": "VALUE_CANARY" })),
+            (MemberRole::Chief, "memory_withdraw", json!({ "handle": "M-1", "PRIVATE_KEY_CANARY": "VALUE_CANARY" })),
+            (MemberRole::Chief, "memory_withdraw", json!(["VALUE_CANARY"])),
+            (
+                MemberRole::Worker,
+                "task_finish",
+                json!({ "result": "done", "memory": { "kind": "finding", "topic": "risk", "supersedes": "VALUE_CANARY" } }),
+            ),
+            (
+                MemberRole::Chief,
+                "task_check",
+                json!({ "task_id": "T-1", "what": "ok", "memory": { "kind": "finding", "topic": "risk", "supersedes": { "SECRET_KEY": "VALUE_CANARY" } } }),
+            ),
+            (
+                MemberRole::Worker,
+                "task_finish",
+                json!({ "result": "done", "memory": { "kind": "finding", "topic": "risk", "supersedes": null } }),
+            ),
+            (
+                MemberRole::Chief,
+                "task_check",
+                json!({ "task_id": "T-1", "what": "ok", "memory": { "kind": "finding", "topic": "risk", "supersedes": null } }),
+            ),
+            (
+                MemberRole::Worker,
+                "task_finish",
+                json!({ "result": "done", "supersedes": "M-1", "memory": { "kind": "finding", "topic": "risk" } }),
+            ),
+            (MemberRole::Worker, "task_finish", json!({ "result": "done", "supersedes": "VALUE_CANARY" })),
+            (
+                MemberRole::Chief,
+                "task_check",
+                json!({ "task_id": "T-1", "what": "ok", "supersedes": "M-1", "memory": { "kind": "finding", "topic": "risk" } }),
+            ),
+            (
+                MemberRole::Chief,
+                "task_check",
+                json!({ "task_id": "T-1", "what": "ok", "supersedes": { "PRIVATE_KEY_CANARY": "VALUE_CANARY" } }),
+            ),
         ];
         for (role, tool, args) in bad_calls {
             let err = call_for(role, tool, &args).unwrap_err();

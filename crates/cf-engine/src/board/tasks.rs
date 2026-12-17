@@ -1862,7 +1862,7 @@ impl Board {
         // Validate any optional memory contribution completely BEFORE mutating task state (`[OE-06]`).
         let prepared_memory = memory
             .map(|contrib| {
-                self.prepare_task_memory_contribution(caller, task.project_id, MemoryOrigin::Finish, contrib)
+                self.prepare_task_memory_contribution(caller, task.project_id, task.id, MemoryOrigin::Finish, contrib)
             })
             .transpose()?;
         let now = self.now();
@@ -2045,7 +2045,9 @@ impl Board {
         }
         // Validate any optional memory contribution completely BEFORE mutating task state (`[OE-06]`).
         let prepared_memory = memory
-            .map(|contrib| self.prepare_task_memory_contribution(caller, project.id, MemoryOrigin::Check, contrib))
+            .map(|contrib| {
+                self.prepare_task_memory_contribution(caller, project.id, task.id, MemoryOrigin::Check, contrib)
+            })
             .transpose()?;
         let now = self.now();
         let prev_outcome = task.effective_outcome();

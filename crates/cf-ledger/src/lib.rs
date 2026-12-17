@@ -114,6 +114,8 @@ pub enum LedgerError {
     MemoryCrossProject(&'static str),
     #[error("this memory record has already been superseded")]
     MemoryAlreadySuperseded,
+    #[error("this memory record has already been withdrawn")]
+    MemoryAlreadyWithdrawn,
     #[error("check target does not belong to this project")]
     TaskCheckCrossProject,
     #[error("a task cannot check itself")]

@@ -20,7 +20,8 @@ For an agent on the team
                   [--memory <kind> --topic <t> [--summary \"<text>\"] [--basis reported|observed]
                    [--limitation unknown|partial|sample|environment|none_stated]
                    [--verdict pass|fail|inconclusive|not_run]
-                   [--attempt tried|failed|succeeded|cancelled]]
+                   [--attempt tried|failed|succeeded|cancelled]
+                   [--supersedes <M-n>]]
                   [\"<result>\"|-|--file <path>]
                                       report your task's result (summary, verification, gaps);
                                       --outcome defaults to success (partial/blocked holds --needs dependents);
@@ -29,9 +30,9 @@ For an agent on the team
                     [--topic requirement|choice|change|risk|test|gap] [--id <M-n>]
                     [--history] [--limit <N>]
                                       search this project's CF4 Memory (lexical search; default limit 5,
-                                      max 20; --history includes superseded and cancelled memory entries
-                                      alongside current memory, never raw board history; denied on blind
-                                      or unclassified tasks)
+                                      max 20; --history includes superseded, withdrawn, and cancelled
+                                      memory entries alongside current memory, never raw board history;
+                                      denied on blind or unclassified tasks)
   cf4 memory save --kind <k> --topic <t> [--summary \"<text>\" | --summary - | --file <path>]
                   [--basis reported|observed]
                   [--limitation unknown|partial|sample|environment|none_stated]
@@ -41,6 +42,10 @@ For an agent on the team
                                       save an explicit project-scoped CF4 Memory entry (plain-text summary
                                       at most 1024 UTF-8 bytes; keep secrets, tokens, and provider
                                       quota/diagnostics out; Counsel cannot publish)
+  cf4 memory withdraw <M-n>           withdraw an outdated or mistaken CF4 Memory entry from default
+                                      search while keeping it auditable in history (never deletes
+                                      history; Counsel cannot withdraw; denied on blind or
+                                      unclassified tasks)
   cf4 spec list [--status active|paused|completed|archived]
                                       this project's specs, with progress derived from their
                                       criteria and linked tasks
@@ -78,7 +83,7 @@ For an agent on the team
 For a lead
   cf4 task finish [T-n] [--outcome success|partial|blocked]
                   [--memory <kind> --topic <t> [--summary \"<text>\"] [--basis ...]
-                   [--limitation ...] [--verdict ...] [--attempt ...]]
+                   [--limitation ...] [--verdict ...] [--attempt ...] [--supersedes <M-n>]]
                   [\"<result>\"|-|--file <path>]
                                       finish it: its single result goes to the Chief,
                                       freeing you for your next. Name it when one was sent back;
@@ -188,7 +193,7 @@ For the Chief, a lead, and for you
 For the Chief, and for you
   cf4 task check <T-n> [--outcome success|partial|blocked]
                  [--memory <kind> --topic <t> [--summary \"<text>\"] [--basis ...]
-                  [--limitation ...] [--verdict ...] [--attempt ...]]
+                  [--limitation ...] [--verdict ...] [--attempt ...] [--supersedes <M-n>]]
                  [\"<what>\"|-|--file <path>]
                                       record what you verified yourself of a lead's finished
                                       feature: it is shown checked. Optional --outcome confirms or
@@ -660,6 +665,7 @@ fn shape_of(verb: &[&str]) -> Shape {
                 "--limitation",
                 "--verdict",
                 "--attempt",
+                "--supersedes",
             ],
             text_from: Some(2),
             optional_task_before_text: true,
@@ -678,6 +684,7 @@ fn shape_of(verb: &[&str]) -> Shape {
                 "--limitation",
                 "--verdict",
                 "--attempt",
+                "--supersedes",
             ],
             text_from: Some(3),
             ..Shape::default()
@@ -703,6 +710,7 @@ fn shape_of(verb: &[&str]) -> Shape {
             ],
             ..Shape::default()
         },
+        ["memory", "withdraw"] => Shape { said_as: Some("memory withdraw"), ..Shape::default() },
         ["task", "rework" | "cancel"] => Shape { values: &["--file"], text_from: Some(3), ..Shape::default() },
         ["message", "approve"] => Shape { values: &["--file", "--reviewed"], text_from: Some(3), ..Shape::default() },
         ["message", "decline" | "revise"] => Shape { values: &["--file"], text_from: Some(3), ..Shape::default() },
@@ -978,7 +986,8 @@ fn no_more(words: &[String], most: usize, written: &str) -> Result<(), String> {
     }
 }
 
-/// As [`no_more`], for `cf4 spec`, which says back nothing written.
+/// As [`no_more`], for private commands (`cf4 spec`, `cf4 memory withdraw`), which say back
+/// nothing written.
 fn no_more_of_a_spec(words: &[String], most: usize, written: &str) -> Result<(), String> {
     if words.len() > most {
         return Err(format!("cf4 {written} takes nothing more: a word would have been left unread"));
@@ -1131,6 +1140,7 @@ fn parse_task_memory_flags(line: &mut Line) -> Result<Option<MemoryContribution>
     let limitation = line.option("--limitation");
     let verdict = line.option("--verdict");
     let attempt = line.option("--attempt");
+    let supersedes = line.option("--supersedes");
     let Some(kind_word) = memory_kind else {
         if topic.is_some()
             || summary.is_some()
@@ -1138,9 +1148,12 @@ fn parse_task_memory_flags(line: &mut Line) -> Result<Option<MemoryContribution>
             || limitation.is_some()
             || verdict.is_some()
             || attempt.is_some()
+            || supersedes.is_some()
         {
-            return Err("--topic, --summary, --basis, --limitation, --verdict, and --attempt require --memory <kind>"
-                .to_owned());
+            return Err(
+                "--topic, --summary, --basis, --limitation, --verdict, --attempt, and --supersedes require --memory <kind>"
+                    .to_owned(),
+            );
         }
         return Ok(None);
     };
@@ -1150,7 +1163,7 @@ fn parse_task_memory_flags(line: &mut Line) -> Result<Option<MemoryContribution>
     let limitation = memory_limitation_of(limitation)?;
     let attempt = memory_attempt_of(attempt)?;
     let verdict = memory_verdict_of(verdict)?;
-    Ok(Some(MemoryContribution { kind, topic, summary, basis, limitation, attempt, verdict }))
+    Ok(Some(MemoryContribution { kind, topic, summary, basis, limitation, attempt, verdict, supersedes }))
 }
 
 pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
@@ -1881,6 +1894,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             text_source = src;
             Command::Call(BoardCall::TaskFinish { task_id, result, outcome, memory })
         }
+        ["memory"] => return Err("cf4 memory takes one of: search, save, withdraw".to_owned()),
         ["memory", "search"] => {
             let task_id = line.option("--task");
             let kind = line.option("--kind").map(|w| memory_kind_of(&w)).transpose()?;
@@ -1928,6 +1942,11 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 task_id,
                 supersedes,
             })
+        }
+        ["memory", "withdraw"] => {
+            no_more_of_a_spec(&all, 3, "memory withdraw")?;
+            let handle = one(&all, 2, "which memory entry (M-<n>)")?.to_owned();
+            Command::Call(BoardCall::MemoryWithdraw { handle })
         }
         ["spec"] => return Err(format!("cf4 spec takes one of: {}", spec_commands())),
         ["spec", "list"] => {
@@ -3487,6 +3506,9 @@ mod tests {
             "--dialogue",
             "cf4 memory search",
             "cf4 memory save",
+            "cf4 memory withdraw <M-n>",
+            "superseded, withdrawn, and cancelled",
+            "--supersedes <M-n>",
             "--checks",
             "--blind",
             "shared workspace files, external tools, and personal harness memory lie outside CF4's host boundary",
@@ -3528,21 +3550,91 @@ mod tests {
             &["task", "finish", "--limitation", "sample", "Done"],
             &["task", "finish", "--verdict", "pass", "Done"],
             &["task", "finish", "--attempt", "tried", "Done"],
+            &["task", "finish", "--supersedes", "M-2", "Done"],
             &["task", "check", "T-1", "--topic", "test", "Checked"],
             &["task", "check", "T-1", "--verdict", "pass", "Checked"],
+            &["task", "check", "T-1", "--supersedes", "M-2", "Checked"],
         ] {
             let err = parsed(bad).unwrap_err();
-            assert!(err.contains("require --memory"), "{bad:?}: {err}");
+            assert!(err.contains("require --memory") && err.contains("--supersedes"), "{bad:?}: {err}");
         }
+        // `--memory` with `--supersedes` parses on both `task finish` and `task check`.
+        assert_eq!(
+            call(&[
+                "task",
+                "finish",
+                "T-4",
+                "--memory",
+                "verification",
+                "--topic",
+                "test",
+                "--verdict",
+                "pass",
+                "--supersedes",
+                "M-3",
+                "Fixed and verified",
+            ]),
+            BoardCall::TaskFinish {
+                task_id: Some("T-4".to_owned()),
+                result: "Fixed and verified".to_owned(),
+                outcome: None,
+                memory: Some(MemoryContribution {
+                    kind: MemoryKind::Verification,
+                    topic: MemoryTopic::Test,
+                    summary: None,
+                    basis: None,
+                    limitation: None,
+                    attempt: None,
+                    verdict: Some(MemoryVerdict::Pass),
+                    supersedes: Some("M-3".to_owned()),
+                }),
+            }
+        );
+        assert_eq!(
+            call(&[
+                "task",
+                "check",
+                "T-4",
+                "--memory",
+                "decision",
+                "--topic",
+                "choice",
+                "--supersedes",
+                "M-5",
+                "Verified",
+            ]),
+            BoardCall::TaskCheck {
+                task_id: "T-4".to_owned(),
+                what: "Verified".to_owned(),
+                outcome: None,
+                memory: Some(MemoryContribution {
+                    kind: MemoryKind::Decision,
+                    topic: MemoryTopic::Choice,
+                    summary: None,
+                    basis: None,
+                    limitation: None,
+                    attempt: None,
+                    verdict: None,
+                    supersedes: Some("M-5".to_owned()),
+                }),
+            }
+        );
+        // `memory withdraw <M-n>` parses cleanly and rejects missing or extra positional args.
+        assert_eq!(call(&["memory", "withdraw", "M-7"]), BoardCall::MemoryWithdraw { handle: "M-7".to_owned() });
+        assert!(parsed(&["memory", "withdraw"]).is_err());
+        let extra_err = parsed(&["memory", "withdraw", "M-7", "extra"]).unwrap_err();
+        assert!(extra_err.contains("takes nothing more"), "{extra_err}");
+        assert!(parsed(&["memory"]).unwrap_err().contains("withdraw"));
         // `--memory` without `--topic` is refused on both `task finish` and `task check`.
         assert!(parsed(&["task", "finish", "--memory", "finding", "Done"]).unwrap_err().contains("--topic"));
         assert!(parsed(&["task", "check", "T-1", "--memory", "verification", "Checked"])
             .unwrap_err()
             .contains("--topic"));
 
-        // `memory search -h` and `memory save -h` ask for help.
+        // `memory search -h`, `memory save -h`, and `memory withdraw -h` ask for help.
         assert_eq!(parsed(&["memory", "search", "-h"]).unwrap().command, Command::Help);
         assert_eq!(parsed(&["memory", "save", "-h"]).unwrap().command, Command::Help);
+        assert_eq!(parsed(&["memory", "withdraw", "-h"]).unwrap().command, Command::Help);
     }
 
     /// `cf4 spec …` (`[NS-02]`, `[NS-04]`): each subcommand reads as its call; `--criterion` and
@@ -3907,6 +3999,20 @@ mod tests {
         let usage = USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
         for cmd in crate::browser_cmd::BROWSER_COMMANDS {
             assert!(usage.contains(&format!("cf4 {cmd}")), "USAGE lacks `cf4 {cmd}`");
+        }
+    }
+
+    #[test]
+    fn memory_withdraw_cli_parse_errors_never_echo_canaries() {
+        const CANARY: &str = "VALUE_CANARY";
+        for line in [
+            &["memory", "withdraw", "M-7", CANARY][..],
+            &["memory", "withdraw", "--VALUE_CANARY"],
+            &["memory", "withdraw", "M-7", "--json=VALUE_CANARY"],
+            &["memory", "withdraw", "M-7", "--help=VALUE_CANARY"],
+        ] {
+            let why = parse(&line.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), Path::new("/tmp")).unwrap_err();
+            assert!(!why.contains(CANARY), "{line:?} echoed canary: {why}");
         }
     }
 }

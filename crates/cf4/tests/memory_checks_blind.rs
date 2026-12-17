@@ -324,6 +324,8 @@ async fn oe07_hello_capabilities_cli_memory_and_non_blocking_checks_end_to_end()
     let help_flat = help_out.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(help_flat.contains("memory search"), "{help_out}");
     assert!(help_flat.contains("memory save"), "{help_out}");
+    assert!(help_flat.contains("memory withdraw"), "{help_out}");
+    assert!(help_flat.contains("--supersedes"), "{help_out}");
     assert!(help_flat.contains("--checks"), "{help_out}");
     assert!(help_flat.contains("--blind"), "{help_out}");
     assert!(
@@ -418,9 +420,10 @@ async fn oe07_hello_capabilities_cli_memory_and_non_blocking_checks_end_to_end()
     let (c, out, err) = host.run_cf4(&["memory", "search", "--history", "cafe sedinta"], &person_env, "").await;
     assert_eq!(c, 0, "stderr: {err}");
     assert!(out.contains("M-1"), "{out}");
+    assert!(out.contains("saved: ") && out.contains(" UTC"), "must render UTC saved time: {out}");
     assert!(out.contains("author observed"), "must label observed basis honestly: {out}");
     assert!(out.contains("freshness: unknown"), "must label freshness unknown: {out}");
-    assert!(out.contains("superseded by: M-3"), "{out}");
+    assert!(out.contains("superseded by: M-3 (chief, chief)"), "{out}");
     assert!(out.contains("matched:"), "{out}");
     assert!(!out.contains("host verified") && !out.contains("verified current"), "{out}");
 
@@ -674,6 +677,17 @@ async fn oe07_mcp_counsel_and_blind_isolation_across_cli_mcp_remote_proxy_and_ra
         "Counsel MCP must OMIT memory_save: {:?}",
         counsel_mcp.tool_names
     );
+    assert!(
+        !counsel_mcp.tool_names.iter().any(|t| t == "memory_withdraw"),
+        "Counsel MCP must OMIT memory_withdraw: {:?}",
+        counsel_mcp.tool_names
+    );
+    let counsel_withdraw = counsel_mcp.call("memory_withdraw", json!({"handle": "M-1"})).await;
+    assert!(
+        counsel_withdraw.is_error && counsel_withdraw.error_code.as_deref() == Some("UNKNOWN_TOOL"),
+        "Counsel MCP memory_withdraw must be refused as UNKNOWN_TOOL: {}",
+        counsel_withdraw.text
+    );
     let counsel_search = counsel_mcp.call("memory_search", json!({"query": "CANARY_ALPHA_FINDING"})).await;
     assert!(!counsel_search.is_error, "{:?}", counsel_search.text);
     assert!(counsel_search.text.contains("CANARY_ALPHA_FINDING_DO_NOT_LEAK"), "{}", counsel_search.text);
@@ -690,7 +704,13 @@ async fn oe07_mcp_counsel_and_blind_isolation_across_cli_mcp_remote_proxy_and_ra
         limitation: None,
         attempt: None,
         verdict: None,
+        supersedes: None,
     };
+    assert_board_not_allowed(
+        board_call(&client, Some(&counsel_grant), Some(&slug), BoardCall::MemoryWithdraw { handle: "M-1".to_owned() })
+            .await,
+        "Counsel MemoryWithdraw",
+    );
     assert_board_not_allowed(
         board_call(
             &client,
@@ -1331,4 +1351,1201 @@ async fn remote_desktop_multiplexed_proxy_preserves_person_events_after_blind_me
     let _ = proxy_task.await;
     desktop.close();
     host.stop().await;
+}
+
+/// Checks `"YYYY-MM-DD HH:MM:SS UTC"` exact format.
+fn is_utc_seconds_stamp(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 23
+        && s.ends_with(" UTC")
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b' '
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+        && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18].into_iter().all(|i| bytes[i].is_ascii_digit())
+}
+
+/// Extracts the handle `M-<n>` from `Saved M-<n> (...).` or `Withdrew M-<n> (...).` CLI/MCP output.
+fn extract_memory_handle(output: &str) -> String {
+    output
+        .split_whitespace()
+        .find_map(|tok| {
+            let trimmed = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+            cf_proto::parse_memory_label(trimmed).map(cf_proto::memory_label)
+        })
+        .unwrap_or_else(|| panic!("no M-<n> handle found in {output:?}"))
+}
+
+/// `[OE-10]` & `m-5044`:
+/// - Cancelled task's memory NEVER reappears in default search after EITHER single `task delete`
+///   OR bulk `task delete-finished`, while remaining auditable in `--history` with
+///   `sourceCancelled: true` and `scope: detached (cancelled task removed)`; deleted completed
+///   task's memory stays visible in default search with `scope: detached (removed)`.
+/// - Saved UTC time (`saved: YYYY-MM-DD HH:MM:SS UTC`) & full provenance render cleanly in both
+///   CLI plain text and `--json` (`createdAtMs`, `supersededByAuthor`, `supersededByRole`,
+///   `withdrawnAtMs`, `withdrawnByName`, `withdrawnByRole`).
+/// - Execution-safe deduplication (`m-5044`): rework re-run `task finish --memory` on the SAME
+///   `T-n` with identical author, task, summary, and verdict produces TWO distinct `M-n` records.
+#[tokio::test]
+async fn oe10_cancelled_task_deletion_saved_time_provenance_and_rework_dedup_e2e() {
+    let host = MiniHost::start().await;
+    let (client, _) = HostClient::connect(&host.socket, "oe10-e2e").await.unwrap();
+    let slug = start_project(
+        &client,
+        &host.project_dir,
+        "oe10-e2e",
+        &[
+            ("chief", MemberRole::Chief, None, "cli-idle"),
+            ("w1", MemberRole::Worker, Some(Tier::Standard), "cli-idle"),
+            ("w2", MemberRole::Worker, Some(Tier::Light), "cli-idle"),
+        ],
+    )
+    .await;
+
+    let chief_grant = host.live_grant(&slug, "chief", None).await;
+    let chief_env = [("CF4_MEMBER", chief_grant.as_str()), ("CF4_PROJECT", slug.as_str())];
+    let person_env = [("CF4_PROJECT", slug.as_str())];
+
+    // 1. T-1 cancelled -> single `task delete T-1`.
+    let (c, out, err) = host
+        .run_cf4(&["task", "new", "Cancel single", "--brief", "Will be cancelled", "--to", "w1"], &chief_env, "")
+        .await;
+    assert_eq!(c, 0, "stderr: {err}");
+    assert!(out.contains("T-1"), "{out}");
+    let w1_t1_grant = host.live_grant(&slug, "w1", Some(1)).await;
+    let w1_t1_env = [("CF4_MEMBER", w1_t1_grant.as_str()), ("CF4_PROJECT", slug.as_str())];
+    let (c, out, err) = host
+        .run_cf4(
+            &[
+                "memory",
+                "save",
+                "--kind",
+                "finding",
+                "--topic",
+                "risk",
+                "--summary",
+                "CANCEL_SINGLE_TOKEN_ALPHA finding from cancelled T-1",
+            ],
+            &w1_t1_env,
+            "",
+        )
+        .await;
+    assert_eq!(c, 0, "stderr: {err}");
+    let m_cancel_single = extract_memory_handle(&out);
+
+    let (c, _, err) = host.run_cf4(&["task", "cancel", "T-1", "aborted single"], &chief_env, "").await;
+    assert_eq!(c, 0, "stderr: {err}");
+    let (c, _, err) = host.run_cf4(&["task", "delete", "T-1"], &person_env, "").await;
+    assert_eq!(c, 0, "stderr: {err}");
+
+    // 2. T-2 cancelled + T-3 completed/accepted -> bulk `task delete-finished`.
+    let (c, out, err) = host
+        .run_cf4(&["task", "new", "Cancel bulk", "--brief", "Bulk cancel target", "--to", "w2"], &chief_env, "")
+        .await;
+    assert_eq!(c, 0, "stderr: {err}");
+    assert!(out.contains("T-2"), "{out}");
+    let w2_t2_grant = host.live_grant(&slug, "w2", Some(2)).await;
+    let w2_t2_env = [("CF4_MEMBER", w2_t2_grant.as_str()), ("CF4_PROJECT", slug.as_str())];
+    let (c, out, err) = host
+        .run_cf4(
+            &[
+                "memory",
+                "save",
+                "--kind",
+                "attempt",
+                "--topic",
+                "change",
+                "--attempt",
+                "cancelled",
+                "--summary",
+                "CANCEL_BULK_TOKEN_BETA attempt from cancelled T-2",
+            ],
+            &w2_t2_env,
+            "",
+        )
+        .await;
+    assert_eq!(c, 0, "stderr: {err}");
+    let m_cancel_bulk = extract_memory_handle(&out);
+    let (c, _, err) = host.run_cf4(&["task", "cancel", "T-2", "aborted bulk"], &chief_env, "").await;
+    assert_eq!(c, 0, "stderr: {err}");
+
+    let (c, out, err) = host
+        .run_cf4(&["task", "new", "Completed task", "--brief", "Complete and delete", "--to", "w1"], &chief_env, "")
+        .await;
+    assert_eq!(c, 0, "stderr: {err}");
+    assert!(out.contains("T-3"), "{out}");
+    let w1_t3_grant = host.live_grant(&slug, "w1", Some(3)).await;
+    let w1_t3_env = [("CF4_MEMBER", w1_t3_grant.as_str()), ("CF4_PROJECT", slug.as_str())];
+    let (c, _, err) = host
+        .run_cf4(
+            &[
+                "task",
+                "finish",
+                "T-3",
+                "--memory",
+                "finding",
+                "--topic",
+                "gap",
+                "--basis",
+                "observed",
+                "--limitation",
+                "sample",
+                "--summary",
+                "COMPLETED_DELETED_TOKEN_GAMMA finding from completed T-3",
+                "T-3 done",
+            ],
+            &w1_t3_env,
+            "",
+        )
+        .await;
+    assert_eq!(c, 0, "stderr: {err}");
+    let (c, _, err) = host.run_cf4(&["task", "accept", "T-3"], &chief_env, "").await;
+    assert_eq!(c, 0, "stderr: {err}");
+
+    // Bulk delete finished/cancelled tasks (deletes T-2 and T-3).
+    let (c, _, err) = host.run_cf4(&["task", "delete-finished"], &person_env, "").await;
+    assert_eq!(c, 0, "stderr: {err}");
+
+    // Default `memory search` (plain text + `--json`): cancelled entries NEVER reappear, completed entry DOES!
+    let (c, def_text, err) = host.run_cf4(&["memory", "search", "--limit", "20"], &person_env, "").await;
+    assert_eq!(c, 0, "stderr: {err}");
+    assert!(!def_text.contains(&m_cancel_single) && !def_text.contains("CANCEL_SINGLE_TOKEN_ALPHA"), "{def_text}");
+    assert!(!def_text.contains(&m_cancel_bulk) && !def_text.contains("CANCEL_BULK_TOKEN_BETA"), "{def_text}");
+    assert!(def_text.contains("COMPLETED_DELETED_TOKEN_GAMMA"), "{def_text}");
+    assert!(def_text.contains("scope: detached (removed)"), "{def_text}");
+
+    let (c, def_json_str, err) = host.run_cf4(&["memory", "search", "--json", "--limit", "20"], &person_env, "").await;
+    assert_eq!(c, 0, "stderr: {err}");
+    let def_json: Value = serde_json::from_str(&def_json_str).unwrap();
+    let def_hits = def_json["hits"].as_array().unwrap();
+    assert_eq!(def_hits.len(), 1, "only completed deleted task's memory should be in default search: {def_json}");
+    assert_eq!(def_hits[0]["record"]["sourceRemoved"], json!(true));
+    assert!(
+        def_hits[0]["record"].get("sourceCancelled").is_none()
+            || def_hits[0]["record"]["sourceCancelled"] == json!(false)
+    );
+
+    // `--history` (plain text + `--json`): cancelled entries appear with `sourceCancelled: true` & `detached (cancelled task removed)`.
+    let (c, hist_text, err) = host.run_cf4(&["memory", "search", "--history", "--limit", "20"], &person_env, "").await;
+    assert_eq!(c, 0, "stderr: {err}");
+    assert!(hist_text.contains(&m_cancel_single) && hist_text.contains("CANCEL_SINGLE_TOKEN_ALPHA"), "{hist_text}");
+    assert!(hist_text.contains(&m_cancel_bulk) && hist_text.contains("CANCEL_BULK_TOKEN_BETA"), "{hist_text}");
+    assert_eq!(
+        hist_text.matches("scope: detached (cancelled task removed)").count(),
+        2,
+        "both single-deleted and bulk-deleted cancelled tasks must render detached (cancelled task removed): {hist_text}"
+    );
+    assert!(hist_text.contains("scope: detached (removed)"), "{hist_text}");
+
+    let (c, hist_json_str, err) =
+        host.run_cf4(&["memory", "search", "--history", "--json", "--limit", "20"], &person_env, "").await;
+    assert_eq!(c, 0, "stderr: {err}");
+    let hist_json: Value = serde_json::from_str(&hist_json_str).unwrap();
+    let hist_hits = hist_json["hits"].as_array().unwrap();
+    assert_eq!(hist_hits.len(), 3, "{hist_json}");
+    for handle in [&m_cancel_single, &m_cancel_bulk] {
+        let rec = &hist_hits.iter().find(|h| h["record"]["handle"] == json!(handle)).unwrap()["record"];
+        assert_eq!(rec["sourceCancelled"], json!(true), "{rec}");
+        assert_eq!(rec["sourceRemoved"], json!(true), "{rec}");
+        assert!(rec.get("sourceTaskId").is_none() || rec["sourceTaskId"].is_null(), "{rec}");
+    }
+
+    // 3. Execution-safe deduplication (`m-5044`): rework re-run `task finish --memory` on SAME T-4
+    //    with identical author, task, summary, and verdict produces TWO distinct `M-n` records!
+    let (c, out, err) = host
+        .run_cf4(&["task", "new", "Rework dedup", "--brief", "Verify flaky check", "--to", "w1"], &chief_env, "")
+        .await;
+    assert_eq!(c, 0, "stderr: {err}");
+    assert!(out.contains("T-4"), "{out}");
+    let w1_t4_grant = host.live_grant(&slug, "w1", Some(4)).await;
+    let w1_t4_env = [("CF4_MEMBER", w1_t4_grant.as_str()), ("CF4_PROJECT", slug.as_str())];
+    let finish_args = [
+        "task",
+        "finish",
+        "T-4",
+        "--memory",
+        "verification",
+        "--topic",
+        "test",
+        "--verdict",
+        "pass",
+        "--basis",
+        "observed",
+        "--limitation",
+        "environment",
+        "--summary",
+        "Identical rework verification suite passed",
+        "Suite green",
+    ];
+    let (c, _, err) = host.run_cf4(&finish_args, &w1_t4_env, "").await;
+    assert_eq!(c, 0, "first finish failed: {err}");
+    let (c, _, err) = host.run_cf4(&["task", "rework", "T-4", "Re-run after clean build"], &chief_env, "").await;
+    assert_eq!(c, 0, "rework failed: {err}");
+    // Consume rework note from inbox before second `task finish`.
+    let (c, _, err) = host.run_cf4(&["inbox"], &w1_t4_env, "").await;
+    assert_eq!(c, 0, "inbox failed: {err}");
+    let (c, _, err) = host.run_cf4(&finish_args, &w1_t4_env, "").await;
+    assert_eq!(c, 0, "second finish failed: {err}");
+
+    let (c, t4_json_str, err) =
+        host.run_cf4(&["memory", "search", "--json", "--task", "T-4", "--limit", "10"], &person_env, "").await;
+    assert_eq!(c, 0, "stderr: {err}");
+    let t4_json: Value = serde_json::from_str(&t4_json_str).unwrap();
+    let t4_hits = t4_json["hits"].as_array().unwrap();
+    assert_eq!(t4_hits.len(), 2, "rework re-run must produce 2 distinct memory records: {t4_json}");
+    let h1 = t4_hits[0]["record"]["handle"].as_str().unwrap().to_owned();
+    let h2 = t4_hits[1]["record"]["handle"].as_str().unwrap().to_owned();
+    assert_ne!(h1, h2, "rework re-run records must have distinct handles: {t4_json}");
+    assert_eq!(t4_hits[0]["record"]["summary"], t4_hits[1]["record"]["summary"]);
+    assert_eq!(t4_hits[0]["record"]["verdict"], json!("pass"));
+    assert_eq!(t4_hits[1]["record"]["verdict"], json!("pass"));
+
+    // 4. Saved time & full provenance in both CLI plain text and `--json` (superseded + withdrawn).
+    // Chief supersedes `h1`, Person withdraws `h2`.
+    let (c, sup_out, err) = host
+        .run_cf4(
+            &[
+                "memory",
+                "save",
+                "--kind",
+                "verification",
+                "--topic",
+                "test",
+                "--verdict",
+                "pass",
+                "--basis",
+                "observed",
+                "--limitation",
+                "none_stated",
+                "--supersedes",
+                &h1,
+                "--summary",
+                "Chief consolidated verification",
+            ],
+            &chief_env,
+            "",
+        )
+        .await;
+    assert_eq!(c, 0, "stderr: {err}");
+    let h_sup = extract_memory_handle(&sup_out);
+
+    let (c, wd_out, err) = host.run_cf4(&["memory", "withdraw", &h2], &person_env, "").await;
+    assert_eq!(c, 0, "stderr: {err}");
+    assert!(wd_out.starts_with(&format!("Withdrew {h2} (at ")), "{wd_out}");
+    assert!(wd_out.contains(" by you (person))."), "{wd_out}");
+    assert!(!wd_out.contains("Identical rework"), "MemoryWithdrawn must NEVER echo summary: {wd_out}");
+
+    // Check plain text rendering of `--history --task T-4`.
+    let (c, prov_text, err) =
+        host.run_cf4(&["memory", "search", "--history", "--task", "T-4", "--limit", "10"], &person_env, "").await;
+    assert_eq!(c, 0, "stderr: {err}");
+    let saved_lines: Vec<&str> = prov_text.lines().filter(|l| l.trim_start().starts_with("saved: ")).collect();
+    assert_eq!(saved_lines.len(), 2, "{prov_text}");
+    for line in &saved_lines {
+        let rest = line.trim_start().strip_prefix("saved: ").unwrap();
+        let stamp = rest.split(" · ").next().unwrap();
+        assert!(is_utc_seconds_stamp(stamp), "expected YYYY-MM-DD HH:MM:SS UTC, got {stamp:?} in {line:?}");
+    }
+    assert!(prov_text.contains("by w1 (worker)  scope: T-4"), "{prov_text}");
+    assert!(prov_text.contains("origin: finish"), "{prov_text}");
+    assert!(prov_text.contains("basis: author observed"), "{prov_text}");
+    assert!(prov_text.contains("limitation: environment"), "{prov_text}");
+    assert!(prov_text.contains("freshness: unknown"), "{prov_text}");
+    assert!(prov_text.contains("verdict: pass"), "{prov_text}");
+    assert!(prov_text.contains(&format!("superseded by: {h_sup} (chief, chief)")), "{prov_text}");
+    let withdrawn_line = prov_text.lines().find(|l| l.contains("withdrawn: ")).expect("missing withdrawn line");
+    let wd_after = withdrawn_line.split("withdrawn: ").nth(1).unwrap();
+    let wd_stamp = wd_after.split(" by ").next().unwrap();
+    assert!(is_utc_seconds_stamp(wd_stamp), "bad withdrawn UTC stamp {wd_stamp:?} in {withdrawn_line:?}");
+    assert!(wd_after.contains(" by you (person)"), "{withdrawn_line}");
+
+    // Check `--json` fields.
+    let (c, prov_json_str, err) = host
+        .run_cf4(&["memory", "search", "--history", "--json", "--task", "T-4", "--limit", "10"], &person_env, "")
+        .await;
+    assert_eq!(c, 0, "stderr: {err}");
+    let prov_json: Value = serde_json::from_str(&prov_json_str).unwrap();
+    let prov_hits = prov_json["hits"].as_array().unwrap();
+    let r1 = &prov_hits.iter().find(|h| h["record"]["handle"] == json!(h1)).unwrap()["record"];
+    assert!(r1["createdAtMs"].as_u64().unwrap() > 0, "{r1}");
+    assert_eq!(r1["supersededBy"], json!(h_sup));
+    assert_eq!(r1["supersededByAuthor"], json!("chief"));
+    assert_eq!(r1["supersededByRole"], json!("chief"));
+
+    let r2 = &prov_hits.iter().find(|h| h["record"]["handle"] == json!(h2)).unwrap()["record"];
+    assert!(r2["createdAtMs"].as_u64().unwrap() > 0, "{r2}");
+    assert!(r2["withdrawnAtMs"].as_u64().unwrap() > 0, "{r2}");
+    assert_eq!(r2["withdrawnByName"], json!("you"));
+    assert_eq!(r2["withdrawnByRole"], json!("person"));
+
+    host.stop().await;
+}
+
+/// Full `m-5044` (`[OE-11]`) lifecycle, permission matrix, `--blind` oracle-free refusal, and
+/// state-conflict E2E over BOTH real `cf4` CLI and real `cf4 mcp member`!
+#[tokio::test]
+async fn oe11_memory_maintenance_lifecycle_permission_matrix_cli_and_mcp_e2e() {
+    let tmp = tempfile::tempdir().unwrap();
+    let scratch = tmp.path().join("io");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let (tx, mut launches) = mpsc::unbounded_channel();
+    let harness: Arc<dyn Harness> =
+        Arc::new(StandInHarness { id: "standin", scratch, counter: Arc::new(AtomicUsize::new(0)), launched: tx });
+    let host = MiniHost::start_with_lines(tmp, vec![harness]).await;
+    let (client, _) = HostClient::connect(&host.socket, "oe11-e2e").await.unwrap();
+
+    let slug = start_project(
+        &client,
+        &host.project_dir,
+        "oe11-e2e",
+        &[
+            ("chief", MemberRole::Chief, None, "standin"),
+            ("lead1", MemberRole::Lead, None, "standin"),
+            ("lead2", MemberRole::Lead, None, "standin"),
+            ("w1", MemberRole::Worker, Some(Tier::Standard), "standin"),
+            ("w2", MemberRole::Worker, Some(Tier::Light), "standin"),
+            ("w3", MemberRole::Worker, Some(Tier::Complex), "standin"),
+            ("rev1", MemberRole::Reviewer, Some(Tier::Standard), "standin"),
+            ("counsel1", MemberRole::Counsel, None, "standin"),
+        ],
+    )
+    .await;
+
+    // At ProjectStart, `chief` and `counsel1` launch (in either order); leads launch once assigned a feature.
+    let mut chief_pane = None;
+    let mut counsel_pane = None;
+    let deadline = Instant::now() + LIMIT;
+    while chief_pane.is_none() || counsel_pane.is_none() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let info = timeout(rem, launches.recv())
+            .await
+            .expect("timed out waiting for chief and counsel1")
+            .expect("launch channel closed");
+        if info.terminal == "chief" {
+            chief_pane = Some(Pane::from_launch(info));
+        } else if info.terminal == "counsel1" {
+            counsel_pane = Some(Pane::from_launch(info));
+        }
+    }
+    let mut chief_pane = chief_pane.unwrap();
+    let mut counsel_pane = counsel_pane.unwrap();
+
+    let chief_grant = chief_pane.launch.grant.clone();
+    let counsel_grant = counsel_pane.launch.grant.clone();
+
+    let person_env = [("CF4_PROJECT", slug.as_str())];
+    let chief_env = [("CF4_MEMBER", chief_grant.as_str()), ("CF4_PROJECT", slug.as_str())];
+    let counsel_env = [("CF4_MEMBER", counsel_grant.as_str()), ("CF4_PROJECT", slug.as_str())];
+
+    let mut chief_mcp = chief_pane.spawn_mcp_member().await;
+    let mut counsel_mcp = counsel_pane.spawn_mcp_member().await;
+
+    // 1. Create features F1 (`lead1`) and F2 (`lead2`), then bind their MCP servers.
+    let (c, out, err) =
+        host.run_cf4(&["task", "new", "Feature 1", "--brief", "Lead1 feature", "--to", "lead1"], &chief_env, "").await;
+    assert_eq!(c, 0, "{err}");
+    assert!(out.contains("T-1"), "{out}");
+    let mut lead1_pane = next_launch(&mut launches, "lead1").await;
+    let lead1_grant = lead1_pane.launch.grant.clone();
+    let lead1_env = [("CF4_MEMBER", lead1_grant.as_str()), ("CF4_PROJECT", slug.as_str())];
+    let mut lead1_mcp = lead1_pane.spawn_mcp_member().await;
+
+    let (c, out, err) =
+        host.run_cf4(&["task", "new", "Feature 2", "--brief", "Lead2 feature", "--to", "lead2"], &chief_env, "").await;
+    assert_eq!(c, 0, "{err}");
+    assert!(out.contains("T-2"), "{out}");
+    let mut lead2_pane = next_launch(&mut launches, "lead2").await;
+    let lead2_grant = lead2_pane.launch.grant.clone();
+    let lead2_env = [("CF4_MEMBER", lead2_grant.as_str()), ("CF4_PROJECT", slug.as_str())];
+    let mut lead2_mcp = lead2_pane.spawn_mcp_member().await;
+
+    // 2. MCP tool visibility: non-Counsel roles expose `memory_withdraw`; Counsel hides & refuses it.
+    for (name, tools) in
+        [("chief", &chief_mcp.tool_names), ("lead1", &lead1_mcp.tool_names), ("lead2", &lead2_mcp.tool_names)]
+    {
+        assert!(tools.iter().any(|t| t == "memory_withdraw"), "{name} missing memory_withdraw: {tools:?}");
+    }
+    assert!(
+        !counsel_mcp.tool_names.iter().any(|t| t == "memory_withdraw"),
+        "Counsel must omit memory_withdraw: {:?}",
+        counsel_mcp.tool_names
+    );
+
+    // 3. Create remaining project topology:
+    //    T-3: Earlier finished & accepted task by w1 (so w1 later holds T-6, NOT T-3)
+    //    T-4: Standalone Chief-owned task (w2)
+    //    T-5: Completed & deleted task (w3) -> detached memory
+    //    T-6: Subtask S1 (w1) under F1
+    //    T-7: Blind review task (rev1)
+
+    // T-3: earlier task by `w1`, finished and accepted BEFORE w1 takes T-6.
+    let (c, out, err) =
+        host.run_cf4(&["task", "new", "Old w1 task", "--brief", "Older task", "--to", "w1"], &chief_env, "").await;
+    assert_eq!(c, 0, "{err}");
+    assert!(out.contains("T-3"), "{out}");
+    let _w1_t3_old_pane = next_launch(&mut launches, "w1.T-3").await;
+    let w1_t3_old_grant = _w1_t3_old_pane.launch.grant.clone();
+    let w1_t3_old_env = [("CF4_MEMBER", w1_t3_old_grant.as_str()), ("CF4_PROJECT", slug.as_str())];
+    let (c, out, err) = host
+        .run_cf4(
+            &["memory", "save", "--kind", "finding", "--topic", "risk", "--summary", "Older w1 task note"],
+            &w1_t3_old_env,
+            "",
+        )
+        .await;
+    assert_eq!(c, 0, "{err}");
+    let m_w1_other_task = extract_memory_handle(&out);
+    let (c, _, err) = host.run_cf4(&["task", "finish", "T-3", "Done old"], &w1_t3_old_env, "").await;
+    assert_eq!(c, 0, "{err}");
+    let (c, _, err) = host.run_cf4(&["task", "accept", "T-3"], &chief_env, "").await;
+    assert_eq!(c, 0, "{err}");
+
+    let (c, out, err) =
+        host.run_cf4(&["task", "new", "Chief task", "--brief", "Chief owned", "--to", "w2"], &chief_env, "").await;
+    assert_eq!(c, 0, "{err}");
+    assert!(out.contains("T-4"), "{out}");
+    let _w2_t4_pane = next_launch(&mut launches, "w2.T-4").await;
+    let w2_t4_grant = _w2_t4_pane.launch.grant.clone();
+    let w2_t4_env = [("CF4_MEMBER", w2_t4_grant.as_str()), ("CF4_PROJECT", slug.as_str())];
+
+    let (c, out, err) = host
+        .run_cf4(&["task", "new", "Detached source", "--brief", "Finish and delete", "--to", "w3"], &chief_env, "")
+        .await;
+    assert_eq!(c, 0, "{err}");
+    assert!(out.contains("T-5"), "{out}");
+    let _w3_t5_pane = next_launch(&mut launches, "w3.T-5").await;
+    let w3_t5_grant = _w3_t5_pane.launch.grant.clone();
+    let w3_t5_env = [("CF4_MEMBER", w3_t5_grant.as_str()), ("CF4_PROJECT", slug.as_str())];
+    let (c, out, err) = host
+        .run_cf4(
+            &["memory", "save", "--kind", "finding", "--topic", "gap", "--summary", "Will become detached"],
+            &w3_t5_env,
+            "",
+        )
+        .await;
+    assert_eq!(c, 0, "{err}");
+    let m_detached = extract_memory_handle(&out);
+    let (c, _, err) = host.run_cf4(&["task", "finish", "T-5", "Done"], &w3_t5_env, "").await;
+    assert_eq!(c, 0, "{err}");
+    let (c, _, err) = host.run_cf4(&["task", "accept", "T-5"], &chief_env, "").await;
+    assert_eq!(c, 0, "{err}");
+    let (c, _, err) = host.run_cf4(&["task", "delete", "T-5"], &person_env, "").await;
+    assert_eq!(c, 0, "{err}");
+
+    // T-6: Subtask S1 under F1 assigned to `w1` (now free after T-3 was accepted).
+    let (c, out, err) = host
+        .run_cf4(&["task", "new", "Subtask S1", "--brief", "Under F1", "--to", "w1", "--for", "T-1"], &lead1_env, "")
+        .await;
+    assert_eq!(c, 0, "{err}");
+    assert!(out.contains("T-6"), "{out}");
+    let mut w1_s1_pane = next_launch(&mut launches, "w1.T-6").await;
+    let w1_s1_grant = w1_s1_pane.launch.grant.clone();
+    let w1_s1_env = [("CF4_MEMBER", w1_s1_grant.as_str()), ("CF4_PROJECT", slug.as_str())];
+    let mut w1_s1_mcp = w1_s1_pane.spawn_mcp_member().await;
+    assert!(
+        w1_s1_mcp.tool_names.iter().any(|t| t == "memory_withdraw"),
+        "Worker must expose memory_withdraw: {:?}",
+        w1_s1_mcp.tool_names
+    );
+
+    // T-7: Blind review task on `rev1`.
+    let (c, out, err) = host
+        .run_cf4(
+            &["task", "new", "Blind review", "--brief", "Neutral check", "--to", "rev1", "--blind"],
+            &chief_env,
+            "",
+        )
+        .await;
+    assert_eq!(c, 0, "{err}");
+    assert!(out.contains("T-7"), "{out}");
+    let mut rev1_pane = next_launch(&mut launches, "rev1.T-7").await;
+    let rev1_grant = rev1_pane.launch.grant.clone();
+    let rev1_env = [("CF4_MEMBER", rev1_grant.as_str()), ("CF4_PROJECT", slug.as_str())];
+    let mut rev1_mcp = rev1_pane.spawn_mcp_member().await;
+
+    // 3. Seed scoped memory entries across actors for the permission matrix.
+    let (c, out, err) = host
+        .run_cf4(
+            &["memory", "save", "--kind", "decision", "--topic", "requirement", "--summary", "Owner project rule"],
+            &person_env,
+            "",
+        )
+        .await;
+    assert_eq!(c, 0, "{err}");
+    let m_owner = extract_memory_handle(&out);
+
+    let (c, out, err) = host
+        .run_cf4(
+            &[
+                "memory",
+                "save",
+                "--kind",
+                "decision",
+                "--topic",
+                "requirement",
+                "--task",
+                "T-1",
+                "--summary",
+                "Owner F1 note",
+            ],
+            &person_env,
+            "",
+        )
+        .await;
+    assert_eq!(c, 0, "{err}");
+    let m_owner_on_f1 = extract_memory_handle(&out);
+
+    let (c, out, err) = host
+        .run_cf4(
+            &["memory", "save", "--kind", "decision", "--topic", "choice", "--summary", "Chief project unlinked"],
+            &chief_env,
+            "",
+        )
+        .await;
+    assert_eq!(c, 0, "{err}");
+    let m_chief_unlinked = extract_memory_handle(&out);
+
+    let (c, out, err) = host
+        .run_cf4(
+            &[
+                "memory",
+                "save",
+                "--kind",
+                "finding",
+                "--topic",
+                "risk",
+                "--task",
+                "T-1",
+                "--summary",
+                "Chief note on F1",
+            ],
+            &chief_env,
+            "",
+        )
+        .await;
+    assert_eq!(c, 0, "{err}");
+    let m_chief_on_f1 = extract_memory_handle(&out);
+
+    let (c, out, err) = host
+        .run_cf4(
+            &[
+                "memory",
+                "save",
+                "--kind",
+                "finding",
+                "--topic",
+                "choice",
+                "--task",
+                "T-2",
+                "--summary",
+                "Lead2 note on F2",
+            ],
+            &lead2_env,
+            "",
+        )
+        .await;
+    assert_eq!(c, 0, "{err}");
+    let m_lead2_f2 = extract_memory_handle(&out);
+
+    let (c, out, err) = host
+        .run_cf4(
+            &["memory", "save", "--kind", "finding", "--topic", "gap", "--summary", "w2 note on Chief task T-4"],
+            &w2_t4_env,
+            "",
+        )
+        .await;
+    assert_eq!(c, 0, "{err}");
+    let m_w2_tchief = extract_memory_handle(&out);
+
+    let (c, out, err) = host
+        .run_cf4(
+            &["memory", "save", "--kind", "decision", "--topic", "choice", "--task", "T-1", "--summary", "Lead1 own A"],
+            &lead1_env,
+            "",
+        )
+        .await;
+    assert_eq!(c, 0, "{err}");
+    let m_lead1_own_a = extract_memory_handle(&out);
+
+    let (c, out, err) = host
+        .run_cf4(
+            &["memory", "save", "--kind", "decision", "--topic", "choice", "--task", "T-1", "--summary", "Lead1 own B"],
+            &lead1_env,
+            "",
+        )
+        .await;
+    assert_eq!(c, 0, "{err}");
+    let m_lead1_own_b = extract_memory_handle(&out);
+
+    let (c, out, err) = host
+        .run_cf4(
+            &["memory", "save", "--kind", "finding", "--topic", "test", "--summary", "w1 S1 entry A"],
+            &w1_s1_env,
+            "",
+        )
+        .await;
+    assert_eq!(c, 0, "{err}");
+    let m_w1_s1_a = extract_memory_handle(&out);
+
+    let (c, out, err) = host
+        .run_cf4(
+            &["memory", "save", "--kind", "finding", "--topic", "test", "--summary", "w1 S1 entry B"],
+            &w1_s1_env,
+            "",
+        )
+        .await;
+    assert_eq!(c, 0, "{err}");
+    let m_w1_s1_b = extract_memory_handle(&out);
+
+    let (c, out, err) = host
+        .run_cf4(
+            &["memory", "save", "--kind", "finding", "--topic", "test", "--summary", "w1 S1 entry C for own finish"],
+            &w1_s1_env,
+            "",
+        )
+        .await;
+    assert_eq!(c, 0, "{err}");
+    let m_w1_s1_c = extract_memory_handle(&out);
+
+    let (c, out, err) = host
+        .run_cf4(
+            &["memory", "save", "--kind", "finding", "--topic", "test", "--summary", "w1 S1 entry D for own withdraw"],
+            &w1_s1_env,
+            "",
+        )
+        .await;
+    assert_eq!(c, 0, "{err}");
+    let m_w1_s1_d = extract_memory_handle(&out);
+
+    // 4. Counsel CLI & MCP refusal on `memory withdraw`.
+    let (c, _, err) = host.run_cf4(&["memory", "withdraw", &m_chief_unlinked], &counsel_env, "").await;
+    assert_eq!(c, 1, "Counsel CLI memory withdraw must fail: {err}");
+    let counsel_wd = counsel_mcp.call("memory_withdraw", json!({"handle": m_chief_unlinked})).await;
+    assert!(counsel_wd.is_error && counsel_wd.error_code.as_deref() == Some("UNKNOWN_TOOL"), "{}", counsel_wd.text);
+
+    // 5. `--blind` oracle-free refusal on CLI AND MCP (existing handle vs nonexistent handle produce identical error!).
+    let (c1, _, e_wd_real) = host.run_cf4(&["memory", "withdraw", &m_chief_unlinked], &rev1_env, "").await;
+    let (c2, _, e_wd_fake) = host.run_cf4(&["memory", "withdraw", "M-9999"], &rev1_env, "").await;
+    assert_eq!((c1, c2), (1, 1));
+    assert_eq!(e_wd_real, e_wd_fake, "blind CLI memory withdraw must be oracle-free");
+
+    let (c1, _, e_sv_real) = host
+        .run_cf4(
+            &[
+                "memory",
+                "save",
+                "--kind",
+                "finding",
+                "--topic",
+                "risk",
+                "--supersedes",
+                &m_chief_unlinked,
+                "--summary",
+                "x",
+            ],
+            &rev1_env,
+            "",
+        )
+        .await;
+    let (c2, _, e_sv_fake) = host
+        .run_cf4(
+            &["memory", "save", "--kind", "finding", "--topic", "risk", "--supersedes", "M-9999", "--summary", "x"],
+            &rev1_env,
+            "",
+        )
+        .await;
+    assert_eq!((c1, c2), (1, 1));
+    assert_eq!(e_sv_real, e_sv_fake, "blind CLI memory save --supersedes must be oracle-free");
+
+    let (c1, _, e_fn_real) = host
+        .run_cf4(
+            &[
+                "task",
+                "finish",
+                "T-7",
+                "--memory",
+                "finding",
+                "--topic",
+                "risk",
+                "--supersedes",
+                &m_chief_unlinked,
+                "done",
+            ],
+            &rev1_env,
+            "",
+        )
+        .await;
+    let (c2, _, e_fn_fake) = host
+        .run_cf4(
+            &["task", "finish", "T-7", "--memory", "finding", "--topic", "risk", "--supersedes", "M-9999", "done"],
+            &rev1_env,
+            "",
+        )
+        .await;
+    assert_eq!((c1, c2), (1, 1));
+    assert_eq!(e_fn_real, e_fn_fake, "blind CLI task finish --supersedes must be oracle-free");
+
+    let mcp_wd_real = rev1_mcp.call("memory_withdraw", json!({"handle": m_chief_unlinked})).await;
+    let mcp_wd_fake = rev1_mcp.call("memory_withdraw", json!({"handle": "M-9999"})).await;
+    assert!(mcp_wd_real.is_error && mcp_wd_real.host_code.as_deref() == Some("not-allowed"));
+    assert_eq!(mcp_wd_real.text, mcp_wd_fake.text, "blind MCP memory_withdraw must be oracle-free");
+
+    let mcp_sv_real = rev1_mcp
+        .call(
+            "memory_save",
+            json!({"kind": "finding", "topic": "risk", "supersedes": m_chief_unlinked, "summary": "x"}),
+        )
+        .await;
+    let mcp_sv_fake = rev1_mcp
+        .call("memory_save", json!({"kind": "finding", "topic": "risk", "supersedes": "M-9999", "summary": "x"}))
+        .await;
+    assert!(mcp_sv_real.is_error && mcp_sv_real.host_code.as_deref() == Some("not-allowed"));
+    assert_eq!(mcp_sv_real.text, mcp_sv_fake.text, "blind MCP memory_save supersedes must be oracle-free");
+
+    let mcp_fn_real = rev1_mcp
+        .call(
+            "task_finish",
+            json!({"task_id": "T-7", "result": "done", "memory": {"kind": "finding", "topic": "risk", "supersedes": m_chief_unlinked}}),
+        )
+        .await;
+    let mcp_fn_fake = rev1_mcp
+        .call(
+            "task_finish",
+            json!({"task_id": "T-7", "result": "done", "memory": {"kind": "finding", "topic": "risk", "supersedes": "M-9999"}}),
+        )
+        .await;
+    assert!(mcp_fn_real.is_error && mcp_fn_real.host_code.as_deref() == Some("not-allowed"));
+    assert_eq!(mcp_fn_real.text, mcp_fn_fake.text, "blind MCP task_finish supersedes must be oracle-free");
+
+    // 6. Out-of-scope refusals:
+    //    6a. Chief vs Owner entry (CLI & MCP withdraw + supersede).
+    let (c, _, _) = host.run_cf4(&["memory", "withdraw", &m_owner], &chief_env, "").await;
+    assert_eq!(c, 1, "Chief must NOT withdraw Owner entry");
+    let chief_wd_owner = chief_mcp.call("memory_withdraw", json!({"handle": m_owner})).await;
+    assert!(chief_wd_owner.is_error, "Chief MCP must NOT withdraw Owner entry");
+    let chief_sup_owner = chief_mcp
+        .call(
+            "memory_save",
+            json!({"kind": "decision", "topic": "requirement", "supersedes": m_owner, "summary": "hijack"}),
+        )
+        .await;
+    assert!(chief_sup_owner.is_error, "Chief MCP must NOT supersede Owner entry");
+
+    //    6b. Lead1 refused on unlinked, detached, other feature/Lead2, Chief-owned task, Chief-authored on F1, Owner-authored on F1.
+    for (label, target) in [
+        ("unlinked", &m_chief_unlinked),
+        ("detached", &m_detached),
+        ("other feature / lead2", &m_lead2_f2),
+        ("Chief-owned task", &m_w2_tchief),
+        ("Chief-authored on F1", &m_chief_on_f1),
+        ("Owner-authored on F1", &m_owner_on_f1),
+    ] {
+        let (c, _, _) = host.run_cf4(&["memory", "withdraw", target], &lead1_env, "").await;
+        assert_eq!(c, 1, "lead1 CLI withdraw must refuse {label} ({target})");
+        let r_wd = lead1_mcp.call("memory_withdraw", json!({"handle": target})).await;
+        assert!(r_wd.is_error, "lead1 MCP withdraw must refuse {label} ({target}): {}", r_wd.text);
+        let r_sup = lead1_mcp
+            .call(
+                "memory_save",
+                json!({"kind": "finding", "topic": "risk", "task_id": "T-1", "supersedes": target, "summary": "nope"}),
+            )
+            .await;
+        assert!(r_sup.is_error, "lead1 MCP supersede must refuse {label} ({target}): {}", r_sup.text);
+    }
+
+    //    6c. Worker (`w1` holding S1=T-6) refused on other author, other task (even own earlier T-3!), and unlinked.
+    for (label, target) in [
+        ("other author", &m_lead1_own_a),
+        ("other task (own earlier T-3)", &m_w1_other_task),
+        ("other worker task (T-4)", &m_w2_tchief),
+        ("unlinked", &m_chief_unlinked),
+    ] {
+        let (c, _, _) = host.run_cf4(&["memory", "withdraw", target], &w1_s1_env, "").await;
+        assert_eq!(c, 1, "w1 CLI withdraw must refuse {label} ({target})");
+        let r_wd = w1_s1_mcp.call("memory_withdraw", json!({"handle": target})).await;
+        assert!(r_wd.is_error, "w1 MCP withdraw must refuse {label} ({target}): {}", r_wd.text);
+        let r_sup = w1_s1_mcp
+            .call("memory_save", json!({"kind": "finding", "topic": "risk", "supersedes": target, "summary": "nope"}))
+            .await;
+        assert!(r_sup.is_error, "w1 MCP supersede must refuse {label} ({target}): {}", r_sup.text);
+    }
+
+    // 7. Authorized maintenance & ALL 6 supersession paths + CLI/MCP withdrawal:
+    //    7a. Lead1 supersedes Worker `w1`'s entry `m_w1_s1_a` on Lead1's feature via MCP `memory_save`.
+    let lead1_sup_w1 = lead1_mcp
+        .call(
+            "memory_save",
+            json!({
+                "kind": "finding",
+                "topic": "test",
+                "task_id": "T-6",
+                "supersedes": m_w1_s1_a,
+                "summary": "Lead1 updated w1 S1 finding via MCP"
+            }),
+        )
+        .await;
+    assert!(!lead1_sup_w1.is_error, "lead1 MCP supersede of w1 on F1 failed: {}", lead1_sup_w1.text);
+    let m_lead1_sup_w1 = extract_memory_handle(&lead1_sup_w1.text);
+
+    //    7b. Lead1 withdraws Worker `w1`'s entry `m_w1_s1_b` on Lead1's feature via MCP `memory_withdraw`.
+    let lead1_wd_w1 = lead1_mcp.call("memory_withdraw", json!({"handle": m_w1_s1_b})).await;
+    assert!(!lead1_wd_w1.is_error, "lead1 MCP withdraw of w1 on F1 failed: {}", lead1_wd_w1.text);
+    assert!(lead1_wd_w1.text.starts_with(&format!("Withdrew {m_w1_s1_b} (at ")), "{}", lead1_wd_w1.text);
+    assert!(lead1_wd_w1.text.contains(" by lead1 (lead))."), "{}", lead1_wd_w1.text);
+
+    //    7c. Lead1 withdraws own entry `m_lead1_own_b` via CLI `cf4 memory withdraw`.
+    let (c, out, err) = host.run_cf4(&["memory", "withdraw", &m_lead1_own_b], &lead1_env, "").await;
+    assert_eq!(c, 0, "lead1 CLI withdraw own failed: {err}");
+    assert!(out.contains(" by lead1 (lead))."), "{out}");
+
+    //    7c'. Worker `w1` withdraws own entry `m_w1_s1_d` on current task T-6 via CLI.
+    let (c, out, err) = host.run_cf4(&["memory", "withdraw", &m_w1_s1_d], &w1_s1_env, "").await;
+    assert_eq!(c, 0, "w1 CLI withdraw own on current task failed: {err}");
+    assert!(out.contains(" by w1 (worker))."), "{out}");
+
+    //    7d. Worker `w1` supersedes own `m_w1_s1_c` via MCP `task_finish` with `memory.supersedes`.
+    let w1_finish_sup = w1_s1_mcp
+        .call(
+            "task_finish",
+            json!({
+                "task_id": "T-6",
+                "result": "Subtask S1 complete",
+                "memory": {
+                    "kind": "verification",
+                    "topic": "test",
+                    "verdict": "pass",
+                    "basis": "observed",
+                    "supersedes": m_w1_s1_c,
+                    "summary": "w1 finished S1 superseding own entry via MCP"
+                }
+            }),
+        )
+        .await;
+    assert!(!w1_finish_sup.is_error, "w1 MCP task_finish supersede failed: {}", w1_finish_sup.text);
+
+    //    7e. Lead1 reads inbox (w1's T-6 finish report) via MCP, accepts T-6, then finishes F1 (T-1)
+    //        via CLI `cf4 task finish --memory ... --supersedes m_lead1_own_a`.
+    for _ in 0..5 {
+        let r = lead1_mcp.call("inbox_read", json!({})).await;
+        assert!(!r.is_error, "lead1 MCP inbox_read failed: {}", r.text);
+        if r.text.contains("Nothing new") {
+            break;
+        }
+    }
+    let (c, _, err) = host.run_cf4(&["task", "accept", "T-6"], &lead1_env, "").await;
+    assert_eq!(c, 0, "lead1 accept T-6 failed: {err}");
+    let (c, _, err) = host
+        .run_cf4(
+            &[
+                "task",
+                "finish",
+                "T-1",
+                "--memory",
+                "decision",
+                "--topic",
+                "choice",
+                "--supersedes",
+                &m_lead1_own_a,
+                "--summary",
+                "Lead1 finished F1 superseding own entry via CLI",
+                "F1 complete",
+            ],
+            &lead1_env,
+            "",
+        )
+        .await;
+    assert_eq!(c, 0, "lead1 CLI task finish --supersedes failed: {err}");
+
+    //    7f. Chief checks F1 (T-1) via CLI `cf4 task check --memory ... --supersedes m_lead1_sup_w1`.
+    let (c, _, err) = host
+        .run_cf4(
+            &[
+                "task",
+                "check",
+                "T-1",
+                "--memory",
+                "verification",
+                "--topic",
+                "test",
+                "--verdict",
+                "pass",
+                "--supersedes",
+                &m_lead1_sup_w1,
+                "--summary",
+                "Chief checked F1 superseding lead1 entry via CLI",
+                "Verified F1",
+            ],
+            &chief_env,
+            "",
+        )
+        .await;
+    assert_eq!(c, 0, "chief CLI task check --supersedes failed: {err}");
+
+    //    7g. Lead2 finishes F2 (T-2) via MCP `task_finish`, then Chief checks F2 via MCP `task_check` superseding `m_lead2_f2`!
+    let lead2_fin = lead2_mcp.call("task_finish", json!({"task_id": "T-2", "result": "F2 done"})).await;
+    assert!(!lead2_fin.is_error, "{}", lead2_fin.text);
+    let chief_chk_mcp = chief_mcp
+        .call(
+            "task_check",
+            json!({
+                "task_id": "T-2",
+                "what": "Verified F2 via MCP",
+                "memory": {
+                    "kind": "verification",
+                    "topic": "test",
+                    "verdict": "pass",
+                    "supersedes": m_lead2_f2,
+                    "summary": "Chief checked F2 superseding lead2 entry via MCP"
+                }
+            }),
+        )
+        .await;
+    assert!(!chief_chk_mcp.is_error, "chief MCP task_check supersede failed: {}", chief_chk_mcp.text);
+
+    //    7h. Chief supersedes `m_chief_on_f1` via CLI `cf4 memory save --supersedes`.
+    let (c, sup_cli_out, err) = host
+        .run_cf4(
+            &[
+                "memory",
+                "save",
+                "--kind",
+                "finding",
+                "--topic",
+                "risk",
+                "--supersedes",
+                &m_chief_on_f1,
+                "--summary",
+                "Chief superseded own F1 note via CLI",
+            ],
+            &chief_env,
+            "",
+        )
+        .await;
+    assert_eq!(c, 0, "{err}");
+    let m_chief_sup_f1 = extract_memory_handle(&sup_cli_out);
+
+    //    7i. Person withdraws own `m_owner` via CLI.
+    let (c, _, err) = host.run_cf4(&["memory", "withdraw", &m_owner], &person_env, "").await;
+    assert_eq!(c, 0, "{err}");
+
+    // 8. State conflicts (CLI exit 1 & MCP `isError: true`):
+    //    - Double withdraw (`m_owner` already withdrawn; `m_lead1_own_b` already withdrawn).
+    let (c, _, e) = host.run_cf4(&["memory", "withdraw", &m_owner], &person_env, "").await;
+    assert_eq!(c, 1, "double withdraw CLI must fail");
+    assert!(e.contains("already been withdrawn"), "{e}");
+    let r = chief_mcp.call("memory_withdraw", json!({"handle": m_lead1_own_b})).await;
+    assert!(r.is_error && r.text.contains("already been withdrawn"), "{}", r.text);
+
+    //    - Double supersede (`m_chief_on_f1` already superseded by `m_chief_sup_f1`).
+    let (c, _, e) = host
+        .run_cf4(
+            &[
+                "memory",
+                "save",
+                "--kind",
+                "finding",
+                "--topic",
+                "risk",
+                "--supersedes",
+                &m_chief_on_f1,
+                "--summary",
+                "dup",
+            ],
+            &chief_env,
+            "",
+        )
+        .await;
+    assert_eq!(c, 1, "double supersede CLI must fail");
+    assert!(e.contains("already been superseded"), "{e}");
+    let r = chief_mcp
+        .call("memory_save", json!({"kind": "finding", "topic": "risk", "supersedes": m_chief_on_f1, "summary": "dup"}))
+        .await;
+    assert!(r.is_error && r.text.contains("already been superseded"), "{}", r.text);
+
+    //    - Supersede after withdraw (`m_w1_s1_b` was withdrawn by lead1).
+    let (c, _, e) = host
+        .run_cf4(
+            &[
+                "memory",
+                "save",
+                "--kind",
+                "finding",
+                "--topic",
+                "test",
+                "--supersedes",
+                &m_w1_s1_b,
+                "--summary",
+                "after wd",
+            ],
+            &chief_env,
+            "",
+        )
+        .await;
+    assert_eq!(c, 1, "supersede-after-withdraw CLI must fail");
+    assert!(e.contains("already been withdrawn"), "{e}");
+    let r = chief_mcp
+        .call(
+            "memory_save",
+            json!({"kind": "finding", "topic": "test", "supersedes": m_w1_s1_b, "summary": "after wd"}),
+        )
+        .await;
+    assert!(r.is_error && r.text.contains("already been withdrawn"), "{}", r.text);
+
+    //    - Withdraw after supersede (`m_lead2_f2` was superseded by Chief's MCP `task_check`).
+    let (c, _, e) = host.run_cf4(&["memory", "withdraw", &m_lead2_f2], &chief_env, "").await;
+    assert_eq!(c, 1, "withdraw-after-supersede CLI must fail");
+    assert!(e.contains("already been superseded"), "{e}");
+    let r = chief_mcp.call("memory_withdraw", json!({"handle": m_lead2_f2})).await;
+    assert!(r.is_error && r.text.contains("already been superseded"), "{}", r.text);
+
+    // 9. Verify withdrawn & superseded records stay hidden from default search and show actor identity in `--history`.
+    let (c, def_json_str, err) = host.run_cf4(&["memory", "search", "--json", "--limit", "20"], &person_env, "").await;
+    assert_eq!(c, 0, "{err}");
+    let def_json: Value = serde_json::from_str(&def_json_str).unwrap();
+    let default_handles: Vec<&str> =
+        def_json["hits"].as_array().unwrap().iter().map(|h| h["record"]["handle"].as_str().unwrap()).collect();
+    for hidden in [
+        &m_owner,
+        &m_lead1_own_a,
+        &m_lead1_own_b,
+        &m_w1_s1_a,
+        &m_w1_s1_b,
+        &m_w1_s1_c,
+        &m_w1_s1_d,
+        &m_lead1_sup_w1,
+        &m_lead2_f2,
+        &m_chief_on_f1,
+    ] {
+        assert!(
+            !default_handles.contains(&hidden.as_str()),
+            "{hidden} must be hidden from default search handles: {default_handles:?}"
+        );
+    }
+    assert!(default_handles.contains(&m_chief_sup_f1.as_str()), "{default_handles:?}");
+
+    let (c, hist_out, err) =
+        host.run_cf4(&["memory", "search", "--history", "--id", &m_w1_s1_b], &person_env, "").await;
+    assert_eq!(c, 0, "{err}");
+    assert!(hist_out.contains("by w1 (worker)"), "{hist_out}");
+    assert!(hist_out.contains("withdrawn: ") && hist_out.contains(" by lead1 (lead)"), "{hist_out}");
+
+    let (c, sup_hist_out, err) =
+        host.run_cf4(&["memory", "search", "--history", "--id", &m_lead2_f2], &person_env, "").await;
+    assert_eq!(c, 0, "{err}");
+    assert!(sup_hist_out.contains("by lead2 (lead)"), "{sup_hist_out}");
+    assert!(sup_hist_out.contains("superseded by: ") && sup_hist_out.contains("(chief, chief)"), "{sup_hist_out}");
+
+    drop(chief_mcp);
+    drop(lead1_mcp);
+    drop(lead2_mcp);
+    drop(counsel_mcp);
+    drop(w1_s1_mcp);
+    drop(rev1_mcp);
+    host.stop().await;
+}
+
+/// Capability gate (`[OE-11]`): a host that does NOT advertise `"project-memory"` causes
+/// `cf4 memory withdraw M-1` to refuse locally BEFORE sending any `Board` request over the wire.
+#[tokio::test]
+async fn oe11_capability_gate_refuses_memory_withdraw_locally_without_project_memory() {
+    use std::io::Cursor;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader as TokioBufReader};
+    use tokio::net::UnixListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    let sock = home.join("no-memory-host.sock");
+
+    let listener = UnixListener::bind(&sock).unwrap();
+    let board_calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&board_calls);
+    let server = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let (rd, mut wr) = stream.into_split();
+            let mut lines = TokioBufReader::new(rd).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(cf_host::server::WireFrame::Request { id, req }) = serde_json::from_str(&line) else {
+                    break;
+                };
+                let res = match req {
+                    HostRequest::Hello { .. } => serde_json::from_value(json!({
+                        "kind": "hello",
+                        "protocol_version": cf_proto::PROTOCOL_VERSION,
+                        "min_protocol": cf_proto::PROTOCOL_VERSION,
+                        "max_protocol": cf_proto::PROTOCOL_VERSION,
+                        "host_id": "legacy-host",
+                        "boot_id": "legacy-boot",
+                        "host_version": "4.0.0",
+                        "host_pid": 1,
+                        "capabilities": ["task-outcomes", "task-checks"],
+                    }))
+                    .unwrap(),
+                    HostRequest::Board { .. } => {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        HostResponse::Board { reply: Box::new(BoardReply::Heard) }
+                    }
+                    other => HostResponse::Error { code: "unknown".to_owned(), message: format!("{other:?}") },
+                };
+                let out = serde_json::to_string(&cf_host::server::WireFrame::Response { id, res }).unwrap() + "\n";
+                if wr.write_all(out.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let env = cf_base::env::Env::from_pairs([
+        ("HOME", home.to_string_lossy().as_ref()),
+        ("CONSENSFLOW4_HOME", home.to_string_lossy().as_ref()),
+        ("CF4_SOCKET", sock.to_string_lossy().as_ref()),
+        ("CF4_PROJECT", "demo"),
+        ("PATH", "/usr/bin:/bin"),
+    ]);
+    let args = vec!["memory".to_owned(), "withdraw".to_owned(), "M-1".to_owned()];
+    let (code, stdout, stderr) = tokio::task::spawn_blocking(move || {
+        let mut input = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = cf4::run(&args, &env, &proj, &mut input, &mut out, &mut err);
+        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    })
+    .await
+    .unwrap();
+
+    server.abort();
+    assert_eq!(code, 1, "stdout={stdout} stderr={stderr}");
+    assert!(
+        stderr.contains("project memory") && stderr.contains("nothing was sent"),
+        "expected local capability-gate refusal, got stderr={stderr:?}"
+    );
+    assert_eq!(
+        board_calls.load(Ordering::SeqCst),
+        0,
+        "cf4 memory withdraw must NEVER send a Board request when host lacks project-memory capability"
+    );
+
+    // `cf4 memory withdraw` CLI parse errors MUST NEVER echo canary words on stderr (`T-1636` #1).
+    const CANARY: &str = "VALUE_CANARY";
+    for bad in [
+        vec!["memory".to_owned(), "withdraw".to_owned(), "M-7".to_owned(), CANARY.to_owned()],
+        vec!["memory".to_owned(), "withdraw".to_owned(), format!("--{CANARY}")],
+        vec!["memory".to_owned(), "withdraw".to_owned(), "M-7".to_owned(), format!("--json={CANARY}")],
+    ] {
+        let mut input = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let env = cf_base::env::Env::from_pairs([("PATH", "/usr/bin:/bin")]);
+        let code = cf4::run(&bad, &env, tmp.path(), &mut input, &mut out, &mut err);
+        let stdout = String::from_utf8(out).unwrap();
+        let stderr = String::from_utf8(err).unwrap();
+        assert_eq!(code, 2, "{bad:?}: stdout={stdout} stderr={stderr}");
+        assert!(
+            !stdout.contains(CANARY) && !stderr.contains(CANARY),
+            "{bad:?} echoed canary! stdout={stdout:?} stderr={stderr:?}"
+        );
+    }
 }
