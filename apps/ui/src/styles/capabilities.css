@@ -299,6 +299,22 @@
   .browser-auth-head > .link-button { margin-left: 0; }
 }
 
+/* The CF4 browser in a dialog of its own, opened from the window's top bar: the dialog is the
+   card, so the panel in it draws none. Named by its child alone: the remote view is a dialog
+   of its own inside this one, and keeps its own size. */
+dialog:has(> .browser-dialog) { width: min(680px, calc(100vw - 48px)); }
+.browser-dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 18px 22px 14px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.browser-dialog-head > h2 { min-width: 0; margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -.015em; line-height: 1.25; overflow-wrap: anywhere; }
+.browser-dialog-head > button { flex: none; }
+.browser-dialog > .browser-auth { padding: 16px 22px 22px; border: 0; border-radius: 0; background: none; }
+
 /* The remote view: a dialog that keeps its size, the remote screen filling what the head and foot leave. */
 dialog:has(> .browser-viewer) { width: min(1180px, calc(100vw - 48px)); height: min(860px, calc(100vh - 48px)); overflow: hidden; }
 dialog[open]:has(> .browser-viewer) { display: flex; flex-direction: column; }
@@ -334,5 +350,6 @@ dialog[open]:has(> .browser-viewer) { display: flex; flex-direction: column; }
   .capability-choices { grid-template-columns: minmax(0, 1fr); }
   .capability-meaning { min-height: 0; }
   .browser-auth { padding: 14px; }
+  .browser-dialog-head, .browser-dialog > .browser-auth { padding-left: 14px; padding-right: 14px; }
   .browser-viewer-head, .browser-viewer-foot { padding-left: 14px; padding-right: 14px; }
 }

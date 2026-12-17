@@ -23,6 +23,12 @@ pub struct Command {
 /// Canonical ordered command list visible to `role` (matching `catalog::OPERATIONS` order).
 /// For `Chief`, `task_check` is included only when `has_leads` is `true`.
 pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
+    commands_for(role, has_leads, false)
+}
+
+/// Canonical ordered command list visible to `role`, appending the `browser` command strictly when
+/// `browser_enabled` is `true` and `role` is not `Counsel`.
+pub fn commands_for(role: MemberRole, has_leads: bool, browser_enabled: bool) -> Vec<Command> {
     let mut out = vec![
         Command {
             op: "inbox_read",
@@ -205,15 +211,18 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
     out.push(Command {
         op: "memory_search",
         cli: "cf4 memory search [query] [--task T-n] [--kind <k>] [--topic <t>] [--id M-n] [--history] [--limit N]",
-        what: "Search this project's CF4 Memory (lexical search with strict filters; history includes superseded and \
-               cancelled memory entries alongside current memory, never raw board history; denied on blind or \
+        what: "Search this project's CF4 Memory for prior decisions, conventions, failure causes, or earlier findings \
+               when relevant to your current work (lexical search with strict filters; history includes superseded \
+               and cancelled memory entries alongside current memory, never raw board history; denied on blind or \
                unclassified tasks).",
     });
     if !role.is_counsel() {
         out.push(Command {
             op: "memory_save",
             cli: "cf4 memory save --kind <k> --topic <t> [--summary \"<text>\" | --summary - | --file <path>] [--basis reported|observed] [--limitation <l>] [--verdict <v>] [--attempt <a>] [--task T-n] [--supersedes M-n]",
-            what: "Save an explicit project-scoped CF4 Memory entry (plain-text summary <= 1024 bytes; keep secrets and diagnostics out).",
+            what: "Save a project-scoped CF4 Memory entry for reusable decisions, verified findings, constraints, or \
+                   failed attempts worth remembering across tasks (plain-text summary <= 1024 bytes; keep secrets and \
+                   diagnostics out).",
         });
     }
     // Native Specs: every member reads them on demand; the Chief and leads keep them.
@@ -286,12 +295,25 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
             },
         ]);
     }
+    if !role.is_counsel() && browser_enabled {
+        out.push(Command {
+            op: "browser",
+            cli: "cf4 browser <open|inspect|click|fill|press|wait|select-tab|close-tab|close-session|diagnose> ...",
+            what: "Control the host's CF4-managed browser (isolated by default, or authenticated when opened by the user) and run allowlisted diagnostics.",
+        });
+    }
     out
 }
 
 /// Renders `{commands}` strictly for `channel` (never mixing CLI and MCP in the same brief).
 pub fn render_commands(role: MemberRole, channel: Channel, has_leads: bool) -> String {
-    let mut lines: Vec<String> = commands(role, has_leads)
+    render_commands_for(role, channel, has_leads, false)
+}
+
+/// Renders `{commands}` strictly for `channel`, appending the `browser` command strictly when
+/// `browser_enabled` is `true` and `role` is not `Counsel`.
+pub fn render_commands_for(role: MemberRole, channel: Channel, has_leads: bool, browser_enabled: bool) -> String {
+    let mut lines: Vec<String> = commands_for(role, has_leads, browser_enabled)
         .into_iter()
         .map(|cmd| match channel {
             Channel::Cli => format!("- `{}` — {}", cmd.cli, cmd.what),

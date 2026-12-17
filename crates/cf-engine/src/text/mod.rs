@@ -1211,8 +1211,9 @@ mod tests {
                 "You are **@ad1**, an Architect / Advisor on this project.",
                 "Research the request independently using relevant code, documentation and external sources.",
                 "Compare options, challenge assumptions when warranted, and recommend a design with supporting evidence, trade-offs and risks.",
-                "Stay read-only by default: write design documents, contracts, schemas or scaffolding only when explicitly requested.",
-                "Leave implementation to Worker or Frontend.",
+                "Keep research, analysis, and advice read-only by default.",
+                "When assigned architectural or system design work, you may write design documents, schemas, contracts, and module skeletons where useful.",
+                "Explicit task restrictions always win, and Worker or Frontend handle implementation.",
             ] {
                 assert!(brief.contains(kept), "{role:?} missing {kept:?}:\n{brief}");
             }
@@ -1391,8 +1392,9 @@ mod tests {
             "- Worker — General implementation, bug fixes, integration, scripts and documentation.",
             "- Frontend — UI/UX implementation, visual design, styling and interactions.",
             "- Architect / Advisor — Research, option analysis, architecture, system design, technical specifications, \
-             and design recommendations (read-only by default; writes design documents, contracts or scaffolding only \
-             when explicitly requested).",
+             and design recommendations (research, analysis, and advice stay read-only by default; may write design \
+             documents, schemas, contracts, and module skeletons on design work unless restricted; Worker or Frontend \
+             handle implementation).",
             "- Reviewer — Independent review of code, design, correctness, quality and compliance with requirements.",
             "- Tester — Test design, implementation, execution, regression testing and bug reproduction.",
             "- Image Designer — Image generation from detailed instructions, reference images or creative briefs.",
@@ -2061,6 +2063,188 @@ mod tests {
         // BackupHeld clause never exposes Model vs Errors distinction.
         for hold in [BackupHold::Model, BackupHold::Errors, BackupHold::Other] {
             assert_eq!(held_backup_clause(&HeldWhy::BackupHeld { hold }), "its backup cannot take it now");
+        }
+    }
+
+    /// `m-5019`: Architect / Advisor brief (`roles/architect.md`, rendered CLI/MCP briefs,
+    /// Settings preview, and coordinator `Available roles` summary) keeps research, analysis, and
+    /// advice read-only by default, authorizes design-artifact writing (design documents, schemas,
+    /// contracts, module skeletons) on architectural/system design work, states that explicit task
+    /// restrictions always win, and leaves implementation to Worker or Frontend.
+    #[test]
+    fn architect_advisor_brief_covers_read_only_default_design_artifacts_restrictions_and_implementation_boundary() {
+        let source = role_file("architect");
+        let preview = built_in_role_prompts()
+            .roles
+            .into_iter()
+            .find(|r| r.role == MemberRole::Architect)
+            .expect("architect preview")
+            .text;
+        let mut surfaces = vec![("architect.md", source), ("settings_preview", preview)];
+        for role in [MemberRole::Architect, MemberRole::Advisor] {
+            for channel in [Channel::Cli, Channel::Mcp] {
+                surfaces.push(("rendered", role_brief("ar1", role, &[], channel)));
+            }
+        }
+        for (label, text) in surfaces {
+            assert!(
+                text.contains("Keep research, analysis, and advice read-only by default."),
+                "{label} missing read-only default:\n{text}"
+            );
+            assert!(
+                text.contains("architectural or system design work")
+                    && text.contains("design documents")
+                    && text.contains("schemas")
+                    && text.contains("contracts")
+                    && text.contains("module skeletons"),
+                "{label} missing design-artifact authoring guidance:\n{text}"
+            );
+            assert!(
+                text.contains("Explicit task restrictions always win"),
+                "{label} missing explicit task restrictions rule:\n{text}"
+            );
+            assert!(
+                text.contains("Worker or Frontend handle implementation"),
+                "{label} missing implementation boundary:\n{text}"
+            );
+        }
+        // Coordinator `Available roles` summary stays in sync.
+        let coord = role_brief("chief", MemberRole::Chief, &[MemberRole::Chief, MemberRole::Architect], Channel::Cli);
+        let available = section(&coord, "## Available roles").expect("Available roles section");
+        assert!(
+            available.contains("read-only by default")
+                && available.contains("design documents, schemas, contracts, and module skeletons")
+                && available.contains("unless restricted")
+                && available.contains("Worker or Frontend handle implementation"),
+            "coordinator Available roles out of sync:\n{available}"
+        );
+    }
+
+    /// `m-5029` & Wave 2C Part A: concise CF4 Memory when-to-use cues and `browser_enabled`
+    /// command scoping render accurately across roles and both CLI and MCP channels.
+    #[test]
+    fn memory_when_to_use_cues_and_browser_command_scoping_across_roles_and_channels() {
+        const SEARCH_CUE: &str = "Search this project's CF4 Memory for prior decisions, conventions, failure causes, \
+            or earlier findings when relevant to your current work";
+        const SAVE_CUE: &str = "Save a project-scoped CF4 Memory entry for reusable decisions, verified findings, \
+            constraints, or failed attempts worth remembering across tasks";
+        const BROWSER_CLI: &str =
+            "cf4 browser <open|inspect|click|fill|press|wait|select-tab|close-tab|close-session|diagnose> ...";
+        const BROWSER_WHAT: &str = "Control the host's CF4-managed browser (isolated by default, or authenticated \
+            when opened by the user) and run allowlisted diagnostics.";
+
+        let held = &[MemberRole::Chief, MemberRole::Lead, MemberRole::Worker, MemberRole::Architect];
+        let roles = [
+            MemberRole::Chief,
+            MemberRole::Lead,
+            MemberRole::Worker,
+            MemberRole::Architect,
+            MemberRole::Reviewer,
+            MemberRole::Counsel,
+            MemberRole::Frontend,
+            MemberRole::Tester,
+            MemberRole::Designer,
+            MemberRole::Advisor,
+        ];
+        for role in roles {
+            let is_counsel = role.is_counsel();
+            for has_leads in [false, true] {
+                assert_eq!(commands(role, has_leads), commands_for(role, has_leads, false));
+                let cmds_off = commands_for(role, has_leads, false);
+                let cmds_on = commands_for(role, has_leads, true);
+                assert!(!cmds_off.iter().any(|c| c.op == "browser"), "{role:?} off must omit browser");
+                if is_counsel {
+                    assert_eq!(cmds_on, cmds_off, "Counsel must never receive browser command");
+                } else {
+                    assert_eq!(cmds_on.len(), cmds_off.len() + 1, "{role:?} on must append exactly one browser entry");
+                    let last = cmds_on.last().unwrap();
+                    assert_eq!(last.op, "browser");
+                    assert_eq!(last.cli, BROWSER_CLI);
+                    assert_eq!(last.what, BROWSER_WHAT);
+                }
+            }
+
+            for channel in [Channel::Cli, Channel::Mcp] {
+                assert_eq!(
+                    render_commands(role, channel, true),
+                    render_commands_for(role, channel, true, false),
+                    "{role:?}/{channel:?}"
+                );
+                assert_eq!(
+                    role_brief("m1", role, held, channel),
+                    role_brief_for("m1", role, held, channel, false),
+                    "{role:?}/{channel:?}"
+                );
+
+                for browser_enabled in [false, true] {
+                    let brief = role_brief_for("m1", role, held, channel, browser_enabled);
+                    // Memory cues: search once for every role; save once for non-Counsel, zero for Counsel.
+                    assert_eq!(
+                        brief.matches(SEARCH_CUE).count(),
+                        1,
+                        "{role:?}/{channel:?}/browser={browser_enabled} search cue count:\n{brief}"
+                    );
+                    assert_eq!(
+                        brief.matches(SAVE_CUE).count(),
+                        usize::from(!is_counsel),
+                        "{role:?}/{channel:?}/browser={browser_enabled} save cue count:\n{brief}"
+                    );
+                    assert!(
+                        brief.contains("lexical search with strict filters")
+                            && brief.contains("never raw board history")
+                            && brief.contains("denied on blind or unclassified tasks"),
+                        "{role:?}/{channel:?} lost memory_search facts:\n{brief}"
+                    );
+                    if !is_counsel {
+                        assert!(
+                            brief.contains("plain-text summary <= 1024 bytes; keep secrets and diagnostics out"),
+                            "{role:?}/{channel:?} lost memory_save facts:\n{brief}"
+                        );
+                    }
+                    // Guardrails: never mandate searching before acting or skipping verification.
+                    let lower = brief.to_lowercase();
+                    for forbidden in ["always search", "must search", "skip verification", "instead of verifying"] {
+                        assert!(!lower.contains(forbidden), "{role:?}/{channel:?} contained {forbidden:?}:\n{brief}");
+                    }
+
+                    // Browser command scoping & single-interface guarantee.
+                    let expect_browser = browser_enabled && !is_counsel;
+                    let browser_line = match channel {
+                        Channel::Cli => format!("- `{BROWSER_CLI}` — {BROWSER_WHAT}"),
+                        Channel::Mcp => format!("- `browser` — {BROWSER_WHAT}"),
+                    };
+                    assert_eq!(
+                        brief.matches(&browser_line).count(),
+                        usize::from(expect_browser),
+                        "{role:?}/{channel:?}/browser={browser_enabled}:\n{brief}"
+                    );
+                    assert_eq!(
+                        brief.contains(BROWSER_WHAT),
+                        expect_browser,
+                        "{role:?}/{channel:?}/browser={browser_enabled}:\n{brief}"
+                    );
+                    match channel {
+                        Channel::Cli => {
+                            assert!(
+                                !brief.contains("cf-board") && !brief.contains("inbox_read"),
+                                "{role:?} CLI brief leaked MCP:\n{brief}"
+                            );
+                            assert_eq!(brief.contains("cf4 browser"), expect_browser, "{role:?}:\n{brief}");
+                        }
+                        Channel::Mcp => {
+                            assert!(!brief.contains("cf4 "), "{role:?} MCP brief leaked CLI:\n{brief}");
+                            assert_eq!(brief.contains("- `browser` — "), expect_browser, "{role:?}:\n{brief}");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Settings built-in prompts never include the dynamic browser command.
+        let built = built_in_role_prompts();
+        assert!(!built.all.contains(BROWSER_WHAT));
+        for entry in &built.roles {
+            assert!(!entry.text.contains("cf4 browser") && !entry.text.contains(BROWSER_WHAT), "{:?}", entry.role);
         }
     }
 }

@@ -3062,56 +3062,6 @@ impl BoardRuntime {
             ));
         }
 
-        let socket = self.socket_path.to_string_lossy().into_owned();
-        let cf4_dir = self.cfg.cf4.parent().unwrap_or(Path::new("/"));
-        let path = cf_base::paths::with_first(cf4_dir, Some(&crate::found::programs_path(&self.cfg.env)));
-        let role_in = self.role_in(member, Some(key));
-        let role = role_in.word();
-        let (supports_mcp, linked) = board_channels(harness.as_ref());
-        // Which of the board's interfaces this terminal gets, for `cf4` to word what it says.
-        let channel = if supports_mcp { "mcp" } else { "cli" };
-        // Issue an opaque revocable per-run grant (`ARCH-02`) bound to `(member.id, key.task, gen)`
-        // so a worker terminal can neither forge a sibling task's pass nor call the board after
-        // its terminal is accepted, stopped, or failed over.
-        let run_gen = self.run_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        let grant = format!("{GRANT_PREFIX}{}", Uuid::new_v4());
-        let grant_now = self.board.now();
-        ledger
-            .atomic(|| -> Result<(), cf_ledger::LedgerError> {
-                ledger.run_grant_revoke_for(member.id, key.task, grant_now)?;
-                ledger.run_grant_issue(&grant, member.id, key.task, run_gen, grant_now)
-            })
-            .map_err(|e| e.to_string())?;
-        let mut agent_env = vec![
-            ("CF4_SOCKET".to_owned(), socket.clone()),
-            ("CF4_MEMBER".to_owned(), grant.clone()),
-            ("CF4_ROLE".to_owned(), role.to_owned()),
-            ("CF4_CHANNEL".to_owned(), channel.to_owned()),
-            ("PATH".to_owned(), path.to_string_lossy().into_owned()),
-        ];
-        if let Some(task) = key.task {
-            // Informational task number for scripts/diagnostics; never trusted for auth.
-            agent_env.push(("CF4_TASK".to_owned(), task.to_string()));
-        }
-        let held = self.roles_held(member.project_id);
-        // A harness that opts in starts the board's MCP server in member mode, and its run is
-        // held as unproven until that server shows it reaches the board. The run's grant reaches
-        // it in its environment, as for every other harness, and never in its arguments.
-        let mcp_args: &[&str] = if linked { &["mcp", "member"] } else { &["mcp"] };
-        let mcp = McpServer {
-            name: "cf-board".to_owned(),
-            command: self.cfg.cf4.to_string_lossy().into_owned(),
-            args: mcp_args.iter().map(|&arg| arg.to_owned()).collect(),
-            env: vec![
-                ("CF4_SOCKET".to_owned(), socket),
-                ("CF4_MEMBER".to_owned(), grant.clone()),
-                ("CF4_ROLE".to_owned(), role.to_owned()),
-                ("CF4_CHANNEL".to_owned(), "mcp".to_owned()),
-            ],
-        };
-        let (brief, placed_specs, rules_read) =
-            self.role_brief_read(&project, member, role_in, &held, channel_of(supports_mcp), true);
-        let brief_revision = fnv1a_64(brief.as_bytes());
         // As the harness itself will resolve it: a folder trusted for the launch is named so.
         let cwd = cf_base::paths::canonical(&place).unwrap_or_else(|_| place.clone());
         // The conversation it comes back to: its own for a member that outlives its tasks (the
@@ -3164,6 +3114,8 @@ impl BoardRuntime {
         let found_program = (!meta_program.is_empty()).then(|| find_program(&self.cfg.env, meta_program)).flatten();
         let pre_resolved = found_program.clone().map(|p| harness.resolve_executable(p));
         let via_batch_shim = pre_resolved.as_ref().is_some_and(|p| p.as_deref().is_ok_and(cf_harness::is_batch_shim));
+        // Compute capability launch plan BEFORE building `agent_env`, `mcp`, and role brief so
+        // `CF4_BROWSER_USE` and the `browser` command match the exact effective browser mode.
         let cap_settings = ledger.host_capabilities().unwrap_or_default();
         let cap_scan = folders
             .as_ref()
@@ -3206,6 +3158,70 @@ impl BoardRuntime {
             &cap_engine,
             cap_surface.as_ref(),
         );
+
+        let socket = self.socket_path.to_string_lossy().into_owned();
+        let cf4_dir = self.cfg.cf4.parent().unwrap_or(Path::new("/"));
+        let path = cf_base::paths::with_first(cf4_dir, Some(&crate::found::programs_path(&self.cfg.env)));
+        let role_in = self.role_in(member, Some(key));
+        let role = role_in.word();
+        let (supports_mcp, linked) = board_channels(harness.as_ref());
+        // Which of the board's interfaces this terminal gets, for `cf4` to word what it says.
+        let channel = if supports_mcp { "mcp" } else { "cli" };
+        let browser_enabled = !role_in.is_counsel()
+            && cap_plan.launch.browser_effective == cf_proto::HarnessEffectiveIntegration::ConsensFlow;
+        // Issue an opaque revocable per-run grant (`ARCH-02`) bound to `(member.id, key.task, gen)`
+        // so a worker terminal can neither forge a sibling task's pass nor call the board after
+        // its terminal is accepted, stopped, or failed over.
+        let run_gen = self.run_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let grant = format!("{GRANT_PREFIX}{}", Uuid::new_v4());
+        let grant_now = self.board.now();
+        ledger
+            .atomic(|| -> Result<(), cf_ledger::LedgerError> {
+                ledger.run_grant_revoke_for(member.id, key.task, grant_now)?;
+                ledger.run_grant_issue(&grant, member.id, key.task, run_gen, grant_now)
+            })
+            .map_err(|e| e.to_string())?;
+        let mut agent_env = vec![
+            ("CF4_SOCKET".to_owned(), socket.clone()),
+            ("CF4_MEMBER".to_owned(), grant.clone()),
+            ("CF4_ROLE".to_owned(), role.to_owned()),
+            ("CF4_CHANNEL".to_owned(), channel.to_owned()),
+            ("PATH".to_owned(), path.to_string_lossy().into_owned()),
+        ];
+        if let Some(task) = key.task {
+            // Informational task number for scripts/diagnostics; never trusted for auth.
+            agent_env.push(("CF4_TASK".to_owned(), task.to_string()));
+        }
+        if browser_enabled {
+            agent_env.push(("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned()));
+        }
+        let held = self.roles_held(member.project_id);
+        // A harness that opts in starts the board's MCP server in member mode, and its run is
+        // held as unproven until that server shows it reaches the board. The run's grant reaches
+        // it in its environment, as for every other harness, and never in its arguments.
+        let mcp_args: &[&str] = if linked { &["mcp", "member"] } else { &["mcp"] };
+        let mut mcp_env = vec![
+            ("CF4_SOCKET".to_owned(), socket),
+            ("CF4_MEMBER".to_owned(), grant.clone()),
+            ("CF4_ROLE".to_owned(), role.to_owned()),
+            ("CF4_CHANNEL".to_owned(), "mcp".to_owned()),
+        ];
+        if browser_enabled {
+            mcp_env.push(("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned()));
+        }
+        let mcp = McpServer {
+            name: "cf-board".to_owned(),
+            command: self.cfg.cf4.to_string_lossy().into_owned(),
+            args: mcp_args.iter().map(|&arg| arg.to_owned()).collect(),
+            env: mcp_env,
+        };
+        let (brief, placed_specs, rules_read) = self.role_brief_read_with(
+            &project,
+            member,
+            &held,
+            BriefOptions { role: role_in, channel: channel_of(supports_mcp), place: true, browser_enabled },
+        );
+        let brief_revision = fnv1a_64(brief.as_bytes());
         let spec = harness.launch_with_capabilities(
             &MemberLaunch {
                 conversation,
@@ -3266,10 +3282,14 @@ impl BoardRuntime {
             }
         }
 
-        let mut config = PaneConfig::new(program.to_string_lossy().into_owned(), cwd.to_string_lossy().into_owned())
-            .with_env(&self.cfg.env);
-        config.args = spec.args;
-        config.env = spec.env;
+        let config = pane_config_for_launch(
+            program.to_string_lossy().into_owned(),
+            cwd.to_string_lossy().into_owned(),
+            &self.cfg.env,
+            spec.args,
+            spec.env,
+            browser_enabled,
+        );
         // The program is written down as a member's in the same moment it is started: nobody
         // who asks whose a caller is gets an answer while it is half done.
         // What the member's earlier terminals left running is seen to first: see
@@ -3586,5 +3606,402 @@ fn message_still_needs_turn(
             None => Ok(true),
         },
         _ => Ok(true),
+    }
+}
+
+fn is_browser_use_env_name(name: &str) -> bool {
+    if cfg!(windows) {
+        name.eq_ignore_ascii_case("CF4_BROWSER_USE")
+    } else {
+        name == "CF4_BROWSER_USE"
+    }
+}
+
+/// Builds the [`PaneConfig`] for launching a member terminal, always stripping any inherited
+/// `CF4_BROWSER_USE` from the host process environment so `Native`, `None`, and `Counsel`
+/// terminals never inherit it (and `ConsensFlow` terminals receive it solely from `agent_env`).
+fn pane_config_for_launch(
+    program: String,
+    cwd: String,
+    host_env: &cf_base::env::Env,
+    args: Vec<String>,
+    mut env: Vec<(String, String)>,
+    browser_enabled: bool,
+) -> PaneConfig {
+    let mut config = PaneConfig::new(program, cwd).with_env(host_env);
+    if let Some(inherit) = config.inherit.as_mut() {
+        inherit.retain(|(k, _)| !k.to_str().is_some_and(is_browser_use_env_name));
+    }
+    if !browser_enabled {
+        env.retain(|(k, _)| !is_browser_use_env_name(k));
+    }
+    config.args = args;
+    config.env = env;
+    config
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cf_base::env::Env;
+
+    #[test]
+    fn pane_config_for_launch_strips_inherited_cf4_browser_use() {
+        let host_env = Env::from_pairs([("HOME", "/tmp/home"), ("CF4_BROWSER_USE", "consensflow")]);
+
+        // Disabled (`Native`, `None`, or `Counsel`): stripped from BOTH `inherit` and `env`.
+        let disabled = pane_config_for_launch(
+            "/bin/sh".to_owned(),
+            "/tmp".to_owned(),
+            &host_env,
+            Vec::new(),
+            vec![("CF4_ROLE".to_owned(), "worker".to_owned()), ("CF4_BROWSER_USE".to_owned(), "stale".to_owned())],
+            false,
+        );
+        assert!(
+            disabled.inherit.as_ref().is_some_and(|vars| vars.iter().all(|(k, _)| k != "CF4_BROWSER_USE")),
+            "disabled launch must never inherit CF4_BROWSER_USE: {:?}",
+            disabled.inherit
+        );
+        assert!(
+            disabled.inherit.as_ref().is_some_and(|vars| vars.iter().any(|(k, _)| k == "HOME")),
+            "unrelated host env vars stay intact"
+        );
+        assert!(
+            disabled.env.iter().all(|(k, _)| k != "CF4_BROWSER_USE"),
+            "disabled launch must not keep CF4_BROWSER_USE in config.env: {:?}",
+            disabled.env
+        );
+
+        // Enabled (`ConsensFlow` non-Counsel): stale inherited value stripped; explicit `agent_env` kept.
+        let enabled = pane_config_for_launch(
+            "/bin/sh".to_owned(),
+            "/tmp".to_owned(),
+            &host_env,
+            Vec::new(),
+            vec![("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())],
+            true,
+        );
+        assert!(
+            enabled.inherit.as_ref().is_some_and(|vars| vars.iter().all(|(k, _)| k != "CF4_BROWSER_USE")),
+            "inherited CF4_BROWSER_USE is stripped before explicit env applies"
+        );
+        assert!(
+            enabled.env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())),
+            "enabled launch keeps explicit CF4_BROWSER_USE=consensflow: {:?}",
+            enabled.env
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_env_scoping_and_role_briefs_across_native_consensflow_and_counsel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        use cf_base::time::ManualClock;
+        use cf_harness::{
+            DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchSpec, MemberLaunch,
+            StatusSource,
+        };
+        use cf_proto::{BoardCall, BoardReply, CapabilityMode, MemberRole};
+
+        use crate::browser::{
+            BrowserEngine, BrowserEngineError, BrowserEngineProbe, BrowserLaunchRequest, BrowserService,
+            OwnedBrowserSession,
+        };
+
+        struct ReadyEngine;
+        impl BrowserEngine for ReadyEngine {
+            fn probe(&self) -> BrowserEngineProbe {
+                BrowserEngineProbe {
+                    available: true,
+                    engine_name: "mock-playwright".to_owned(),
+                    browser_version: Some("130.0.0".to_owned()),
+                    detail: None,
+                }
+            }
+
+            fn self_test_in_env(&self, env: &Env) -> BrowserEngineProbe {
+                self.probe_in_env(env)
+            }
+
+            fn runtime_fingerprint_in_env(&self, _env: &Env) -> String {
+                "mock-ready-v1".to_owned()
+            }
+
+            fn start(&self, _launch: BrowserLaunchRequest) -> Result<Box<dyn OwnedBrowserSession>, BrowserEngineError> {
+                Err(BrowserEngineError::Unsupported("mock only".to_owned()))
+            }
+        }
+
+        #[derive(Debug, Clone)]
+        struct RecordedLaunch {
+            harness: &'static str,
+            agent_env: Vec<(String, String)>,
+            mcp_env: Vec<(String, String)>,
+            role_brief: String,
+            env_dump: PathBuf,
+        }
+
+        struct RecordingHarness {
+            id: &'static str,
+            supports_mcp: bool,
+            dump_dir: PathBuf,
+            seq: Arc<AtomicUsize>,
+            launches: Arc<Mutex<Vec<RecordedLaunch>>>,
+        }
+
+        impl Harness for RecordingHarness {
+            fn id(&self) -> &'static str {
+                self.id
+            }
+
+            fn meta(&self) -> HarnessMeta {
+                HarnessMeta {
+                    id: self.id,
+                    display_name: self.id,
+                    program: "",
+                    capabilities: HarnessCapabilities { supports_mcp: self.supports_mcp, ..Default::default() },
+                    install: InstallPaths::default(),
+                    asks_folder_trust: false,
+                    login_args: &[],
+                }
+            }
+
+            fn flags(&self) -> &'static [Flag] {
+                &[]
+            }
+
+            fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+                let n = self.seq.fetch_add(1, Ordering::Relaxed);
+                let dump_path = self.dump_dir.join(format!("env-{}-{n}.txt", self.id));
+                self.launches.lock().unwrap().push(RecordedLaunch {
+                    harness: self.id,
+                    agent_env: member.agent_env.to_vec(),
+                    mcp_env: member.mcp.map(|m| m.env.clone()).unwrap_or_default(),
+                    role_brief: member.role_brief.to_owned(),
+                    env_dump: dump_path.clone(),
+                });
+                let mut env = member.agent_env.to_vec();
+                env.push(("OUT_FILE".to_owned(), dump_path.to_string_lossy().into_owned()));
+                LaunchSpec {
+                    program: "/bin/sh".to_owned(),
+                    args: vec![
+                        "-c".to_owned(),
+                        "printf '%s' \"${CF4_BROWSER_USE:-UNSET}\" > \"$OUT_FILE.tmp\" && mv \"$OUT_FILE.tmp\" \"$OUT_FILE\"; exec /bin/sleep 60".to_owned(),
+                    ],
+                    env,
+                    files: Vec::new(),
+                    door: DeliveryDoor::TypedLine { enter_after_ms: 250 },
+                    status: StatusSource { settle_ms: 400, first_turn_within_ms: 0, passive_permission_block: None },
+                    briefed: true,
+                    conversation: Named::NotKept,
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let proj_dir = tmp.path().join("project");
+        let dump_dir = tmp.path().join("dumps");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::create_dir_all(&dump_dir).unwrap();
+
+        // Host env intentionally carries `CF4_BROWSER_USE=consensflow` to prove `Native` and
+        // `Counsel` terminals strip it instead of inheriting it from the host process.
+        let host_env = Env::from_pairs([
+            ("HOME", home.to_string_lossy().as_ref()),
+            ("PATH", "/usr/bin:/bin"),
+            ("CF4_BROWSER_USE", "consensflow"),
+        ]);
+
+        let seq = Arc::new(AtomicUsize::new(0));
+        let launches: Arc<Mutex<Vec<RecordedLaunch>>> = Arc::new(Mutex::new(Vec::new()));
+        let harnesses: Vec<Arc<dyn Harness>> = vec![
+            Arc::new(RecordingHarness {
+                id: "codex",
+                supports_mcp: true,
+                dump_dir: dump_dir.clone(),
+                seq: Arc::clone(&seq),
+                launches: Arc::clone(&launches),
+            }),
+            Arc::new(RecordingHarness {
+                id: "agy",
+                supports_mcp: false,
+                dump_dir: dump_dir.clone(),
+                seq: Arc::clone(&seq),
+                launches: Arc::clone(&launches),
+            }),
+        ];
+
+        let ledger = cf_ledger::Ledger::in_memory().unwrap();
+        let clock = Arc::new(ManualClock::at(10_000));
+        let project = ledger.project_add("demo", "Demo", &proj_dir.to_string_lossy(), 10_000).unwrap();
+        let add_member = |name: &str, role: MemberRole, harness: &str, tier: Option<cf_proto::Tier>| {
+            ledger
+                .member_add(
+                    &cf_ledger::NewMember {
+                        project_id: project.id,
+                        name,
+                        role,
+                        harness,
+                        model: None,
+                        effort: None,
+                        model_name: None,
+                        args: &[],
+                        pass: &format!("pass-{name}"),
+                        tier,
+                        roles: if tier.is_some() { std::slice::from_ref(&role) } else { &[] },
+                        backup_of: None,
+                    },
+                    10_000,
+                )
+                .unwrap()
+        };
+        let chief = add_member("chief", MemberRole::Chief, "codex", None);
+        let worker = add_member("w1", MemberRole::Worker, "agy", Some(cf_proto::Tier::Standard));
+        let counsel_mcp = add_member("counsel-mcp", MemberRole::Counsel, "codex", None);
+        let counsel_cli = add_member("counsel-cli", MemberRole::Counsel, "agy", None);
+        let worker_task = ledger.task_add(project.id, "Check page", "Inspect it.", 10_000).unwrap();
+        ledger.task_set_assignee(worker_task.id, Some(worker.id), 10_000).unwrap();
+        ledger.task_set_state(worker_task.id, cf_proto::TaskState::Queued, 10_000).unwrap();
+
+        let cfg = BoardConfig {
+            ledger_path: tmp.path().join("unused.sqlite3"),
+            launches_root: tmp.path().join("launches"),
+            cf4: PathBuf::from("/usr/bin/true"),
+            env: host_env,
+            harnesses,
+            leftovers: Leftovers::End,
+            #[cfg(feature = "fault-inject")]
+            crash_at: None,
+        };
+        let rt = BoardRuntime::open_with_browser(
+            ledger,
+            clock,
+            cfg,
+            &tmp.path().join("host.sock"),
+            Arc::new(PaneRegistry::new()),
+            Arc::new(BrowserService::with_engine(Arc::new(ReadyEngine))),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+
+        let wait_dump = |path: PathBuf| async move {
+            for _ in 0..150 {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    return text;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("timed out waiting for spawned child env dump at {}", path.display());
+        };
+        let role_read_brief =
+            |grant: &str| match rt.handle(Some(grant), None, None, None, BoardCall::RoleBrief).unwrap() {
+                BoardReply::RoleBrief { brief, .. } => brief,
+                other => panic!("expected RoleBrief, got {other:?}"),
+            };
+        let launch_member = |member: &Member, key: PaneKey| {
+            let (live, _pane) = rt.try_start(member, key, None, &ConvCheck::Unchecked).unwrap();
+            let grant = live.grant.clone();
+            let pane_id = live.pane_id.clone();
+            let mut slots = rt.slots();
+            let slot = slots.entry(key).or_default();
+            slot.launching_dir = None;
+            slot.live = Some(live);
+            drop(slots);
+            let rec = launches.lock().unwrap().last().cloned().expect("recorded launch");
+            (grant, pane_id, rec)
+        };
+        let stop_pane = |key: PaneKey, pane_id: &str| {
+            rt.panes.kill(pane_id);
+            rt.slots().remove(&key);
+            rt.clear_launched_capabilities(key);
+        };
+
+        // 1. Default `Native` settings: EVEN with host env `CF4_BROWSER_USE=consensflow`,
+        //    spawned terminals have NO `CF4_BROWSER_USE` and briefs have NO browser command.
+        for (member, key) in
+            [(&chief, PaneKey::own(chief.id)), (&worker, PaneKey { member: worker.id, task: Some(worker_task.id) })]
+        {
+            let (grant, pane_id, rec) = launch_member(member, key);
+            assert!(rec.agent_env.iter().all(|(k, _)| k != "CF4_BROWSER_USE"), "{}: {:?}", rec.harness, rec.agent_env);
+            assert!(rec.mcp_env.iter().all(|(k, _)| k != "CF4_BROWSER_USE"), "{}: {:?}", rec.harness, rec.mcp_env);
+            assert_eq!(rec.mcp_env.len(), 4, "default Native mcp.env keeps exactly 4 baseline vars");
+            assert_eq!(wait_dump(rec.env_dump).await, "UNSET", "Native child must not inherit CF4_BROWSER_USE");
+            assert!(
+                !rec.role_brief.contains("cf4 browser") && !rec.role_brief.contains("- `browser` — "),
+                "Native launch brief must omit browser:\n{}",
+                rec.role_brief
+            );
+            let live_brief = role_read_brief(&grant);
+            assert!(
+                !live_brief.contains("cf4 browser") && !live_brief.contains("- `browser` — "),
+                "Native role_read brief must omit browser:\n{live_brief}"
+            );
+            stop_pane(key, &pane_id);
+        }
+
+        // 2. Switch BrowserUse to `ConsensFlow`:
+        //    - Non-Counsel gets `CF4_BROWSER_USE=consensflow` in `agent_env`, `mcp.env`, and
+        //      spawned child env, PLUS the `browser` command in both launch brief and `cf4 role`.
+        //    - Counsel NEVER gets `CF4_BROWSER_USE` or `browser` (even with host env set!).
+        rt.host_capabilities_set(Some(CapabilityMode::ConsensFlow), Some(CapabilityMode::Native)).unwrap();
+
+        // 2a. Chief (MCP) under ConsensFlow.
+        {
+            let key = PaneKey::own(chief.id);
+            let (grant, pane_id, rec) = launch_member(&chief, key);
+            assert!(rec.agent_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
+            assert!(rec.mcp_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
+            assert_eq!(wait_dump(rec.env_dump).await, "consensflow");
+            assert!(rec.role_brief.contains("- `browser` — Control the host's CF4-managed browser"));
+            assert!(!rec.role_brief.contains("cf4 browser"));
+            let live_brief = role_read_brief(&grant);
+            assert!(live_brief.contains("- `browser` — Control the host's CF4-managed browser"));
+            assert!(!live_brief.contains(text::BRIEF_REPLACES_EARLIER));
+            stop_pane(key, &pane_id);
+        }
+
+        // 2b. Worker (CLI) under ConsensFlow.
+        {
+            let key = PaneKey { member: worker.id, task: Some(worker_task.id) };
+            let (grant, pane_id, rec) = launch_member(&worker, key);
+            assert!(rec.agent_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
+            assert!(rec.mcp_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
+            assert_eq!(wait_dump(rec.env_dump).await, "consensflow");
+            assert!(rec.role_brief.contains("- `cf4 browser <open|inspect|click|fill|press|wait|select-tab|close-tab|close-session|diagnose> ...` — "));
+            let live_brief = role_read_brief(&grant);
+            assert!(live_brief.contains("- `cf4 browser <open|inspect|click|fill|press|wait|select-tab|close-tab|close-session|diagnose> ...` — "));
+            assert!(!live_brief.contains(text::BRIEF_REPLACES_EARLIER));
+            stop_pane(key, &pane_id);
+        }
+
+        // 2c. Counsel (both MCP and CLI) under ConsensFlow: NEVER receives CF4_BROWSER_USE or browser.
+        for counsel in [&counsel_mcp, &counsel_cli] {
+            let key = PaneKey::own(counsel.id);
+            let (grant, pane_id, rec) = launch_member(counsel, key);
+            assert!(rec.agent_env.iter().all(|(k, _)| k != "CF4_BROWSER_USE"), "Counsel agent_env leaked");
+            assert!(rec.mcp_env.iter().all(|(k, _)| k != "CF4_BROWSER_USE"), "Counsel mcp.env leaked");
+            assert_eq!(rec.mcp_env.len(), 4, "Counsel mcp.env must stay strictly 4 baseline vars");
+            assert_eq!(wait_dump(rec.env_dump).await, "UNSET", "Counsel child must not inherit CF4_BROWSER_USE");
+            assert!(
+                !rec.role_brief.contains("cf4 browser") && !rec.role_brief.contains("- `browser` — "),
+                "Counsel launch brief must never include browser:\n{}",
+                rec.role_brief
+            );
+            let live_brief = role_read_brief(&grant);
+            assert!(
+                !live_brief.contains("cf4 browser") && !live_brief.contains("- `browser` — "),
+                "Counsel role_read brief must never include browser:\n{live_brief}"
+            );
+            stop_pane(key, &pane_id);
+        }
+
+        rt.closing();
+        rt.closed();
     }
 }

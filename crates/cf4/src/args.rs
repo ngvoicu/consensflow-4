@@ -3,11 +3,11 @@
 use std::path::{Path, PathBuf};
 
 use cf_proto::{
-    BoardCall, BoardTaskFilter, MemberRole, MemoryAttempt, MemoryBasis, MemoryContribution, MemoryKind,
-    MemoryLimitation, MemoryTopic, MemoryVerdict, NativeSpecStatus, TaskOutcome, Tier,
+    BoardCall, BoardTaskFilter, BrowserAction, BrowserTarget, MemberRole, MemoryAttempt, MemoryBasis,
+    MemoryContribution, MemoryKind, MemoryLimitation, MemoryTopic, MemoryVerdict, NativeSpecStatus, TaskOutcome, Tier,
 };
 
-use crate::specs_cmd;
+use crate::{browser_cmd, specs_cmd};
 
 pub const USAGE: &str = "\
 cf4: the ConsensFlow board from the command line
@@ -60,6 +60,20 @@ For an agent on the team
                                       user's Inbox), or to a task (T-n): its brief until it
                                       is read, then whoever holds it. For taking members, it
                                       goes to whoever gave you your task, whatever name you write
+  cf4 browser open <url> [--target isolated|authenticated] [--viewport <WxH|desktop|tablet|mobile>]
+                  [--color-scheme light|dark]
+  cf4 browser inspect [--target isolated|authenticated]
+  cf4 browser click <element-ref> [--target isolated|authenticated]
+  cf4 browser fill <element-ref> (<value>|--value <text>|-) [--target isolated|authenticated]
+  cf4 browser press <key> [--target isolated|authenticated]
+  cf4 browser wait [--text <text>] [--selector <selector>] [--timeout-ms <ms>] [--target isolated|authenticated]
+  cf4 browser select-tab <tab-ref> [--target isolated|authenticated]
+  cf4 browser close-tab <tab-ref> [--target isolated|authenticated]
+  cf4 browser close-session [--target isolated|authenticated]
+  cf4 browser diagnose <lighthouse|trace-metrics> [--url <url>] [--target isolated|authenticated]
+                                      control the host-managed ConsensFlow browser or run allowlisted
+                                      diagnostics (when Browser Use is set to ConsensFlow; not Counsel;
+                                      default target is isolated)
 
 For a lead
   cf4 task finish [T-n] [--outcome success|partial|blocked]
@@ -250,9 +264,12 @@ You only, from a terminal of your own
   cf4 team add <name> --harness <harness> [--role <role>] [--tier <tier>] [--model <model>]
                [--effort <effort>] [-- <your own arguments for the harness>]
                                       role: chief, lead, counsel (your read-only advisor; up to 3), worker (the default),
-                                      frontend, architect (the Architect / Advisor: researches,
-                                      compares options and recommends a design; read-only unless
-                                      asked for design documents, contracts or scaffolding),
+                                      frontend, architect (the Architect / Advisor: research,
+                                      option analysis, and advice are read-only by default; when
+                                      assigned architectural or system design work, may write
+                                      design documents, schemas, contracts, and module skeletons
+                                      where useful; explicit task restrictions always win;
+                                      Worker/Frontend handle implementation),
                                       reviewer, tester, designer (the image designer: on Codex or
                                       Antigravity, with no model, effort or tier; one a project);
                                       each other but the Chief and a lead has a tier (standard
@@ -567,6 +584,28 @@ fn spec_shape(verb: &[&str]) -> Shape {
     Shape { said_as: Some(said_as), ..shape }
 }
 
+/// What `cf4 browser <command>` takes. Named back as written only when it is one of
+/// [`browser_cmd::BROWSER_COMMANDS`]; as `browser` otherwise, so no input word is echoed.
+fn browser_shape(verb: &[&str]) -> Shape {
+    let written = verb.join(" ");
+    let said_as =
+        browser_cmd::BROWSER_COMMANDS.iter().copied().find(|command| *command == written).unwrap_or("browser");
+    let shape = match said_as {
+        "browser open" => Shape { values: &["--target", "--viewport", "--color-scheme"], ..Shape::default() },
+        "browser fill" => Shape { values: &["--target", "--value"], ..Shape::default() },
+        "browser wait" => Shape { values: &["--target", "--text", "--selector", "--timeout-ms"], ..Shape::default() },
+        "browser diagnose" => Shape { values: &["--target", "--url"], ..Shape::default() },
+        "browser inspect"
+        | "browser click"
+        | "browser press"
+        | "browser select-tab"
+        | "browser close-tab"
+        | "browser close-session" => Shape { values: &["--target"], ..Shape::default() },
+        _ => Shape::default(),
+    };
+    Shape { said_as: Some(said_as), ..shape }
+}
+
 fn shape_of(verb: &[&str]) -> Shape {
     match verb {
         [] => Shape { switches: &["--version"], ..Shape::default() },
@@ -672,6 +711,7 @@ fn shape_of(verb: &[&str]) -> Shape {
             Shape { values: &["--folder", "--variant"], switches: &["--on", "--off"], ..Shape::default() }
         }
         ["spec", ..] => spec_shape(verb),
+        ["browser", ..] => browser_shape(verb),
         ["project", "specs"] => {
             Shape { values: &["--folder", "--variant"], switches: &["--on", "--off", "--follow"], ..Shape::default() }
         }
@@ -901,7 +941,7 @@ impl Line {
     /// the command's name. Never run as the command with "--help" for its text.
     fn asks_for_help(&self) -> bool {
         let named = match self.words.first().map(String::as_str) {
-            Some("project" | "team" | "task" | "host" | "memory" | "spec") => 2,
+            Some("project" | "team" | "task" | "host" | "memory" | "spec" | "browser") => 2,
             _ => 1,
         };
         self.help
@@ -1061,6 +1101,12 @@ fn memory_verdict_of(word: Option<String>) -> Result<Option<MemoryVerdict>, Stri
 /// What `cf4 spec` takes after its name.
 fn spec_commands() -> String {
     let commands = SPEC_COMMANDS.iter().map(|command| command.trim_start_matches("spec "));
+    commands.collect::<Vec<_>>().join(", ")
+}
+
+/// What `cf4 browser` takes after its name.
+fn browser_commands() -> String {
+    let commands = browser_cmd::BROWSER_COMMANDS.iter().map(|command| command.trim_start_matches("browser "));
     commands.collect::<Vec<_>>().join(", ")
 }
 
@@ -2001,6 +2047,110 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             }
         }
         ["spec", _] => return Err(format!("cf4 spec has no such command. It takes one of: {}", spec_commands())),
+        ["browser"] => return Err(format!("cf4 browser takes one of: {}", browser_commands())),
+        ["browser", "open"] => {
+            no_more_of_a_spec(&all, 3, &written)?;
+            let target =
+                line.option("--target").map(|word| browser_cmd::target_of(&word)).transpose()?.unwrap_or_default();
+            let viewport = line.option("--viewport").map(|word| browser_cmd::viewport_of(&word)).transpose()?;
+            let color_scheme =
+                line.option("--color-scheme").map(|word| browser_cmd::color_scheme_of(&word)).transpose()?;
+            let url = browser_cmd::url_of(one(&all, 2, "the URL")?)?;
+            Command::Call(BoardCall::BrowserRun { target, action: BrowserAction::Open { url, viewport, color_scheme } })
+        }
+        ["browser", "inspect"] => {
+            no_more_of_a_spec(&all, 2, &written)?;
+            let target =
+                line.option("--target").map(|word| browser_cmd::target_of(&word)).transpose()?.unwrap_or_default();
+            Command::Call(BoardCall::BrowserRun { target, action: BrowserAction::Inspect })
+        }
+        ["browser", "click"] => {
+            no_more_of_a_spec(&all, 3, &written)?;
+            let target =
+                line.option("--target").map(|word| browser_cmd::target_of(&word)).transpose()?.unwrap_or_default();
+            let element_ref = browser_cmd::element_ref_of(one(&all, 2, "the element reference")?)?;
+            Command::Call(BoardCall::BrowserRun { target, action: BrowserAction::Click { element_ref } })
+        }
+        ["browser", "fill"] => {
+            let target =
+                line.option("--target").map(|word| browser_cmd::target_of(&word)).transpose()?.unwrap_or_default();
+            let value_opt = line.option("--value");
+            let element_ref = browser_cmd::element_ref_of(one(&all, 2, "the element reference")?)?;
+            let value = if let Some(val) = value_opt {
+                if all.len() > 3 {
+                    return Err("pass the fill value positionally or with --value, not both".to_owned());
+                }
+                if val == "-" {
+                    text_source = Some(TextSource::Stdin);
+                    String::new()
+                } else {
+                    val
+                }
+            } else {
+                no_more_of_a_spec(&all, 4, &written)?;
+                if words.len() == 4 && after.is_empty() && words[3] == "-" {
+                    text_source = Some(TextSource::Stdin);
+                    String::new()
+                } else if let Some(val) = all.get(3) {
+                    val.clone()
+                } else {
+                    return Err("the value to fill is missing".to_owned());
+                }
+            };
+            Command::Call(BoardCall::BrowserRun { target, action: BrowserAction::Fill { element_ref, value } })
+        }
+        ["browser", "press"] => {
+            no_more_of_a_spec(&all, 3, &written)?;
+            let target =
+                line.option("--target").map(|word| browser_cmd::target_of(&word)).transpose()?.unwrap_or_default();
+            let key = browser_cmd::key_of(one(&all, 2, "the key")?)?;
+            Command::Call(BoardCall::BrowserRun { target, action: BrowserAction::Press { key } })
+        }
+        ["browser", "wait"] => {
+            no_more_of_a_spec(&all, 2, &written)?;
+            let target =
+                line.option("--target").map(|word| browser_cmd::target_of(&word)).transpose()?.unwrap_or_default();
+            let text = line.option("--text").map(|word| browser_cmd::wait_text_of(&word)).transpose()?;
+            let selector = line.option("--selector").map(|word| browser_cmd::selector_of(&word)).transpose()?;
+            let timeout_ms = line.option("--timeout-ms").map(|word| browser_cmd::timeout_ms_of(&word)).transpose()?;
+            Command::Call(BoardCall::BrowserRun { target, action: BrowserAction::Wait { text, selector, timeout_ms } })
+        }
+        ["browser", "select-tab" | "close-tab"] => {
+            no_more_of_a_spec(&all, 3, &written)?;
+            let target =
+                line.option("--target").map(|word| browser_cmd::target_of(&word)).transpose()?.unwrap_or_default();
+            let tab_ref = browser_cmd::tab_ref_of(one(&all, 2, "the tab reference")?)?;
+            let action = if verb[1] == "select-tab" {
+                BrowserAction::SelectTab { tab_ref }
+            } else {
+                BrowserAction::CloseTab { tab_ref }
+            };
+            Command::Call(BoardCall::BrowserRun { target, action })
+        }
+        ["browser", "close-session"] => {
+            no_more_of_a_spec(&all, 2, &written)?;
+            let target =
+                line.option("--target").map(|word| browser_cmd::target_of(&word)).transpose()?.unwrap_or_default();
+            Command::Call(BoardCall::BrowserRun { target, action: BrowserAction::CloseSession })
+        }
+        ["browser", "diagnose"] => {
+            no_more_of_a_spec(&all, 3, &written)?;
+            let target = line
+                .option("--target")
+                .map(|word| browser_cmd::target_of(&word))
+                .transpose()?
+                .unwrap_or(BrowserTarget::Isolated);
+            let url = line.option("--url").map(|word| browser_cmd::url_of(&word)).transpose()?;
+            let kind = browser_cmd::cli_diagnostic_kind_of(one(
+                &all,
+                2,
+                "the diagnostic kind (lighthouse or trace-metrics)",
+            )?)?;
+            Command::Call(BoardCall::BrowserDiagnose { target, kind, url })
+        }
+        ["browser", _] => {
+            return Err(format!("cf4 browser has no such command. It takes one of: {}", browser_commands()))
+        }
         other => return Err(format!("cf4 has no command {:?}", other.join(" "))),
     };
     // Every option a command lists is taken above. One left here is a slip in this file,
@@ -3581,6 +3731,182 @@ mod tests {
             let named = usage.contains(&written)
                 || verb.cli_verb[1].starts_with("unlink-") && usage.contains(&verb.cli_verb[1].to_owned());
             assert!(named, "USAGE lacks {written}");
+        }
+    }
+
+    #[test]
+    fn browser_commands_parse_validate_and_never_echo_inputs() {
+        assert_eq!(
+            call(&[
+                "browser",
+                "open",
+                "http://127.0.0.1:3000/app",
+                "--target",
+                "authenticated",
+                "--viewport",
+                "desktop",
+                "--color-scheme",
+                "dark",
+            ]),
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Authenticated,
+                action: BrowserAction::Open {
+                    url: "http://127.0.0.1:3000/app".to_owned(),
+                    viewport: Some("desktop".to_owned()),
+                    color_scheme: Some("dark".to_owned()),
+                },
+            }
+        );
+        assert_eq!(
+            call(&["browser", "inspect"]),
+            BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::Inspect }
+        );
+        assert_eq!(
+            call(&["browser", "click", "el-1", "--target", "isolated"]),
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Isolated,
+                action: BrowserAction::Click { element_ref: "el-1".to_owned() },
+            }
+        );
+        assert_eq!(
+            call(&["browser", "fill", "el-2", "hello world"]),
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Isolated,
+                action: BrowserAction::Fill { element_ref: "el-2".to_owned(), value: "hello world".to_owned() },
+            }
+        );
+        assert_eq!(
+            call(&["browser", "fill", "el-2", ""]),
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Isolated,
+                action: BrowserAction::Fill { element_ref: "el-2".to_owned(), value: String::new() },
+            }
+        );
+        assert_eq!(
+            call(&["browser", "fill", "el-2", "--value", "secret-val"]),
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Isolated,
+                action: BrowserAction::Fill { element_ref: "el-2".to_owned(), value: "secret-val".to_owned() },
+            }
+        );
+        assert_eq!(
+            call(&["browser", "fill", "el-2", "--", "-"]),
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Isolated,
+                action: BrowserAction::Fill { element_ref: "el-2".to_owned(), value: "-".to_owned() },
+            }
+        );
+        assert_eq!(
+            call(&["browser", "fill", "el-2", "-h"]),
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Isolated,
+                action: BrowserAction::Fill { element_ref: "el-2".to_owned(), value: "-h".to_owned() },
+            }
+        );
+        for stdin_fill in [&["browser", "fill", "el-2", "--value", "-"][..], &["browser", "fill", "el-2", "-"]] {
+            let inv = parsed(stdin_fill).unwrap();
+            assert_eq!(inv.text_source, Some(TextSource::Stdin), "{stdin_fill:?}");
+            assert_eq!(
+                inv.command,
+                Command::Call(BoardCall::BrowserRun {
+                    target: BrowserTarget::Isolated,
+                    action: BrowserAction::Fill { element_ref: "el-2".to_owned(), value: String::new() },
+                })
+            );
+        }
+        assert_eq!(
+            call(&["browser", "press", "Enter"]),
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Isolated,
+                action: BrowserAction::Press { key: "Enter".to_owned() },
+            }
+        );
+        assert_eq!(
+            call(&["browser", "wait", "--text", "Done", "--selector", "#done", "--timeout-ms", "1500"]),
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Isolated,
+                action: BrowserAction::Wait {
+                    text: Some("Done".to_owned()),
+                    selector: Some("#done".to_owned()),
+                    timeout_ms: Some(1500),
+                },
+            }
+        );
+        assert_eq!(
+            call(&["browser", "select-tab", "tab-1"]),
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Isolated,
+                action: BrowserAction::SelectTab { tab_ref: "tab-1".to_owned() },
+            }
+        );
+        assert_eq!(
+            call(&["browser", "close-tab", "tab-2"]),
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Isolated,
+                action: BrowserAction::CloseTab { tab_ref: "tab-2".to_owned() },
+            }
+        );
+        assert_eq!(
+            call(&["browser", "close-session", "--target", "authenticated"]),
+            BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::CloseSession }
+        );
+        assert_eq!(
+            call(&["browser", "diagnose", "lighthouse", "--url", "https://example.com"]),
+            BoardCall::BrowserDiagnose {
+                target: BrowserTarget::Isolated,
+                kind: cf_proto::BrowserDiagnosticKind::LighthousePerformanceSeo,
+                url: Some("https://example.com".to_owned()),
+            }
+        );
+        assert_eq!(
+            call(&["browser", "diagnose", "trace-metrics"]),
+            BoardCall::BrowserDiagnose {
+                target: BrowserTarget::Isolated,
+                kind: cf_proto::BrowserDiagnosticKind::InternalTraceMetrics,
+                url: None,
+            }
+        );
+
+        // Help forms return Command::Help.
+        for line in
+            [&["browser", "-h"][..], &["browser", "--help"], &["browser", "open", "-h"], &["browser", "fill", "--help"]]
+        {
+            assert_eq!(parsed(line).unwrap().command, Command::Help, "{line:?}");
+        }
+
+        // Refusals never echo raw fill values, secrets, unknown options, or unknown subcommands.
+        const CANARY: &str = "SECRET_FILL_CANARY";
+        for line in [
+            &["browser"][..],
+            &["browser", CANARY],
+            &["browser", "open"],
+            &["browser", "open", "javascript:SECRET_FILL_CANARY"],
+            &["browser", "open", "http://127.0.0.1:3000", "--viewport", CANARY],
+            &["browser", "open", "http://127.0.0.1:3000", "--color-scheme", CANARY],
+            &["browser", "open", "http://127.0.0.1:3000", "--target", CANARY],
+            &["browser", "inspect", CANARY],
+            &["browser", "click"],
+            &["browser", "fill"],
+            &["browser", "fill", "el-1"],
+            &["browser", "fill", "el-1", CANARY, "extra"],
+            &["browser", "fill", "el-1", CANARY, "--value", CANARY],
+            &["browser", "fill", "el-1", CANARY, "--target", CANARY],
+            &["browser", "fill", "el-1", CANARY, "--SECRET_FILL_CANARY=1"],
+            &["browser", "fill", "el-1", CANARY, "--json=SECRET_FILL_CANARY"],
+            &["browser", "wait", "--timeout-ms", "0"],
+            &["browser", "wait", "--timeout-ms", CANARY],
+            &["browser", "diagnose"],
+            &["browser", "diagnose", CANARY],
+            &["browser", "diagnose", "lighthouse", "--url", "file:///SECRET_FILL_CANARY"],
+        ] {
+            let why = parsed(line).unwrap_err();
+            assert!(!why.contains(CANARY), "{line:?} echoed canary: {why}");
+        }
+
+        // Every `cf4 browser` subcommand is documented in USAGE.
+        let usage = USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
+        for cmd in crate::browser_cmd::BROWSER_COMMANDS {
+            assert!(usage.contains(&format!("cf4 {cmd}")), "USAGE lacks `cf4 {cmd}`");
         }
     }
 }

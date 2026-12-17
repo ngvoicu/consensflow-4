@@ -3,7 +3,7 @@
 
 use cf_proto::MemberRole;
 
-use super::{render_commands, Channel};
+use super::{render_commands_for, Channel};
 
 /// Builds a member's standing role brief for its exact transport (`Channel::Cli` or `Channel::Mcp`).
 ///
@@ -13,13 +13,26 @@ use super::{render_commands, Channel};
 /// shared workflow (`roles/shared-taking.md`). Every brief then includes the shared rule common to
 /// all roles (`roles/shared-all.md`) and ends with the sub-agent rule.
 pub fn role_brief(name: &str, role: MemberRole, held: &[MemberRole], channel: Channel) -> String {
+    role_brief_for(name, role, held, channel, false)
+}
+
+/// Builds a member's standing role brief for its exact transport (`Channel::Cli` or `Channel::Mcp`),
+/// conditionally including the `browser` command when `browser_enabled` is `true` and `role` is not
+/// `Counsel`.
+pub fn role_brief_for(
+    name: &str,
+    role: MemberRole,
+    held: &[MemberRole],
+    channel: Channel,
+    browser_enabled: bool,
+) -> String {
     let parts = Parts {
         ask: match channel {
             Channel::Cli => r#"run `cf4 ask "<question>"`"#,
             Channel::Mcp => "call the board's `ask` tool",
         },
         available_roles: available_roles(role, held),
-        commands: render_commands(role, channel, held.contains(&MemberRole::Lead)),
+        commands: render_commands_for(role, channel, held.contains(&MemberRole::Lead), browser_enabled),
         guard: match channel {
             Channel::Cli => {
                 "- If a team member's own sub-agent started you (your prompt did not come from the user or the board), \
@@ -138,8 +151,9 @@ fn role_description(role: MemberRole) -> &'static str {
         MemberRole::Frontend => "Frontend — UI/UX implementation, visual design, styling and interactions.",
         MemberRole::Architect | MemberRole::Advisor => {
             "Architect / Advisor — Research, option analysis, architecture, system design, technical specifications, \
-             and design recommendations (read-only by default; writes design documents, contracts or scaffolding only \
-             when explicitly requested)."
+             and design recommendations (research, analysis, and advice stay read-only by default; may write design \
+             documents, schemas, contracts, and module skeletons on design work unless restricted; Worker or Frontend \
+             handle implementation)."
         }
         MemberRole::Reviewer => {
             "Reviewer — Independent review of code, design, correctness, quality and compliance with requirements."

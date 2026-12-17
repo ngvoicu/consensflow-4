@@ -1,0 +1,810 @@
+//! Single host-managed ConsensFlow Browser interface on the command line and over MCP (`BCU-08`).
+//!
+//! `cf4 browser …` (`args.rs`) and the single `browser` MCP tool (`catalog.rs`) read what they
+//! are given here into the same Protocol 24 `BoardCall::BrowserRun` / `BoardCall::BrowserDiagnose`
+//! variants with the same strict validation. Every refusal uses fixed words and NEVER echoes
+//! untrusted input, unknown keys, URLs, or `fill` values.
+
+use std::fmt::Write as _;
+
+use cf_proto::{
+    BoardCall, BrowserAction, BrowserActionResult, BrowserDiagnosticKind, BrowserDiagnosticResult, BrowserTarget,
+};
+use serde_json::{json, Map, Value};
+
+use crate::catalog::CatalogError;
+
+/// Maximum accepted URL length (matching `cf-host`'s `sanitize::MAX_URL_BYTES`).
+const MAX_URL_BYTES: usize = 4096;
+/// Maximum accepted element reference length.
+const MAX_ELEMENT_REF_BYTES: usize = 128;
+/// Maximum accepted tab reference length.
+const MAX_TAB_REF_BYTES: usize = 64;
+/// Maximum accepted keyboard key name length.
+const MAX_KEY_BYTES: usize = 64;
+/// Maximum accepted wait text length.
+const MAX_WAIT_TEXT_BYTES: usize = 1024;
+/// Maximum accepted CSS selector length.
+const MAX_SELECTOR_BYTES: usize = 512;
+
+/// Every `cf4 browser` subcommand, as named back in fixed-word CLI errors.
+pub(crate) const BROWSER_COMMANDS: &[&str] = &[
+    "browser open",
+    "browser inspect",
+    "browser click",
+    "browser fill",
+    "browser press",
+    "browser wait",
+    "browser select-tab",
+    "browser close-tab",
+    "browser close-session",
+    "browser diagnose",
+];
+
+/// Every MCP `browser` action enum word (matching Protocol 24 camelCase).
+const MCP_ACTIONS: &[&str] =
+    &["open", "inspect", "click", "fill", "press", "wait", "selectTab", "closeTab", "closeSession", "diagnose"];
+
+/// Every top-level field accepted by the MCP `browser` tool schema.
+const MCP_FIELDS: &[&str] = &[
+    "action",
+    "target",
+    "url",
+    "viewport",
+    "colorScheme",
+    "elementRef",
+    "value",
+    "key",
+    "text",
+    "selector",
+    "timeoutMs",
+    "tabRef",
+    "diagnosticKind",
+];
+
+// ---------------------------------------------------------------------------------------------
+// Shared no-echo validators (CLI and MCP).
+// ---------------------------------------------------------------------------------------------
+
+pub(crate) fn target_of(raw: &str) -> Result<BrowserTarget, String> {
+    match raw.trim() {
+        "isolated" => Ok(BrowserTarget::Isolated),
+        "authenticated" => Ok(BrowserTarget::Authenticated),
+        _ => Err("a browser target is isolated or authenticated".to_owned()),
+    }
+}
+
+pub(crate) fn url_of(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("URL must not be empty".to_owned());
+    }
+    if trimmed.len() > MAX_URL_BYTES {
+        return Err(format!("URL exceeds maximum length of {MAX_URL_BYTES} bytes"));
+    }
+    if trimmed.bytes().any(|b| b < 0x21 || b == 0x7f) {
+        return Err("URL must not contain whitespace or control characters".to_owned());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(after) = lower.strip_prefix("http://") {
+        after
+    } else if let Some(after) = lower.strip_prefix("https://") {
+        after
+    } else {
+        return Err("only http:// and https:// URLs are allowed".to_owned());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_part = authority.rsplit('@').next().unwrap_or("");
+    if host_part.is_empty() || host_part == ":" || host_part.starts_with(':') {
+        return Err("URL must include a non-empty host".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub(crate) fn viewport_of(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if matches!(trimmed.as_str(), "desktop" | "tablet" | "mobile") {
+        return Ok(trimmed);
+    }
+    let valid_dimensions = trimmed.split_once('x').and_then(|(w, h)| {
+        let digits = |s: &str| (3..=4).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+        if !digits(w) || !digits(h) {
+            return None;
+        }
+        let width: u32 = w.parse().ok()?;
+        let height: u32 = h.parse().ok()?;
+        ((240..=3840).contains(&width) && (240..=2160).contains(&height)).then(|| format!("{width}x{height}"))
+    });
+    valid_dimensions
+        .ok_or_else(|| "a viewport must be desktop, tablet, mobile, or <W>x<H> (240x240 to 3840x2160)".to_owned())
+}
+
+pub(crate) fn color_scheme_of(raw: &str) -> Result<String, String> {
+    match raw.trim() {
+        "light" => Ok("light".to_owned()),
+        "dark" => Ok("dark".to_owned()),
+        _ => Err("a color scheme must be light or dark".to_owned()),
+    }
+}
+
+pub(crate) fn element_ref_of(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_ELEMENT_REF_BYTES || trimmed.bytes().any(|b| b < 0x21 || b == 0x7f) {
+        return Err("an element reference must be non-empty without spaces or control characters".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub(crate) fn tab_ref_of(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_TAB_REF_BYTES || trimmed.bytes().any(|b| b < 0x21 || b == 0x7f) {
+        return Err("a tab reference must be non-empty without spaces or control characters".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub(crate) fn key_of(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_KEY_BYTES || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("a key name must be non-empty without control characters".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub(crate) fn wait_text_of(raw: &str) -> Result<String, String> {
+    if raw.trim().is_empty() || raw.len() > MAX_WAIT_TEXT_BYTES || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("wait text must be non-empty without control characters".to_owned());
+    }
+    Ok(raw.to_owned())
+}
+
+pub(crate) fn selector_of(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_SELECTOR_BYTES || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("a CSS selector must be non-empty without control characters".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub(crate) fn timeout_ms_of(raw: &str) -> Result<u32, String> {
+    raw.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| "a timeout must be a positive integer in milliseconds".to_owned())
+}
+
+pub(crate) fn cli_diagnostic_kind_of(raw: &str) -> Result<BrowserDiagnosticKind, String> {
+    match raw.trim() {
+        "lighthouse" => Ok(BrowserDiagnosticKind::LighthousePerformanceSeo),
+        "trace-metrics" => Ok(BrowserDiagnosticKind::InternalTraceMetrics),
+        _ => Err("a browser diagnostic kind is lighthouse or trace-metrics".to_owned()),
+    }
+}
+
+fn mcp_diagnostic_kind_of(raw: &str) -> Result<BrowserDiagnosticKind, String> {
+    match raw.trim() {
+        "lighthousePerformanceSeo" => Ok(BrowserDiagnosticKind::LighthousePerformanceSeo),
+        "internalTraceMetrics" => Ok(BrowserDiagnosticKind::InternalTraceMetrics),
+        _ => Err("must be lighthousePerformanceSeo or internalTraceMetrics".to_owned()),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Single `browser` MCP tool schema and strict no-echo decoder.
+// ---------------------------------------------------------------------------------------------
+
+/// The JSON schema for the single `browser` MCP tool (`additionalProperties: false`).
+pub(crate) fn tool_schema() -> Value {
+    json!({
+        "name": "browser",
+        "description": "Control the host-managed ConsensFlow browser or run allowlisted browser diagnostics. Uses an isolated browser by default (`target: \"isolated\"`); pass `target: \"authenticated\"` only for owner-signed-in persistent sessions (actions only; diagnostics always use `isolated`). Never runs arbitrary scripts.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": MCP_ACTIONS,
+                    "description": "Browser operation to run: open, inspect, click, fill, press, wait, selectTab, closeTab, closeSession, or diagnose"
+                },
+                "target": {
+                    "type": "string",
+                    "enum": ["isolated", "authenticated"],
+                    "description": "Browser session target (default \"isolated\"). \"authenticated\" reuses the project's owner-signed-in session (not allowed for diagnose)"
+                },
+                "url": {
+                    "type": "string",
+                    "description": "http:// or https:// URL (required for open; optional for diagnose, defaulting to the active isolated tab URL)"
+                },
+                "viewport": {
+                    "type": "string",
+                    "description": "Optional viewport preset or dimensions for open: \"desktop\", \"tablet\", \"mobile\", or \"<W>x<H>\" (e.g. \"1280x720\")"
+                },
+                "colorScheme": {
+                    "type": "string",
+                    "enum": ["light", "dark"],
+                    "description": "Optional color scheme emulation for open: \"light\" or \"dark\""
+                },
+                "elementRef": {
+                    "type": "string",
+                    "description": "Element reference returned by inspect (required for click and fill)"
+                },
+                "value": {
+                    "type": "string",
+                    "description": "Text value to enter into the element (required for fill)"
+                },
+                "key": {
+                    "type": "string",
+                    "description": "Keyboard key name to press, such as \"Enter\", \"Tab\", or \"Escape\" (required for press)"
+                },
+                "text": {
+                    "type": "string",
+                    "description": "Optional visible text to wait for (wait action only)"
+                },
+                "selector": {
+                    "type": "string",
+                    "description": "Optional CSS selector to wait for (wait action only)"
+                },
+                "timeoutMs": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional wait timeout in milliseconds (positive integer; wait action only)"
+                },
+                "tabRef": {
+                    "type": "string",
+                    "description": "Tab reference returned by open or inspect (required for selectTab and closeTab)"
+                },
+                "diagnosticKind": {
+                    "type": "string",
+                    "enum": ["lighthousePerformanceSeo", "internalTraceMetrics"],
+                    "description": "Allowlisted diagnostic to run (required for diagnose): \"lighthousePerformanceSeo\" or \"internalTraceMetrics\""
+                }
+            },
+            "required": ["action"]
+        }
+    })
+}
+
+fn type_of(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn positive_u32(value: &Value) -> Option<u32> {
+    value.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0)
+}
+
+/// Strict no-echo reader for the `browser` MCP tool arguments.
+struct BrowserArgs<'a> {
+    fields: &'a Map<String, Value>,
+}
+
+impl<'a> BrowserArgs<'a> {
+    fn of(given: &'a Value) -> Result<Self, CatalogError> {
+        let fields = match given {
+            Value::Null => return Err(CatalogError::new(CatalogError::MISSING_ARGUMENT, "browser needs action")),
+            Value::Object(fields) => fields,
+            other => {
+                return Err(CatalogError::new(
+                    CatalogError::INVALID_ARGUMENT,
+                    format!("browser's arguments must be an object, not {}. Nothing was done.", type_of(other)),
+                ));
+            }
+        };
+        if fields.keys().any(|key| !MCP_FIELDS.contains(&key.as_str())) {
+            return Err(CatalogError::new(
+                CatalogError::INVALID_ARGUMENT,
+                "browser takes no field outside its schema: an unknown field was given. Nothing was done.",
+            ));
+        }
+        Ok(Self { fields })
+    }
+
+    fn invalid(&self, key: &str, why: &str) -> CatalogError {
+        CatalogError::new(CatalogError::INVALID_ARGUMENT, format!("browser's {key}: {why}. Nothing was done."))
+    }
+
+    fn wrong_type(&self, key: &str, wanted: &str, given: &Value) -> CatalogError {
+        let leave_out = if given.is_null() { " (leave it out for none)" } else { "" };
+        self.invalid(key, &format!("must be {wanted}, not {}{leave_out}", type_of(given)))
+    }
+
+    fn missing(&self, key: &str) -> CatalogError {
+        CatalogError::new(CatalogError::MISSING_ARGUMENT, format!("browser needs {key}"))
+    }
+
+    fn require_only(&self, action: &str, allowed: &[&str]) -> Result<(), CatalogError> {
+        for key in self.fields.keys() {
+            let k = key.as_str();
+            if k != "action" && k != "target" && !allowed.contains(&k) {
+                return Err(CatalogError::new(
+                    CatalogError::INVALID_ARGUMENT,
+                    format!("browser's {k} is not allowed for action {action}. Nothing was done."),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn opt_str(&self, key: &str) -> Result<Option<&'a str>, CatalogError> {
+        match self.fields.get(key) {
+            None => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.as_str())),
+            Some(other) => Err(self.wrong_type(key, "a string", other)),
+        }
+    }
+
+    fn req_str(&self, key: &str) -> Result<&'a str, CatalogError> {
+        self.opt_str(key)?.ok_or_else(|| self.missing(key))
+    }
+
+    fn opt_parsed<T>(&self, key: &str, parse: impl Fn(&str) -> Result<T, String>) -> Result<Option<T>, CatalogError> {
+        self.opt_str(key)?.map(|s| parse(s).map_err(|why| self.invalid(key, &why))).transpose()
+    }
+
+    fn req_parsed<T>(&self, key: &str, parse: impl Fn(&str) -> Result<T, String>) -> Result<T, CatalogError> {
+        let raw = self.req_str(key)?;
+        parse(raw).map_err(|why| self.invalid(key, &why))
+    }
+
+    fn opt_positive_u32(&self, key: &str) -> Result<Option<u32>, CatalogError> {
+        match self.fields.get(key) {
+            None => Ok(None),
+            Some(Value::Null) => Err(self.wrong_type(key, "a positive integer", &Value::Null)),
+            Some(val) => positive_u32(val).map(Some).ok_or_else(|| {
+                if val.is_number() {
+                    self.invalid(key, "must be a positive integer")
+                } else {
+                    self.wrong_type(key, "a positive integer", val)
+                }
+            }),
+        }
+    }
+}
+
+/// Strictly decodes MCP `browser` tool arguments into `BoardCall::BrowserRun` or
+/// `BoardCall::BrowserDiagnose`. Caller has already verified role & `browser_use` gating.
+pub(crate) fn call_for(given: &Value) -> Result<BoardCall, CatalogError> {
+    let args = BrowserArgs::of(given)?;
+    let action_word = match args.fields.get("action") {
+        None => return Err(args.missing("action")),
+        Some(Value::String(s)) => s.as_str(),
+        Some(other) => return Err(args.wrong_type("action", "a string", other)),
+    };
+    if !MCP_ACTIONS.contains(&action_word) {
+        return Err(args.invalid(
+            "action",
+            "must be one of open, inspect, click, fill, press, wait, selectTab, closeTab, closeSession, or diagnose",
+        ));
+    }
+
+    let allowed: &[&str] = match action_word {
+        "open" => &["url", "viewport", "colorScheme"],
+        "inspect" | "closeSession" => &[],
+        "click" => &["elementRef"],
+        "fill" => &["elementRef", "value"],
+        "press" => &["key"],
+        "wait" => &["text", "selector", "timeoutMs"],
+        "selectTab" | "closeTab" => &["tabRef"],
+        "diagnose" => &["diagnosticKind", "url"],
+        _ => unreachable!("checked against MCP_ACTIONS"),
+    };
+    args.require_only(action_word, allowed)?;
+
+    let target = args.opt_parsed("target", target_of)?.unwrap_or(BrowserTarget::Isolated);
+
+    match action_word {
+        "open" => Ok(BoardCall::BrowserRun {
+            target,
+            action: BrowserAction::Open {
+                url: args.req_parsed("url", url_of)?,
+                viewport: args.opt_parsed("viewport", viewport_of)?,
+                color_scheme: args.opt_parsed("colorScheme", color_scheme_of)?,
+            },
+        }),
+        "inspect" => Ok(BoardCall::BrowserRun { target, action: BrowserAction::Inspect }),
+        "click" => Ok(BoardCall::BrowserRun {
+            target,
+            action: BrowserAction::Click { element_ref: args.req_parsed("elementRef", element_ref_of)? },
+        }),
+        "fill" => Ok(BoardCall::BrowserRun {
+            target,
+            action: BrowserAction::Fill {
+                element_ref: args.req_parsed("elementRef", element_ref_of)?,
+                value: args.req_str("value")?.to_owned(),
+            },
+        }),
+        "press" => {
+            Ok(BoardCall::BrowserRun { target, action: BrowserAction::Press { key: args.req_parsed("key", key_of)? } })
+        }
+        "wait" => Ok(BoardCall::BrowserRun {
+            target,
+            action: BrowserAction::Wait {
+                text: args.opt_parsed("text", wait_text_of)?,
+                selector: args.opt_parsed("selector", selector_of)?,
+                timeout_ms: args.opt_positive_u32("timeoutMs")?,
+            },
+        }),
+        "selectTab" => Ok(BoardCall::BrowserRun {
+            target,
+            action: BrowserAction::SelectTab { tab_ref: args.req_parsed("tabRef", tab_ref_of)? },
+        }),
+        "closeTab" => Ok(BoardCall::BrowserRun {
+            target,
+            action: BrowserAction::CloseTab { tab_ref: args.req_parsed("tabRef", tab_ref_of)? },
+        }),
+        "closeSession" => Ok(BoardCall::BrowserRun { target, action: BrowserAction::CloseSession }),
+        "diagnose" => Ok(BoardCall::BrowserDiagnose {
+            target,
+            kind: args.req_parsed("diagnosticKind", mcp_diagnostic_kind_of)?,
+            url: args.opt_parsed("url", url_of)?,
+        }),
+        _ => unreachable!("checked against MCP_ACTIONS"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Concise human-readable reply rendering (CLI and MCP).
+// ---------------------------------------------------------------------------------------------
+
+fn target_word(target: BrowserTarget) -> &'static str {
+    match target {
+        BrowserTarget::Isolated => "isolated",
+        BrowserTarget::Authenticated => "authenticated",
+    }
+}
+
+fn diagnostic_kind_label(kind: BrowserDiagnosticKind) -> &'static str {
+    match kind {
+        BrowserDiagnosticKind::LighthousePerformanceSeo => "lighthouse (performance/SEO)",
+        BrowserDiagnosticKind::InternalTraceMetrics => "trace-metrics (internal)",
+    }
+}
+
+/// Renders a `BoardReply::BrowserAction { result }` concisely with status, target, tab/tabs,
+/// URL, title, observation, and structured failure diagnostics when present.
+pub fn render_browser_action(result: &BrowserActionResult) -> String {
+    let mut out = String::new();
+    let status = if result.ok { "ok" } else { "failed" };
+    let _ = write!(out, "Browser [{status} · {}", target_word(result.target));
+    if let Some(tab) = result.tab_ref.as_deref().filter(|t| !t.trim().is_empty()) {
+        let _ = write!(out, " · tab {tab}");
+        if result.open_tabs.len() > 1 {
+            let _ = write!(out, " (open: {})", result.open_tabs.join(", "));
+        }
+    } else if !result.open_tabs.is_empty() {
+        let _ = write!(out, " · tabs: {}", result.open_tabs.join(", "));
+    }
+    let _ = writeln!(out, "]");
+
+    if let Some(url) = result.url.as_deref().filter(|u| !u.trim().is_empty()) {
+        let _ = writeln!(out, "URL: {url}");
+    }
+    if let Some(title) = result.title.as_deref().filter(|t| !t.trim().is_empty()) {
+        let _ = writeln!(out, "Title: {title}");
+    }
+    if !result.observation.trim().is_empty() {
+        let _ = writeln!(out, "{}", result.observation.trim_end());
+    }
+    if let Some(failure) = &result.failure {
+        let step = if failure.failing_step.trim().is_empty() { "unknown" } else { failure.failing_step.trim() };
+        let _ = writeln!(out, "Failed step: {step}");
+        if !failure.console_errors.is_empty() {
+            let _ = writeln!(out, "Console errors:");
+            for item in &failure.console_errors {
+                let _ = writeln!(out, "  - {item}");
+            }
+        }
+        if !failure.failed_requests.is_empty() {
+            let _ = writeln!(out, "Failed requests:");
+            for item in &failure.failed_requests {
+                let _ = writeln!(out, "  - {item}");
+            }
+        }
+        if !failure.dom_changes.is_empty() {
+            let _ = writeln!(out, "DOM changes:");
+            for item in &failure.dom_changes {
+                let _ = writeln!(out, "  - {item}");
+            }
+        }
+    }
+    out
+}
+
+/// Renders a `BoardReply::BrowserDiagnostic { result }` concisely with kind, status, URL,
+/// performance/SEO/accessibility/best-practices scores, LCP, summary, and issues.
+pub fn render_browser_diagnostic(result: &BrowserDiagnosticResult) -> String {
+    let mut out = String::new();
+    let status = if result.ok { "ok" } else { "failed" };
+    let _ = writeln!(out, "Browser diagnostic [{status} · {}]", diagnostic_kind_label(result.kind));
+    if let Some(url) = result.url.as_deref().filter(|u| !u.trim().is_empty()) {
+        let _ = writeln!(out, "URL: {url}");
+    }
+    let mut metrics = Vec::new();
+    if let Some(score) = result.performance_score {
+        metrics.push(format!("performance {score}/100"));
+    }
+    if let Some(score) = result.seo_score {
+        metrics.push(format!("seo {score}/100"));
+    }
+    if let Some(score) = result.accessibility_score {
+        metrics.push(format!("accessibility {score}/100"));
+    }
+    if let Some(score) = result.best_practices_score {
+        metrics.push(format!("best-practices {score}/100"));
+    }
+    if let Some(lcp) = result.lcp_ms {
+        metrics.push(format!("LCP {lcp}ms"));
+    }
+    if !metrics.is_empty() {
+        let _ = writeln!(out, "Metrics: {}", metrics.join(" · "));
+    }
+    if !result.summary.trim().is_empty() {
+        let _ = writeln!(out, "Summary: {}", result.summary.trim_end());
+    }
+    if !result.issues.is_empty() {
+        let _ = writeln!(out, "Issues:");
+        for issue in &result.issues {
+            let _ = writeln!(out, "  - {issue}");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use cf_proto::BrowserFailureDiagnostics;
+
+    use super::*;
+
+    #[test]
+    fn mcp_schema_is_strict_and_mentions_no_cli_flags() {
+        let schema = tool_schema();
+        assert_eq!(schema["name"], "browser");
+        assert_eq!(schema["inputSchema"]["type"], "object");
+        assert_eq!(schema["inputSchema"]["additionalProperties"], false);
+        assert_eq!(schema["inputSchema"]["required"], json!(["action"]));
+        let props = schema["inputSchema"]["properties"].as_object().unwrap();
+        assert_eq!(props.len(), MCP_FIELDS.len());
+        for key in MCP_FIELDS {
+            assert!(props.contains_key(*key), "missing schema field {key}");
+        }
+        let whole = schema.to_string();
+        assert!(!whole.contains("cf4 "), "{whole}");
+        assert!(!whole.contains("--"), "{whole}");
+        assert!(!whole.contains("the person"), "{whole}");
+    }
+
+    #[test]
+    fn mcp_decoder_maps_all_actions_cleanly() {
+        assert_eq!(
+            call_for(&json!({
+                "action": "open",
+                "url": "http://127.0.0.1:3000/login",
+                "viewport": "1280x720",
+                "colorScheme": "dark",
+                "target": "authenticated"
+            }))
+            .unwrap(),
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Authenticated,
+                action: BrowserAction::Open {
+                    url: "http://127.0.0.1:3000/login".to_owned(),
+                    viewport: Some("1280x720".to_owned()),
+                    color_scheme: Some("dark".to_owned()),
+                },
+            }
+        );
+        assert_eq!(
+            call_for(&json!({ "action": "inspect" })).unwrap(),
+            BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::Inspect }
+        );
+        assert_eq!(
+            call_for(&json!({ "action": "click", "elementRef": "el-4" })).unwrap(),
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Isolated,
+                action: BrowserAction::Click { element_ref: "el-4".to_owned() },
+            }
+        );
+        assert_eq!(
+            call_for(&json!({ "action": "fill", "elementRef": "el-5", "value": "" })).unwrap(),
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Isolated,
+                action: BrowserAction::Fill { element_ref: "el-5".to_owned(), value: String::new() },
+            }
+        );
+        assert_eq!(
+            call_for(&json!({ "action": "press", "key": "Enter" })).unwrap(),
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Isolated,
+                action: BrowserAction::Press { key: "Enter".to_owned() },
+            }
+        );
+        assert_eq!(
+            call_for(&json!({ "action": "wait", "text": "Saved", "selector": "#ok", "timeoutMs": 2500 })).unwrap(),
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Isolated,
+                action: BrowserAction::Wait {
+                    text: Some("Saved".to_owned()),
+                    selector: Some("#ok".to_owned()),
+                    timeout_ms: Some(2500),
+                },
+            }
+        );
+        assert_eq!(
+            call_for(&json!({ "action": "selectTab", "tabRef": "tab-2" })).unwrap(),
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Isolated,
+                action: BrowserAction::SelectTab { tab_ref: "tab-2".to_owned() },
+            }
+        );
+        assert_eq!(
+            call_for(&json!({ "action": "closeTab", "tabRef": "tab-2" })).unwrap(),
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Isolated,
+                action: BrowserAction::CloseTab { tab_ref: "tab-2".to_owned() },
+            }
+        );
+        assert_eq!(
+            call_for(&json!({ "action": "closeSession" })).unwrap(),
+            BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::CloseSession }
+        );
+        assert_eq!(
+            call_for(&json!({
+                "action": "diagnose",
+                "diagnosticKind": "lighthousePerformanceSeo",
+                "url": "https://example.com"
+            }))
+            .unwrap(),
+            BoardCall::BrowserDiagnose {
+                target: BrowserTarget::Isolated,
+                kind: BrowserDiagnosticKind::LighthousePerformanceSeo,
+                url: Some("https://example.com".to_owned()),
+            }
+        );
+        assert_eq!(
+            call_for(&json!({ "action": "diagnose", "diagnosticKind": "internalTraceMetrics" })).unwrap(),
+            BoardCall::BrowserDiagnose {
+                target: BrowserTarget::Isolated,
+                kind: BrowserDiagnosticKind::InternalTraceMetrics,
+                url: None,
+            }
+        );
+    }
+
+    #[test]
+    fn mcp_decoder_rejects_unknown_keys_nulls_mismatched_fields_and_never_echoes() {
+        const CANARY: &str = "SECRET_CANARY_991";
+        let assert_err = |args: Value, expected_code: &str| {
+            let err = call_for(&args).unwrap_err();
+            assert_eq!(err.code, expected_code, "{args}: {err:?}");
+            assert!(!err.message.contains(CANARY), "leaked canary for {args}: {}", err.message);
+            assert!(!err.message.contains("PRIVATE_KEY"), "leaked key for {args}: {}", err.message);
+        };
+
+        // Missing required arguments.
+        for args in [
+            Value::Null,
+            json!({}),
+            json!({ "action": "open" }),
+            json!({ "action": "click" }),
+            json!({ "action": "fill", "elementRef": "el-1" }),
+            json!({ "action": "fill", "value": CANARY }),
+            json!({ "action": "press" }),
+            json!({ "action": "selectTab" }),
+            json!({ "action": "closeTab" }),
+            json!({ "action": "diagnose" }),
+        ] {
+            assert_err(args, CatalogError::MISSING_ARGUMENT);
+        }
+
+        // Unknown keys, non-object args, explicit nulls, cross-action mismatches, and invalid values.
+        for args in [
+            json!([CANARY]),
+            json!(CANARY),
+            json!({ "action": "inspect", "PRIVATE_KEY": CANARY }),
+            json!({ "action": "fill", "elementRef": "el-1", "value": CANARY, "PRIVATE_KEY": 1 }),
+            json!({ "action": null }),
+            json!({ "action": CANARY }),
+            json!({ "action": "select-tab", "tabRef": "tab-1" }),
+            json!({ "action": "inspect", "target": null }),
+            json!({ "action": "inspect", "target": CANARY }),
+            json!({ "action": "open", "url": "http://127.0.0.1:3000", "viewport": null }),
+            json!({ "action": "open", "url": "http://127.0.0.1:3000", "colorScheme": null }),
+            json!({ "action": "open", "url": null }),
+            json!({ "action": "open", "url": format!("javascript:{CANARY}") }),
+            json!({ "action": "open", "url": format!("file:///{CANARY}") }),
+            json!({ "action": "open", "url": "http://127.0.0.1:3000", "viewport": CANARY }),
+            json!({ "action": "open", "url": "http://127.0.0.1:3000", "colorScheme": CANARY }),
+            json!({ "action": "fill", "elementRef": "el-1", "value": null }),
+            json!({ "action": "fill", "elementRef": "el-1", "value": [CANARY] }),
+            json!({ "action": "fill", "elementRef": "el-1", "value": { "pw": CANARY } }),
+            json!({ "action": "fill", "elementRef": "el-1", "value": 42 }),
+            json!({ "action": "fill", "elementRef": format!("bad {CANARY}"), "value": CANARY }),
+            json!({ "action": "wait", "text": null }),
+            json!({ "action": "wait", "selector": null }),
+            json!({ "action": "wait", "timeoutMs": null }),
+            json!({ "action": "wait", "timeoutMs": 0 }),
+            json!({ "action": "wait", "timeoutMs": -5 }),
+            json!({ "action": "wait", "timeoutMs": CANARY }),
+            json!({ "action": "diagnose", "diagnosticKind": null }),
+            json!({ "action": "diagnose", "diagnosticKind": CANARY }),
+            json!({ "action": "diagnose", "diagnosticKind": "lighthousePerformanceSeo", "url": null }),
+            // Cross-action mismatched fields:
+            json!({ "action": "inspect", "value": CANARY }),
+            json!({ "action": "open", "url": "http://127.0.0.1:3000", "diagnosticKind": "internalTraceMetrics" }),
+            json!({ "action": "click", "elementRef": "el-1", "value": CANARY }),
+            json!({ "action": "fill", "elementRef": "el-1", "value": CANARY, "url": "http://127.0.0.1:3000" }),
+            json!({ "action": "press", "key": "Enter", "selector": "#ok" }),
+            json!({ "action": "wait", "elementRef": "el-1" }),
+            json!({ "action": "selectTab", "tabRef": "tab-1", "url": "http://127.0.0.1:3000" }),
+            json!({ "action": "closeTab", "tabRef": "tab-1", "key": "Escape" }),
+            json!({ "action": "closeSession", "tabRef": "tab-1" }),
+            json!({ "action": "diagnose", "diagnosticKind": "internalTraceMetrics", "elementRef": "el-1" }),
+        ] {
+            assert_err(args, CatalogError::INVALID_ARGUMENT);
+        }
+    }
+
+    #[test]
+    fn renders_action_failure_and_diagnostic_concisely() {
+        let failed = BrowserActionResult {
+            ok: false,
+            target: BrowserTarget::Isolated,
+            tab_ref: Some("tab-1".to_owned()),
+            open_tabs: vec!["tab-1".to_owned(), "tab-2".to_owned()],
+            url: Some("http://127.0.0.1:3000/login".to_owned()),
+            title: Some("Sign in".to_owned()),
+            observation: "Element not clickable.".to_owned(),
+            failure: Some(BrowserFailureDiagnostics {
+                failing_step: "click(el-9)".to_owned(),
+                console_errors: vec!["TypeError: boom".to_owned()],
+                failed_requests: vec!["500 POST http://127.0.0.1:3000/api/login".to_owned()],
+                dom_changes: vec!["added .alert".to_owned()],
+            }),
+        };
+        let rendered = render_browser_action(&failed);
+        for snippet in [
+            "Browser [failed · isolated · tab tab-1 (open: tab-1, tab-2)]",
+            "URL: http://127.0.0.1:3000/login",
+            "Title: Sign in",
+            "Element not clickable.",
+            "Failed step: click(el-9)",
+            "Console errors:\n  - TypeError: boom",
+            "Failed requests:\n  - 500 POST http://127.0.0.1:3000/api/login",
+            "DOM changes:\n  - added .alert",
+        ] {
+            assert!(rendered.contains(snippet), "missing {snippet:?} in:\n{rendered}");
+        }
+
+        let diag = BrowserDiagnosticResult {
+            kind: BrowserDiagnosticKind::LighthousePerformanceSeo,
+            ok: true,
+            url: Some("http://127.0.0.1:3000/".to_owned()),
+            performance_score: Some(98),
+            seo_score: Some(100),
+            accessibility_score: Some(95),
+            best_practices_score: Some(96),
+            lcp_ms: Some(180),
+            summary: "Lighthouse completed cleanly.".to_owned(),
+            issues: vec!["Missing meta description".to_owned()],
+        };
+        let rendered_diag = render_browser_diagnostic(&diag);
+        for snippet in [
+            "Browser diagnostic [ok · lighthouse (performance/SEO)]",
+            "URL: http://127.0.0.1:3000/",
+            "Metrics: performance 98/100 · seo 100/100 · accessibility 95/100 · best-practices 96/100 · LCP 180ms",
+            "Summary: Lighthouse completed cleanly.",
+            "Issues:\n  - Missing meta description",
+        ] {
+            assert!(rendered_diag.contains(snippet), "missing {snippet:?} in:\n{rendered_diag}");
+        }
+    }
+}

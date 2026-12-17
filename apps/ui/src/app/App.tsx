@@ -2,7 +2,7 @@ import { type CSSProperties, Fragment, useCallback, useEffect, useMemo, useRef, 
 import type { MemberView } from "../bindings/MemberView";
 import type { ProjectView } from "../bindings/ProjectView";
 import type { TaskView } from "../bindings/TaskView";
-import type { Link } from "../host/link";
+import type { Link, LinkState } from "../host/link";
 import type { MachinesApi, MachinesState } from "../host/machines";
 import { PROTOCOL_VERSION } from "../host/protocol";
 import {
@@ -28,7 +28,7 @@ import { foldsTo, peekPlacement } from "./layout";
 import { CounselColumn } from "./CounselColumn";
 import { MachineSwitcher } from "./MachineSwitcher";
 import { FoldButton, Icon, ICONS, Problem } from "./parts";
-import { AppSettingsDialog, DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RemoveProjectDialog, RenameDialog, type SettingsSection, SpecsDialog, TeamInboxDialog } from "./ProjectDialogs";
+import { AppSettingsDialog, BrowserAuthDialog, DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RemoveProjectDialog, RenameDialog, type SettingsSection, SpecsDialog, TeamInboxDialog } from "./ProjectDialogs";
 import { PROJECT_ACTS, type ProjectAct, useProjectActs } from "./projectActs";
 import { nextProjectAfterArchive, type ProjectGroups, projectGroup, projectSaid, projectsInFolder, projectsNamed, projectToShow, takesTasks } from "./projectForms";
 import { type Back, type ProjectAction, ProjectMenu } from "./ProjectMenu";
@@ -45,6 +45,7 @@ type WindowDialog =
   | { kind: "stack"; title: string; tasks: string[] }
   | { kind: "newProject" }
   | { kind: "specs" }
+  | { kind: "browser" }
   | { kind: "appSettings"; section: SettingsSection }
   | { kind: "addMachine" }
   | { kind: "machineSettings" }
@@ -53,14 +54,15 @@ type WindowDialog =
   | { kind: "rename" | "describe" | "settings" | "remove"; slug: string; fromMenu: boolean };
 
 /**
- * Whether a dialog is about the project `slug` while it is the one shown: its stack, specs and
- * Team inbox, and what was opened for it by name. The window's own (machines, updates, a new
- * project, the app's settings) are not.
+ * Whether a dialog is about the project `slug` while it is the one shown: its stack, specs,
+ * CF4 browser and Team inbox, and what was opened for it by name. The window's own (machines,
+ * updates, a new project, the app's settings) are not.
  */
 function dialogOfProject(dialog: WindowDialog, slug: string): boolean {
   switch (dialog.kind) {
     case "stack":
     case "specs":
+    case "browser":
     case "teamInbox":
       return true;
     case "rename":
@@ -71,6 +73,27 @@ function dialogOfProject(dialog: WindowDialog, slug: string): boolean {
     default:
       return false;
   }
+}
+
+/**
+ * Whether the host said it can do this when it was last reached on this connection (`scope`):
+ * a brief drop takes nothing away, so what is shown for it neither goes nor starts over. Another
+ * machine, or the same one connected to anew, is asked again.
+ */
+function useHostCould(state: LinkState, scope: string, capability: string): boolean {
+  const live = state.kind === "connected" ? state.host?.capabilities?.includes(capability) === true : null;
+  const [kept, setKept] = useState(() => ({ scope, could: live ?? false }));
+  let next = kept;
+  if (kept.scope !== scope) {
+    next = { scope, could: live ?? false };
+  } else if (live !== null && live !== kept.could) {
+    next = { scope, could: live };
+  }
+  if (next !== kept) {
+    // Adjusted while rendering, as `useLatchedConnection` is: what is returned is already the new one.
+    setKept(next);
+  }
+  return next.could;
 }
 
 /**
@@ -109,9 +132,14 @@ export function App({
     activeMachineId === "local" ? null : machinesState.machines.find((m) => m.id === activeMachineId) ?? null;
   const isRemote = activeMachineId !== "local";
   const activeMachineLabel = activeProfile ? activeProfile.label : "Local";
+  /** One connection to one machine: what is read from its host is read afresh on another. */
+  const connection = `${activeMachineId}:${machinesState.connectionGen}`;
   // Kept through a brief drop, so terminals shown through it stay mounted and resume (`R1`).
-  const latched = useLatchedConnection(state, `${activeMachineId}:${machinesState.connectionGen}`);
-  const sessionScope = `${activeMachineId}:${machinesState.connectionGen}:${latched.hostId ?? ""}`;
+  const latched = useLatchedConnection(state, connection);
+  const sessionScope = `${connection}:${latched.hostId ?? ""}`;
+  // A host that keeps a CF4 browser for each project, and one that can say whether it has a screen.
+  const canBrowserUse = useHostCould(state, connection, "browser-use");
+  const canHostCapabilities = useHostCould(state, connection, "host-capabilities");
   const since = state.kind === "connected" ? state.since : null;
   const { projects, problem: projectsProblem } = useProjects(link, since, sessionScope);
   const [project, setProject] = useState<string | null>(null);
@@ -600,6 +628,18 @@ export function App({
         <button type="button" className="quiet-button" disabled={!board} onClick={() => setDialog({ kind: "specs" })}>
           Specs
         </button>
+        {/* Only on a host that keeps CF4 browsers: an older one has nothing to open here. */}
+        {canBrowserUse ? (
+          <button
+            type="button"
+            className="quiet-button"
+            title="This project's CF4 browser: sign in yourself, and its agents work signed in"
+            disabled={!board}
+            onClick={() => setDialog({ kind: "browser" })}
+          >
+            Browser
+          </button>
+        ) : null}
         <button type="button" className="quiet-button" disabled={!board || !project} onClick={() => project && setDialog({ kind: "settings", slug: project, fromMenu: false })}>
           Project settings
         </button>
@@ -1030,10 +1070,24 @@ export function App({
           onClose={() => setDialog(null)}
         />
       ) : null}
+      {board && dialog?.kind === "browser" ? (
+        <BrowserAuthDialog
+          // Another machine, connection or project: its own CF4 browser, read afresh.
+          key={`${connection}:${board.project.slug}`}
+          bridge={link}
+          projectSlug={board.project.slug}
+          projectName={board.project.name}
+          hostLabel={activeMachineLabel}
+          supported={canBrowserUse}
+          canCapabilities={canHostCapabilities}
+          onSaid={setSaid}
+          onClose={closeDialog}
+        />
+      ) : null}
       {dialog?.kind === "appSettings" ? (
         <AppSettingsDialog
           // Another machine, or the same one connected to anew: its own settings, read afresh.
-          key={`${activeMachineId}:${machinesState.connectionGen}`}
+          key={connection}
           bridge={link}
           hostLabel={activeMachineLabel}
           isRemote={isRemote}

@@ -1287,6 +1287,15 @@ pub(crate) struct LaunchedCapabilities {
     pub effective_computer: cf_proto::HarnessEffectiveIntegration,
 }
 
+/// Options controlling how a member's standing role brief is built for a launch or live pane.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BriefOptions {
+    pub(super) role: MemberRole,
+    pub(super) channel: text::Channel,
+    pub(super) place: bool,
+    pub(super) browser_enabled: bool,
+}
+
 /// What a restart of this host would cut now ([`BoardRuntime::update_readiness`], `UPD-17`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UpdateReadiness {
@@ -2142,7 +2151,13 @@ impl BoardRuntime {
         }
         let held = self.roles_held(project.id);
         let role = self.role_in(member, Some(key));
-        let (brief, _) = self.role_brief_for(project, member, role, &held, channel_of(supports_mcp), false);
+        let browser_enabled = self.pane_browser_enabled(role, key);
+        let (brief, _, _) = self.role_brief_read_with(
+            project,
+            member,
+            &held,
+            BriefOptions { role, channel: channel_of(supports_mcp), place: false, browser_enabled },
+        );
         let now = fnv1a_64(brief.as_bytes());
         let roles = brief_revision.is_some_and(|given| given != now).then_some(held.as_slice());
         let text = if changed { text::team_changed_body(&lines, roles) } else { text::team_now_body(&lines, roles) };
@@ -2241,6 +2256,14 @@ impl BoardRuntime {
         self.harnesses.get(harness).is_some_and(|h| h.meta().capabilities.supports_mcp)
     }
 
+    /// Whether `key`'s live terminal was launched with CF4-managed Browser Use enabled for `role`.
+    /// Counsel is always excluded regardless of host capability settings. Never with `slots()` held.
+    fn pane_browser_enabled(&self, role: MemberRole, key: PaneKey) -> bool {
+        !role.is_counsel()
+            && self.caller_effective_browser(key.member, key.task)
+                == Some(cf_proto::HarnessEffectiveIntegration::ConsensFlow)
+    }
+
     /// Builds a member's full standing role brief for its terminal's `channel`, appending
     /// `## This project's specs` when Specmint is enabled for this coordinator, and last the
     /// person's global rules for `role` (`## User's global rules`). With no rules for `role`, the
@@ -2249,6 +2272,7 @@ impl BoardRuntime {
     /// The caller says the channel (from the running terminal's `supports_mcp`, or the launch's):
     /// this never locks `self.slots()`, which several callers hold already. With `place`, the
     /// Specmint files are written: call it so outside `self.slots()`.
+    #[cfg(test)]
     pub(super) fn role_brief_for(
         &self,
         project: &Project,
@@ -2263,6 +2287,7 @@ impl BoardRuntime {
     }
 
     /// [`Self::role_brief_for`], and whether the global rules could be read for it.
+    #[cfg(test)]
     fn role_brief_read(
         &self,
         project: &Project,
@@ -2272,9 +2297,21 @@ impl BoardRuntime {
         channel: text::Channel,
         place: bool,
     ) -> (String, Option<cf_harness::specmint::PlacedSpecmint>, bool) {
-        let canonical = role.effective();
-        let base = text::role_brief(&member.name, canonical, held, channel);
-        let placed = self.resolve_member_specs(project, member, canonical, place);
+        self.role_brief_read_with(project, member, held, BriefOptions { role, channel, place, browser_enabled: false })
+    }
+
+    /// [`Self::role_brief_read`] with explicit launch/pane options (including whether CF4-managed
+    /// Browser Use is enabled for this terminal).
+    pub(super) fn role_brief_read_with(
+        &self,
+        project: &Project,
+        member: &Member,
+        held: &[MemberRole],
+        opts: BriefOptions,
+    ) -> (String, Option<cf_harness::specmint::PlacedSpecmint>, bool) {
+        let canonical = opts.role.effective();
+        let base = text::role_brief_for(&member.name, canonical, held, opts.channel, opts.browser_enabled);
+        let placed = self.resolve_member_specs(project, member, canonical, opts.place);
         let brief = match &placed {
             Some(specs) => {
                 let skill_path = specs.skill_file.to_string_lossy();
@@ -2308,7 +2345,13 @@ impl BoardRuntime {
             .unwrap_or_else(|| self.harness_supports_mcp(&member.harness));
         let role = self.role_in(member, Some(key));
         let held = self.roles_held(member.project_id);
-        let (brief, _, rules_read) = self.role_brief_read(project, member, role, &held, channel_of(supports_mcp), true);
+        let browser_enabled = self.pane_browser_enabled(role, key);
+        let (brief, _, rules_read) = self.role_brief_read_with(
+            project,
+            member,
+            &held,
+            BriefOptions { role, channel: channel_of(supports_mcp), place: true, browser_enabled },
+        );
         let revision = fnv1a_64(brief.as_bytes());
         let replaces = rules_read
             && self
@@ -2387,8 +2430,13 @@ impl BoardRuntime {
             else {
                 continue;
             };
-            let (brief, placed) =
-                self.role_brief_for(project, coord, coord.role, &held, channel_of(supports_mcp), place);
+            let browser_enabled = self.pane_browser_enabled(coord.role, key);
+            let (brief, placed, _) = self.role_brief_read_with(
+                project,
+                coord,
+                &held,
+                BriefOptions { role: coord.role, channel: channel_of(supports_mcp), place, browser_enabled },
+            );
             let brief_rev = fnv1a_64(brief.as_bytes());
             if revision == brief_rev {
                 continue;

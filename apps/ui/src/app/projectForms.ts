@@ -37,7 +37,7 @@ export const TAKING_ROLES: Array<RoleWords<TakingRole>> = [
     role: "architect",
     name: "architect / advisor",
     group: "Architects / Advisors",
-    does: "researches, weighs options, and recommends designs; read-only unless asked for design documents",
+    does: "researches, analyzes, and advises, read-only by default; on design work, may write design documents, schemas, contracts, and module skeletons",
   },
   { role: "reviewer", name: "reviewer", group: "Reviewers", does: "reviews finished work and reports numbered findings" },
   { role: "tester", name: "tester", group: "Testers", does: "runs checks and writes requested tests" },

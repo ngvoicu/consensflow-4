@@ -2171,26 +2171,8 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             }
             out
         }
-        BoardReply::BrowserAction { result } => {
-            if result.ok {
-                if result.observation.trim().is_empty() {
-                    "Browser action completed.\n".to_owned()
-                } else {
-                    format!("{}\n", result.observation.trim_end())
-                }
-            } else if let Some(failure) = &result.failure {
-                format!("Browser action failed at {}.\n", failure.failing_step)
-            } else {
-                "Browser action failed.\n".to_owned()
-            }
-        }
-        BoardReply::BrowserDiagnostic { result } => {
-            if result.summary.trim().is_empty() {
-                format!("Browser diagnostic completed (ok={}).\n", result.ok)
-            } else {
-                format!("{}\n", result.summary.trim_end())
-            }
-        }
+        BoardReply::BrowserAction { result } => crate::browser_cmd::render_browser_action(result),
+        BoardReply::BrowserDiagnostic { result } => crate::browser_cmd::render_browser_diagnostic(result),
         BoardReply::NativeSpecs { specs } => crate::specs_cmd::render_specs_list(specs),
         BoardReply::NativeSpec { spec } => crate::specs_cmd::render_spec_view(spec),
         BoardReply::NativeSpecExport { bundle } => crate::specs_cmd::render_spec_export(bundle),

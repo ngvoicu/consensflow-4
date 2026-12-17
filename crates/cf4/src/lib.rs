@@ -15,6 +15,7 @@ use cf_host::{HelloOptions, HostClient, HostSession, LocalCliProxy, MachineRegis
 use cf_proto::{BoardCall, BoardReply, HostEvent, HostRequest, HostResponse, TaskOutcome};
 
 pub mod args;
+pub mod browser_cmd;
 pub mod catalog;
 pub mod demo;
 pub mod doctor;
@@ -96,6 +97,9 @@ fn apply_text_source(invocation: &mut Invocation, cwd: &Path, input: &mut dyn Bu
             }
             BoardCall::NativeSpecCreate { body_md, .. } => *body_md = require_non_empty("the spec's body")?,
             BoardCall::NativeSpecUpdate { body_md, .. } => *body_md = Some(require_non_empty("the spec's body")?),
+            BoardCall::BrowserRun { action: cf_proto::BrowserAction::Fill { value, .. }, .. } => {
+                *value = trimmed;
+            }
             _ => {}
         }
     }
@@ -797,12 +801,14 @@ fn run_project_add(
 }
 
 /// Whether a reply says the board did not do what was asked: a member whose terminal could
-/// not be started.
+/// not be started, or a browser action/diagnostic whose result reported `ok: false`.
 /// It is a failure to whoever asked, so that no script and no agent goes on as if it were
 /// done.
 fn not_done(reply: &BoardReply) -> bool {
     match reply {
         BoardReply::MemberStarted { failed, .. } => failed.is_some(),
+        BoardReply::BrowserAction { result } => !result.ok,
+        BoardReply::BrowserDiagnostic { result } => !result.ok,
         _ => false,
     }
 }
@@ -827,6 +833,11 @@ fn project_named(named: Option<&str>, cwd: &Path, home: Option<&Path>) -> String
     } else {
         named.to_owned()
     }
+}
+
+/// Reads whether the terminal's launch enabled ConsensFlow Browser Use (`CF4_BROWSER_USE=consensflow`).
+pub(crate) fn browser_use_from_env(env: &Env) -> bool {
+    env.text("CF4_BROWSER_USE") == Some("consensflow")
 }
 
 /// Reads the harness-assigned session/conversation/thread ID from the environment variable named
@@ -1386,7 +1397,11 @@ pub fn run(
                 .unwrap_or(cf_proto::MemberRole::Worker);
             let has_tools = invocation.command != Command::Mcp && env.text("CF4_CHANNEL") != Some("cli");
             let instead = if has_tools {
-                format!(" Use the tools of cf-board instead: {}.", catalog::tool_names_for(role).join(", "))
+                let browser_use = browser_use_from_env(env);
+                format!(
+                    " Use the tools of cf-board instead: {}.",
+                    catalog::tool_names_for_with(role, browser_use).join(", ")
+                )
             } else {
                 String::new()
             };
@@ -1436,7 +1451,8 @@ pub fn run(
                 .and_then(cf_proto::MemberRole::from_stored_word)
                 .map(cf_proto::MemberRole::effective)
                 .unwrap_or(cf_proto::MemberRole::Worker);
-            let served = mcp::Served { role, session_keys: mcp::SessionKeys::of(env) };
+            let served =
+                mcp::Served { role, session_keys: mcp::SessionKeys::of(env), browser_use: browser_use_from_env(env) };
             // A harness that names its session in a variable started this server in it, maybe
             // before any turn: the board hears it now, so that a first turn its provider
             // refuses before the agent calls the board is still read.

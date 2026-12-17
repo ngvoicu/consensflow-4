@@ -695,7 +695,7 @@ async function handlePerform(params) {
   const isAuth = mode === "controlledPersistent";
 
   if (kind === "selectTab") {
-    const ref = action.tabRef;
+    const ref = action.tab_ref ?? action.tabRef;
     if (!tabs.has(ref)) {
       const st = activeTabRef ? tabState.get(activeTabRef) : null;
       return {
@@ -734,7 +734,7 @@ async function handlePerform(params) {
   }
 
   if (kind === "closeTab") {
-    const ref = action.tabRef;
+    const ref = action.tab_ref ?? action.tabRef;
     const page = tabs.get(ref);
     if (!page) {
       const st = activeTabRef ? tabState.get(activeTabRef) : null;
@@ -788,7 +788,7 @@ async function handlePerform(params) {
       requestedUrl = action.url;
       const vp = parseViewport(action.viewport);
       if (vp) await page.setViewportSize(vp);
-      const cs = parseColorScheme(action.colorScheme);
+      const cs = parseColorScheme(action.color_scheme ?? action.colorScheme);
       if (cs) await page.emulateMedia({ colorScheme: cs });
       st.consoleErrors = [];
       st.failedRequests = [];
@@ -806,7 +806,8 @@ async function handlePerform(params) {
     } else if (kind === "inspect") {
       // Read-only observation below.
     } else if (kind === "click") {
-      const entry = elementRefs.get(action.elementRef);
+      const elRef = action.element_ref ?? action.elementRef;
+      const entry = elementRefs.get(elRef);
       if (!entry || entry.generation !== generation || entry.tabRef !== tabRef) {
         return {
           ok: false,
@@ -816,16 +817,17 @@ async function handlePerform(params) {
           title: null,
           observation: isAuth
             ? "Stale or unknown element reference; run inspect to refresh."
-            : `Stale or unknown element reference ${action.elementRef}; run inspect to refresh.`,
-          failure: makeFailure(isAuth ? "click: stale element reference" : `click(${action.elementRef}): stale element reference`, st),
+            : `Stale or unknown element reference ${elRef}; run inspect to refresh.`,
+          failure: makeFailure(isAuth ? "click: stale element reference" : `click(${elRef}): stale element reference`, st),
           authExpired: false,
         };
       }
       await page.locator(entry.selector).first().click({ timeout: 10000 });
       st.structuralChangeCount += 1;
-      if (!isAuth) pushBounded(st.domChanges, `clicked ${action.elementRef}`);
+      if (!isAuth) pushBounded(st.domChanges, `clicked ${elRef}`);
     } else if (kind === "fill") {
-      const entry = elementRefs.get(action.elementRef);
+      const elRef = action.element_ref ?? action.elementRef;
+      const entry = elementRefs.get(elRef);
       if (!entry || entry.generation !== generation || entry.tabRef !== tabRef) {
         return {
           ok: false,
@@ -835,21 +837,31 @@ async function handlePerform(params) {
           title: null,
           observation: isAuth
             ? "Stale or unknown element reference; run inspect to refresh."
-            : `Stale or unknown element reference ${action.elementRef}; run inspect to refresh.`,
-          failure: makeFailure(isAuth ? "fill: stale element reference" : `fill(${action.elementRef}): stale element reference`, st),
+            : `Stale or unknown element reference ${elRef}; run inspect to refresh.`,
+          failure: makeFailure(isAuth ? "fill: stale element reference" : `fill(${elRef}): stale element reference`, st),
           authExpired: false,
         };
       }
       await page.locator(entry.selector).first().fill(String(action.value ?? ""), { timeout: 10000 });
       st.structuralChangeCount += 1;
-      if (!isAuth) pushBounded(st.domChanges, `filled ${action.elementRef}`);
+      if (!isAuth) pushBounded(st.domChanges, `filled ${elRef}`);
     } else if (kind === "press") {
       await page.keyboard.press(String(action.key ?? ""), { delay: 10 });
       st.structuralChangeCount += 1;
       if (!isAuth) pushBounded(st.domChanges, "pressed key");
     } else if (kind === "wait") {
-      const timeout = Math.min(30000, Math.max(100, Number(action.timeoutMs ?? 5000)));
-      if (action.selector) {
+      const rawTimeout = action.timeout_ms ?? action.timeoutMs ?? 5000;
+      const parsedTimeout = Number(rawTimeout);
+      const timeout = Math.min(30000, Math.max(100, Number.isFinite(parsedTimeout) ? parsedTimeout : 5000));
+      if (action.selector && action.text) {
+        const deadline = Date.now() + timeout;
+        await page.waitForSelector(action.selector, { timeout });
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw new Error("wait timed out before text matched");
+        }
+        await page.getByText(action.text).first().waitFor({ timeout: remaining });
+      } else if (action.selector) {
         await page.waitForSelector(action.selector, { timeout });
       } else if (action.text) {
         await page.getByText(action.text).first().waitFor({ timeout });

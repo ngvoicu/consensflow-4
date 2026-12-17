@@ -436,7 +436,7 @@ pub(crate) fn serve_within(env: &Env, input: &mut dyn BufRead, out: &mut dyn Wri
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().ok();
     let mut member =
         Member { env, context, bounds, runtime, line: None, bound: Rc::new(Cell::new(None)), stage: Stage::Waiting };
-    mcp::serve_board(input, out, role, mcp::SessionKeys::of(env), &mut member)
+    mcp::serve_board_with(input, out, role, mcp::SessionKeys::of(env), crate::browser_use_from_env(env), &mut member)
 }
 
 // Unix sockets: a made-up host on one, as a terminal's launch names its host.
@@ -1513,5 +1513,79 @@ mod tests {
                 assert_ne!(op_id(calls[2]), op_id(calls[0]), "{ready_by}");
             }
         }
+    }
+
+    #[test]
+    fn browser_use_env_controls_single_browser_tool_and_capability_gate_in_member_mcp() {
+        const MEMBER_AND_BROWSER: &[&str] = &[MEMBER_MCP_CAPABILITY, cf_proto::BROWSER_USE_CAPABILITY];
+        let inspect = tool(3, "browser", json!({ "action": "inspect" }));
+        let lines = [initialize(1), initialized(), list(2), inspect];
+
+        // 1. Default (`CF4_BROWSER_USE` unset) & explicit `native`: hidden and refused unsent.
+        for val in [None, Some(OsString::from("native"))] {
+            let host = FakeHost::new(vec![Conn { advertises: MEMBER_AND_BROWSER, ..YES_TO_ALL }]);
+            let env = launch(&host, &[("CF4_BROWSER_USE", val.clone())]);
+            let (code, answers, err) = member_mcp(&env, &lines);
+            assert_eq!((code, err.as_str()), (0, ""));
+            let names: Vec<&str> = by_id(&answers, 2)["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap())
+                .collect();
+            assert!(!names.contains(&"browser"), "{val:?}: {names:?}");
+            assert_eq!(failed(&answers, 3).0, CatalogError::UNKNOWN_TOOL);
+            no_board_frame(&host.heard());
+        }
+
+        // 2. Counsel even with `CF4_BROWSER_USE=consensflow`: hidden and refused unsent.
+        let host = FakeHost::new(vec![Conn { advertises: MEMBER_AND_BROWSER, ..YES_TO_ALL }]);
+        let env =
+            launch(&host, &[("CF4_ROLE", Some("counsel".into())), ("CF4_BROWSER_USE", Some("consensflow".into()))]);
+        let (code, answers, err) = member_mcp(&env, &lines);
+        assert_eq!((code, err.as_str()), (0, ""));
+        let names: Vec<&str> = by_id(&answers, 2)["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(!names.contains(&"browser"), "counsel saw browser: {names:?}");
+        assert_eq!(failed(&answers, 3).0, CatalogError::UNKNOWN_TOOL);
+        no_board_frame(&host.heard());
+
+        // 3. Worker with `CF4_BROWSER_USE=consensflow` on older host lacking `browser-use`:
+        //    listed, then refused locally with HOST_UNSUPPORTED before sending any board frame.
+        let host = FakeHost::new(vec![YES_TO_ALL]);
+        let env = launch(&host, &[("CF4_BROWSER_USE", Some("consensflow".into()))]);
+        let (code, answers, err) = member_mcp(&env, &lines);
+        assert_eq!((code, err.as_str()), (0, ""));
+        let names: Vec<&str> = by_id(&answers, 2)["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.iter().filter(|n| n.contains("browser")).count(), 1, "{names:?}");
+        assert_eq!(failed(&answers, 3).0, CatalogError::HOST_UNSUPPORTED);
+        no_board_frame(&host.heard());
+
+        // 4. Worker with `CF4_BROWSER_USE=consensflow` on host advertising `browser-use`: sent!
+        let host = FakeHost::new(vec![Conn { advertises: MEMBER_AND_BROWSER, ..YES_TO_ALL }]);
+        let env = launch(&host, &[("CF4_BROWSER_USE", Some("consensflow".into()))]);
+        let (code, answers, err) = member_mcp(&env, &lines);
+        assert_eq!((code, err.as_str()), (0, ""));
+        went(&answers, 3);
+        let heard = host.heard();
+        assert!(heard.iter().any(|(_, req)| matches!(
+            req,
+            HostRequest::Board {
+                call: BoardCall::BrowserRun {
+                    target: cf_proto::BrowserTarget::Isolated,
+                    action: cf_proto::BrowserAction::Inspect,
+                },
+                ..
+            }
+        )));
     }
 }

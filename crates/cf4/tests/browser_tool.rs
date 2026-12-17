@@ -1,0 +1,1274 @@
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+//! End-to-end deterministic offline integration tests for the single ConsensFlow Browser CLI
+//! (`cf4 browser ...`) and single MCP tool (`browser`) against a real `cf_host::HostServer`
+//! backed by an injected recording mock `BrowserEngine`:
+//! 1. `Native` session: hidden in MCP `tools/list`, locally refused, and spoofed
+//!    `CF4_BROWSER_USE=consensflow` is refused authoritatively by `BoardRuntime::handle_browser_call`
+//!    (`Refused`, zero mock engine calls).
+//! 2. `Counsel` session: NEVER sees `browser` in `cf4 mcp` or `cf4 mcp member` `tools/list` even
+//!    with `CF4_BROWSER_USE=consensflow`, and direct host/CLI calls return `NotAllowed`.
+//! 3. `ConsensFlow` non-Counsel session: sees strictly ONE `browser` tool in `cf4 mcp` and
+//!    `cf4 mcp member` `tools/list`, and invokes BOTH `BrowserRun` (`open`, `inspect`, `click`,
+//!    `fill`, `press`, `wait`, `selectTab`, `closeTab`, `closeSession`) AND `BrowserDiagnose`
+//!    (`lighthousePerformanceSeo` & `internalTraceMetrics`) end-to-end via MCP and CLI.
+//! 4. Schema & no-echo security: unknown keys, explicit `null` optionals, cross-action mismatched
+//!    fields, and invalid `fill` / error paths NEVER echo canary secrets and NEVER reach the engine.
+//! 5. Capability gate: older host without `"browser-use"` capability is refused locally with
+//!    `HOST_UNSUPPORTED` before sending any board frame over CLI, `cf4 mcp`, or `cf4 mcp member`.
+
+use std::future::{poll_fn, Future as _};
+use std::io::{BufRead as _, BufReader, Cursor, Write as _};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::time::Duration;
+
+use cf_base::env::Env;
+use cf_harness::{
+    DeliveryDoor, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchFile, LaunchSpec, MemberLaunch,
+    StatusSource,
+};
+use cf_host::browser::{
+    BrowserEngine, BrowserEngineError, BrowserEngineProbe, BrowserLaunchRequest, BrowserService, BrowserShutdownState,
+    OwnedBrowserSession,
+};
+use cf_host::server::WireFrame;
+use cf_host::{BoardConfig, HostClient, HostServer, Leftovers};
+use cf_proto::board::MemberSpec;
+use cf_proto::host::MEMBER_MCP_CAPABILITY;
+use cf_proto::{
+    BoardCall, BoardReply, BrowserAction, BrowserActionResult, BrowserDiagnosticKind, BrowserDiagnosticResult,
+    BrowserFailureDiagnostics, BrowserTarget, CapabilityMode, HostRequest, HostResponse, MemberRole, Tier,
+};
+use serde_json::{json, Value};
+use tokio::sync::watch;
+use tokio::time::timeout;
+
+const UP_WITHIN: Duration = Duration::from_secs(30);
+
+// ---------------------------------------------------------------------------------------------
+// Recording mock BrowserEngine injected into real HostServer.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RecordedCall {
+    Start { session_key: String, project_slug: String },
+    Action(BrowserAction),
+    Diagnose { kind: BrowserDiagnosticKind, url: Option<String> },
+    Close,
+}
+
+#[derive(Default)]
+struct RecordingEngine {
+    calls: Arc<Mutex<Vec<RecordedCall>>>,
+}
+
+impl RecordingEngine {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { calls: Arc::new(Mutex::new(Vec::new())) })
+    }
+
+    fn snapshot(&self) -> Vec<RecordedCall> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn clear(&self) {
+        self.calls.lock().unwrap().clear();
+    }
+}
+
+struct RecordingSession {
+    calls: Arc<Mutex<Vec<RecordedCall>>>,
+}
+
+impl OwnedBrowserSession for RecordingSession {
+    fn perform(&self, action: &BrowserAction) -> Result<BrowserActionResult, BrowserEngineError> {
+        self.calls.lock().unwrap().push(RecordedCall::Action(action.clone()));
+        match action {
+            BrowserAction::Click { element_ref } if element_ref == "el-fail" => Ok(BrowserActionResult {
+                ok: false,
+                target: BrowserTarget::Isolated,
+                tab_ref: Some("tab-1".to_owned()),
+                open_tabs: vec!["tab-1".to_owned(), "tab-2".to_owned()],
+                url: Some("http://127.0.0.1:3000/checkout".to_owned()),
+                title: Some("Checkout".to_owned()),
+                observation: "Button click timed out.".to_owned(),
+                failure: Some(BrowserFailureDiagnostics {
+                    failing_step: "click(el-fail)".to_owned(),
+                    console_errors: vec!["TypeError: submit is null".to_owned()],
+                    failed_requests: vec!["500 POST http://127.0.0.1:3000/api/pay".to_owned()],
+                    dom_changes: vec!["added .error-toast".to_owned()],
+                }),
+            }),
+            BrowserAction::Open { url, viewport, color_scheme } => Ok(BrowserActionResult {
+                ok: true,
+                target: BrowserTarget::Isolated,
+                tab_ref: Some("tab-1".to_owned()),
+                open_tabs: vec!["tab-1".to_owned()],
+                url: Some(url.clone()),
+                title: Some("Demo App".to_owned()),
+                observation: format!(
+                    "Opened page (viewport={}, colorScheme={}).\n[el-1] button \"Sign in\"",
+                    viewport.as_deref().unwrap_or("default"),
+                    color_scheme.as_deref().unwrap_or("default"),
+                ),
+                failure: None,
+            }),
+            BrowserAction::Inspect => Ok(BrowserActionResult {
+                ok: true,
+                target: BrowserTarget::Isolated,
+                tab_ref: Some("tab-1".to_owned()),
+                open_tabs: vec!["tab-1".to_owned()],
+                url: Some("http://127.0.0.1:3000/".to_owned()),
+                title: Some("Demo App".to_owned()),
+                observation: "[el-1] button \"Sign in\"\n[el-2] input \"Email\"".to_owned(),
+                failure: None,
+            }),
+            BrowserAction::Click { element_ref } => Ok(BrowserActionResult {
+                ok: true,
+                target: BrowserTarget::Isolated,
+                tab_ref: Some("tab-1".to_owned()),
+                open_tabs: vec!["tab-1".to_owned()],
+                url: Some("http://127.0.0.1:3000/clicked".to_owned()),
+                title: Some("Clicked".to_owned()),
+                observation: format!("Clicked {element_ref}."),
+                failure: None,
+            }),
+            BrowserAction::Fill { element_ref, .. } => Ok(BrowserActionResult {
+                ok: true,
+                target: BrowserTarget::Isolated,
+                tab_ref: Some("tab-1".to_owned()),
+                open_tabs: vec!["tab-1".to_owned()],
+                url: Some("http://127.0.0.1:3000/".to_owned()),
+                title: Some("Demo App".to_owned()),
+                observation: format!("Filled {element_ref}."),
+                failure: None,
+            }),
+            BrowserAction::Press { key } => Ok(BrowserActionResult {
+                ok: true,
+                target: BrowserTarget::Isolated,
+                tab_ref: Some("tab-1".to_owned()),
+                open_tabs: vec!["tab-1".to_owned()],
+                url: Some("http://127.0.0.1:3000/".to_owned()),
+                title: Some("Demo App".to_owned()),
+                observation: format!("Pressed {key}."),
+                failure: None,
+            }),
+            BrowserAction::Wait { text, selector, timeout_ms } => Ok(BrowserActionResult {
+                ok: true,
+                target: BrowserTarget::Isolated,
+                tab_ref: Some("tab-1".to_owned()),
+                open_tabs: vec!["tab-1".to_owned()],
+                url: Some("http://127.0.0.1:3000/".to_owned()),
+                title: Some("Demo App".to_owned()),
+                observation: format!(
+                    "Wait satisfied (text={:?}, selector={:?}, timeoutMs={:?}).",
+                    text, selector, timeout_ms
+                ),
+                failure: None,
+            }),
+            BrowserAction::SelectTab { tab_ref } => Ok(BrowserActionResult {
+                ok: true,
+                target: BrowserTarget::Isolated,
+                tab_ref: Some(tab_ref.clone()),
+                open_tabs: vec!["tab-1".to_owned(), "tab-2".to_owned()],
+                url: Some("http://127.0.0.1:3000/tab".to_owned()),
+                title: Some("Second Tab".to_owned()),
+                observation: format!("Selected {tab_ref}."),
+                failure: None,
+            }),
+            BrowserAction::CloseTab { tab_ref } => Ok(BrowserActionResult {
+                ok: true,
+                target: BrowserTarget::Isolated,
+                tab_ref: Some("tab-1".to_owned()),
+                open_tabs: vec!["tab-1".to_owned()],
+                url: None,
+                title: None,
+                observation: format!("Closed {tab_ref}."),
+                failure: None,
+            }),
+            BrowserAction::CloseSession => Ok(BrowserActionResult {
+                ok: true,
+                target: BrowserTarget::Isolated,
+                tab_ref: None,
+                open_tabs: Vec::new(),
+                url: None,
+                title: None,
+                observation: "Browser session closed.".to_owned(),
+                failure: None,
+            }),
+        }
+    }
+
+    fn diagnose(
+        &self,
+        kind: BrowserDiagnosticKind,
+        url: Option<&str>,
+    ) -> Result<BrowserDiagnosticResult, BrowserEngineError> {
+        self.calls.lock().unwrap().push(RecordedCall::Diagnose { kind, url: url.map(str::to_owned) });
+        if url == Some("http://127.0.0.1:3000/diag-fail") {
+            return Ok(BrowserDiagnosticResult {
+                kind,
+                ok: false,
+                url: url.map(str::to_owned),
+                performance_score: None,
+                seo_score: None,
+                accessibility_score: None,
+                best_practices_score: None,
+                lcp_ms: None,
+                summary: "Diagnostic audit failed: target returned HTTP 500.".to_owned(),
+                issues: vec!["Main document returned HTTP 500.".to_owned()],
+            });
+        }
+        match kind {
+            BrowserDiagnosticKind::LighthousePerformanceSeo => Ok(BrowserDiagnosticResult {
+                kind,
+                ok: true,
+                url: url.map(str::to_owned),
+                performance_score: Some(96),
+                seo_score: Some(99),
+                accessibility_score: Some(94),
+                best_practices_score: Some(97),
+                lcp_ms: Some(210),
+                summary: "Lighthouse audit passed.".to_owned(),
+                issues: vec!["Preload hero image".to_owned()],
+            }),
+            BrowserDiagnosticKind::InternalTraceMetrics => Ok(BrowserDiagnosticResult {
+                kind,
+                ok: true,
+                url: url.map(str::to_owned),
+                performance_score: None,
+                seo_score: None,
+                accessibility_score: None,
+                best_practices_score: None,
+                lcp_ms: Some(145),
+                summary: "Internal trace metrics captured.".to_owned(),
+                issues: Vec::new(),
+            }),
+        }
+    }
+
+    fn close(&self, _deadline_ms: u64) -> Result<BrowserShutdownState, BrowserEngineError> {
+        self.calls.lock().unwrap().push(RecordedCall::Close);
+        Ok(BrowserShutdownState::Closed)
+    }
+}
+
+impl BrowserEngine for RecordingEngine {
+    fn probe(&self) -> BrowserEngineProbe {
+        BrowserEngineProbe {
+            available: true,
+            engine_name: "recording-mock".to_owned(),
+            browser_version: Some("1.0.0".to_owned()),
+            detail: None,
+        }
+    }
+
+    fn start(&self, launch: BrowserLaunchRequest) -> Result<Box<dyn OwnedBrowserSession>, BrowserEngineError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(RecordedCall::Start { session_key: launch.session_key, project_slug: launch.project_slug });
+        Ok(Box::new(RecordingSession { calls: Arc::clone(&self.calls) }))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Minimal stand-in harness that emits OSC 7501 `idle`, records the live grant, and can spawn
+// real `cf4 mcp member` as a genuine child process of the member's pane for OS peer-PID binding.
+// ---------------------------------------------------------------------------------------------
+
+struct BrowserTestHarness {
+    meta: HarnessMeta,
+}
+
+impl BrowserTestHarness {
+    fn boxed(id: &'static str) -> Arc<dyn Harness> {
+        Arc::new(Self {
+            meta: HarnessMeta {
+                id,
+                display_name: id,
+                program: "sh",
+                capabilities: HarnessCapabilities { supports_mcp: true, ..HarnessCapabilities::default() },
+                install: InstallPaths::default(),
+                asks_folder_trust: false,
+                login_args: &[],
+            },
+        })
+    }
+}
+
+impl Harness for BrowserTestHarness {
+    fn id(&self) -> &'static str {
+        self.meta.id
+    }
+
+    fn meta(&self) -> HarnessMeta {
+        self.meta
+    }
+
+    fn flags(&self) -> &'static [cf_harness::Flag] {
+        &[]
+    }
+
+    fn board_link(&self) -> bool {
+        true
+    }
+
+    fn launch(&self, launch: &MemberLaunch<'_>) -> LaunchSpec {
+        let grant_file = launch.launch_dir.join("grant.txt");
+        let grant =
+            launch.agent_env.iter().find(|(k, _)| k == "CF4_MEMBER").map(|(_, v)| v.clone()).unwrap_or_default();
+        let script_file = launch.launch_dir.join("pane.sh");
+        let script = r#"
+dir="$1"
+cf4_bin="$2"
+printf '\033]7501;state=idle\007'
+mkfifo "$dir/cmd.fifo"
+exec 4<>"$dir/cmd.fifo"
+: > "$dir/ready"
+while IFS= read -r line <&4; do
+  mode="${line%%:*}"
+  tag="${line#*:}"
+  if [ -n "$mode" ]; then
+    CF4_BROWSER_USE="$mode" "$cf4_bin" mcp member < "$dir/in.$tag" > "$dir/out.$tag.tmp" 2> "$dir/err.$tag"
+  else
+    (unset CF4_BROWSER_USE; "$cf4_bin" mcp member < "$dir/in.$tag" > "$dir/out.$tag.tmp" 2> "$dir/err.$tag")
+  fi
+  mv "$dir/out.$tag.tmp" "$dir/out.$tag"
+done
+"#;
+        let mut env = launch.agent_env.to_vec();
+        env.push(("TERM".to_owned(), "xterm-256color".to_owned()));
+        LaunchSpec {
+            program: "sh".to_owned(),
+            args: vec![
+                script_file.to_string_lossy().into_owned(),
+                launch.launch_dir.to_string_lossy().into_owned(),
+                launch.cf4.to_string_lossy().into_owned(),
+            ],
+            env,
+            files: vec![
+                LaunchFile { path: grant_file, contents: grant },
+                LaunchFile { path: script_file, contents: script.to_owned() },
+            ],
+            door: DeliveryDoor::TypedLine { enter_after_ms: 50 },
+            status: StatusSource { settle_ms: 50, first_turn_within_ms: 0, passive_permission_block: None },
+            briefed: true,
+            conversation: cf_harness::Named::NotKept,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Self-contained real HostServer harness with injected RecordingEngine.
+// ---------------------------------------------------------------------------------------------
+
+struct BrowserHost {
+    _tmp: tempfile::TempDir,
+    home: PathBuf,
+    socket: PathBuf,
+    project_dir: PathBuf,
+    engine: Arc<RecordingEngine>,
+    shutdown: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+    seq: AtomicUsize,
+}
+
+impl BrowserHost {
+    async fn start(browser_mode: CapabilityMode) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let project_dir = tmp.path().join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let socket = home.join("host.sock");
+        let ledger_path = home.join("board.sqlite3");
+        let engine = RecordingEngine::new();
+        let service = Arc::new(BrowserService::with_engine(Arc::clone(&engine) as Arc<dyn BrowserEngine>));
+
+        let env = Env::from_pairs([
+            ("HOME", home.to_string_lossy().as_ref()),
+            ("CONSENSFLOW4_HOME", home.to_string_lossy().as_ref()),
+            ("PATH", "/usr/bin:/bin"),
+        ]);
+        let server = HostServer::new(&socket).with_browser(service).with_board(BoardConfig {
+            ledger_path,
+            launches_root: home.join("launches"),
+            cf4: PathBuf::from(env!("CARGO_BIN_EXE_cf4")),
+            env,
+            harnesses: vec![BrowserTestHarness::boxed("mcp-idle")],
+            leftovers: Leftovers::ListOnly,
+            crash_at: None,
+        });
+        let shutdown = server.shutdown_handle();
+        let listening = shutdown.receiver_count();
+        let mut run = Box::pin(async move {
+            let _ = server.run().await;
+        });
+        let bound = poll_fn(|cx| match run.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(false),
+            Poll::Pending if shutdown.receiver_count() > listening => Poll::Ready(true),
+            Poll::Pending => Poll::Pending,
+        });
+        assert_eq!(timeout(UP_WITHIN, bound).await, Ok(true), "HostServer failed to bind");
+        let task = tokio::spawn(run);
+        let (client, _) = timeout(UP_WITHIN, HostClient::connect(&socket, "browser-test")).await.unwrap().unwrap();
+
+        if browser_mode != CapabilityMode::Native {
+            let resp = client
+                .request(HostRequest::HostCapabilitiesSet { browser_use: Some(browser_mode), computer_use: None })
+                .await
+                .unwrap();
+            assert!(matches!(resp, HostResponse::HostCapabilities { .. }), "{resp:?}");
+        }
+
+        Self { _tmp: tmp, home, socket, project_dir, engine, shutdown, task, seq: AtomicUsize::new(1) }
+    }
+
+    async fn stop(self) {
+        let _ = self.shutdown.send(true);
+        let _ = self.task.await;
+    }
+
+    async fn start_project(&self, name: &str, members: &[(&str, MemberRole, Option<Tier>)]) -> String {
+        let (client, _) = HostClient::connect(&self.socket, "start-project").await.unwrap();
+        let specs = members
+            .iter()
+            .map(|&(member, role, tier)| MemberSpec {
+                name: member.to_owned(),
+                role,
+                tier,
+                harness: "mcp-idle".to_owned(),
+                model: None,
+                effort: None,
+                read: None,
+                args: Vec::new(),
+                backup_of: None,
+            })
+            .collect();
+        let resp = client
+            .request(HostRequest::Board {
+                member: None,
+                project: None,
+                call: BoardCall::ProjectStart {
+                    dir: self.project_dir.to_string_lossy().into_owned(),
+                    name: Some(name.to_owned()),
+                    members: specs,
+                    specs: None,
+                },
+                session: None,
+                op_id: None,
+            })
+            .await
+            .unwrap();
+        let HostResponse::Board { reply } = resp else { panic!("{resp:?}") };
+        let BoardReply::ProjectStarted { project, .. } = *reply else { panic!("{reply:?}") };
+        project.slug
+    }
+
+    fn launch_dir(&self, slug: &str, member: &str, task_id: Option<i64>) -> PathBuf {
+        let launch = task_id.map_or_else(|| member.to_owned(), |id| format!("{member}.T-{id}"));
+        self.home.join("launches").join(slug).join(launch)
+    }
+
+    async fn wait_pane_ready(&self, slug: &str, member: &str, task_id: Option<i64>) -> String {
+        let dir = self.launch_dir(slug, member, task_id);
+        let grant_file = dir.join("grant.txt");
+        let ready_file = dir.join("ready");
+        let until = tokio::time::Instant::now() + UP_WITHIN;
+        loop {
+            if ready_file.is_file() {
+                if let Ok(grant) = std::fs::read_to_string(&grant_file) {
+                    let trimmed = grant.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.to_owned();
+                    }
+                }
+            }
+            assert!(tokio::time::Instant::now() < until, "pane not ready at {}", dir.display());
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn run_cf4(
+        &self,
+        slug: &str,
+        extra_env: &[(&str, &str)],
+        args: &[&str],
+        stdin_text: &str,
+    ) -> (u8, String, String) {
+        let home = self.home.to_string_lossy().into_owned();
+        let socket = self.socket.to_string_lossy().into_owned();
+        let mut pairs: Vec<(&str, String)> = vec![
+            ("HOME", home.clone()),
+            ("CONSENSFLOW4_HOME", home),
+            ("CF4_SOCKET", socket),
+            ("PATH", "/usr/bin:/bin".to_owned()),
+        ];
+        for (k, v) in extra_env {
+            pairs.push((k, (*v).to_owned()));
+        }
+        let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let env = Env::from_pairs(borrowed);
+        let cwd = self.project_dir.clone();
+        let full_args: Vec<String> =
+            ["--project", slug].into_iter().chain(args.iter().copied()).map(str::to_owned).collect();
+        let stdin_bytes = stdin_text.as_bytes().to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut input = Cursor::new(stdin_bytes);
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = cf4::run(&full_args, &env, &cwd, &mut input, &mut out, &mut err);
+            (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn run_mcp(
+        &self,
+        slug: &str,
+        grant: &str,
+        role: &str,
+        browser_use: Option<&str>,
+        calls: &[Value],
+    ) -> Vec<Value> {
+        let stdin: String = calls.iter().map(|c| format!("{c}\n")).collect();
+        let mut env = vec![("CF4_MEMBER", grant), ("CF4_ROLE", role)];
+        if let Some(mode) = browser_use {
+            env.push(("CF4_BROWSER_USE", mode));
+        }
+        let (code, out, err) = self.run_cf4(slug, &env, &["mcp"], &stdin).await;
+        assert_eq!(code, 0, "cf4 mcp failed: {err}");
+        out.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    }
+
+    /// Spawns real `cf4 mcp member` inside the member's launched terminal pane so the host
+    /// authenticates the connection via real OS peer PID ancestry.
+    async fn run_member_mcp_in_pane(
+        &self,
+        slug: &str,
+        member: &str,
+        task_id: Option<i64>,
+        browser_use: &str,
+        calls: &[Value],
+    ) -> Vec<Value> {
+        let dir = self.launch_dir(slug, member, task_id);
+        let tag = self.seq.fetch_add(1, Ordering::Relaxed);
+        let input_path = dir.join(format!("in.{tag}"));
+        let output_path = dir.join(format!("out.{tag}"));
+        let stdin: String = calls.iter().map(|c| format!("{c}\n")).collect();
+        std::fs::write(&input_path, stdin).unwrap();
+        let fifo_path = dir.join("cmd.fifo");
+        let cmd = format!("{browser_use}:{tag}\n");
+        tokio::task::spawn_blocking(move || {
+            let mut fifo = std::fs::OpenOptions::new().write(true).open(&fifo_path).unwrap();
+            fifo.write_all(cmd.as_bytes()).unwrap();
+            fifo.flush().unwrap();
+        })
+        .await
+        .unwrap();
+        let until = tokio::time::Instant::now() + UP_WITHIN;
+        loop {
+            if output_path.is_file() {
+                let raw = std::fs::read_to_string(&output_path).unwrap();
+                return raw.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+            }
+            assert!(tokio::time::Instant::now() < until, "member mcp output timed out at {}", output_path.display());
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+
+fn initialize(id: u32) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "browser-test", "version": "1" }
+        }
+    })
+}
+
+fn initialized() -> Value {
+    json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+}
+
+fn list_tools(id: u32) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "method": "tools/list" })
+}
+
+fn tool_call(id: u32, name: &str, arguments: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name, "arguments": arguments } })
+}
+
+fn listed_names(answer: &Value) -> Vec<String> {
+    answer["result"]["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap().to_owned()).collect()
+}
+
+fn tool_text(answer: &Value) -> &str {
+    answer["result"]["content"][0]["text"].as_str().unwrap()
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. Native session: hidden in MCP tools/list, and spoofed CF4_BROWSER_USE refused by HostServer.
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn native_session_hides_browser_tool_and_host_refuses_spoofed_env() {
+    let host = BrowserHost::start(CapabilityMode::Native).await;
+    let slug = host
+        .start_project(
+            "native-proj",
+            &[("chief", MemberRole::Chief, None), ("w1", MemberRole::Worker, Some(Tier::Standard))],
+        )
+        .await;
+    let chief = host.wait_pane_ready(&slug, "chief", None).await;
+
+    // Without CF4_BROWSER_USE and with CF4_BROWSER_USE=native: zero `browser` tool and local refusal.
+    for mode in [None, Some("native")] {
+        let answers = host
+            .run_mcp(
+                &slug,
+                &chief,
+                "chief",
+                mode,
+                &[list_tools(1), tool_call(2, "browser", json!({ "action": "inspect" }))],
+            )
+            .await;
+        let names = listed_names(&answers[0]);
+        assert!(!names.iter().any(|n| n.contains("browser") || n.contains("devtools")), "{mode:?}: {names:?}");
+        assert_eq!(answers[1]["result"]["isError"], true);
+        assert_eq!(answers[1]["result"]["_meta"]["errorCode"], "UNKNOWN_TOOL");
+    }
+    assert!(host.engine.snapshot().is_empty(), "mock engine must not be called in Native mode");
+
+    // Spoof CF4_BROWSER_USE=consensflow in MCP env: real HostServer (`BoardRuntime::handle_browser_call`)
+    // MUST refuse both BrowserRun and BrowserDiagnose with `Refused` without invoking the engine!
+    let spoofed_mcp = host
+        .run_mcp(
+            &slug,
+            &chief,
+            "chief",
+            Some("consensflow"),
+            &[
+                tool_call(1, "browser", json!({ "action": "open", "url": "http://127.0.0.1:3000" })),
+                tool_call(
+                    2,
+                    "browser",
+                    json!({
+                        "action": "diagnose",
+                        "diagnosticKind": "lighthousePerformanceSeo",
+                        "url": "http://127.0.0.1:3000"
+                    }),
+                ),
+            ],
+        )
+        .await;
+    for answer in &spoofed_mcp {
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+        assert_eq!(answer["result"]["_meta"]["errorCode"], "BOARD_REFUSED", "{answer}");
+        assert_eq!(answer["result"]["_meta"]["hostCode"], "refused", "{answer}");
+    }
+
+    // Spoof CF4_BROWSER_USE=consensflow on CLI too: HostServer refuses both BrowserRun & BrowserDiagnose.
+    let spoofed_env = [("CF4_MEMBER", chief.as_str()), ("CF4_ROLE", "chief"), ("CF4_BROWSER_USE", "consensflow")];
+    for args in [
+        &["browser", "open", "http://127.0.0.1:3000", "--json"][..],
+        &["browser", "diagnose", "lighthouse", "--url", "http://127.0.0.1:3000", "--json"],
+    ] {
+        let (code, out, err) = host.run_cf4(&slug, &spoofed_env, args, "").await;
+        assert_eq!(code, 1, "{args:?}: out={out} err={err}");
+        let parsed: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(parsed["error"]["code"], "BOARD_REFUSED", "{parsed}");
+        assert_eq!(parsed["error"]["hostCode"], "refused", "{parsed}");
+    }
+
+    assert!(host.engine.snapshot().is_empty(), "spoofed Native session must never reach BrowserEngine");
+    host.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. Counsel session: NEVER sees browser in MCP tools/list and direct host calls return NotAllowed.
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn counsel_never_sees_browser_tool_and_direct_host_calls_return_not_allowed() {
+    let host = BrowserHost::start(CapabilityMode::ConsensFlow).await;
+    let slug = host
+        .start_project("counsel-proj", &[("chief", MemberRole::Chief, None), ("counsel", MemberRole::Counsel, None)])
+        .await;
+    let counsel = host.wait_pane_ready(&slug, "counsel", None).await;
+
+    // 2a. `cf4 mcp` with spoofed `CF4_BROWSER_USE=consensflow`: zero browser tool & local refusal.
+    let answers = host
+        .run_mcp(
+            &slug,
+            &counsel,
+            "counsel",
+            Some("consensflow"),
+            &[list_tools(1), tool_call(2, "browser", json!({ "action": "inspect" }))],
+        )
+        .await;
+    let names = listed_names(&answers[0]);
+    assert!(!names.iter().any(|n| n.contains("browser") || n.contains("devtools")), "counsel saw {names:?}");
+    assert_eq!(answers[1]["result"]["isError"], true);
+    assert_eq!(answers[1]["result"]["_meta"]["errorCode"], "UNKNOWN_TOOL");
+
+    // 2b. Real `cf4 mcp member` inside Counsel's terminal pane with `CF4_BROWSER_USE=consensflow`.
+    let member_answers = host
+        .run_member_mcp_in_pane(
+            &slug,
+            "counsel",
+            None,
+            "consensflow",
+            &[initialize(1), initialized(), list_tools(2), tool_call(3, "browser", json!({ "action": "inspect" }))],
+        )
+        .await;
+    let member_list = member_answers.iter().find(|a| a["id"] == 2).unwrap();
+    assert!(!listed_names(member_list).iter().any(|n| n.contains("browser")), "{member_list}");
+    let member_call = member_answers.iter().find(|a| a["id"] == 3).unwrap();
+    assert_eq!(member_call["result"]["isError"], true);
+    assert_eq!(member_call["result"]["_meta"]["errorCode"], "UNKNOWN_TOOL");
+
+    // 2c. Direct host calls over `HostClient` return `NotAllowed` (`code == "not-allowed"`).
+    let (client, _) = HostClient::connect(&host.socket, "counsel-direct").await.unwrap();
+    for call in [
+        BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::Inspect },
+        BoardCall::BrowserDiagnose {
+            target: BrowserTarget::Isolated,
+            kind: BrowserDiagnosticKind::LighthousePerformanceSeo,
+            url: Some("http://127.0.0.1:3000".to_owned()),
+        },
+    ] {
+        let resp = client
+            .request(HostRequest::Board {
+                member: Some(counsel.clone()),
+                project: Some(slug.clone()),
+                call,
+                session: None,
+                op_id: None,
+            })
+            .await
+            .unwrap();
+        match resp {
+            HostResponse::Error { code, .. } => assert_eq!(code, "not-allowed"),
+            other => panic!("expected not-allowed for Counsel, got {other:?}"),
+        }
+    }
+
+    // 2d. CLI `cf4 browser` as Counsel returns exit 1 with `hostCode: "not-allowed"`.
+    let counsel_env = [("CF4_MEMBER", counsel.as_str()), ("CF4_ROLE", "counsel"), ("CF4_BROWSER_USE", "consensflow")];
+    let (code, _, err) = host.run_cf4(&slug, &counsel_env, &["browser", "inspect", "--json"], "").await;
+    assert_eq!(code, 1, "{err}");
+    let parsed: Value = serde_json::from_str(&err).unwrap();
+    assert_eq!(parsed["error"]["code"], "BOARD_REFUSED");
+    assert_eq!(parsed["error"]["hostCode"], "not-allowed");
+
+    assert!(host.engine.snapshot().is_empty(), "Counsel must never reach BrowserEngine");
+    host.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. ConsensFlow non-Counsel session: single `browser` tool end-to-end via MCP, member MCP & CLI.
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn consensflow_non_counsel_runs_actions_and_diagnostics_end_to_end_via_mcp_and_cli() {
+    let host = BrowserHost::start(CapabilityMode::ConsensFlow).await;
+    let slug = host
+        .start_project(
+            "cf-browser-proj",
+            &[("chief", MemberRole::Chief, None), ("w1", MemberRole::Worker, Some(Tier::Standard))],
+        )
+        .await;
+    let chief = host.wait_pane_ready(&slug, "chief", None).await;
+
+    // Assign a task to `w1` so `w1` launches under ConsensFlow Browser Use too.
+    let chief_env = [("CF4_MEMBER", chief.as_str()), ("CF4_ROLE", "chief")];
+    let (code, _, err) = host
+        .run_cf4(&slug, &chief_env, &["task", "new", "Verify UI", "--brief", "Check login flow", "--to", "w1"], "")
+        .await;
+    assert_eq!(code, 0, "{err}");
+    let worker = host.wait_pane_ready(&slug, "w1", Some(1)).await;
+
+    // 3a. Real `cf4 mcp` as `w1` with `CF4_BROWSER_USE=consensflow`:
+    //     strictly ONE `browser` tool, plus full BrowserRun & BrowserDiagnose round-trips.
+    let mcp_answers = host
+        .run_mcp(
+            &slug,
+            &worker,
+            "worker",
+            Some("consensflow"),
+            &[
+                list_tools(1),
+                tool_call(
+                    2,
+                    "browser",
+                    json!({
+                        "action": "open",
+                        "url": "http://127.0.0.1:3000/login",
+                        "viewport": "1280x720",
+                        "colorScheme": "dark"
+                    }),
+                ),
+                tool_call(3, "browser", json!({ "action": "inspect" })),
+                tool_call(4, "browser", json!({ "action": "click", "elementRef": "el-1" })),
+                tool_call(5, "browser", json!({ "action": "fill", "elementRef": "el-2", "value": "user@example.com" })),
+                tool_call(6, "browser", json!({ "action": "click", "elementRef": "el-fail" })),
+                tool_call(7, "browser", json!({ "action": "closeSession" })),
+                tool_call(
+                    8,
+                    "browser",
+                    json!({
+                        "action": "diagnose",
+                        "diagnosticKind": "lighthousePerformanceSeo",
+                        "url": "http://127.0.0.1:3000/login"
+                    }),
+                ),
+                tool_call(
+                    9,
+                    "browser",
+                    json!({
+                        "action": "diagnose",
+                        "diagnosticKind": "internalTraceMetrics",
+                        "url": "http://127.0.0.1:3000/login"
+                    }),
+                ),
+                tool_call(
+                    10,
+                    "browser",
+                    json!({
+                        "action": "diagnose",
+                        "diagnosticKind": "lighthousePerformanceSeo",
+                        "url": "http://127.0.0.1:3000/diag-fail"
+                    }),
+                ),
+            ],
+        )
+        .await;
+
+    let names = listed_names(&mcp_answers[0]);
+    let browser_like: Vec<&String> =
+        names.iter().filter(|n| n.contains("browser") || n.contains("devtools") || n.contains("cdp")).collect();
+    assert_eq!(browser_like, vec!["browser"], "must expose strictly ONE `browser` tool: {names:?}");
+    let browser_schema =
+        mcp_answers[0]["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "browser").unwrap();
+    assert_eq!(browser_schema["inputSchema"]["additionalProperties"], false);
+
+    for (idx, answer) in mcp_answers.iter().enumerate().skip(1) {
+        if idx == 5 || idx == 9 {
+            // `ok: false` action/diagnostic results MUST signal MCP tool failure (`isError: true`)
+            // while retaining the full rendered structured diagnostics in `content[0].text`.
+            assert_eq!(answer["result"]["isError"], true, "failed browser call {idx} must set isError: true: {answer}");
+            assert_eq!(answer["result"]["_meta"]["errorCode"], "BOARD_REFUSED", "mcp answer {idx}: {answer}");
+        } else {
+            assert_eq!(answer["result"]["isError"], false, "mcp answer {idx}: {answer}");
+        }
+    }
+    assert!(tool_text(&mcp_answers[1]).contains("Browser [ok · isolated · tab tab-1]"));
+    assert!(tool_text(&mcp_answers[1]).contains("URL: http://127.0.0.1:3000/login"));
+    assert!(tool_text(&mcp_answers[1]).contains("viewport=1280x720, colorScheme=dark"));
+    assert!(tool_text(&mcp_answers[2]).contains("[el-2] input \"Email\""));
+    assert!(tool_text(&mcp_answers[3]).contains("Clicked el-1."));
+    assert!(tool_text(&mcp_answers[4]).contains("Filled el-2."));
+    assert!(!tool_text(&mcp_answers[4]).contains("user@example.com"));
+    // Structured failure diagnostics rendered cleanly even with `isError: true`.
+    let fail_text = tool_text(&mcp_answers[5]);
+    assert!(fail_text.contains("Browser [failed · isolated · tab tab-1 (open: tab-1, tab-2)]"), "{fail_text}");
+    assert!(fail_text.contains("Failed step: click(el-fail)"), "{fail_text}");
+    assert!(fail_text.contains("TypeError: submit is null"), "{fail_text}");
+    assert!(fail_text.contains("500 POST http://127.0.0.1:3000/api/pay"), "{fail_text}");
+    assert!(fail_text.contains("added .error-toast"), "{fail_text}");
+    assert!(tool_text(&mcp_answers[6]).contains("Isolated browser session closed."));
+    // Both diagnostic kinds succeeded and rendered metrics/issues/summary.
+    let lh_text = tool_text(&mcp_answers[7]);
+    assert!(lh_text.contains("Browser diagnostic [ok · lighthouse (performance/SEO)]"), "{lh_text}");
+    assert!(lh_text.contains("performance 96/100 · seo 99/100"), "{lh_text}");
+    assert!(lh_text.contains("LCP 210ms"), "{lh_text}");
+    assert!(lh_text.contains("Preload hero image"), "{lh_text}");
+    let trace_text = tool_text(&mcp_answers[8]);
+    assert!(trace_text.contains("Browser diagnostic [ok · trace-metrics (internal)]"), "{trace_text}");
+    assert!(trace_text.contains("LCP 145ms"), "{trace_text}");
+    let diag_fail_text = tool_text(&mcp_answers[9]);
+    assert!(diag_fail_text.contains("Browser diagnostic [failed · lighthouse (performance/SEO)]"), "{diag_fail_text}");
+    assert!(diag_fail_text.contains("Main document returned HTTP 500."), "{diag_fail_text}");
+
+    // 3b. Real `cf4 mcp member` spawned inside Chief's terminal pane (real OS peer-PID binding).
+    let member_answers = host
+        .run_member_mcp_in_pane(
+            &slug,
+            "chief",
+            None,
+            "consensflow",
+            &[
+                initialize(1),
+                initialized(),
+                list_tools(2),
+                tool_call(3, "browser", json!({ "action": "open", "url": "http://127.0.0.1:3000/dashboard" })),
+                tool_call(
+                    4,
+                    "browser",
+                    json!({
+                        "action": "diagnose",
+                        "diagnosticKind": "internalTraceMetrics",
+                        "url": "http://127.0.0.1:3000/dashboard"
+                    }),
+                ),
+                tool_call(5, "browser", json!({ "action": "click", "elementRef": "el-fail" })),
+                tool_call(
+                    6,
+                    "browser",
+                    json!({
+                        "action": "diagnose",
+                        "diagnosticKind": "lighthousePerformanceSeo",
+                        "url": "http://127.0.0.1:3000/diag-fail"
+                    }),
+                ),
+            ],
+        )
+        .await;
+    let member_list = member_answers.iter().find(|a| a["id"] == 2).unwrap();
+    let member_names = listed_names(member_list);
+    assert_eq!(member_names.iter().filter(|n| n.contains("browser")).count(), 1, "{member_names:?}");
+    let member_open = member_answers.iter().find(|a| a["id"] == 3).unwrap();
+    assert_eq!(member_open["result"]["isError"], false, "{member_open}");
+    assert!(tool_text(member_open).contains("http://127.0.0.1:3000/dashboard"));
+    let member_diag = member_answers.iter().find(|a| a["id"] == 4).unwrap();
+    assert_eq!(member_diag["result"]["isError"], false, "{member_diag}");
+    assert!(tool_text(member_diag).contains("LCP 145ms"));
+    let member_action_fail = member_answers.iter().find(|a| a["id"] == 5).unwrap();
+    assert_eq!(member_action_fail["result"]["isError"], true, "{member_action_fail}");
+    assert_eq!(member_action_fail["result"]["_meta"]["errorCode"], "BOARD_REFUSED", "{member_action_fail}");
+    assert!(tool_text(member_action_fail).contains("Failed step: click(el-fail)"), "{member_action_fail}");
+    let member_diag_fail = member_answers.iter().find(|a| a["id"] == 6).unwrap();
+    assert_eq!(member_diag_fail["result"]["isError"], true, "{member_diag_fail}");
+    assert_eq!(member_diag_fail["result"]["_meta"]["errorCode"], "BOARD_REFUSED", "{member_diag_fail}");
+    assert!(tool_text(member_diag_fail).contains("Main document returned HTTP 500."), "{member_diag_fail}");
+
+    // 3c. Real `cf4 browser ...` CLI as `w1` (plain text and `--json`, plus stdin `--value -`).
+    host.engine.clear();
+    let worker_env = [("CF4_MEMBER", worker.as_str()), ("CF4_ROLE", "worker"), ("CF4_BROWSER_USE", "consensflow")];
+    let (code, out, err) = host
+        .run_cf4(
+            &slug,
+            &worker_env,
+            &["browser", "open", "http://127.0.0.1:3000/app", "--viewport", "mobile", "--color-scheme", "light"],
+            "",
+        )
+        .await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Browser [ok · isolated · tab tab-1]") && out.contains("viewport=mobile"), "{out}");
+
+    let (code, out, err) = host.run_cf4(&slug, &worker_env, &["browser", "inspect", "--json"], "").await;
+    assert_eq!(code, 0, "{err}");
+    let inspected: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(inspected["reply"], "browserAction");
+    assert_eq!(inspected["result"]["ok"], true);
+    assert_eq!(inspected["result"]["target"], "isolated");
+
+    let (code, out, err) = host.run_cf4(&slug, &worker_env, &["browser", "click", "el-1"], "").await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Clicked el-1."), "{out}");
+
+    let (code, out, err) =
+        host.run_cf4(&slug, &worker_env, &["browser", "fill", "el-2", "--value", "-"], "piped-secret-99\n").await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Filled el-2.") && !out.contains("piped-secret-99"), "{out}");
+
+    let (code, out, err) = host.run_cf4(&slug, &worker_env, &["browser", "press", "Enter"], "").await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Pressed Enter."), "{out}");
+
+    let (code, out, err) =
+        host.run_cf4(&slug, &worker_env, &["browser", "wait", "--text", "Saved", "--timeout-ms", "1500"], "").await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Wait satisfied"), "{out}");
+
+    let (code, out, err) = host.run_cf4(&slug, &worker_env, &["browser", "select-tab", "tab-2"], "").await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("tab tab-2"), "{out}");
+
+    let (code, out, err) = host.run_cf4(&slug, &worker_env, &["browser", "close-tab", "tab-2"], "").await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Closed tab-2."), "{out}");
+
+    let (code, out, err) = host.run_cf4(&slug, &worker_env, &["browser", "close-session"], "").await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Isolated browser session closed."), "{out}");
+
+    let (code, out, err) = host
+        .run_cf4(&slug, &worker_env, &["browser", "diagnose", "lighthouse", "--url", "http://127.0.0.1:3000/app"], "")
+        .await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("performance 96/100") && out.contains("seo 99/100"), "{out}");
+
+    let (code, out, err) = host
+        .run_cf4(
+            &slug,
+            &worker_env,
+            &["browser", "diagnose", "trace-metrics", "--url", "http://127.0.0.1:3000/app", "--json"],
+            "",
+        )
+        .await;
+    assert_eq!(code, 0, "{err}");
+    let diag_json: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(diag_json["reply"], "browserDiagnostic");
+    assert_eq!(diag_json["result"]["kind"], "internalTraceMetrics");
+    assert_eq!(diag_json["result"]["lcpMs"], 145);
+
+    // Failed action (`ok: false`) and failed diagnostic (`ok: false`) MUST exit non-zero on CLI
+    // (both plain text and `--json`) while preserving full structured diagnostics on stderr.
+    let (code, out, err) = host.run_cf4(&slug, &worker_env, &["browser", "click", "el-fail"], "").await;
+    assert_eq!(code, 1, "failed browser action CLI must exit 1: out={out} err={err}");
+    assert!(out.is_empty(), "expected empty stdout on CLI failure, got: {out}");
+    assert!(err.contains("Failed step: click(el-fail)") && err.contains("TypeError: submit is null"), "{err}");
+
+    let (code, out, err) = host.run_cf4(&slug, &worker_env, &["browser", "click", "el-fail", "--json"], "").await;
+    assert_eq!(code, 1, "failed browser action CLI --json must exit 1: out={out} err={err}");
+    assert!(out.is_empty(), "expected empty stdout on CLI --json failure, got: {out}");
+    let fail_action_json: Value = serde_json::from_str(&err).unwrap();
+    assert_eq!(fail_action_json["reply"], "browserAction");
+    assert_eq!(fail_action_json["result"]["ok"], false);
+    assert_eq!(fail_action_json["result"]["failure"]["failingStep"], "click(el-fail)");
+
+    let (code, out, err) = host
+        .run_cf4(
+            &slug,
+            &worker_env,
+            &["browser", "diagnose", "lighthouse", "--url", "http://127.0.0.1:3000/diag-fail"],
+            "",
+        )
+        .await;
+    assert_eq!(code, 1, "failed browser diagnostic CLI must exit 1: out={out} err={err}");
+    assert!(out.is_empty(), "expected empty stdout on CLI diagnostic failure, got: {out}");
+    assert!(
+        err.contains("Browser diagnostic [failed · lighthouse (performance/SEO)]")
+            && err.contains("Main document returned HTTP 500."),
+        "{err}"
+    );
+
+    let (code, out, err) = host
+        .run_cf4(
+            &slug,
+            &worker_env,
+            &["browser", "diagnose", "lighthouse", "--url", "http://127.0.0.1:3000/diag-fail", "--json"],
+            "",
+        )
+        .await;
+    assert_eq!(code, 1, "failed browser diagnostic CLI --json must exit 1: out={out} err={err}");
+    assert!(out.is_empty(), "expected empty stdout on CLI diagnostic --json failure, got: {out}");
+    let fail_diag_json: Value = serde_json::from_str(&err).unwrap();
+    assert_eq!(fail_diag_json["reply"], "browserDiagnostic");
+    assert_eq!(fail_diag_json["result"]["ok"], false);
+    assert_eq!(fail_diag_json["result"]["issues"], json!(["Main document returned HTTP 500."]));
+
+    let recorded = host.engine.snapshot();
+    assert!(recorded.contains(&RecordedCall::Action(BrowserAction::Fill {
+        element_ref: "el-2".to_owned(),
+        value: "piped-secret-99".to_owned(),
+    })));
+    assert!(recorded.contains(&RecordedCall::Diagnose {
+        kind: BrowserDiagnosticKind::LighthousePerformanceSeo,
+        url: Some("http://127.0.0.1:3000/app".to_owned()),
+    }));
+    assert!(recorded.contains(&RecordedCall::Diagnose {
+        kind: BrowserDiagnosticKind::InternalTraceMetrics,
+        url: Some("http://127.0.0.1:3000/app".to_owned()),
+    }));
+
+    host.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. Schema & no-echo security tests end-to-end through real MCP and CLI.
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn schema_validation_and_no_echo_security_hold_over_real_mcp_and_cli() {
+    const CANARY: &str = "CANARY_SECRET_PW_8842";
+    let host = BrowserHost::start(CapabilityMode::ConsensFlow).await;
+    let slug = host.start_project("sec-proj", &[("chief", MemberRole::Chief, None)]).await;
+    let chief = host.wait_pane_ready(&slug, "chief", None).await;
+
+    let bad_mcp_calls = vec![
+        // Unknown key
+        tool_call(1, "browser", json!({ "action": "inspect", "UNKNOWN_KEY_CANARY": CANARY })),
+        // Explicit null optionals
+        tool_call(2, "browser", json!({ "action": "inspect", "target": null })),
+        tool_call(3, "browser", json!({ "action": "open", "url": "http://127.0.0.1:3000", "viewport": null })),
+        tool_call(4, "browser", json!({ "action": "open", "url": "http://127.0.0.1:3000", "colorScheme": null })),
+        tool_call(5, "browser", json!({ "action": "wait", "timeoutMs": null })),
+        tool_call(6, "browser", json!({ "action": "diagnose", "diagnosticKind": "internalTraceMetrics", "url": null })),
+        // Cross-action mismatched fields
+        tool_call(7, "browser", json!({ "action": "inspect", "value": CANARY })),
+        tool_call(
+            8,
+            "browser",
+            json!({ "action": "open", "url": "http://127.0.0.1:3000", "diagnosticKind": "internalTraceMetrics" }),
+        ),
+        tool_call(9, "browser", json!({ "action": "click", "elementRef": "el-1", "value": CANARY })),
+        // Invalid fill values & missing required fields carrying canary sibling
+        tool_call(10, "browser", json!({ "action": "fill", "value": CANARY })),
+        tool_call(11, "browser", json!({ "action": "fill", "elementRef": "el-1", "value": [CANARY] })),
+        tool_call(12, "browser", json!({ "action": "fill", "elementRef": "el-1", "value": null })),
+        tool_call(13, "browser", json!({ "action": "open", "url": format!("javascript:{CANARY}") })),
+    ];
+    let answers = host.run_mcp(&slug, &chief, "chief", Some("consensflow"), &bad_mcp_calls).await;
+    assert_eq!(answers.len(), bad_mcp_calls.len());
+    for answer in &answers {
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+        let raw = answer.to_string();
+        assert!(!raw.contains(CANARY), "MCP error leaked canary: {raw}");
+        assert!(!raw.contains("UNKNOWN_KEY_CANARY"), "MCP error leaked unknown key: {raw}");
+    }
+
+    // Invalid CLI invocations never echo canary secrets either.
+    let chief_env = [("CF4_MEMBER", chief.as_str()), ("CF4_ROLE", "chief"), ("CF4_BROWSER_USE", "consensflow")];
+    for args in [
+        &["browser", "fill", "el-1", CANARY, "--bogus=CANARY_SECRET_PW_8842"][..],
+        &["browser", "fill", "el-1", CANARY, "extra"],
+        &["browser", "fill", "el-1", CANARY, "--target", CANARY],
+        &["browser", "open", "javascript:CANARY_SECRET_PW_8842"],
+    ] {
+        let (code, out, err) = host.run_cf4(&slug, &chief_env, args, "").await;
+        assert_eq!(code, 2, "{args:?}: out={out} err={err}");
+        assert!(!out.contains(CANARY) && !err.contains(CANARY), "{args:?} echoed canary: err={err}");
+    }
+
+    assert!(host.engine.snapshot().is_empty(), "rejected inputs must never invoke BrowserEngine");
+    host.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. Capability gate: older host without `"browser-use"` is refused locally before sending.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn older_host_without_browser_use_capability_is_refused_locally_before_sending() {
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("older.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let serving = std::thread::spawn(move || {
+        let mut heard = Vec::new();
+        loop {
+            let Ok((stream, _)) = listener.accept() else { break };
+            let mut write = stream.try_clone().unwrap();
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                if line == "END" {
+                    return heard;
+                }
+                let Ok(WireFrame::Request { id, req }) = serde_json::from_str(&line) else { break };
+                heard.push(req.clone());
+                let res = match req {
+                    HostRequest::Hello { .. } => serde_json::from_value(json!({
+                        "kind": "hello",
+                        "protocol_version": cf_proto::PROTOCOL_VERSION,
+                        "min_protocol": cf_proto::PROTOCOL_VERSION,
+                        "max_protocol": cf_proto::PROTOCOL_VERSION,
+                        "host_id": "older-host",
+                        "boot_id": "b1",
+                        "host_version": "4.0.0",
+                        "host_pid": 1,
+                        // Deliberately omits `"browser-use"`!
+                        "capabilities": [MEMBER_MCP_CAPABILITY],
+                    }))
+                    .unwrap(),
+                    HostRequest::MemberMcpBind { .. } => HostResponse::MemberMcpBound { link: 1 },
+                    HostRequest::MemberMcpReady => HostResponse::Ok,
+                    other => panic!("older host must never receive board call: {other:?}"),
+                };
+                let frame = serde_json::to_string(&WireFrame::Response { id, res }).unwrap();
+                if write.write_all(format!("{frame}\n").as_bytes()).is_err() {
+                    break;
+                }
+            }
+        }
+        heard
+    });
+
+    let env_for = |extra: &[(&str, &str)]| {
+        let mut pairs = vec![
+            ("HOME", tmp.path().to_string_lossy().into_owned()),
+            ("CONSENSFLOW4_HOME", tmp.path().to_string_lossy().into_owned()),
+            ("CF4_SOCKET", socket.to_string_lossy().into_owned()),
+        ];
+        for (k, v) in extra {
+            pairs.push((k, (*v).to_owned()));
+        }
+        let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        Env::from_pairs(borrowed)
+    };
+
+    let run = |args: &[&str], extra: &[(&str, &str)], stdin_text: &str| -> (u8, String, String) {
+        let env = env_for(extra);
+        let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        let mut input = Cursor::new(stdin_text.as_bytes());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = cf4::run(&args, &env, tmp.path(), &mut input, &mut out, &mut err);
+        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    };
+
+    // 5a. CLI `browser open` & `browser diagnose` refused locally with HOST_UNSUPPORTED.
+    for args in [
+        &["browser", "open", "http://127.0.0.1:3000", "--json"][..],
+        &["browser", "diagnose", "lighthouse", "--url", "http://127.0.0.1:3000", "--json"],
+    ] {
+        let (code, _, err) = run(args, &[], "");
+        assert_eq!(code, 1, "{args:?}: {err}");
+        let parsed: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(parsed["error"]["code"], "HOST_UNSUPPORTED", "{parsed}");
+    }
+
+    // 5b. `cf4 mcp` with `CF4_BROWSER_USE=consensflow` refused locally with HOST_UNSUPPORTED.
+    let mcp_in = format!(
+        "{}\n{}\n",
+        tool_call(1, "browser", json!({ "action": "inspect" })),
+        tool_call(2, "browser", json!({ "action": "diagnose", "diagnosticKind": "internalTraceMetrics" })),
+    );
+    let (code, out, err) = run(
+        &["mcp"],
+        &[("CF4_MEMBER", "rg-test"), ("CF4_ROLE", "worker"), ("CF4_BROWSER_USE", "consensflow")],
+        &mcp_in,
+    );
+    assert_eq!(code, 0, "{err}");
+    let answers: Vec<Value> = out.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(answers.len(), 2);
+    for a in &answers {
+        assert_eq!(a["result"]["isError"], true, "{a}");
+        assert_eq!(a["result"]["_meta"]["errorCode"], "HOST_UNSUPPORTED", "{a}");
+    }
+
+    // 5c. `cf4 mcp member` with `CF4_BROWSER_USE=consensflow` refused locally with HOST_UNSUPPORTED.
+    let member_in =
+        format!("{}\n{}\n{}\n", initialize(1), initialized(), tool_call(2, "browser", json!({ "action": "inspect" })),);
+    let (code, out, err) = run(
+        &["mcp", "member"],
+        &[("CF4_MEMBER", "rg-test"), ("CF4_ROLE", "worker"), ("CF4_BROWSER_USE", "consensflow")],
+        &member_in,
+    );
+    assert_eq!(code, 0, "{err}");
+    let member_answers: Vec<Value> = out.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let call_res = member_answers.iter().find(|a| a["id"] == 2).unwrap();
+    assert_eq!(call_res["result"]["isError"], true, "{call_res}");
+    assert_eq!(call_res["result"]["_meta"]["errorCode"], "HOST_UNSUPPORTED", "{call_res}");
+
+    // Shut down older host and verify ZERO Board requests were ever transmitted!
+    let mut end = UnixStream::connect(&socket).unwrap();
+    end.write_all(b"END\n").unwrap();
+    drop(end);
+    let heard = serving.join().unwrap();
+    assert!(
+        !heard.iter().any(|req| matches!(req, HostRequest::Board { .. })),
+        "older host received unexpected Board frame: {heard:?}"
+    );
+}

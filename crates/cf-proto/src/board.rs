@@ -41,8 +41,10 @@ pub enum MemberRole {
     /// A frontend designer: decides and builds how the product's screens look, feel and move.
     Frontend,
     /// Architect / Advisor: researches the request, compares options, and recommends a design with
-    /// supporting evidence; read-only by default, writing design documents, contracts, or
-    /// scaffolding only when explicitly requested.
+    /// supporting evidence; keeps research, analysis, and advice read-only by default, may write
+    /// design documents, schemas, contracts, and module skeletons when assigned architectural or
+    /// system design work (explicit task restrictions always win; Worker or Frontend handle
+    /// implementation).
     Architect,
     /// Legacy stored role word retained for read-compatibility with pre-merge SQLite rows,
     /// historical receipts, raw global rules, and authenticated launch contexts. Not selectable

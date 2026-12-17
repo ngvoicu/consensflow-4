@@ -4398,4 +4398,245 @@ done
         stop_flag.store(true, Ordering::SeqCst);
         let _ = rfb_thread.join();
     }
+
+    #[test]
+    fn real_embedded_browser_adapter_decodes_rust_browser_actions_and_combined_wait() {
+        let Some(node_bin) = crate::found::program(&Env::from_process(), "node") else {
+            eprintln!("node is not installed: real embedded browser-adapter.mjs test skipped");
+            return;
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let browser_root = tmp.path().join("browser");
+        let log_path = tmp.path().join("playwright-calls.jsonl");
+        let fake_chromium = tmp.path().join("fake-chromium");
+        std::fs::write(&fake_chromium, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_chromium, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stub_playwright = tmp.path().join("stub-playwright.mjs");
+        std::fs::write(
+            &stub_playwright,
+            format!(
+                r##"import fs from "node:fs";
+const LOG = {log_path};
+function record(entry) {{
+  fs.appendFileSync(LOG, JSON.stringify(entry) + "\n");
+}}
+function makePage(id) {{
+  let currentUrl = "about:blank";
+  const listeners = new Map();
+  return {{
+    on(evt, fn) {{
+      const list = listeners.get(evt) || [];
+      list.push(fn);
+      listeners.set(evt, list);
+    }},
+    url() {{ return currentUrl; }},
+    async title() {{ return "Stub Page"; }},
+    async setViewportSize(vp) {{ record({{ op: "setViewportSize", vp }}); }},
+    async emulateMedia(opts) {{ record({{ op: "emulateMedia", opts }}); }},
+    async goto(url) {{ currentUrl = url; record({{ op: "goto", url }}); }},
+    async bringToFront() {{ record({{ op: "bringToFront", id }}); }},
+    async close() {{
+      record({{ op: "close", id }});
+      for (const fn of listeners.get("close") || []) fn();
+    }},
+    locator(selector) {{
+      return {{
+        first() {{
+          return {{
+            async click(opts) {{ record({{ op: "click", selector, opts }}); }},
+            async fill(value, opts) {{ record({{ op: "fill", selector, value, opts }}); }},
+          }};
+        }},
+      }};
+    }},
+    keyboard: {{
+      async press(key, opts) {{ record({{ op: "press", key, opts }}); }},
+    }},
+    async waitForSelector(selector, opts) {{
+      record({{ op: "waitForSelector", selector, timeout: opts?.timeout }});
+    }},
+    getByText(text) {{
+      return {{
+        first() {{
+          return {{
+            async waitFor(opts) {{
+              record({{ op: "waitForText", text, timeout: opts?.timeout }});
+              if (text === "MISSING_TEXT") {{
+                throw new Error("text not found: MISSING_TEXT");
+              }}
+            }},
+          }};
+        }},
+      }};
+    }},
+    async waitForTimeout(ms) {{ record({{ op: "waitForTimeout", ms }}); }},
+    async evaluate() {{
+      return {{
+        items: [
+          {{ selector: "#submit-btn", tag: "button", type: "", role: "button", label: "Submit", valueSnippet: "", sensitive: false }},
+          {{ selector: "#email-input", tag: "input", type: "email", role: "textbox", label: "Email", valueSnippet: "", sensitive: false }},
+        ],
+        textPreview: "Stub sign-in page",
+      }};
+    }},
+  }};
+}}
+export const chromium = {{
+  async launch(opts) {{
+    record({{ op: "launch", chromiumSandbox: opts.chromiumSandbox }});
+    return {{
+      async newContext(ctxOpts) {{
+        record({{ op: "newContext", ctxOpts }});
+        let pageSeq = 0;
+        return {{
+          async newPage() {{
+            pageSeq += 1;
+            return makePage(`page-${{pageSeq}}`);
+          }},
+          async close() {{ record({{ op: "closeContext" }}); }},
+        }};
+      }},
+      async close() {{ record({{ op: "closeBrowser" }}); }},
+    }};
+  }},
+}};
+export default {{ chromium }};
+"##,
+                log_path = serde_json::to_string(&log_path.to_string_lossy().into_owned()).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref())]);
+        let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
+            env_override: Some(env),
+            browser_root_override: Some(browser_root),
+            node_override: Some(node_bin),
+            adapter_script_override: None, // Exercise the REAL embedded `assets/browser-adapter.mjs`!
+            executable_override: Some(fake_chromium),
+            playwright_module_override: Some(stub_playwright),
+            allow_no_sandbox: false,
+        });
+
+        let session = engine
+            .start(BrowserLaunchRequest {
+                mode: BrowserLaunchMode::Disposable,
+                project_slug: "adapter-wire".to_owned(),
+                session_key: "adapter-wire-1".to_owned(),
+                profile_dir: None,
+                url: None,
+            })
+            .expect("real embedded adapter should start with stub Playwright module");
+
+        // 1. `Open` with snake_case `color_scheme` + `viewport`.
+        let open_res = session
+            .perform(&BrowserAction::Open {
+                url: "http://127.0.0.1:3000/login".to_owned(),
+                viewport: Some("mobile".to_owned()),
+                color_scheme: Some("dark".to_owned()),
+            })
+            .unwrap();
+        assert!(open_res.ok, "{open_res:?}");
+        assert_eq!(open_res.tab_ref.as_deref(), Some("tab-1"));
+        assert!(open_res.observation.contains("[el-1-1] button \"Submit\""), "{}", open_res.observation);
+        assert!(open_res.observation.contains("[el-1-2] input[email] \"Email\""), "{}", open_res.observation);
+
+        // 2. `Click` with snake_case `element_ref`.
+        let click_res = session.perform(&BrowserAction::Click { element_ref: "el-1-1".to_owned() }).unwrap();
+        assert!(click_res.ok, "Click must decode snake_case element_ref: {click_res:?}");
+
+        // 3. `Fill` with snake_case `element_ref` (generation bumped to 2 after Click).
+        let fill_res = session
+            .perform(&BrowserAction::Fill { element_ref: "el-2-2".to_owned(), value: "alice@example.test".to_owned() })
+            .unwrap();
+        assert!(fill_res.ok, "Fill must decode snake_case element_ref: {fill_res:?}");
+        assert!(!fill_res.observation.contains("alice@example.test"));
+
+        // 4. `Wait` with BOTH `selector` AND `text` AND snake_case `timeout_ms`.
+        let wait_ok = session
+            .perform(&BrowserAction::Wait {
+                selector: Some("#ready".to_owned()),
+                text: Some("Loaded".to_owned()),
+                timeout_ms: Some(1234),
+            })
+            .unwrap();
+        assert!(wait_ok.ok, "combined Wait must succeed when both match: {wait_ok:?}");
+
+        // 5. Combined `Wait` MUST NOT skip `text` when `selector` is also provided!
+        let wait_missing_text = session
+            .perform(&BrowserAction::Wait {
+                selector: Some("#ready".to_owned()),
+                text: Some("MISSING_TEXT".to_owned()),
+                timeout_ms: Some(450),
+            })
+            .unwrap();
+        assert!(
+            !wait_missing_text.ok,
+            "combined Wait must fail when selector matches but text does not: {wait_missing_text:?}"
+        );
+
+        // 6. `SelectTab` with snake_case `tab_ref`.
+        let select_res = session.perform(&BrowserAction::SelectTab { tab_ref: "tab-1".to_owned() }).unwrap();
+        assert!(select_res.ok, "SelectTab must decode snake_case tab_ref: {select_res:?}");
+
+        // 7. `CloseTab` with snake_case `tab_ref`.
+        let close_tab_res = session.perform(&BrowserAction::CloseTab { tab_ref: "tab-1".to_owned() }).unwrap();
+        assert!(close_tab_res.ok, "CloseTab must decode snake_case tab_ref: {close_tab_res:?}");
+        assert!(close_tab_res.open_tabs.is_empty(), "{close_tab_res:?}");
+
+        // 8. `CloseSession`.
+        let close_sess_res = session.perform(&BrowserAction::CloseSession).unwrap();
+        assert!(close_sess_res.ok, "{close_sess_res:?}");
+        let _ = session.close(2_000);
+
+        // Verify the exact Playwright API calls recorded by the stub module.
+        let calls: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+
+        assert!(
+            calls.iter().any(|c| c["op"] == "setViewportSize" && c["vp"]["width"] == 390 && c["vp"]["height"] == 844),
+            "expected mobile viewport call: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c["op"] == "emulateMedia" && c["opts"]["colorScheme"] == "dark"),
+            "expected dark color_scheme emulateMedia call: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c["op"] == "click" && c["selector"] == "#submit-btn"),
+            "expected click(#submit-btn): {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c["op"] == "fill" && c["selector"] == "#email-input" && c["value"] == "alice@example.test"),
+            "expected fill(#email-input): {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c["op"] == "waitForSelector" && c["selector"] == "#ready" && c["timeout"] == 1234),
+            "expected waitForSelector with timeout_ms=1234: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c["op"] == "waitForText"
+                && c["text"] == "Loaded"
+                && c["timeout"].as_u64().is_some_and(|t| t > 0 && t <= 1234)),
+            "expected waitForText('Loaded') within remaining timeout_ms=1234: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c["op"] == "waitForSelector" && c["selector"] == "#ready" && c["timeout"] == 450),
+            "expected second waitForSelector with timeout_ms=450: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c["op"] == "waitForText"
+                && c["text"] == "MISSING_TEXT"
+                && c["timeout"].as_u64().is_some_and(|t| t > 0 && t <= 450)),
+            "expected waitForText('MISSING_TEXT') not skipped after selector wait: {calls:?}"
+        );
+        assert!(calls.iter().any(|c| c["op"] == "bringToFront" && c["id"] == "page-1"), "{calls:?}");
+        assert!(calls.iter().any(|c| c["op"] == "close" && c["id"] == "page-1"), "{calls:?}");
+    }
 }

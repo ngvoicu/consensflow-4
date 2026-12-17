@@ -41,6 +41,8 @@ pub struct Served<'a> {
     pub role: MemberRole,
     /// What its harness names sessions by, with each tool call.
     pub session_keys: SessionKeys<'a>,
+    /// Whether this session was launched with ConsensFlow Browser Use (`CF4_BROWSER_USE=consensflow`).
+    pub browser_use: bool,
 }
 
 /// For a harness that names sessions with each tool call: the names they go by in the call's
@@ -99,7 +101,7 @@ pub fn serve_typed(
             (self.0)(call, session)
         }
     }
-    serve_board(input, out, Some(served.role), served.session_keys, &mut Plain(board))
+    serve_board_with(input, out, Some(served.role), served.session_keys, served.browser_use, &mut Plain(board))
 }
 
 /// How far a client's MCP handshake has come, as a server tells its [`Board`] (`BC-04`): each
@@ -151,6 +153,18 @@ pub fn serve_board(
     out: &mut dyn Write,
     role: Option<MemberRole>,
     session_keys: SessionKeys<'_>,
+    board: &mut dyn Board,
+) -> u8 {
+    serve_board_with(input, out, role, session_keys, false, board)
+}
+
+/// As [`serve_board`], with per-session ConsensFlow Browser Use gating (`browser_use`).
+pub fn serve_board_with(
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    role: Option<MemberRole>,
+    session_keys: SessionKeys<'_>,
+    browser_use: bool,
     board: &mut dyn Board,
 ) -> u8 {
     // How far the client's handshake has come: its `initialize` answered, then initialized.
@@ -244,9 +258,12 @@ pub fn serve_board(
             "ping" => Ok(json!({})),
             // With no role, no role's tools: `inbox_read` alone, the same for every role, so that a
             // client that lists before it calls can reach why its calls are not served.
-            "tools/list" => {
-                Ok(json!({ "tools": role.map_or_else(|| json!([catalog::inbox_read_tool()]), catalog::tools_for) }))
-            }
+            "tools/list" => Ok(json!({
+                "tools": role.map_or_else(
+                    || json!([catalog::inbox_read_tool()]),
+                    |role| catalog::tools_for_with(role, browser_use),
+                )
+            })),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
@@ -265,7 +282,7 @@ pub fn serve_board(
                         CatalogError::MEMBER_CONTEXT_MISSING,
                         "this server knows no team member role, so this call was not sent",
                     )),
-                    (None, Some(role)) => match catalog::call_for(role, name, &arguments) {
+                    (None, Some(role)) => match catalog::call_for_with(role, browser_use, name, &arguments) {
                         Ok(call) => board.call(call, session.map(str::to_owned)),
                         Err(err) => Err(err),
                     },
@@ -1404,6 +1421,76 @@ mod tests {
             for canary in canaries {
                 assert!(!text.contains(canary), "MCP error {idx} leaked canary {canary:?}: {text}");
             }
+        }
+    }
+
+    #[test]
+    fn browser_tool_is_only_served_when_enabled_and_never_to_counsel() {
+        let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+        let inspect = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"browser","arguments":{"action":"inspect"}}});
+        let diag = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"browser","arguments":{"action":"diagnose","diagnosticKind":"internalTraceMetrics"}}});
+        let run = |role: MemberRole, browser_use: bool, reqs: &[Value]| -> (Vec<Value>, Vec<BoardCall>) {
+            let input: String = reqs.iter().map(|line| format!("{line}\n")).collect();
+            let mut out = Vec::new();
+            let mut seen = Vec::new();
+            let served = Served { role, browser_use, ..Served::default() };
+            serve_typed(&mut input.as_bytes(), &mut out, &served, &mut |call, _| {
+                seen.push(call);
+                Ok("ok".to_owned())
+            });
+            let answers =
+                String::from_utf8(out).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+            (answers, seen)
+        };
+        let tool_names = |answer: &Value| -> Vec<String> {
+            answer["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        // Native / default (`browser_use: false`): hidden & refused locally before board call.
+        for role in [MemberRole::Chief, MemberRole::Worker, MemberRole::Counsel] {
+            let (answers, seen) = run(role, false, &[list.clone(), inspect.clone()]);
+            assert!(!tool_names(&answers[0]).contains(&"browser".to_owned()), "{role:?}");
+            assert_eq!(answers[1]["result"]["isError"], true, "{role:?}");
+            assert_eq!(answers[1]["result"]["_meta"]["errorCode"], CatalogError::UNKNOWN_TOOL, "{role:?}");
+            assert!(seen.is_empty(), "{role:?}");
+        }
+
+        // Counsel with `browser_use: true`: STILL hidden & refused locally before board call.
+        let (answers, seen) = run(MemberRole::Counsel, true, &[list.clone(), inspect.clone()]);
+        assert!(!tool_names(&answers[0]).contains(&"browser".to_owned()));
+        assert_eq!(answers[1]["result"]["isError"], true);
+        assert_eq!(answers[1]["result"]["_meta"]["errorCode"], CatalogError::UNKNOWN_TOOL);
+        assert!(seen.is_empty());
+
+        // Non-Counsel with `browser_use: true`: strictly ONE `browser` tool and both calls decode.
+        for role in [MemberRole::Chief, MemberRole::Worker] {
+            let (answers, seen) = run(role, true, &[list.clone(), inspect.clone(), diag.clone()]);
+            let names = tool_names(&answers[0]);
+            let browser_count = names.iter().filter(|n| n.contains("browser") || n.contains("devtools")).count();
+            assert_eq!(browser_count, 1, "{role:?}: {names:?}");
+            assert!(names.contains(&"browser".to_owned()), "{role:?}");
+            assert_eq!(answers[1]["result"]["isError"], false, "{role:?}");
+            assert_eq!(answers[2]["result"]["isError"], false, "{role:?}");
+            assert_eq!(
+                seen,
+                vec![
+                    BoardCall::BrowserRun {
+                        target: cf_proto::BrowserTarget::Isolated,
+                        action: cf_proto::BrowserAction::Inspect,
+                    },
+                    BoardCall::BrowserDiagnose {
+                        target: cf_proto::BrowserTarget::Isolated,
+                        kind: cf_proto::BrowserDiagnosticKind::InternalTraceMetrics,
+                        url: None,
+                    },
+                ],
+                "{role:?}"
+            );
         }
     }
 }

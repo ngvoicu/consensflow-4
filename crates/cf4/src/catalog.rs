@@ -299,16 +299,37 @@ pub const OPERATIONS: &[Operation] = &[
         visibility: Visibility::Coordinators,
     },
     Operation { mcp_name: "spec_export", cli_verb: &["spec", "export"], visibility: Visibility::Coordinators },
+    // Single ConsensFlow Browser interface (`BCU-08`): exposed ONLY when `CF4_BROWSER_USE=consensflow`
+    // and never to Counsel. Its schema, strict no-echo decoder, and rendering are `browser_cmd`'s.
+    Operation { mcp_name: "browser", cli_verb: &["browser"], visibility: Visibility::NotCounsel },
 ];
 
-/// Returns every operation visible to `role`.
+/// Returns every operation visible to `role` (excluding conditional `browser`; see
+/// [`operations_for_with`]).
 pub fn operations_for(role: MemberRole) -> Vec<Operation> {
-    OPERATIONS.iter().copied().filter(|op| op.visibility.allows(role)).collect()
+    operations_for_with(role, false)
 }
 
-/// Returns the MCP tool names visible to `role`, in canonical order.
+/// Returns every operation visible to `role`, including the single `browser` tool ONLY when
+/// `browser_use` is `true` and `!role.is_counsel()`.
+pub fn operations_for_with(role: MemberRole, browser_use: bool) -> Vec<Operation> {
+    OPERATIONS
+        .iter()
+        .copied()
+        .filter(|op| op.visibility.allows(role) && (op.mcp_name != "browser" || browser_use))
+        .collect()
+}
+
+/// Returns the MCP tool names visible to `role`, in canonical order (excluding conditional
+/// `browser`; see [`tool_names_for_with`]).
 pub fn tool_names_for(role: MemberRole) -> Vec<&'static str> {
-    operations_for(role).into_iter().map(|op| op.mcp_name).collect()
+    tool_names_for_with(role, false)
+}
+
+/// Returns the MCP tool names visible to `role`, including `browser` ONLY when `browser_use` is
+/// `true` and `!role.is_counsel()`.
+pub fn tool_names_for_with(role: MemberRole, browser_use: bool) -> Vec<&'static str> {
+    operations_for_with(role, browser_use).into_iter().map(|op| op.mcp_name).collect()
 }
 
 /// The roles `task_new` offers `role`, from the selectable ones that take tasks: the Chief
@@ -318,9 +339,16 @@ fn task_role_words(role: MemberRole) -> Vec<&'static str> {
     lead.into_iter().chain(MemberRole::TAKING).map(MemberRole::word).collect()
 }
 
-/// Returns the JSON array of MCP tool definitions visible to `role`.
+/// Returns the JSON array of MCP tool definitions visible to `role` (excluding conditional
+/// `browser`; see [`tools_for_with`]).
 pub fn tools_for(role: MemberRole) -> Value {
-    Value::Array(operations_for(role).into_iter().map(|op| tool_schema(role, op.mcp_name)).collect())
+    tools_for_with(role, false)
+}
+
+/// Returns the JSON array of MCP tool definitions visible to `role`, including the single
+/// `browser` tool ONLY when `browser_use` is `true` and `!role.is_counsel()`.
+pub fn tools_for_with(role: MemberRole, browser_use: bool) -> Value {
+    Value::Array(operations_for_with(role, browser_use).into_iter().map(|op| tool_schema(role, op.mcp_name)).collect())
 }
 
 fn text_prop(description: &str) -> Value {
@@ -477,7 +505,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                         "title": text_prop("A short title"),
                         "brief": text_prop("What to do, complete enough to be done alone"),
                         "tier": { "type": "string", "enum": ["critical", "complex", "standard", "light"], "description": "The work tier it needs. Cannot be combined with `to` or `after`." },
-                        "role": { "type": "string", "enum": task_role_words(role), "description": "Who does it: lead owns a feature end-to-end (Chief only, no tier); worker changes files; frontend builds UI; architect is the Architect / Advisor: researches, compares options and recommends a design, read-only unless asked for design documents, contracts or scaffolding; reviewer reviews and reports; tester tests; designer generates images (no tier). Defaults to worker." },
+                        "role": { "type": "string", "enum": task_role_words(role), "description": "Who does it: lead owns a feature end-to-end (Chief only, no tier); worker changes files; frontend builds UI; architect is the Architect / Advisor: research, option analysis, and advice are read-only by default; when assigned architectural or system design work, may write design documents, schemas, contracts, and module skeletons where useful; explicit task restrictions always win; Worker/Frontend handle implementation; reviewer reviews and reports; tester tests; designer generates images (no tier). Defaults to worker." },
                         "to": text_prop("A member's name, to give it to that member instead. Cannot be combined with `tier` or `after`."),
                         "needs": { "type": "array", "items": { "type": "string" }, "description": "Optional prerequisite tasks (e.g. [\"T-12\", \"T-19\"]) that must finish before this task starts: IDs returned by the board, which are not consecutive; create prerequisite tasks in an earlier call" },
                         "checks": { "type": "array", "items": { "type": "string" }, "description": "Optional non-blocking review/inspection target task IDs (at most 8, e.g. [\"T-1\", \"T-2\"]); never holds dispatch" },
@@ -843,15 +871,37 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
             }
         }),
         spec if spec.starts_with("spec_") => crate::specs_cmd::tool_schema(spec),
+        "browser" => crate::browser_cmd::tool_schema(),
         other => unreachable!("unknown catalog tool: {other}"),
     }
 }
 
 /// Validates and converts an MCP tool call into a [`BoardCall`], enforcing role visibility and
-/// strict argument typing.
+/// strict argument typing (with conditional `browser` disabled; see [`call_for_with`]).
 pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<BoardCall, CatalogError> {
-    let offered = OPERATIONS.iter().any(|op| op.mcp_name == name && op.visibility.allows(role));
+    call_for_with(role, false, name, arguments)
+}
+
+/// Validates and converts an MCP tool call into a [`BoardCall`], enforcing role visibility,
+/// per-session ConsensFlow Browser Use gating (`browser_use`), and strict argument typing.
+pub fn call_for_with(
+    role: MemberRole,
+    browser_use: bool,
+    name: &str,
+    arguments: &Value,
+) -> Result<BoardCall, CatalogError> {
+    let offered = OPERATIONS
+        .iter()
+        .any(|op| op.mcp_name == name && op.visibility.allows(role) && (op.mcp_name != "browser" || browser_use));
     if !offered {
+        if name == "browser" {
+            let message = if role.is_counsel() {
+                "the browser tool is not available for Counsel (read-only advisor)"
+            } else {
+                "the browser tool is not enabled for this session (ConsensFlow Browser Use is not active)"
+            };
+            return Err(CatalogError::new(CatalogError::UNKNOWN_TOOL, message));
+        }
         return Err(CatalogError::new(
             CatalogError::UNKNOWN_TOOL,
             format!("the board has no tool named {name} for this team member"),
@@ -1280,6 +1330,7 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
             supersedes: may_memory_handle_no_echo("supersedes")?,
         },
         spec if spec.starts_with("spec_") => crate::specs_cmd::call_for(spec, arguments)?,
+        "browser" => crate::browser_cmd::call_for(arguments)?,
         other => {
             return Err(CatalogError::new(
                 CatalogError::UNKNOWN_TOOL,
@@ -1794,6 +1845,83 @@ mod tests {
                 vec!["spec", "export", "native-specs"],
                 json!({ "slug": "native-specs" }),
             ),
+            (
+                "browser",
+                MemberRole::Worker,
+                vec![
+                    "browser",
+                    "open",
+                    "http://127.0.0.1:3000/login",
+                    "--target",
+                    "authenticated",
+                    "--viewport",
+                    "1280x720",
+                    "--color-scheme",
+                    "dark",
+                ],
+                json!({
+                    "action": "open",
+                    "url": "http://127.0.0.1:3000/login",
+                    "target": "authenticated",
+                    "viewport": "1280x720",
+                    "colorScheme": "dark"
+                }),
+            ),
+            ("browser", MemberRole::Worker, vec!["browser", "inspect"], json!({ "action": "inspect" })),
+            (
+                "browser",
+                MemberRole::Chief,
+                vec!["browser", "click", "el-3"],
+                json!({ "action": "click", "elementRef": "el-3" }),
+            ),
+            (
+                "browser",
+                MemberRole::Worker,
+                vec!["browser", "fill", "el-4", "hello"],
+                json!({ "action": "fill", "elementRef": "el-4", "value": "hello" }),
+            ),
+            (
+                "browser",
+                MemberRole::Worker,
+                vec!["browser", "press", "Enter"],
+                json!({ "action": "press", "key": "Enter" }),
+            ),
+            (
+                "browser",
+                MemberRole::Tester,
+                vec!["browser", "wait", "--text", "Ready", "--selector", "#ok", "--timeout-ms", "2000"],
+                json!({ "action": "wait", "text": "Ready", "selector": "#ok", "timeoutMs": 2000 }),
+            ),
+            (
+                "browser",
+                MemberRole::Worker,
+                vec!["browser", "select-tab", "tab-2"],
+                json!({ "action": "selectTab", "tabRef": "tab-2" }),
+            ),
+            (
+                "browser",
+                MemberRole::Worker,
+                vec!["browser", "close-tab", "tab-2"],
+                json!({ "action": "closeTab", "tabRef": "tab-2" }),
+            ),
+            (
+                "browser",
+                MemberRole::Worker,
+                vec!["browser", "close-session", "--target", "authenticated"],
+                json!({ "action": "closeSession", "target": "authenticated" }),
+            ),
+            (
+                "browser",
+                MemberRole::Reviewer,
+                vec!["browser", "diagnose", "lighthouse", "--url", "https://example.com"],
+                json!({ "action": "diagnose", "diagnosticKind": "lighthousePerformanceSeo", "url": "https://example.com" }),
+            ),
+            (
+                "browser",
+                MemberRole::Worker,
+                vec!["browser", "diagnose", "trace-metrics"],
+                json!({ "action": "diagnose", "diagnosticKind": "internalTraceMetrics" }),
+            ),
         ];
 
         // Every operation declared in OPERATIONS must be covered in the parity matrix above.
@@ -1814,7 +1942,7 @@ mod tests {
                 crate::args::Command::Board { watch: false, tasks } => BoardCall::Show { tasks },
                 other => panic!("unexpected command for {mcp_name}: {other:?}"),
             };
-            let mcp_call = call_for(role, mcp_name, &mcp_args)
+            let mcp_call = call_for_with(role, mcp_name == "browser", mcp_name, &mcp_args)
                 .unwrap_or_else(|e| panic!("MCP call_for failed for {mcp_name}: {e:?}"));
             assert_eq!(cli_call, mcp_call, "CLI vs MCP mismatch for {mcp_name}");
         }
@@ -1979,18 +2107,24 @@ mod tests {
                 assert!(list.iter().any(|t| t["name"] == "memory_search"), "{role:?} must expose memory_search");
                 assert!(list.iter().any(|t| t["name"] == "memory_save"), "{role:?} must expose memory_save");
             }
-            for tool in list {
-                let desc = tool["description"].as_str().unwrap();
-                assert!(!desc.contains("its copy"), "{role:?} {} still mentions stale git copy: {desc}", tool["name"]);
-                assert!(!desc.contains("in one line"), "{role:?} {} still enforces one line: {desc}", tool["name"]);
-                // MCP agents get tools, not the CLI: no tool says what `cf4 …` does (`T-118` #7).
-                let whole = tool.to_string();
-                assert!(
-                    !whole.contains("cf4 ") && !whole.contains("It does what"),
-                    "{role:?} {}: {whole}",
-                    tool["name"]
-                );
-                assert!(!whole.contains("the person"), "{role:?} {} says 'the person': {whole}", tool["name"]);
+            for browser_use in [false, true] {
+                for tool in tools_for_with(role, browser_use).as_array().unwrap() {
+                    let desc = tool["description"].as_str().unwrap();
+                    assert!(
+                        !desc.contains("its copy"),
+                        "{role:?} {} still mentions stale git copy: {desc}",
+                        tool["name"]
+                    );
+                    assert!(!desc.contains("in one line"), "{role:?} {} still enforces one line: {desc}", tool["name"]);
+                    // MCP agents get tools, not the CLI: no tool says what `cf4 …` does (`T-118` #7).
+                    let whole = tool.to_string();
+                    assert!(
+                        !whole.contains("cf4 ") && !whole.contains("It does what"),
+                        "{role:?} {}: {whole}",
+                        tool["name"]
+                    );
+                    assert!(!whole.contains("the person"), "{role:?} {} says 'the person': {whole}", tool["name"]);
+                }
             }
             // A lead cannot write to the user: its `say` never offers "person" (`T-118` #6).
             let say_desc = list.iter().find(|t| t["name"] == "say").unwrap()["description"].as_str().unwrap();
@@ -2205,24 +2339,34 @@ mod tests {
             .chain(MemberRole::TAKING.iter().copied());
         for role in all_roles {
             for has_leads in [false, true] {
-                let expected: Vec<&str> = operations_for(role)
-                    .into_iter()
-                    .map(|op| op.mcp_name)
-                    .filter(|name| *name != "task_check" || has_leads)
-                    .collect();
-                let commands = cf_engine::text::commands(role, has_leads);
-                let actual: Vec<&str> = commands.iter().map(|c| c.op).collect();
-                assert_eq!(actual, expected, "prompt/catalog drift for {role:?} (has_leads={has_leads})");
-                // Each command's CLI form is `cf4 <cli_verb>` of its catalog operation (`T-118` #14c).
-                for cmd in &commands {
-                    let op = OPERATIONS.iter().find(|op| op.mcp_name == cmd.op).unwrap();
-                    let verb = format!("cf4 {}", op.cli_verb.join(" "));
-                    assert!(
-                        cmd.cli == verb || cmd.cli.starts_with(&format!("{verb} ")),
-                        "{role:?} {}: CLI form {:?} does not start with {verb:?}",
-                        cmd.op,
-                        cmd.cli
+                for browser_use in [false, true] {
+                    let expected: Vec<&str> = operations_for_with(role, browser_use)
+                        .into_iter()
+                        .map(|op| op.mcp_name)
+                        .filter(|name| *name != "task_check" || has_leads)
+                        .collect();
+                    let commands = cf_engine::text::commands_for(role, has_leads, browser_use);
+                    let actual: Vec<&str> = commands.iter().map(|c| c.op).collect();
+                    assert_eq!(
+                        actual, expected,
+                        "prompt/catalog drift for {role:?} (has_leads={has_leads}, browser_use={browser_use})"
                     );
+                    assert_eq!(
+                        actual.contains(&"browser"),
+                        browser_use && !role.is_counsel(),
+                        "browser tool must match (!counsel && browser_use) for {role:?}"
+                    );
+                    // Each command's CLI form is `cf4 <cli_verb>` of its catalog operation (`T-118` #14c).
+                    for cmd in &commands {
+                        let op = OPERATIONS.iter().find(|op| op.mcp_name == cmd.op).unwrap();
+                        let verb = format!("cf4 {}", op.cli_verb.join(" "));
+                        assert!(
+                            cmd.cli == verb || cmd.cli.starts_with(&format!("{verb} ")),
+                            "{role:?} {}: CLI form {:?} does not start with {verb:?}",
+                            cmd.op,
+                            cmd.cli
+                        );
+                    }
                 }
             }
         }
@@ -2583,6 +2727,57 @@ mod tests {
             for canary in canaries {
                 assert!(!err.message.contains(canary), "{tool} echoed canary {canary:?}: {}", err.message);
             }
+        }
+    }
+
+    #[test]
+    fn browser_tool_is_strictly_one_tool_gated_on_browser_use_and_never_counsel() {
+        let all_roles = [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel]
+            .into_iter()
+            .chain(MemberRole::TAKING.iter().copied());
+        for role in all_roles {
+            // Default (`browser_use = false`): NEVER present.
+            assert!(!tool_names_for(role).contains(&"browser"), "{role:?} must hide browser by default");
+            assert!(!tool_names_for_with(role, false).contains(&"browser"), "{role:?}");
+            let err = call_for_with(role, false, "browser", &json!({ "action": "inspect" })).unwrap_err();
+            assert_eq!(err.code, CatalogError::UNKNOWN_TOOL, "{role:?}: {err:?}");
+
+            // Enabled (`browser_use = true`): strictly ONE `browser` tool for non-Counsel, ZERO for Counsel.
+            let names = tool_names_for_with(role, true);
+            let browser_tools: Vec<&str> = names
+                .iter()
+                .copied()
+                .filter(|name| name.contains("browser") || name.contains("devtools") || name.contains("cdp"))
+                .collect();
+            if role.is_counsel() {
+                assert!(browser_tools.is_empty(), "Counsel must never see browser tools: {browser_tools:?}");
+                let err = call_for_with(role, true, "browser", &json!({ "action": "inspect" })).unwrap_err();
+                assert_eq!(err.code, CatalogError::UNKNOWN_TOOL, "{err:?}");
+            } else {
+                assert_eq!(browser_tools, vec!["browser"], "{role:?} must see strictly one `browser` tool");
+                assert!(call_for_with(role, true, "browser", &json!({ "action": "inspect" })).is_ok(), "{role:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn m5019_architect_advisor_wording_is_synced_in_catalog_and_cli_help() {
+        let snippets = [
+            "research, option analysis, and advice are read-only by default",
+            "when assigned architectural or system design work, may write design documents, schemas, contracts, and module skeletons where useful",
+            "explicit task restrictions always win",
+            "Worker/Frontend handle implementation",
+        ];
+        for role in [MemberRole::Chief, MemberRole::Lead] {
+            let schema = tool_schema(role, "task_new");
+            let desc = schema["inputSchema"]["properties"]["role"]["description"].as_str().unwrap();
+            for snippet in snippets {
+                assert!(desc.contains(snippet), "{role:?} task_new role desc missing {snippet:?}: {desc}");
+            }
+        }
+        let usage = crate::args::USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
+        for snippet in snippets {
+            assert!(usage.contains(snippet), "USAGE missing {snippet:?}: {usage}");
         }
     }
 }
