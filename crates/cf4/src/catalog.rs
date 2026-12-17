@@ -4,7 +4,10 @@
 //! CLI verb, role visibility, JSON schema, argument validation, and structured error code. Both
 //! `cf4 mcp` and parity tests read from this single table so CLI and MCP can never drift apart.
 
-use cf_proto::{BoardCall, BoardTaskFilter, MemberRole, TaskOutcome, Tier};
+use cf_proto::{
+    BoardCall, BoardTaskFilter, MemberRole, MemoryAttempt, MemoryBasis, MemoryContribution, MemoryKind,
+    MemoryLimitation, MemoryTopic, MemoryVerdict, TaskOutcome, Tier,
+};
 use serde_json::{json, Value};
 
 /// Structured error returned when validating or dispatching a catalog operation.
@@ -265,6 +268,8 @@ pub const OPERATIONS: &[Operation] = &[
     Operation { mcp_name: "ask", cli_verb: &["ask"], visibility: Visibility::NotCounsel },
     Operation { mcp_name: "say", cli_verb: &["say"], visibility: Visibility::All },
     Operation { mcp_name: "message_revise", cli_verb: &["message", "revise"], visibility: Visibility::CounselOnly },
+    Operation { mcp_name: "memory_search", cli_verb: &["memory", "search"], visibility: Visibility::All },
+    Operation { mcp_name: "memory_save", cli_verb: &["memory", "save"], visibility: Visibility::NotCounsel },
 ];
 
 /// Returns every operation visible to `role`.
@@ -298,6 +303,48 @@ fn outcome_prop(description: &str) -> Value {
         "type": "string",
         "enum": ["success", "partial", "blocked"],
         "description": description
+    })
+}
+
+fn memory_contribution_prop() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Optional atomic project-memory entry recorded in the same transaction. Keep secrets, tokens, and provider quota/diagnostics out of summary.",
+        "properties": {
+            "kind": {
+                "type": "string",
+                "enum": ["decision", "finding", "attempt", "verification"],
+                "description": "Memory record kind"
+            },
+            "topic": {
+                "type": "string",
+                "enum": ["requirement", "choice", "change", "risk", "test", "gap"],
+                "description": "Memory record topic"
+            },
+            "summary": text_prop("Optional plain-text summary (at most 1024 UTF-8 bytes; no secrets, tokens, or quota/diagnostic output)"),
+            "basis": {
+                "type": "string",
+                "enum": ["reported", "observed"],
+                "description": "Author-declared epistemic basis (default reported; observed means author-observed, never host-verified)"
+            },
+            "limitation": {
+                "type": "string",
+                "enum": ["unknown", "partial", "sample", "environment", "none_stated"],
+                "description": "Known scope limitation (default unknown)"
+            },
+            "attempt": {
+                "type": "string",
+                "enum": ["tried", "failed", "succeeded", "cancelled"],
+                "description": "Attempt status (required when kind is attempt; omitted for other kinds)"
+            },
+            "verdict": {
+                "type": "string",
+                "enum": ["pass", "fail", "inconclusive", "not_run"],
+                "description": "Verification verdict (required when kind is verification; omitted for other kinds)"
+            }
+        },
+        "required": ["kind", "topic"]
     })
 }
 
@@ -394,7 +441,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
             );
             let mut schema = json!({
                 "name": "task_new",
-                "description": "Create and route a task: by `tier` and `role` (defaults to `worker`), as a tier-less feature to leads (`role: \"lead\"`, Chief only) or image designer (`role: \"designer\"`), or directly to one member with `to`. Use `needs` for prerequisite tasks and `after` to continue a worker's archived session. Members work in the project's folder.",
+                "description": "Create and route a task: by `tier` and `role` (defaults to `worker`), as a tier-less feature to leads (`role: \"lead\"`, Chief only) or image designer (`role: \"designer\"`), or directly to one member with `to`. Use `needs` for blocking prerequisite tasks, `checks` for up to 8 non-blocking review/inspection target IDs, `blind` for CF4 host/board/memory isolation only (shared workspace files, external tools, and personal harness memory lie outside CF4's host boundary), and `after` to continue a worker's archived session. Members work in the project's folder.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -404,6 +451,8 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                         "role": { "type": "string", "enum": task_role_words(role), "description": "Who does it: lead owns a feature end-to-end (Chief only, no tier); worker changes files; frontend builds UI; architect is the Architect / Advisor: researches, compares options and recommends a design, read-only unless asked for design documents, contracts or scaffolding; reviewer reviews and reports; tester tests; designer generates images (no tier). Defaults to worker." },
                         "to": text_prop("A member's name, to give it to that member instead. Cannot be combined with `tier` or `after`."),
                         "needs": { "type": "array", "items": { "type": "string" }, "description": "Optional prerequisite tasks (e.g. [\"T-12\", \"T-19\"]) that must finish before this task starts: IDs returned by the board, which are not consecutive; create prerequisite tasks in an earlier call" },
+                        "checks": { "type": "array", "items": { "type": "string" }, "description": "Optional non-blocking review/inspection target task IDs (at most 8, e.g. [\"T-1\", \"T-2\"]); never holds dispatch" },
+                        "blind": { "type": "boolean", "description": "Optional blind-task isolation (default false). Enforces CF4 host/board/memory isolation only; shared workspace files, external tools, and personal harness memory lie outside CF4's host boundary. Cannot be combined with `after` or standing roles." },
                         "after": text_prop(&after)
                     },
                     "required": ["title", "brief"]
@@ -442,7 +491,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }
         "task_edit" => json!({
             "name": "task_edit",
-            "description": "Correct a task's brief, its needs, or both, in one change, while it is in the backlog or in line (`lined`): a task you own only. `needs` replaces every need, and `[]` clears them; leave out what stays as it is. A task continuing another (`after`) keeps it in its needs while it is unfinished. To add to a brief instead, `say` to the task.",
+            "description": "Correct a task's brief, needs, or non-blocking checks, in one change, while it is in the backlog or in line (`lined`): a task you own only. `needs` and `checks` replace their whole list, and `[]` clears them; leave out what stays as it is. A task continuing another (`after`) keeps it in its needs while it is unfinished. To add to a brief instead, `say` to the task.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -452,6 +501,11 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Every task (e.g. [\"T-3\"]) it needs from now on, replacing the old; [] clears them"
+                    },
+                    "checks": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Every non-blocking review/inspection target task ID (at most 8, e.g. [\"T-1\"]), replacing the old; [] clears them"
                     }
                 },
                 "required": ["task_id"]
@@ -487,25 +541,27 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         "task_finish" => match role {
             MemberRole::Lead => json!({
                 "name": "task_finish",
-                "description": "Finish a feature of yours: summarize what was asked, what changed, what you verified and how, and any remaining gap. Its single result goes to the Chief, freeing you for the next feature. Optional `outcome` records whether the work is `success` (default), `partial`, or `blocked`; non-success outcomes hold dependent tasks until resolved.",
+                "description": "Finish a feature of yours: summarize what was asked, what changed, what you verified and how, and any remaining gap. Its single result goes to the Chief, freeing you for the next feature. Optional `outcome` records whether the work is `success` (default), `partial`, or `blocked`; non-success outcomes hold dependent tasks until resolved. Optional `memory` atomically saves a project-memory entry.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "task_id": text_prop("The feature (T-<n>): needed when one was sent back to you; omit for the one you hold"),
                         "result": text_prop("Complete summary of what changed, what you verified, and any gap"),
-                        "outcome": outcome_prop("How the work came out: success (default), partial, or blocked. Partial and blocked hold dependent tasks until resolved.")
+                        "outcome": outcome_prop("How the work came out: success (default), partial, or blocked. Partial and blocked hold dependent tasks until resolved."),
+                        "memory": memory_contribution_prop()
                     },
                     "required": ["result"]
                 }
             }),
             _ => json!({
                 "name": "task_finish",
-                "description": "Report the result of the task you hold: summarize what you changed or found, how you verified it, and any remaining gap. Optional `outcome` records whether the work is `success` (default), `partial`, or `blocked`.",
+                "description": "Report the result of the task you hold: summarize what you changed or found, how you verified it, and any remaining gap. Optional `outcome` records whether the work is `success` (default), `partial`, or `blocked`. Optional `memory` atomically saves a project-memory entry.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "result": text_prop("Your complete task result (concise summary, verification, or findings)"),
-                        "outcome": outcome_prop("How the work came out: success (default), partial, or blocked.")
+                        "outcome": outcome_prop("How the work came out: success (default), partial, or blocked."),
+                        "memory": memory_contribution_prop()
                     },
                     "required": ["result"]
                 }
@@ -537,13 +593,14 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }),
         "task_check" => json!({
             "name": "task_check",
-            "description": "Record what you verified yourself of a lead's finished feature: it is shown checked. Optional `outcome` confirms or overrides the feature's outcome (`success`, `partial`, or `blocked`); omit to preserve what the lead reported. Setting `success` releases waiting dependents; `partial` or `blocked` holds them.",
+            "description": "Record what you verified yourself of a lead's finished feature: it is shown checked. Optional `outcome` confirms or overrides the feature's outcome (`success`, `partial`, or `blocked`); omit to preserve what the lead reported. Setting `success` releases waiting dependents; `partial` or `blocked` holds them. Optional `memory` atomically saves a project-memory entry.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "task_id": text_prop("The feature (T-<n>)"),
                     "what": text_prop("What you verified yourself, and how"),
-                    "outcome": outcome_prop("Optional outcome override: success, partial, or blocked. Omit to preserve what the lead reported.")
+                    "outcome": outcome_prop("Optional outcome override: success, partial, or blocked. Omit to preserve what the lead reported."),
+                    "memory": memory_contribution_prop()
                 },
                 "required": ["task_id", "what"]
             }
@@ -681,6 +738,81 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                 "required": ["message_id", "body"]
             }
         }),
+        "memory_search" => json!({
+            "name": "memory_search",
+            "description": "Search this project's CF4 Memory using diacritic- and case-normalized lexical search with strict filters (`task_id`, `kind`, `topic`, `id`, `history`). Default limit is 5 (max 20). Denied on blind or unclassified tasks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": text_prop("Optional free-text search query (at most 256 bytes, 12 terms)"),
+                    "task_id": text_prop("Optional source task filter (T-<n>)"),
+                    "kind": {
+                        "type": "string",
+                        "enum": ["decision", "finding", "attempt", "verification"],
+                        "description": "Optional memory kind filter"
+                    },
+                    "topic": {
+                        "type": "string",
+                        "enum": ["requirement", "choice", "change", "risk", "test", "gap"],
+                        "description": "Optional memory topic filter"
+                    },
+                    "id": text_prop("Optional exact memory record handle (M-<n>)"),
+                    "history": {
+                        "type": "boolean",
+                        "description": "Include superseded and cancelled memory entries alongside current memory (never raw board history; default false)"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 20,
+                        "description": "Maximum hits to return (default 5, max 20)"
+                    }
+                }
+            }
+        }),
+        "memory_save" => json!({
+            "name": "memory_save",
+            "description": "Save an explicit project-scoped CF4 Memory entry (plain-text summary at most 1024 UTF-8 bytes; keep secrets, tokens, and provider quota/diagnostics out). Returns a non-sensitive confirmation handle without echoing summary.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["decision", "finding", "attempt", "verification"],
+                        "description": "Memory record kind"
+                    },
+                    "topic": {
+                        "type": "string",
+                        "enum": ["requirement", "choice", "change", "risk", "test", "gap"],
+                        "description": "Memory record topic"
+                    },
+                    "summary": text_prop("Optional plain-text summary (at most 1024 UTF-8 bytes; no secrets, tokens, or quota/diagnostic output)"),
+                    "basis": {
+                        "type": "string",
+                        "enum": ["reported", "observed"],
+                        "description": "Author-declared epistemic basis (default reported; observed means author-observed, never host-verified)"
+                    },
+                    "limitation": {
+                        "type": "string",
+                        "enum": ["unknown", "partial", "sample", "environment", "none_stated"],
+                        "description": "Known scope limitation (default unknown)"
+                    },
+                    "attempt": {
+                        "type": "string",
+                        "enum": ["tried", "failed", "succeeded", "cancelled"],
+                        "description": "Attempt status (required when kind is attempt; omitted for other kinds)"
+                    },
+                    "verdict": {
+                        "type": "string",
+                        "enum": ["pass", "fail", "inconclusive", "not_run"],
+                        "description": "Verification verdict (required when kind is verification; omitted for other kinds)"
+                    },
+                    "task_id": text_prop("Optional source task (T-<n>); defaults to project scope for Chief, sole open feature for Lead, or own scoped task for taking roles"),
+                    "supersedes": text_prop("Optional earlier memory handle (M-<n>) that this record supersedes")
+                },
+                "required": ["kind", "topic"]
+            }
+        }),
         other => unreachable!("unknown catalog tool: {other}"),
     }
 }
@@ -774,6 +906,200 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
             })
             .transpose()
     };
+    let json_type_name = |val: &Value| match val {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    };
+    let need_no_echo = |key: &str| match arguments.get(key) {
+        None | Some(Value::Null) => {
+            Err(CatalogError::new(CatalogError::MISSING_ARGUMENT, format!("{name} needs {key}")))
+        }
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(other) => Err(CatalogError::new(
+            CatalogError::INVALID_ARGUMENT,
+            format!("{name}'s {key} must be a string; got {}. Nothing was done.", json_type_name(other)),
+        )),
+    };
+    let may_no_echo = |key: &str| match arguments.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(other) => Err(CatalogError::new(
+            CatalogError::INVALID_ARGUMENT,
+            format!("{name}'s {key} must be a string; got {}. Nothing was done.", json_type_name(other)),
+        )),
+    };
+    let may_bool_no_echo = |key: &str| match arguments.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(other) => Err(CatalogError::new(
+            CatalogError::INVALID_ARGUMENT,
+            format!("{name}'s {key} must be a boolean; got {}. Nothing was done.", json_type_name(other)),
+        )),
+    };
+    let may_positive_no_echo = |key: &str| match arguments.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(num)) => match num.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0) {
+            Some(n) => Ok(Some(n)),
+            None => Err(CatalogError::new(
+                CatalogError::INVALID_ARGUMENT,
+                format!("{name}'s {key} must be a positive integer. Nothing was done."),
+            )),
+        },
+        Some(other) => Err(CatalogError::new(
+            CatalogError::INVALID_ARGUMENT,
+            format!("{name}'s {key} must be a positive integer; got {}. Nothing was done.", json_type_name(other)),
+        )),
+    };
+    let may_string_list_keep_empty_no_echo = |key: &str| match arguments.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item.as_str() {
+                    Some(text) if cf_proto::board::parse_label('T', text.trim()).is_some() => {
+                        out.push(text.trim().to_owned());
+                    }
+                    Some(_) => {
+                        return Err(CatalogError::new(
+                            CatalogError::INVALID_ARGUMENT,
+                            format!(
+                                "{name}'s {key} must be an array of valid task IDs like [\"T-1\"]. Nothing was done."
+                            ),
+                        ));
+                    }
+                    None => {
+                        return Err(CatalogError::new(
+                            CatalogError::INVALID_ARGUMENT,
+                            format!(
+                                "{name}'s {key} must be an array of task IDs like [\"T-1\"]; got element of type {}. \
+                                 Nothing was done.",
+                                json_type_name(item)
+                            ),
+                        ));
+                    }
+                }
+            }
+            Ok(Some(out))
+        }
+        Some(other) => Err(CatalogError::new(
+            CatalogError::INVALID_ARGUMENT,
+            format!(
+                "{name}'s {key} must be an array of task IDs like [\"T-1\"]; got {}. Nothing was done.",
+                json_type_name(other)
+            ),
+        )),
+    };
+    let may_string_list_no_echo =
+        |key: &str| may_string_list_keep_empty_no_echo(key).map(|list| list.filter(|ids| !ids.is_empty()));
+    let may_task_id_no_echo = |key: &str| match may_no_echo(key)? {
+        None => Ok(None),
+        Some(text) if cf_proto::board::parse_label('T', text.trim()).is_some() => Ok(Some(text.trim().to_owned())),
+        Some(_) => Err(CatalogError::new(
+            CatalogError::INVALID_ARGUMENT,
+            format!("{name}'s {key} must be a valid task ID like T-1. Nothing was done."),
+        )),
+    };
+    let may_memory_handle_no_echo = |key: &str| match may_no_echo(key)? {
+        None => Ok(None),
+        Some(text) if cf_proto::parse_memory_label(text.trim()).is_some() => Ok(Some(text.trim().to_owned())),
+        Some(_) => Err(CatalogError::new(
+            CatalogError::INVALID_ARGUMENT,
+            format!("{name}'s {key} must be a valid memory handle like M-1. Nothing was done."),
+        )),
+    };
+    let parse_kind = |word: &str| {
+        MemoryKind::from_word(word).ok_or_else(|| {
+            CatalogError::new(
+                CatalogError::INVALID_ARGUMENT,
+                "a memory kind must be one of: decision, finding, attempt, verification",
+            )
+        })
+    };
+    let parse_topic = |word: &str| {
+        MemoryTopic::from_word(word).ok_or_else(|| {
+            CatalogError::new(
+                CatalogError::INVALID_ARGUMENT,
+                "a memory topic must be one of: requirement, choice, change, risk, test, gap",
+            )
+        })
+    };
+    let parse_basis = |word: &str| {
+        MemoryBasis::from_word(word).ok_or_else(|| {
+            CatalogError::new(CatalogError::INVALID_ARGUMENT, "a memory basis must be one of: reported, observed")
+        })
+    };
+    let parse_limitation = |word: &str| {
+        MemoryLimitation::from_word(word).ok_or_else(|| {
+            CatalogError::new(
+                CatalogError::INVALID_ARGUMENT,
+                "a memory limitation must be one of: unknown, partial, sample, environment, none_stated",
+            )
+        })
+    };
+    let parse_attempt = |word: &str| {
+        MemoryAttempt::from_word(word).ok_or_else(|| {
+            CatalogError::new(
+                CatalogError::INVALID_ARGUMENT,
+                "a memory attempt status must be one of: tried, failed, succeeded, cancelled",
+            )
+        })
+    };
+    let parse_verdict = |word: &str| {
+        MemoryVerdict::from_word(word).ok_or_else(|| {
+            CatalogError::new(
+                CatalogError::INVALID_ARGUMENT,
+                "a memory verdict must be one of: pass, fail, inconclusive, not_run",
+            )
+        })
+    };
+    let may_memory_contribution = || -> Result<Option<MemoryContribution>, CatalogError> {
+        let obj = match arguments.get("memory") {
+            None | Some(Value::Null) => return Ok(None),
+            Some(Value::Object(map)) => map,
+            Some(other) => {
+                return Err(CatalogError::new(
+                    CatalogError::INVALID_ARGUMENT,
+                    format!("{name}'s memory must be a JSON object; got {}. Nothing was done.", json_type_name(other)),
+                ));
+            }
+        };
+        for key in obj.keys() {
+            if !matches!(key.as_str(), "kind" | "topic" | "summary" | "basis" | "limitation" | "attempt" | "verdict") {
+                return Err(CatalogError::new(
+                    CatalogError::INVALID_ARGUMENT,
+                    format!(
+                        "{name}'s memory has an unknown field (allowed fields: kind, topic, summary, basis, \
+                         limitation, attempt, verdict). Nothing was done."
+                    ),
+                ));
+            }
+        }
+        let field_str = |key: &str| match obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text.clone())),
+            Some(other) => Err(CatalogError::new(
+                CatalogError::INVALID_ARGUMENT,
+                format!("{name}'s memory.{key} must be a string; got {}. Nothing was done.", json_type_name(other)),
+            )),
+        };
+        let kind_word = field_str("kind")?
+            .ok_or_else(|| CatalogError::new(CatalogError::MISSING_ARGUMENT, format!("{name}'s memory needs kind")))?;
+        let topic_word = field_str("topic")?
+            .ok_or_else(|| CatalogError::new(CatalogError::MISSING_ARGUMENT, format!("{name}'s memory needs topic")))?;
+        Ok(Some(MemoryContribution {
+            kind: parse_kind(&kind_word)?,
+            topic: parse_topic(&topic_word)?,
+            summary: field_str("summary")?,
+            basis: field_str("basis")?.as_deref().map(parse_basis).transpose()?,
+            limitation: field_str("limitation")?.as_deref().map(parse_limitation).transpose()?,
+            attempt: field_str("attempt")?.as_deref().map(parse_attempt).transpose()?,
+            verdict: field_str("verdict")?.as_deref().map(parse_verdict).transpose()?,
+        }))
+    };
 
     Ok(match name {
         "inbox_read" => BoardCall::Inbox,
@@ -856,17 +1182,24 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
             needs: may_string_list("needs")?,
             after: may("after")?,
             for_feature: may("for_feature")?,
+            checks: may_string_list_no_echo("checks")?,
+            blind: may_bool_no_echo("blind")?,
         },
         "task_assign" => BoardCall::TaskAssign { task_id: need("task_id")?, member: need("member")? },
         "task_edit" => {
-            let (task_id, brief, needs) = (need("task_id")?, may("brief")?, may_string_list_keep_empty("needs")?);
-            if brief.is_none() && needs.is_none() {
+            let (task_id, brief, needs, checks) = (
+                need("task_id")?,
+                may("brief")?,
+                may_string_list_keep_empty("needs")?,
+                may_string_list_keep_empty_no_echo("checks")?,
+            );
+            if brief.is_none() && needs.is_none() && checks.is_none() {
                 return Err(CatalogError::new(
                     CatalogError::MISSING_ARGUMENT,
-                    format!("{name} needs brief, needs, or both. Nothing was done."),
+                    format!("{name} needs brief, needs, checks, or any combination. Nothing was done."),
                 ));
             }
-            BoardCall::TaskEdit { task_id, brief, needs }
+            BoardCall::TaskEdit { task_id, brief, needs, checks }
         }
         "task_show" => {
             let task_id = if matches!(role, MemberRole::Chief | MemberRole::Counsel) {
@@ -876,20 +1209,46 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
             };
             BoardCall::TaskShow { task_id }
         }
-        "task_finish" => {
-            BoardCall::TaskFinish { task_id: may("task_id")?, result: need("result")?, outcome: may_outcome()? }
-        }
+        "task_finish" => BoardCall::TaskFinish {
+            task_id: may("task_id")?,
+            result: need("result")?,
+            outcome: may_outcome()?,
+            memory: may_memory_contribution()?,
+        },
         "task_accept" => BoardCall::TaskAccept { task_id: need("task_id")?, outcome: may_outcome()? },
         "task_rework" => BoardCall::TaskRework { task_id: need("task_id")?, note: need("note")? },
-        "task_check" => {
-            BoardCall::TaskCheck { task_id: need("task_id")?, what: need("what")?, outcome: may_outcome()? }
-        }
+        "task_check" => BoardCall::TaskCheck {
+            task_id: need("task_id")?,
+            what: need("what")?,
+            outcome: may_outcome()?,
+            memory: may_memory_contribution()?,
+        },
         "task_cancel" => BoardCall::TaskCancel { task_id: need("task_id")?, reason: may("reason")? },
         "team_use_backup" => BoardCall::MemberToBackup { name: need("name")?, now: may_bool("now")? },
         "answer" => BoardCall::Answer { message_id: need("message_id")?, body: need("body")? },
         "ask" => BoardCall::Ask { question: need("question")?, task_id: may("task_id")? },
         "say" => BoardCall::Say { to: need("to")?, body: need("body")?, task_id: may("task_id")? },
         "message_revise" => BoardCall::MessageRevise { message_id: need("message_id")?, body: need("body")? },
+        "memory_search" => BoardCall::MemorySearch {
+            query: may_no_echo("query")?.filter(|q| !q.trim().is_empty()),
+            task_id: may_task_id_no_echo("task_id")?,
+            kind: may_no_echo("kind")?.as_deref().map(parse_kind).transpose()?,
+            topic: may_no_echo("topic")?.as_deref().map(parse_topic).transpose()?,
+            handle: may_memory_handle_no_echo("id")?,
+            history: may_bool_no_echo("history")?,
+            limit: may_positive_no_echo("limit")?,
+        },
+        "memory_save" => BoardCall::MemorySave {
+            kind: parse_kind(&need_no_echo("kind")?)?,
+            topic: parse_topic(&need_no_echo("topic")?)?,
+            summary: may_no_echo("summary")?,
+            basis: may_no_echo("basis")?.as_deref().map(parse_basis).transpose()?,
+            limitation: may_no_echo("limitation")?.as_deref().map(parse_limitation).transpose()?,
+            attempt: may_no_echo("attempt")?.as_deref().map(parse_attempt).transpose()?,
+            verdict: may_no_echo("verdict")?.as_deref().map(parse_verdict).transpose()?,
+            task_id: may_task_id_no_echo("task_id")?,
+            supersedes: may_memory_handle_no_echo("supersedes")?,
+        },
         other => {
             return Err(CatalogError::new(
                 CatalogError::UNKNOWN_TOOL,
@@ -1087,6 +1446,180 @@ mod tests {
                 vec!["message", "revise", "m-4", "Check auth.rs first."],
                 json!({ "message_id": "m-4", "body": "Check auth.rs first." }),
             ),
+            (
+                "memory_search",
+                MemberRole::Counsel,
+                vec![
+                    "memory",
+                    "search",
+                    "sqlite",
+                    "snapshot",
+                    "--task",
+                    "T-4",
+                    "--kind",
+                    "decision",
+                    "--topic",
+                    "choice",
+                    "--id",
+                    "M-2",
+                    "--history",
+                    "--limit",
+                    "10",
+                ],
+                json!({
+                    "query": "sqlite snapshot",
+                    "task_id": "T-4",
+                    "kind": "decision",
+                    "topic": "choice",
+                    "id": "M-2",
+                    "history": true,
+                    "limit": 10
+                }),
+            ),
+            (
+                "memory_save",
+                MemberRole::Worker,
+                vec![
+                    "memory",
+                    "save",
+                    "--kind",
+                    "verification",
+                    "--topic",
+                    "test",
+                    "--summary",
+                    "Auth suite passes on macOS",
+                    "--basis",
+                    "observed",
+                    "--limitation",
+                    "environment",
+                    "--verdict",
+                    "pass",
+                    "--task",
+                    "T-5",
+                    "--supersedes",
+                    "M-1",
+                ],
+                json!({
+                    "kind": "verification",
+                    "topic": "test",
+                    "summary": "Auth suite passes on macOS",
+                    "basis": "observed",
+                    "limitation": "environment",
+                    "verdict": "pass",
+                    "task_id": "T-5",
+                    "supersedes": "M-1"
+                }),
+            ),
+            (
+                "task_new",
+                MemberRole::Chief,
+                vec![
+                    "task",
+                    "new",
+                    "Blind audit",
+                    "--brief",
+                    "Review neutral criteria",
+                    "--role",
+                    "reviewer",
+                    "--tier",
+                    "standard",
+                    "--checks",
+                    "T-1,T-2",
+                    "--blind",
+                ],
+                json!({
+                    "title": "Blind audit",
+                    "brief": "Review neutral criteria",
+                    "role": "reviewer",
+                    "tier": "standard",
+                    "checks": ["T-1", "T-2"],
+                    "blind": true
+                }),
+            ),
+            (
+                "task_edit",
+                MemberRole::Chief,
+                vec!["task", "edit", "T-2", "--checks", "T-4,T-5"],
+                json!({ "task_id": "T-2", "checks": ["T-4", "T-5"] }),
+            ),
+            (
+                "task_edit",
+                MemberRole::Lead,
+                vec!["task", "edit", "T-2", "--checks", "none"],
+                json!({ "task_id": "T-2", "checks": [] }),
+            ),
+            (
+                "task_finish",
+                MemberRole::Worker,
+                vec![
+                    "task",
+                    "finish",
+                    "--outcome",
+                    "partial",
+                    "--memory",
+                    "attempt",
+                    "--topic",
+                    "gap",
+                    "--summary",
+                    "Retry loop timed out on mock",
+                    "--basis",
+                    "observed",
+                    "--limitation",
+                    "sample",
+                    "--attempt",
+                    "failed",
+                    "Partial progress recorded",
+                ],
+                json!({
+                    "result": "Partial progress recorded",
+                    "outcome": "partial",
+                    "memory": {
+                        "kind": "attempt",
+                        "topic": "gap",
+                        "summary": "Retry loop timed out on mock",
+                        "basis": "observed",
+                        "limitation": "sample",
+                        "attempt": "failed"
+                    }
+                }),
+            ),
+            (
+                "task_check",
+                MemberRole::Chief,
+                vec![
+                    "task",
+                    "check",
+                    "T-9",
+                    "--outcome",
+                    "success",
+                    "--memory",
+                    "verification",
+                    "--topic",
+                    "test",
+                    "--summary",
+                    "Integration tests green",
+                    "--basis",
+                    "observed",
+                    "--limitation",
+                    "none_stated",
+                    "--verdict",
+                    "pass",
+                    "Verified feature T-9",
+                ],
+                json!({
+                    "task_id": "T-9",
+                    "what": "Verified feature T-9",
+                    "outcome": "success",
+                    "memory": {
+                        "kind": "verification",
+                        "topic": "test",
+                        "summary": "Integration tests green",
+                        "basis": "observed",
+                        "limitation": "none_stated",
+                        "verdict": "pass"
+                    }
+                }),
+            ),
         ];
 
         // Every operation declared in OPERATIONS must be covered in the parity matrix above.
@@ -1182,7 +1715,7 @@ mod tests {
         assert!(cli(&["task", "edit", "T-2", "--needs", "T-3,"]).is_err());
         let err = call_for(MemberRole::Chief, "task_edit", &json!({ "task_id": "T-2" })).unwrap_err();
         assert_eq!(err.code, CatalogError::MISSING_ARGUMENT, "{err:?}");
-        assert!(err.message.contains("brief, needs, or both"), "{err:?}");
+        assert!(err.message.contains("brief, needs, checks"), "{err:?}");
         let err = call_for(MemberRole::Chief, "task_edit", &json!({ "task_id": "T-2", "needs": [""] })).unwrap_err();
         assert_eq!(err.code, CatalogError::INVALID_ARGUMENT, "{err:?}");
         // The person's `--brief -` and `--file` are read as `task new`'s are.
@@ -1195,7 +1728,8 @@ mod tests {
             crate::args::Command::Call(BoardCall::TaskEdit {
                 task_id: "T-2".to_owned(),
                 brief: Some(String::new()),
-                needs: Some(Vec::new())
+                needs: Some(Vec::new()),
+                checks: None,
             })
         );
         // Neither channel offers it to a role that does not coordinate.
@@ -1259,12 +1793,15 @@ mod tests {
                         "messages_log",
                         "task_show",
                         "say",
-                        "message_revise"
+                        "message_revise",
+                        "memory_search",
                     ]
                 );
             } else {
                 assert!(!list.iter().any(|t| t["name"] == "messages_log"), "{role:?} must not expose messages_log");
                 assert!(!list.iter().any(|t| t["name"] == "message_revise"), "{role:?} must not expose message_revise");
+                assert!(list.iter().any(|t| t["name"] == "memory_search"), "{role:?} must expose memory_search");
+                assert!(list.iter().any(|t| t["name"] == "memory_save"), "{role:?} must expose memory_save");
             }
             for tool in list {
                 let desc = tool["description"].as_str().unwrap();
@@ -1599,5 +2136,113 @@ mod tests {
         // `@advisor` stays a name a task may be given to.
         let named = call_for(MemberRole::Lead, "task_new", &json!({"title": "t", "brief": "b", "to": "advisor"}));
         assert!(matches!(named, Ok(BoardCall::TaskNew { assignee: Some(ref to), role: None, .. }) if to == "advisor"));
+    }
+
+    /// Blocker 5 & Polish 11 (`T-1500`): malformed MCP memory/summary payloads NEVER echo raw
+    /// malformed values in error messages, and `memory_search` explicitly documents `--history` as
+    /// superseded and cancelled memory entries alongside current memory (never raw board history).
+    #[test]
+    fn t1500_b5_p11_mcp_memory_validation_never_echoes_values_and_history_wording_is_explicit() {
+        let sentinel = "SECRET_CANARY_DO_NOT_ECHO_999";
+        let bad_calls = [
+            (MemberRole::Chief, "memory_save", json!({ "kind": "finding", "topic": "risk", "summary": [sentinel] })),
+            (
+                MemberRole::Chief,
+                "memory_save",
+                json!({ "kind": "finding", "topic": "risk", "summary": { "leak": sentinel } }),
+            ),
+            (MemberRole::Chief, "memory_save", json!({ "kind": sentinel, "topic": "risk" })),
+            (MemberRole::Chief, "memory_save", json!({ "kind": "finding", "topic": sentinel })),
+            (MemberRole::Chief, "memory_save", json!({ "kind": "finding", "topic": "risk", "basis": sentinel })),
+            (MemberRole::Chief, "memory_save", json!({ "kind": "finding", "topic": "risk", "limitation": sentinel })),
+            (MemberRole::Chief, "memory_save", json!({ "kind": "attempt", "topic": "change", "attempt": sentinel })),
+            (MemberRole::Chief, "memory_save", json!({ "kind": "verification", "topic": "test", "verdict": sentinel })),
+            (MemberRole::Worker, "task_finish", json!({ "result": "done", "memory": sentinel })),
+            (
+                MemberRole::Worker,
+                "task_finish",
+                json!({ "result": "done", "memory": { "kind": "finding", "topic": "risk", "summary": [sentinel] } }),
+            ),
+            (
+                MemberRole::Worker,
+                "task_finish",
+                json!({ "result": "done", "memory": { "kind": "finding", "topic": "risk", "SECRET_KEY_CANARY": sentinel } }),
+            ),
+            (MemberRole::Chief, "task_check", json!({ "task_id": "T-1", "what": "ok", "memory": [sentinel] })),
+            (
+                MemberRole::Chief,
+                "task_check",
+                json!({ "task_id": "T-1", "what": "ok", "memory": { "kind": "verification", "topic": "test", "verdict": sentinel } }),
+            ),
+        ];
+        for (role, tool, args) in bad_calls {
+            let err = call_for(role, tool, &args).unwrap_err();
+            assert_eq!(err.code, CatalogError::INVALID_ARGUMENT, "{tool}: {err:?}");
+            assert!(!err.message.contains(sentinel), "{tool} echoed malformed value: {}", err.message);
+            assert!(!err.message.contains("SECRET_KEY_CANARY"), "{tool} echoed unknown key: {}", err.message);
+        }
+
+        // Verify `memory_search` MCP schema explicitly states `--history` semantics.
+        let tools = tools_for(MemberRole::Chief);
+        let mem_search = tools.as_array().unwrap().iter().find(|t| t["name"] == "memory_search").unwrap();
+        let hist_desc = mem_search["inputSchema"]["properties"]["history"]["description"].as_str().unwrap();
+        assert!(
+            hist_desc.contains("superseded and cancelled memory entries alongside current memory")
+                && hist_desc.contains("never raw board history"),
+            "unexpected history schema description: {hist_desc}"
+        );
+    }
+
+    /// Finding 3 (`T-1506`): ALL W2B MCP arguments (`memory_search.{history,limit}`,
+    /// `task_new.{checks,blind}`, `task_edit.checks`, plus `memory_save`, `task_finish.memory`,
+    /// `task_check.memory`) must use type-only no-echo validation so malformed raw JSON keys/values
+    /// never leak into MCP error messages.
+    #[test]
+    fn t1506_b5_all_w2b_mcp_arguments_validate_without_echoing_canaries() {
+        let canaries = ["PRIVATE_KEY_CANARY", "SECRET_KEY", "VALUE_CANARY"];
+        let bad_calls = [
+            (MemberRole::Chief, "memory_search", json!({ "history": { "PRIVATE_KEY_CANARY": "VALUE_CANARY" } })),
+            (MemberRole::Chief, "memory_search", json!({ "limit": ["VALUE_CANARY"] })),
+            (MemberRole::Chief, "memory_search", json!({ "limit": 0 })),
+            (MemberRole::Chief, "memory_search", json!({ "limit": -7 })),
+            (
+                MemberRole::Chief,
+                "task_new",
+                json!({ "title": "t", "brief": "b", "checks": { "SECRET_KEY": "VALUE_CANARY" } }),
+            ),
+            (
+                MemberRole::Chief,
+                "task_new",
+                json!({ "title": "t", "brief": "b", "checks": [{ "SECRET_KEY": "VALUE_CANARY" }] }),
+            ),
+            (MemberRole::Chief, "task_new", json!({ "title": "t", "brief": "b", "blind": "VALUE_CANARY" })),
+            (MemberRole::Chief, "task_edit", json!({ "task_id": "T-1", "checks": { "SECRET_KEY": "VALUE_CANARY" } })),
+            (
+                MemberRole::Chief,
+                "task_edit",
+                json!({ "task_id": "T-1", "checks": [{ "PRIVATE_KEY_CANARY": "VALUE_CANARY" }] }),
+            ),
+            (MemberRole::Chief, "memory_search", json!({ "id": "VALUE_CANARY" })),
+            (MemberRole::Chief, "memory_search", json!({ "task_id": "VALUE_CANARY" })),
+            (
+                MemberRole::Chief,
+                "memory_save",
+                json!({ "kind": "finding", "topic": "risk", "supersedes": "VALUE_CANARY" }),
+            ),
+            (
+                MemberRole::Chief,
+                "memory_save",
+                json!({ "kind": "finding", "topic": "risk", "task_id": "VALUE_CANARY" }),
+            ),
+            (MemberRole::Chief, "task_new", json!({ "title": "t", "brief": "b", "checks": ["VALUE_CANARY"] })),
+            (MemberRole::Chief, "task_edit", json!({ "task_id": "T-1", "checks": ["VALUE_CANARY"] })),
+        ];
+        for (role, tool, args) in bad_calls {
+            let err = call_for(role, tool, &args).unwrap_err();
+            assert_eq!(err.code, CatalogError::INVALID_ARGUMENT, "{tool}: {err:?}");
+            for canary in canaries {
+                assert!(!err.message.contains(canary), "{tool} echoed canary {canary:?}: {}", err.message);
+            }
+        }
     }
 }

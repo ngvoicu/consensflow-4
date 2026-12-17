@@ -1264,6 +1264,80 @@ mod qm04 {
         assert_eq!(ledger.unread_for_member(e.seat).unwrap().len(), 1);
     }
 
+    #[tokio::test]
+    async fn t1506_blind_provider_refusal_with_resume_backup_holds_without_moving() {
+        for mid_stop in [false, true] {
+            let mut e = Ends::new(MemberRole::Worker);
+            let ledger = e.rt.board.ledger();
+            let initial = e.key.task.unwrap();
+            e.rt.board.task_cancel(&Caller::Person, &e.project, initial, None).unwrap();
+            // Clear any messages from the cancelled initial setup task before testing.
+            let owner_caller = Caller::Member(ledger.member(e.owner).unwrap().unwrap());
+            let blind =
+                e.rt.board
+                    .task_new_given_with_options(
+                        &owner_caller,
+                        &e.project,
+                        "Blind audit",
+                        "Review module independently.",
+                        "seat",
+                        None,
+                        cf_engine::TaskNewOptions { blind: true, ..Default::default() },
+                    )
+                    .unwrap();
+            assert_eq!(blind.assignee, Some(e.seat));
+            assert_eq!(blind.blind, Some(true));
+            e.key = PaneKey { member: e.seat, task: Some(blind.id) };
+
+            let b = backup(&e);
+            if !mid_stop {
+                // Preconfigure backup with a conversation/resume argument (`Stand` recognizes `"pick-up"`).
+                ledger.member_change(b.id, "stand", None, None, None, &["pick-up".to_owned()]).unwrap();
+            }
+            let owner_unread_before = ledger.unread_for_member(e.owner).unwrap().len();
+            let pane = e.pane(e.key);
+            if mid_stop {
+                // Backup gains a resume flag mid-stop before `move_refused_task_with_said` commits.
+                during_stop(&e, &pane, || {
+                    ledger.member_change(b.id, "stand", None, None, None, &["pick-up".to_owned()]).unwrap();
+                });
+            } else {
+                fail(&e, &pane);
+                pane.assert_ended();
+            }
+
+            let after = ledger.task(blind.id).unwrap().unwrap();
+            assert_eq!(after.assignee, Some(e.seat), "mid_stop={mid_stop}: assignee must stay on primary");
+            assert!(after.told, "mid_stop={mid_stop}: coordinator must be notified once");
+            assert!(ledger.task_held(blind.id).unwrap(), "mid_stop={mid_stop}: task must be held");
+            let fact = ledger.task_refusal(blind.id).unwrap().unwrap();
+            assert_eq!(
+                fact.coverage,
+                RefusalCoverage::Held(HeldWhy::BackupHeld(cf_ledger::BackupHold::Other)),
+                "mid_stop={mid_stop}: refusal must be Held, never Moved"
+            );
+            assert!(
+                ledger.pending_handoff_get(blind.id).unwrap().is_none(),
+                "mid_stop={mid_stop}: no pending handoff stage may remain"
+            );
+            assert!(
+                ledger.latest_stop(e.seat, Some(blind.id)).unwrap().unwrap().proven_at_ms.is_some(),
+                "mid_stop={mid_stop}: primary stop must be proven"
+            );
+            assert_eq!(
+                ledger.unread_for_member(e.owner).unwrap().len(),
+                owner_unread_before + 1,
+                "mid_stop={mid_stop}: coordinator must receive exactly one refusal notice"
+            );
+            assert!(
+                ledger.unread_for_member(b.id).unwrap().is_empty(),
+                "mid_stop={mid_stop}: backup must receive ZERO messages"
+            );
+            assert!(ledger.open_task_of(b.id).unwrap().is_none(), "mid_stop={mid_stop}: backup must hold no open task");
+            assert!(e.launches().is_empty(), "mid_stop={mid_stop}: backup must never be launched");
+        }
+    }
+
     /// `ARCH-03` (T-987): the board gave up on a worker's terminal, which runs no more, and its
     /// automatic move ends what the member's earlier terminals left: one of them, unnamed, is not
     /// confirmed gone. The move is held and its owner told once. While that end is not confirmed,

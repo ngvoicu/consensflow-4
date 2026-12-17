@@ -98,6 +98,9 @@ fn apply_text_source(invocation: &mut Invocation, cwd: &Path, input: &mut dyn Bu
             } => {
                 *replacement = args::replacement_rules(&text)?;
             }
+            BoardCall::MemorySave { summary, .. } => {
+                *summary = Some(require_non_empty("the memory summary")?);
+            }
             _ => {}
         }
     }
@@ -280,15 +283,41 @@ struct Need {
     refused_again: &'static str,
 }
 
-/// What a call needs a host to advertise beyond its protocol. A Counsel's draft revised, or
-/// approved as of the revision reviewed, goes only to a host with `message-revise` (`T-606`): one
-/// of before would drop `reviewed`, and could send what the person did not review. A partial or
-/// blocked task outcome goes only to a host with `task-outcomes`: one of before would drop
-/// `outcome` and record a success. A project is archived or restored only by a host with
-/// `project-archive`: one of before does not know either call.
-fn needs_of(call: &BoardCall) -> Option<Need> {
+/// What capabilities a call needs a host to advertise beyond its protocol.
+///
+/// A call may require multiple capabilities simultaneously (for example, `TaskFinish` or
+/// `TaskCheck` with both a non-success `outcome` and an attached `memory` contribution needs BOTH
+/// `task-outcomes` and `project-memory`). EVERY required capability is verified before sending
+/// (for both read-only and durable calls) and again after reconnect before replay.
+fn needs_of(call: &BoardCall) -> Vec<Need> {
+    let mut needs = Vec::new();
+    let project_memory = || Need {
+        capability: cf_proto::PROJECT_MEMORY_CAPABILITY,
+        refused: "this host does not support project memory (it is of a ConsensFlow from before project memory): \
+                  nothing was sent. Update ConsensFlow and restart its host, then try again",
+        refused_again: "it was reached again, but no longer supports project memory: nothing was sent again, and \
+                        whether the first try was done is not known (see cf4 memory search). Update ConsensFlow \
+                        and restart its host before trying again",
+    };
+    let task_outcomes = || Need {
+        capability: "task-outcomes",
+        refused: "this host does not record partial or blocked task outcomes (it is of a ConsensFlow from \
+                  before task outcomes): nothing was sent. Update ConsensFlow and restart its host, then \
+                  try again",
+        refused_again: "it was reached again, but no longer records partial or blocked task outcomes: nothing \
+                        was sent again, and whether the first try was done is not known (see cf4 board). \
+                        Update ConsensFlow and restart its host before trying again",
+    };
+    let task_checks = || Need {
+        capability: cf_proto::TASK_CHECKS_CAPABILITY,
+        refused: "this host does not support task checks or blind tasks (it is of a ConsensFlow from before \
+                  them): nothing was sent. Update ConsensFlow and restart its host, then try again",
+        refused_again: "it was reached again, but no longer supports task checks or blind tasks: nothing was \
+                        sent again, and whether the first try was done is not known (see cf4 board). Update \
+                        ConsensFlow and restart its host before trying again",
+    };
     match call {
-        BoardCall::ProjectArchive | BoardCall::ProjectRestore => Some(Need {
+        BoardCall::ProjectArchive | BoardCall::ProjectRestore => needs.push(Need {
             capability: cf_proto::host::PROJECT_ARCHIVE_CAPABILITY,
             refused: "this host does not archive projects (it is of a ConsensFlow from before archiving): nothing \
                       was sent. Update ConsensFlow and restart its host, then try again",
@@ -296,40 +325,66 @@ fn needs_of(call: &BoardCall) -> Option<Need> {
                             whether the first try was done is not known (see cf4 project list). Update \
                             ConsensFlow and restart its host before trying again",
         }),
-        BoardCall::MessageRevise { .. } | BoardCall::MessageApprove { reviewed: Some(_), .. } => Some(Need {
+        BoardCall::MessageRevise { .. } | BoardCall::MessageApprove { reviewed: Some(_), .. } => needs.push(Need {
             capability: "message-revise",
             refused:
                 "this host does not take revised drafts (it is of a ConsensFlow from before them): nothing was sent",
             refused_again: "it was reached again, but no longer takes revised drafts: nothing was sent again, and \
                             whether the first try was done is not known (see cf4 board)",
         }),
-        BoardCall::TaskFinish { outcome: Some(TaskOutcome::Partial | TaskOutcome::Blocked), .. }
-        | BoardCall::TaskAccept { outcome: Some(TaskOutcome::Partial | TaskOutcome::Blocked), .. }
-        | BoardCall::TaskCheck { outcome: Some(TaskOutcome::Partial | TaskOutcome::Blocked), .. } => Some(Need {
-            capability: "task-outcomes",
-            refused: "this host does not record partial or blocked task outcomes (it is of a ConsensFlow from \
-                      before task outcomes): nothing was sent. Update ConsensFlow and restart its host, then \
-                      try again",
-            refused_again: "it was reached again, but no longer records partial or blocked task outcomes: nothing \
-                            was sent again, and whether the first try was done is not known (see cf4 board). \
-                            Update ConsensFlow and restart its host before trying again",
-        }),
-        _ => None,
+        BoardCall::MemorySearch { .. } | BoardCall::MemorySave { .. } => needs.push(project_memory()),
+        BoardCall::TaskFinish { outcome, memory, .. } | BoardCall::TaskCheck { outcome, memory, .. } => {
+            if matches!(outcome, Some(TaskOutcome::Partial | TaskOutcome::Blocked)) {
+                needs.push(task_outcomes());
+            }
+            if memory.is_some() {
+                needs.push(project_memory());
+            }
+        }
+        BoardCall::TaskAccept { outcome: Some(TaskOutcome::Partial | TaskOutcome::Blocked), .. } => {
+            needs.push(task_outcomes());
+        }
+        BoardCall::TaskNew { checks, blind, .. } if checks.is_some() || *blind => {
+            needs.push(task_checks());
+        }
+        BoardCall::TaskEdit { checks: Some(_), .. } => {
+            needs.push(task_checks());
+        }
+        _ => {}
     }
+    needs
 }
 
 fn host_id(client: &HostClient) -> Option<&str> {
     client.hello_info().map(|info| info.host_id.as_str()).filter(|id| !id.trim().is_empty())
 }
 
-/// Draft ids and operation receipts belong to one host. Its socket or saved machine can
-/// reach another host after a disconnect, while its own boot id can change on restart.
-fn check_draft_retry(request: &HostRequest, original: &HostClient, fresh: &HostClient) -> Result<(), CallError> {
+/// Draft ids, W2B memory/task-check/blind calls, and operation receipts belong to one host.
+/// Its socket or saved machine can reach another host after a disconnect, while its own boot id
+/// can change on restart. Require matching non-empty `host_id` on both connections before
+/// retrying (`RM-04` / `T-1500`).
+fn check_host_identity_retry(
+    request: &HostRequest,
+    original: &HostClient,
+    fresh: &HostClient,
+) -> Result<(), CallError> {
     let HostRequest::Board { call, .. } = request else { return Ok(()) };
-    let message_id = match call {
+    enum Kind<'a> {
+        Draft(&'a str),
+        MemoryRead,
+        W2bWrite,
+    }
+    let kind = match call {
         BoardCall::MessageApprove { message_id, .. }
         | BoardCall::MessageDecline { message_id, .. }
-        | BoardCall::MessageRevise { message_id, .. } => message_id,
+        | BoardCall::MessageRevise { message_id, .. } => Kind::Draft(message_id),
+        BoardCall::MemorySearch { .. } => Kind::MemoryRead,
+        BoardCall::MemorySave { .. }
+        | BoardCall::TaskFinish { memory: Some(_), .. }
+        | BoardCall::TaskCheck { memory: Some(_), .. }
+        | BoardCall::TaskNew { checks: Some(_), .. }
+        | BoardCall::TaskNew { blind: true, .. }
+        | BoardCall::TaskEdit { checks: Some(_), .. } => Kind::W2bWrite,
         _ => return Ok(()),
     };
     let why = match (host_id(original), host_id(fresh)) {
@@ -337,17 +392,28 @@ fn check_draft_retry(request: &HostRequest, original: &HostClient, fresh: &HostC
         (Some(_), Some(_)) => "the new connection reached a different host",
         _ => "the host identity could not be verified",
     };
-    let label = cf_proto::board::parse_label('m', message_id)
-        .map(cf_proto::board::message_label)
-        .unwrap_or_else(|| "<m-n>".to_owned());
-    Err(CallError::transport(
-        TransportKind::Closed,
-        format!(
-            "the connection closed before a reply and {why}. The request was not repeated. \
-             Its outcome is not known. Before trying again, run cf4 history --message {label} \
-             on the original host in the same project."
+    let message = match kind {
+        Kind::Draft(message_id) => {
+            let label = cf_proto::board::parse_label('m', message_id)
+                .map(cf_proto::board::message_label)
+                .unwrap_or_else(|| "<m-n>".to_owned());
+            format!(
+                "the connection closed before a reply and {why}. The request was not repeated. \
+                 Its outcome is not known. Before trying again, run cf4 history --message {label} \
+                 on the original host in the same project."
+            )
+        }
+        Kind::MemoryRead => format!(
+            "the connection closed before a reply and {why}. The memory search was not repeated. \
+             Verify you are connected to the original host and try again."
         ),
-    ))
+        Kind::W2bWrite => format!(
+            "the connection closed before a reply and {why}. The request was not repeated. \
+             Its outcome is not known. Verify you are connected to the original host and inspect \
+             the original board before trying again."
+        ),
+    };
+    Err(CallError::transport(TransportKind::Closed, message))
 }
 
 /// A [`Reconnect`] to the host on `socket`: of this protocol, or of any where `any` (`cf4 host stop`).
@@ -457,8 +523,8 @@ impl Line {
     /// ([`BoardCall::is_read_only`]) whose connection closes under it is sent once more, as it
     /// was, on a connection made anew, which every later call then takes: the host does what one
     /// `op_id` asks once, and answers a call it has done again with what it answered (`RM-04`);
-    /// a call that only looks changes nothing, and is sent with no `op_id` again. Draft changes
-    /// require the same known host on both connections (see [`check_draft_retry`]). Nothing else is
+    /// a call that only looks changes nothing, and is sent with no `op_id` again. Draft and W2B
+    /// calls require the same known host on both connections (see [`check_host_identity_retry`]). Nothing else is
     /// sent again: not a call that changes the board with no `op_id` (a member stopped or
     /// started, a team notice), not a refusal, not a timeout, and nothing closed under twice.
     async fn send(&self, request: HostRequest) -> Result<HostResponse, CallError> {
@@ -480,9 +546,9 @@ impl Line {
         }
         let needs = match &request {
             HostRequest::Board { call, .. } => needs_of(call),
-            _ => None,
+            _ => Vec::new(),
         };
-        if let Some(need) = needs.as_ref().filter(|need| !self.can(need.capability)) {
+        if let Some(need) = needs.iter().find(|need| !self.can(need.capability)) {
             return Err(CallError::transport(TransportKind::Unsupported, need.refused));
         }
         // A durable call's first try may have been done with its reply lost: what the try after it
@@ -501,7 +567,7 @@ impl Line {
             (Err(cf_host::ClientError::Closed), Some((request, reconnect))) => {
                 let fresh = match reconnect().await {
                     Ok((fresh, capabilities)) => {
-                        check_draft_retry(&request, &client, &fresh)?;
+                        check_host_identity_retry(&request, &client, &fresh)?;
                         *self.capabilities.borrow_mut() = capabilities;
                         Rc::new(fresh)
                     }
@@ -530,7 +596,7 @@ impl Line {
                     *kept = Rc::clone(&fresh);
                 }
                 // Reached again on a host that no longer takes it: not sent to it again.
-                if let Some(need) = needs.as_ref().filter(|need| !self.can(need.capability)) {
+                if let Some(need) = needs.iter().find(|need| !self.can(need.capability)) {
                     return Err(CallError::transport(
                         TransportKind::Unsupported,
                         format!("the host did not answer: {}; {}", cf_host::ClientError::Closed, need.refused_again),
@@ -2021,7 +2087,7 @@ mod tests {
     }
 
     fn finish(outcome: Option<TaskOutcome>) -> BoardCall {
-        BoardCall::TaskFinish { task_id: Some("T-1".to_owned()), result: "Summary.".to_owned(), outcome }
+        BoardCall::TaskFinish { task_id: Some("T-1".to_owned()), result: "Summary.".to_owned(), outcome, memory: None }
     }
 
     fn accept(outcome: Option<TaskOutcome>) -> BoardCall {
@@ -2029,7 +2095,7 @@ mod tests {
     }
 
     fn check(outcome: Option<TaskOutcome>) -> BoardCall {
-        BoardCall::TaskCheck { task_id: "T-1".to_owned(), what: "Verified.".to_owned(), outcome }
+        BoardCall::TaskCheck { task_id: "T-1".to_owned(), what: "Verified.".to_owned(), outcome, memory: None }
     }
 
     /// `T-1155`: partial/blocked outcomes on `TaskFinish`, `TaskAccept`, and `TaskCheck` go only
@@ -2174,6 +2240,273 @@ mod tests {
             );
             assert_eq!(made.get(), 1);
             assert_eq!(all(&mut heard).len(), 1, "{call:?}: not sent again");
+        }
+    }
+
+    /// Multi-capability gating (`OE-05`, `OE-06`): `project-memory` and `task-checks` are checked
+    /// before initial send (including read-only `MemorySearch`) AND after reconnect downgrade, and
+    /// combined `TaskFinish`/`TaskCheck` calls with both non-success `outcome` and `memory`
+    /// require BOTH `task-outcomes` and `project-memory`.
+    #[tokio::test]
+    async fn project_memory_task_checks_and_combined_capabilities_are_gated_before_send_and_replay() {
+        use cf_proto::{MemoryContribution, MemoryKind, MemoryTopic};
+
+        let contrib = MemoryContribution {
+            kind: MemoryKind::Finding,
+            topic: MemoryTopic::Gap,
+            summary: Some("Found edge case".to_owned()),
+            basis: None,
+            limitation: None,
+            attempt: None,
+            verdict: None,
+        };
+        let mem_search = BoardCall::MemorySearch {
+            query: Some("edge".to_owned()),
+            task_id: None,
+            kind: None,
+            topic: None,
+            handle: None,
+            history: false,
+            limit: None,
+        };
+        let mem_save = BoardCall::MemorySave {
+            kind: MemoryKind::Finding,
+            topic: MemoryTopic::Gap,
+            summary: Some("Note".to_owned()),
+            basis: None,
+            limitation: None,
+            attempt: None,
+            verdict: None,
+            task_id: None,
+            supersedes: None,
+        };
+        let task_new_checks = BoardCall::TaskNew {
+            title: "Review".to_owned(),
+            brief: "Check".to_owned(),
+            assignee: None,
+            tier: None,
+            role: None,
+            needs: None,
+            after: None,
+            for_feature: None,
+            checks: Some(vec!["T-1".to_owned()]),
+            blind: false,
+        };
+        let task_new_blind = BoardCall::TaskNew {
+            title: "Blind".to_owned(),
+            brief: "Criteria".to_owned(),
+            assignee: None,
+            tier: None,
+            role: None,
+            needs: None,
+            after: None,
+            for_feature: None,
+            checks: None,
+            blind: true,
+        };
+        let task_edit_checks = BoardCall::TaskEdit {
+            task_id: "T-2".to_owned(),
+            brief: None,
+            needs: None,
+            checks: Some(vec!["T-1".to_owned()]),
+        };
+        let finish_both = BoardCall::TaskFinish {
+            task_id: None,
+            result: "Partial".to_owned(),
+            outcome: Some(TaskOutcome::Partial),
+            memory: Some(contrib.clone()),
+        };
+        let check_both = BoardCall::TaskCheck {
+            task_id: "T-3".to_owned(),
+            what: "Blocked".to_owned(),
+            outcome: Some(TaskOutcome::Blocked),
+            memory: Some(contrib),
+        };
+
+        // 1. Host lacking `project-memory` refuses `MemorySearch`, `MemorySave`, and combined calls.
+        let (line, _, mut heard) =
+            line_advertising((Does::Answers, &["task-outcomes", "task-checks"]), (Does::Answers, &[])).await;
+        for call in [&mem_search, &mem_save, &finish_both, &check_both] {
+            let err = within_typed(&line, call.clone()).await.unwrap_err();
+            assert_eq!(err.code(), "HOST_UNSUPPORTED", "{call:?}");
+            assert!(err.message().contains("project memory") && err.message().contains("nothing was sent"));
+        }
+        assert!(all(&mut heard).is_empty());
+        // `task-checks` calls succeed on this host.
+        for call in [&task_new_checks, &task_new_blind, &task_edit_checks] {
+            assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
+        }
+        assert_eq!(all(&mut heard).len(), 3);
+
+        // 2. Host with `project-memory` alone refuses `task-checks` calls AND combined calls (missing `task-outcomes`).
+        let (line, _, mut heard) = line_advertising((Does::Answers, &["project-memory"]), (Does::Answers, &[])).await;
+        for call in [&task_new_checks, &task_new_blind, &task_edit_checks] {
+            let err = within_typed(&line, call.clone()).await.unwrap_err();
+            assert_eq!(err.code(), "HOST_UNSUPPORTED", "{call:?}");
+            assert!(err.message().contains("task checks or blind tasks"));
+        }
+        for call in [&finish_both, &check_both] {
+            let err = within_typed(&line, call.clone()).await.unwrap_err();
+            assert_eq!(err.code(), "HOST_UNSUPPORTED", "{call:?}");
+            assert!(err.message().contains("partial or blocked task outcomes"));
+        }
+        assert!(all(&mut heard).is_empty());
+        // Standalone memory calls succeed on this host (`MemorySearch` has no op_id; `MemorySave` has op_id).
+        assert_eq!(within(&line, mem_search.clone()).await, Ok(BoardReply::Heard));
+        assert_eq!(within(&line, mem_save.clone()).await, Ok(BoardReply::Heard));
+        let sent = all(&mut heard);
+        assert!(matches!(
+            &sent[..],
+            [HostRequest::Board { op_id: None, .. }, HostRequest::Board { op_id: Some(_), .. }]
+        ));
+
+        // 3. Reconnect downgrade dropping either `project-memory` OR `task-outcomes` blocks replay
+        //    of combined `TaskFinish`/`TaskCheck`, and dropping `project-memory` blocks `MemorySearch`/`MemorySave`,
+        //    and dropping `task-checks` blocks `TaskNew(blind)`/`TaskEdit(checks)`.
+        for (call, after_caps, expect_substr) in [
+            (finish_both.clone(), &["task-outcomes"][..], "no longer supports project memory"),
+            (check_both.clone(), &["project-memory"][..], "no longer records partial or blocked task outcomes"),
+            (mem_save.clone(), &[][..], "no longer supports project memory"),
+            (mem_search.clone(), &[][..], "no longer supports project memory"),
+            (task_new_blind.clone(), &["project-memory"][..], "no longer supports task checks or blind tasks"),
+            (task_edit_checks.clone(), &["project-memory"][..], "no longer supports task checks or blind tasks"),
+        ] {
+            let (line, made, mut heard) = line_between(
+                (Does::Drops, "h1", "b1", &["task-outcomes", "project-memory", "task-checks"]),
+                (Does::Answers, "h1", "b2", after_caps),
+            )
+            .await;
+            let err = within_typed(&line, call.clone()).await.unwrap_err();
+            assert_eq!(err.code(), "HOST_UNSUPPORTED", "{call:?}");
+            assert!(err.message().contains(expect_substr), "{call:?}: {}", err.message());
+            assert_eq!(made.get(), 1);
+            assert_eq!(all(&mut heard).len(), 1, "{call:?}: must not replay on downgraded host");
+        }
+
+        // 4. Reconnect with all required capabilities replays cleanly with same `op_id`.
+        let (line, made, mut heard) = line_between(
+            (Does::Drops, "h1", "b1", &["task-outcomes", "project-memory"]),
+            (Does::Answers, "h1", "b2", &["task-outcomes", "project-memory"]),
+        )
+        .await;
+        assert_eq!(within(&line, finish_both).await, Ok(BoardReply::Heard));
+        assert_eq!(made.get(), 1);
+        let asked = all(&mut heard);
+        assert!(matches!(&asked[..], [HostRequest::Board { op_id: Some(_), .. }, _]));
+        assert_eq!(asked[0], asked[1]);
+    }
+
+    /// Blocker 4 (`T-1500`): ALL W2B reads (`MemorySearch`) and writes (`MemorySave`,
+    /// `TaskFinish`/`TaskCheck` with `memory`, `TaskNew` with `checks`/`blind`, `TaskEdit` with
+    /// `checks`) require matching non-empty `host_id` across reconnect even when capabilities are
+    /// identical; different `host_id` OR absent/empty `host_id` on either connection refuses retry
+    /// cleanly without sending a second request.
+    #[tokio::test]
+    async fn t1500_b4_w2b_reads_and_writes_require_matching_non_empty_host_id_on_retry() {
+        use cf_proto::{MemoryContribution, MemoryKind, MemoryTopic};
+
+        let all_caps = &["task-outcomes", "project-memory", "task-checks"];
+        let contrib = MemoryContribution {
+            kind: MemoryKind::Finding,
+            topic: MemoryTopic::Gap,
+            summary: Some("Found gap".to_owned()),
+            basis: None,
+            limitation: None,
+            attempt: None,
+            verdict: None,
+        };
+        let w2b_calls = [
+            BoardCall::MemorySearch {
+                query: Some("gap".to_owned()),
+                task_id: None,
+                kind: None,
+                topic: None,
+                handle: None,
+                history: false,
+                limit: None,
+            },
+            BoardCall::MemorySave {
+                kind: MemoryKind::Finding,
+                topic: MemoryTopic::Gap,
+                summary: Some("Save gap".to_owned()),
+                basis: None,
+                limitation: None,
+                attempt: None,
+                verdict: None,
+                task_id: None,
+                supersedes: None,
+            },
+            BoardCall::TaskFinish {
+                task_id: None,
+                result: "Done".to_owned(),
+                outcome: None,
+                memory: Some(contrib.clone()),
+            },
+            BoardCall::TaskCheck {
+                task_id: "T-3".to_owned(),
+                what: "Checked".to_owned(),
+                outcome: None,
+                memory: Some(contrib),
+            },
+            BoardCall::TaskNew {
+                title: "Review".to_owned(),
+                brief: "Check".to_owned(),
+                assignee: None,
+                tier: None,
+                role: None,
+                needs: None,
+                after: None,
+                for_feature: None,
+                checks: Some(vec!["T-1".to_owned()]),
+                blind: false,
+            },
+            BoardCall::TaskNew {
+                title: "Blind".to_owned(),
+                brief: "Criteria".to_owned(),
+                assignee: None,
+                tier: None,
+                role: None,
+                needs: None,
+                after: None,
+                for_feature: None,
+                checks: None,
+                blind: true,
+            },
+            BoardCall::TaskEdit {
+                task_id: "T-2".to_owned(),
+                brief: None,
+                needs: None,
+                checks: Some(vec!["T-1".to_owned()]),
+            },
+        ];
+
+        for call in &w2b_calls {
+            // Different host_id with identical capabilities -> MUST refuse retry.
+            let (line, made, mut heard) =
+                line_between((Does::Drops, "host-a", "b1", all_caps), (Does::Answers, "host-b", "b2", all_caps)).await;
+            let err = within_typed(&line, call.clone()).await.unwrap_err();
+            assert_eq!(err.code(), "HOST_CLOSED", "{call:?}: {err:?}");
+            assert!(err.message().contains("different host"), "{call:?}: {}", err.message());
+            assert_eq!(made.get(), 1);
+            assert_eq!(all(&mut heard).len(), 1, "{call:?}: must NOT retry on different host");
+
+            // Absent/empty host_id on fresh OR original connection -> MUST refuse retry.
+            for (h_orig, h_fresh) in [("host-a", ""), ("", "host-a")] {
+                let (line, made, mut heard) =
+                    line_between((Does::Drops, h_orig, "b1", all_caps), (Does::Answers, h_fresh, "b2", all_caps)).await;
+                let err = within_typed(&line, call.clone()).await.unwrap_err();
+                assert_eq!(err.code(), "HOST_CLOSED", "{call:?} ({h_orig:?}->{h_fresh:?}): {err:?}");
+                assert!(err.message().contains("host identity could not be verified"), "{call:?}: {}", err.message());
+                assert_eq!(made.get(), 1);
+                assert_eq!(all(&mut heard).len(), 1, "{call:?}: must NOT retry with absent host_id");
+            }
+
+            // Same non-empty host_id across reboot (different boot_id) -> retries cleanly!
+            let (line, made, mut heard) =
+                line_between((Does::Drops, "host-a", "b1", all_caps), (Does::Answers, "host-a", "b2", all_caps)).await;
+            assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
+            assert_eq!(made.get(), 1);
+            assert_eq!(all(&mut heard).len(), 2, "{call:?}: same host_id should retry cleanly");
         }
     }
 
@@ -2441,6 +2774,8 @@ mod tests {
             result: Some("A LONG RESULT".to_owned()),
             changed_at_ms: 0,
             checked: None,
+            checks: Vec::new(),
+            blind: false,
         };
         let board = BoardReply::Board {
             board: BoardView {

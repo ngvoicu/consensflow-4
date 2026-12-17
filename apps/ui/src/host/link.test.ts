@@ -693,4 +693,135 @@ describe("a board change cut off by a dropped connection", () => {
     expect(fake.sent).toHaveLength(1);
     link.dispose();
   });
+
+  it("gates read-only memorySearch before send and gives memorySave an op_id with reconnect gating", async () => {
+    const fake = machine(["mac-a"]);
+    fake.advertise("task-checks");
+    const link = new ShellLink(fake.calls, 5);
+    await settle();
+    await expect(link.request(board({ call: "memorySearch", query: "auth" }))).rejects.toThrow(
+      /does not support project memory\. Nothing was sent/,
+    );
+    await expect(
+      link.request(board({ call: "memorySave", kind: "finding", topic: "gap", summary: "Missing check." })),
+    ).rejects.toThrow(/does not support project memory\. Nothing was sent/);
+    expect(fake.sent).toEqual([]);
+    link.dispose();
+
+    const ok = machine(["mac-a"]);
+    ok.advertise("project-memory");
+    const link2 = new ShellLink(ok.calls, 5);
+    await settle();
+    expect(await link2.request(board({ call: "memorySearch", query: "auth" }))).toEqual({ kind: "ok" });
+    expect(opIdOf(ok.sent[0])).toBeUndefined();
+
+    // Durable memorySave gets an op_id and replays once with the same op_id if project-memory persists.
+    ok.answer(
+      () => {
+        ok.say({ kind: "gone" });
+        return Promise.reject(new Error("host connection closed"));
+      },
+      () => Promise.resolve({ kind: "ok" }),
+    );
+    const saveCall: BoardCall = { call: "memorySave", kind: "decision", topic: "choice", summary: "Use metric." };
+    expect(await link2.request(board(saveCall))).toEqual({ kind: "ok" });
+    expect(ok.sent).toHaveLength(3);
+    expect(opIdOf(ok.sent[1])).toMatch(/.+/);
+    expect(opIdOf(ok.sent[2])).toBe(opIdOf(ok.sent[1]));
+
+    // Reconnect without project-memory refuses replay cleanly.
+    ok.answer(() => {
+      ok.advertise("task-checks");
+      ok.say({ kind: "gone" });
+      return Promise.reject(new Error("host connection closed"));
+    });
+    await expect(link2.request(board(saveCall))).rejects.toThrow(/could not confirm whether the memory entry was saved/i);
+    expect(ok.sent).toHaveLength(4);
+    link2.dispose();
+  });
+
+  it("gates taskNew checks/blind and taskEdit checks on task-checks before send and replay", async () => {
+    const fake = machine(["mac-a"]);
+    fake.advertise("project-memory");
+    const link = new ShellLink(fake.calls, 5);
+    await settle();
+    const gated: BoardCall[] = [
+      { call: "taskNew", title: "Review", brief: "Check", assignee: null, tier: null, role: null, checks: ["T-1"] },
+      { call: "taskNew", title: "Blind", brief: "Check", assignee: null, tier: null, role: null, blind: true },
+      { call: "taskEdit", task_id: "T-2", checks: [] },
+    ];
+    for (const call of gated) {
+      await expect(link.request(board(call))).rejects.toThrow(/does not support check references or blind tasks/);
+    }
+    expect(fake.sent).toEqual([]);
+    // Plain taskNew / taskEdit without checks/blind still go through without task-checks.
+    await link.request(board({ call: "taskNew", title: "Plain", brief: "Go", assignee: null, tier: null, role: null }));
+    await link.request(board({ call: "taskEdit", task_id: "T-2", brief: "Updated" }));
+    expect(fake.sent).toHaveLength(2);
+    link.dispose();
+
+    const replay = machine(["mac-a"]);
+    replay.advertise("task-checks");
+    const link2 = new ShellLink(replay.calls, 5);
+    await settle();
+    replay.answer(() => {
+      replay.advertise("project-memory");
+      replay.say({ kind: "gone" });
+      return Promise.reject(new Error("host connection closed"));
+    });
+    await expect(
+      link2.request(board({ call: "taskEdit", task_id: "T-2", checks: ["T-1"] })),
+    ).rejects.toThrow(/could not confirm whether the task was updated/i);
+    expect(replay.sent).toHaveLength(1);
+    link2.dispose();
+  });
+
+  it("requires ALL capabilities on combined taskFinish and taskCheck calls before send and replay", async () => {
+    const memory = { kind: "verification" as const, topic: "test" as const, verdict: "fail" as const };
+    const calls: BoardCall[] = [
+      { call: "taskFinish", task_id: "T-1", result: "Partial.", outcome: "partial", memory },
+      { call: "taskCheck", task_id: "T-2", what: "Checked.", outcome: "blocked", memory },
+    ];
+
+    // Missing project-memory while task-outcomes is present -> refused before send.
+    const onlyOutcomes = machine(["mac-a"]);
+    onlyOutcomes.advertise("task-outcomes");
+    const link1 = new ShellLink(onlyOutcomes.calls, 5);
+    await settle();
+    for (const call of calls) {
+      await expect(link1.request(board(call))).rejects.toThrow(/does not support project memory/);
+    }
+    expect(onlyOutcomes.sent).toEqual([]);
+    link1.dispose();
+
+    // Missing task-outcomes while project-memory is present -> refused before send.
+    const onlyMemory = machine(["mac-a"]);
+    onlyMemory.advertise("project-memory");
+    const link2 = new ShellLink(onlyMemory.calls, 5);
+    await settle();
+    for (const call of calls) {
+      await expect(link2.request(board(call))).rejects.toThrow(/does not support partial or blocked task outcomes/);
+    }
+    expect(onlyMemory.sent).toEqual([]);
+    link2.dispose();
+
+    // Both present initially -> sent; reconnect drops either capability -> replay refused.
+    for (const [dropped, pattern] of [
+      [["task-outcomes"], /could not confirm whether the task was (finished|checked) or its memory saved/i],
+      [["project-memory"], /could not confirm whether the first try was applied/i],
+    ] as const) {
+      const both = machine(["mac-a"]);
+      both.advertise("task-outcomes", "project-memory");
+      const link3 = new ShellLink(both.calls, 5);
+      await settle();
+      both.answer(() => {
+        both.advertise(...dropped);
+        both.say({ kind: "gone" });
+        return Promise.reject(new Error("host connection closed"));
+      });
+      await expect(link3.request(board(calls[0]!))).rejects.toThrow(pattern);
+      expect(both.sent).toHaveLength(1);
+      link3.dispose();
+    }
+  });
 });

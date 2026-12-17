@@ -287,6 +287,8 @@ async fn a2_no_abba_deadlock_between_task_new_and_pane_status_reports() {
             needs: None,
             after: None,
             for_feature: None,
+            checks: None,
+            blind: false,
         },
     )
     .unwrap();
@@ -331,6 +333,8 @@ async fn a2_no_abba_deadlock_between_task_new_and_pane_status_reports() {
                     needs: None,
                     after: None,
                     for_feature: None,
+                    checks: None,
+                    blind: false,
                 },
             )
             .unwrap();
@@ -2813,8 +2817,12 @@ mod links {
         let old = r.ready();
         r.status(Working);
         r.fresh_head(&old.0, "a");
-        r.call(&old.0, "finish", BoardCall::TaskFinish { task_id: None, result: "finished".into(), outcome: None })
-            .unwrap();
+        r.call(
+            &old.0,
+            "finish",
+            BoardCall::TaskFinish { task_id: None, result: "finished".into(), outcome: None, memory: None },
+        )
+        .unwrap();
         r.healthy_done();
         let task_id = cf_proto::board::task_label(r.key.task.unwrap());
         r.rt.handle(None, Some(&r.project.slug), None, None, BoardCall::TaskAccept { task_id, outcome: None }).unwrap();
@@ -3173,7 +3181,11 @@ mod links {
         let before = r.unread();
         for (op, call, code) in [
             ("missing", BoardCall::TaskShow { task_id: Some("T-999".into()) }, "not-found"),
-            ("finish", BoardCall::TaskFinish { task_id: None, result: "done".into(), outcome: None }, "refused"),
+            (
+                "finish",
+                BoardCall::TaskFinish { task_id: None, result: "done".into(), outcome: None, memory: None },
+                "refused",
+            ),
         ] {
             assert_eq!(r.call(&conn.0, op, call).unwrap_err().code(), code);
             assert_eq!(r.state(), LinkState::Ready);

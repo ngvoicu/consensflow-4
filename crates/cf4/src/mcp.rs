@@ -370,14 +370,22 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["inbox_read", "role_read", "task_show", "task_finish", "ask", "say"]);
+        assert_eq!(
+            names,
+            ["inbox_read", "role_read", "task_show", "task_finish", "ask", "say", "memory_search", "memory_save"]
+        );
         let say = &answers[1]["result"]["tools"][5]["description"];
         assert!(say.as_str().unwrap().contains(cf_engine::text::NOTES_GO), "{say}");
         assert_eq!(answers[2]["result"]["isError"], false);
         assert_eq!(answers[2]["result"]["content"][0]["text"], "T-1  done  w1  Say hi");
         assert_eq!(
             seen,
-            vec![BoardCall::TaskFinish { task_id: None, result: "hello.txt says hi".to_owned(), outcome: None }]
+            vec![BoardCall::TaskFinish {
+                task_id: None,
+                result: "hello.txt says hi".to_owned(),
+                outcome: None,
+                memory: None
+            }]
         );
     }
 
@@ -721,7 +729,9 @@ mod tests {
                 "team_use_backup",
                 "answer",
                 "ask",
-                "say"
+                "say",
+                "memory_search",
+                "memory_save",
             ]
         );
         // The Chief holds no task: it is not offered a way to finish one.
@@ -768,11 +778,16 @@ mod tests {
                 "team_use_backup",
                 "answer",
                 "ask",
-                "say"
+                "say",
+                "memory_search",
+                "memory_save",
             ]
         );
         assert_eq!(lead[1]["result"]["isError"], true);
-        assert_eq!(called, vec![BoardCall::TaskFinish { task_id: None, result: "x".to_owned(), outcome: None }]);
+        assert_eq!(
+            called,
+            vec![BoardCall::TaskFinish { task_id: None, result: "x".to_owned(), outcome: None, memory: None }]
+        );
         // A lead's question names the feature it is about, and its finish names the feature.
         let mut called = Vec::new();
         let ask = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ask","arguments":{"question":"Line end?","task_id":"T-1"}}});
@@ -785,7 +800,12 @@ mod tests {
             called,
             vec![
                 BoardCall::Ask { question: "Line end?".to_owned(), task_id: Some("T-1".to_owned()) },
-                BoardCall::TaskFinish { task_id: Some("T-1".to_owned()), result: "fixed".to_owned(), outcome: None }
+                BoardCall::TaskFinish {
+                    task_id: Some("T-1".to_owned()),
+                    result: "fixed".to_owned(),
+                    outcome: None,
+                    memory: None
+                }
             ]
         );
     }
@@ -1319,5 +1339,34 @@ mod tests {
         assert_eq!(t0, "m-9 is sent to w1.\nRetry taken: one retry scheduled for @w1.\n");
         assert_eq!(t1, "m-10 is sent to w1.\nRetry not taken: its stop is not confirmed yet.\n");
         assert!(!t0.contains("cf4") && !t1.contains("cf4"));
+    }
+
+    #[test]
+    fn t1506_b5_mcp_jsonrpc_w2b_validation_errors_never_echo_canaries() {
+        let canaries = ["PRIVATE_KEY_CANARY", "SECRET_KEY", "VALUE_CANARY"];
+        let lines = [
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_search","arguments":{"history":{"PRIVATE_KEY_CANARY":"VALUE_CANARY"}}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_search","arguments":{"limit":["VALUE_CANARY"]}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_new","arguments":{"title":"t","brief":"b","checks":{"SECRET_KEY":"VALUE_CANARY"}}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"task_new","arguments":{"title":"t","brief":"b","blind":"VALUE_CANARY"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"task_edit","arguments":{"task_id":"T-1","checks":{"SECRET_KEY":"VALUE_CANARY"}}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"memory_search","arguments":{"id":"VALUE_CANARY"}}}),
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"memory_search","arguments":{"task_id":"VALUE_CANARY"}}}),
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"memory_save","arguments":{"kind":"finding","topic":"risk","supersedes":"VALUE_CANARY"}}}),
+            json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"memory_save","arguments":{"kind":"finding","topic":"risk","task_id":"VALUE_CANARY"}}}),
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"task_new","arguments":{"title":"t","brief":"b","checks":["VALUE_CANARY"]}}}),
+            json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"task_edit","arguments":{"task_id":"T-1","checks":["VALUE_CANARY"]}}}),
+        ];
+        let answers = talk_as(MemberRole::Chief, &lines, &mut |call| {
+            panic!("invalid W2B MCP call should fail before reaching board: {call:?}");
+        });
+        assert_eq!(answers.len(), lines.len());
+        for (idx, answer) in answers.iter().enumerate() {
+            assert_eq!(answer["result"]["isError"], json!(true), "call {idx} must return MCP tool error");
+            let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+            for canary in canaries {
+                assert!(!text.contains(canary), "MCP error {idx} leaked canary {canary:?}: {text}");
+            }
+        }
     }
 }

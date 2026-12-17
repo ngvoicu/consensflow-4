@@ -137,6 +137,8 @@ async fn architect_advisor_retired_word_is_refused_on_every_frame_while_saved_re
         needs: None,
         after,
         for_feature: None,
+        checks: None,
+        blind: false,
     };
     let rules = BoardCall::GlobalRulesSet {
         all: None,
@@ -365,6 +367,8 @@ async fn architect_advisor_layout_44_store_of_both_old_roles_reopens_whole() {
         needs: None,
         after,
         for_feature: None,
+        checks: None,
+        blind: false,
     };
     let by_role = |title: &str, tier| as_architect(title, tier, None, None);
     let ambiguous = rt.handle(None, Some("p"), None, Some("op-no-tier"), by_role("No tier", None)).unwrap_err();
@@ -494,6 +498,8 @@ async fn architect_advisor_rules_conflict_is_held_unleaked_and_resolved_by_each_
         needs: None,
         after: None,
         for_feature: None,
+        checks: None,
+        blind: false,
     };
     for (n, call) in [new_task(None, Some(Tier::Complex)), new_task(Some("ad1"), None)].into_iter().enumerate() {
         let refused = rt.handle(None, Some("p"), None, Some(&format!("op-new-{n}")), call).unwrap_err();

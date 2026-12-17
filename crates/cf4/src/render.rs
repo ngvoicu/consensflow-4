@@ -653,6 +653,9 @@ fn task_line(task: &TaskView, members: &[MemberView], tasks: &[TaskView], reader
         (None, None) => task.continue_from.as_ref().map_or_else(|| "nobody".to_owned(), |prev| format!("after {prev}")),
     };
     let mut line = format!("{}  {}  {}  {}", task.id, task_state(task, members), holder, task.title);
+    if task.blind {
+        line.push_str("  [blind]");
+    }
     if task.state == TaskState::Lined {
         let mut waits = Vec::new();
         if let Some(needs) = &task.needs {
@@ -1926,6 +1929,12 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
                     let _ = writeln!(out, "Needs: {}", needs.join(", "));
                 }
             }
+            if !task.checks.is_empty() {
+                let _ = writeln!(out, "Checks: {}", task.checks.join(", "));
+            }
+            if task.blind {
+                let _ = writeln!(out, "Blind: yes (CF4 host/board/memory isolated)");
+            }
             let before_dispatch = matches!(task.state, TaskState::Backlog | TaskState::Lined);
             if before_dispatch && (!task.cancelled_needs.is_empty() || !task.outcome_needs.is_empty()) {
                 out.push_str(&held_needs_lines(task, channel, reader));
@@ -2140,6 +2149,90 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             }
         }
         BoardReply::Screen { text, .. } => text.clone(),
+        BoardReply::MemorySaved { saved } => {
+            let mut out = format!("Saved {} ({} · {}", saved.handle, saved.kind.word(), saved.topic.word());
+            if let Some(task) = &saved.source_task_id {
+                let _ = write!(out, " · {task}");
+            }
+            if let Some(prev) = &saved.supersedes {
+                let _ = write!(out, " · supersedes {prev}");
+            }
+            out.push_str(").\n");
+            out
+        }
+        BoardReply::MemorySearch { hits, total_matched, truncated } => {
+            if hits.is_empty() {
+                return "No matching project memory.\n".to_owned();
+            }
+            let mut out = String::new();
+            for hit in hits {
+                let r = &hit.record;
+                let scope_label = match r.scope {
+                    cf_proto::MemoryScope::Project => "project".to_owned(),
+                    cf_proto::MemoryScope::Task => match &r.source_task_id {
+                        Some(tid) if r.source_cancelled => format!("{tid} (cancelled)"),
+                        Some(tid) => tid.clone(),
+                        None if r.source_removed => "task (removed)".to_owned(),
+                        None => "task".to_owned(),
+                    },
+                };
+                let _ = writeln!(
+                    out,
+                    "{}  {} · {}  by {} ({})  scope: {}",
+                    r.handle,
+                    r.kind.word(),
+                    r.topic.word(),
+                    r.author,
+                    r.author_role,
+                    scope_label,
+                );
+                let basis_label = match r.basis {
+                    cf_proto::MemoryBasis::Observed => "author observed",
+                    cf_proto::MemoryBasis::Reported => "reported",
+                };
+                let _ = writeln!(
+                    out,
+                    "  origin: {} · basis: {basis_label} · limitation: {} · freshness: {}",
+                    r.origin.word(),
+                    r.limitation.word(),
+                    r.freshness.word(),
+                );
+                let mut status_parts = Vec::new();
+                if let Some(outcome) = r.task_outcome {
+                    status_parts.push(format!("outcome: {}", outcome.word()));
+                }
+                if let Some(attempt) = r.attempt {
+                    status_parts.push(format!("attempt: {}", attempt.word()));
+                }
+                if let Some(verdict) = r.verdict {
+                    status_parts.push(format!("verdict: {}", verdict.word()));
+                }
+                if let Some(prev) = &r.supersedes {
+                    status_parts.push(format!("supersedes: {prev}"));
+                }
+                if let Some(next) = &r.superseded_by {
+                    status_parts.push(format!("superseded by: {next}"));
+                }
+                if !status_parts.is_empty() {
+                    let _ = writeln!(out, "  {}", status_parts.join(" · "));
+                }
+                if !hit.matched_terms.is_empty() {
+                    let _ = writeln!(out, "  matched: {}", hit.matched_terms.join(", "));
+                }
+                if let Some(summary) = &r.summary {
+                    let _ = writeln!(out, "  {summary}");
+                }
+            }
+            if *truncated {
+                let _ = writeln!(
+                    out,
+                    "Showing {} of {total_matched} matching entries (pass --limit up to {} to see more).",
+                    hits.len(),
+                    cf_proto::MEMORY_SEARCH_MAX_LIMIT,
+                );
+            }
+            out
+        }
     }
 }
 
@@ -2662,6 +2755,8 @@ mod tests {
                 result: None,
                 changed_at_ms: 0,
                 checked: None,
+                checks: Vec::new(),
+                blind: false,
             }],
             unread_for_you: 2,
             change: 0,
@@ -2732,6 +2827,8 @@ mod tests {
             result: None,
             changed_at_ms: 0,
             checked: None,
+            checks: Vec::new(),
+            blind: false,
         };
         let terminal = |id: &str, running: bool, held: Option<&str>| cf_proto::TerminalView {
             task: Some(id.to_owned()),
@@ -2802,6 +2899,8 @@ mod tests {
             result: None,
             changed_at_ms: 0,
             checked: None,
+            checks: Vec::new(),
+            blind: false,
         };
         let said = reply(&BoardReply::Task { task: task.clone() });
         assert!(said.contains("It waits in line for the complex reviewer slot."), "{said}");
@@ -2885,6 +2984,8 @@ mod tests {
             result: None,
             changed_at_ms: 0,
             checked: None,
+            checks: Vec::new(),
+            blind: false,
         };
         let said = reply(&BoardReply::Task { task: routed.clone() });
         assert!(said.contains("(board pause on r1)"), "{said}");
@@ -3028,6 +3129,8 @@ mod tests {
             result: Some("THE WHOLE RESULT".to_owned()),
             changed_at_ms: 0,
             checked: None,
+            checks: Vec::new(),
+            blind: false,
         }
     }
 
@@ -3098,13 +3201,15 @@ mod tests {
                 needs: None,
                 after: None,
                 for_feature: None,
+                checks: None,
+                blind: false,
             },
             BoardCall::TaskAssign { task_id: "T-1".to_owned(), member: "w1".to_owned() },
-            BoardCall::TaskEdit { task_id: "T-1".to_owned(), brief: Some("b".to_owned()), needs: None },
-            BoardCall::TaskFinish { task_id: None, result: "r".to_owned(), outcome: None },
+            BoardCall::TaskEdit { task_id: "T-1".to_owned(), brief: Some("b".to_owned()), needs: None, checks: None },
+            BoardCall::TaskFinish { task_id: None, result: "r".to_owned(), outcome: None, memory: None },
             BoardCall::TaskAccept { task_id: "T-1".to_owned(), outcome: None },
             BoardCall::TaskRework { task_id: "T-1".to_owned(), note: "n".to_owned() },
-            BoardCall::TaskCheck { task_id: "T-1".to_owned(), what: "w".to_owned(), outcome: None },
+            BoardCall::TaskCheck { task_id: "T-1".to_owned(), what: "w".to_owned(), outcome: None, memory: None },
         ];
         for call in &changes {
             for channel in [Channel::Cli, Channel::Mcp] {
@@ -3566,6 +3671,8 @@ mod tests {
             result: None,
             changed_at_ms: 0,
             checked: None,
+            checks: Vec::new(),
+            blind: false,
         };
         assert_eq!(route_line(&base, 0), None);
         assert_eq!(route_line(&TaskView { state: TaskState::Backlog, ..base.clone() }, 0), None);
@@ -3656,7 +3763,8 @@ mod tests {
             checked: Some(cf_proto::CheckView { by: "chief".to_owned(), what: "ran it".to_owned() }),
             ..a_task()
         };
-        let call = BoardCall::TaskCheck { task_id: "T-1".to_owned(), what: "ran it".to_owned(), outcome: None };
+        let call =
+            BoardCall::TaskCheck { task_id: "T-1".to_owned(), what: "ran it".to_owned(), outcome: None, memory: None };
         let reply = BoardReply::Task { task: checked };
         // The Chief tells the user itself, in its own terminal: the board writes nothing to anyone.
         for channel in [Channel::Cli, Channel::Mcp] {
@@ -6816,5 +6924,129 @@ mod tests {
             assert_eq!(not_taken_out, "m-4 is sent to w1.\nRetry not taken: its stop is not confirmed yet.\n");
             assert!(!taken_out.contains("cf4") && !not_taken_out.contains("cf4"));
         }
+    }
+
+    #[test]
+    fn memory_search_saved_ack_and_task_checks_blind_render_honestly() {
+        use cf_proto::{
+            MemoryBasis, MemoryFreshness, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryRecordView, MemorySavedAck,
+            MemoryScope, MemorySearchHit, MemoryTopic, MemoryVerdict,
+        };
+
+        let search_reply = BoardReply::MemorySearch {
+            hits: vec![
+                MemorySearchHit {
+                    record: MemoryRecordView {
+                        handle: "M-3".to_owned(),
+                        author: "r1".to_owned(),
+                        author_role: "reviewer".to_owned(),
+                        created_at_ms: 1_000,
+                        origin: MemoryOrigin::Finish,
+                        scope: MemoryScope::Task,
+                        source_task_id: Some("T-5".to_owned()),
+                        source_removed: false,
+                        source_cancelled: true,
+                        kind: MemoryKind::Verification,
+                        topic: MemoryTopic::Test,
+                        summary: Some("Auth suite passed locally on macOS.".to_owned()),
+                        limitation: MemoryLimitation::Environment,
+                        basis: MemoryBasis::Observed,
+                        task_outcome: Some(TaskOutcome::Partial),
+                        attempt: None,
+                        verdict: Some(MemoryVerdict::Pass),
+                        supersedes: Some("M-1".to_owned()),
+                        superseded_by: None,
+                        freshness: MemoryFreshness::Unknown,
+                    },
+                    matched_terms: vec!["auth".to_owned(), "suite".to_owned()],
+                },
+                MemorySearchHit {
+                    record: MemoryRecordView {
+                        handle: "M-2".to_owned(),
+                        author: "chief".to_owned(),
+                        author_role: "chief".to_owned(),
+                        created_at_ms: 900,
+                        origin: MemoryOrigin::Save,
+                        scope: MemoryScope::Task,
+                        source_task_id: None,
+                        source_removed: true,
+                        source_cancelled: false,
+                        kind: MemoryKind::Finding,
+                        topic: MemoryTopic::Risk,
+                        summary: None,
+                        limitation: MemoryLimitation::Unknown,
+                        basis: MemoryBasis::Reported,
+                        task_outcome: None,
+                        attempt: None,
+                        verdict: None,
+                        supersedes: None,
+                        superseded_by: Some("M-4".to_owned()),
+                        freshness: MemoryFreshness::Unknown,
+                    },
+                    matched_terms: Vec::new(),
+                },
+            ],
+            total_matched: 7,
+            truncated: true,
+        };
+        let rendered = reply(&search_reply);
+        assert!(rendered.contains("M-3  verification · test  by r1 (reviewer)  scope: T-5 (cancelled)"), "{rendered}");
+        assert!(rendered.contains("basis: author observed"), "{rendered}");
+        assert!(!rendered.to_ascii_lowercase().contains("host verified"), "{rendered}");
+        assert!(rendered.contains("freshness: unknown"), "{rendered}");
+        assert!(!rendered.to_ascii_lowercase().contains("verified current"), "{rendered}");
+        assert!(rendered.contains("outcome: partial · verdict: pass · supersedes: M-1"), "{rendered}");
+        assert!(rendered.contains("matched: auth, suite"), "{rendered}");
+        assert!(rendered.contains("Auth suite passed locally on macOS."), "{rendered}");
+        assert!(rendered.contains("scope: task (removed)"), "{rendered}");
+        assert!(rendered.contains("basis: reported"), "{rendered}");
+        assert!(rendered.contains("superseded by: M-4"), "{rendered}");
+        assert!(rendered.contains("Showing 2 of 7 matching entries"), "{rendered}");
+
+        // `MemorySaved` confirmation NEVER echoes any summary.
+        let saved_reply = BoardReply::MemorySaved {
+            saved: MemorySavedAck {
+                handle: "M-9".to_owned(),
+                origin: MemoryOrigin::Save,
+                scope: MemoryScope::Task,
+                kind: MemoryKind::Decision,
+                topic: MemoryTopic::Choice,
+                source_task_id: Some("T-2".to_owned()),
+                supersedes: Some("M-8".to_owned()),
+            },
+        };
+        assert_eq!(reply(&saved_reply), "Saved M-9 (decision · choice · T-2 · supersedes M-8).\n");
+
+        // `TaskView` keeps `Needs:` and `Checks:` distinct when an ID is in both, and shows blind status.
+        let tv = TaskView {
+            id: "T-7".to_owned(),
+            title: "Independent audit".to_owned(),
+            brief: "Verify neutral criteria.".to_owned(),
+            state: TaskState::Queued,
+            assignee: Some("r1".to_owned()),
+            result: None,
+            changed_at_ms: 0,
+            checked: None,
+            routed: None,
+            assignee_role: Some(MemberRole::Reviewer),
+            parent_feature_id: None,
+            needs: Some(vec!["T-1".to_owned()]),
+            continue_from: None,
+            slot_wait: None,
+            answer_queued: false,
+            refusal: None,
+            cancelled_needs: Vec::new(),
+            owner: None,
+            caller_owns: false,
+            outcome: None,
+            outcome_needs: Vec::new(),
+            checks: vec!["T-1".to_owned(), "T-2".to_owned()],
+            blind: true,
+        };
+        let task_out = reply(&BoardReply::Task { task: tv });
+        assert!(task_out.contains("[blind]"), "{task_out}");
+        assert!(task_out.contains("Needs: T-1\n"), "{task_out}");
+        assert!(task_out.contains("Checks: T-1, T-2\n"), "{task_out}");
+        assert!(task_out.contains("Blind: yes (CF4 host/board/memory isolated)\n"), "{task_out}");
     }
 }

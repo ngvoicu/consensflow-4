@@ -83,4 +83,14 @@ outcome?: TaskOutcome,
  * Of an unfinished task's `needs`, those finished that did not come out a success: it cannot
  * start while it needs them, until its needs are edited or it is cancelled (`TO-01`).
  */
-outcomeNeeds?: Array<OutcomeNeed>, };
+outcomeNeeds?: Array<OutcomeNeed>, 
+/**
+ * Non-blocking task references (`T-<n>`) this task checks (metadata only; never gates dispatch).
+ * Omitted when empty.
+ */
+checks?: Array<string>, 
+/**
+ * Whether this task runs under persisted blind-review isolation (`tasks.blind = 1`).
+ * Omitted when false.
+ */
+blind?: boolean, };

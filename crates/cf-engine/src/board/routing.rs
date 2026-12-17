@@ -147,23 +147,53 @@ impl Board {
     /// order, preferring the first free primary (not on cooldown), else the first free unstopped
     /// backup of an instance currently on cooldown. Returns `None` when every instance is stopped
     /// or busy so the task lines up in FIFO order.
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(super) fn free_member_for(&self, project_id: i64, route: &Route) -> Result<Option<Member>, BoardError> {
+        self.free_member_for_blind(project_id, route, false).map(|(runner, _)| runner)
+    }
+
+    /// As [`Self::free_member_for`], and when `blind == true` skips any free runner whose harness
+    /// arguments explicitly name/resume a conversation, returning `(runner, saw_resume_blocked)`
+    /// so callers can refuse rather than strand a routed blind task (`B2` / T-1500).
+    pub(super) fn free_member_for_blind(
+        &self,
+        project_id: i64,
+        route: &Route,
+        blind: bool,
+    ) -> Result<(Option<Member>, Option<Member>), BoardError> {
         if route.role.effective() == MemberRole::Architect && self.has_architect_rules_conflict()? {
-            return Ok(None);
+            return Ok((None, None));
         }
         let holders = self.holders(project_id, route.role, route.tier)?;
         let mut fallback_backup = None;
+        let mut blocked_runner = None;
         for primary in &holders {
             if let Some(runner) = self.slot_runner(primary)? {
+                if blind && self.member_blocks_blind(&runner) {
+                    if blocked_runner.is_none() {
+                        blocked_runner = Some(runner);
+                    }
+                    continue;
+                }
                 if runner.id == primary.id {
-                    return Ok(Some(runner));
+                    return Ok((Some(runner), blocked_runner));
                 }
                 if fallback_backup.is_none() {
                     fallback_backup = Some(runner);
                 }
             }
         }
-        Ok(fallback_backup)
+        Ok((fallback_backup, blocked_runner))
+    }
+
+    /// Returns `true` when `member` (or its primary, if `member` is a backup) currently holds the
+    /// resolved slot for a waiting routed task `was`, used to keep `MemberChange` from adding
+    /// conversation-naming/resume args onto a member targeted by an open/lined blind task.
+    pub fn member_holds_route_slot(&self, project_id: i64, member: &Member, was: Route) -> Result<bool, BoardError> {
+        let primary = self.slot_primary_of(member)?;
+        let resolved = self.route_for(project_id, was.role, was.asked.or(was.tier))?;
+        Ok(self.holders(project_id, resolved.role, resolved.tier)?.iter().any(|h| h.id == primary.id))
     }
 
     /// Unified FIFO dispatcher for one slot (`A2-01`): if the slot (primary + backup) is free,
@@ -222,6 +252,9 @@ impl Board {
                     continue;
                 }
                 if let Some(target) = self.named_runner(&task, member, now)? {
+                    if task.blind == Some(true) && self.member_blocks_blind(&target) {
+                        continue;
+                    }
                     consider(Candidate::Named { task, target });
                     break;
                 }
@@ -234,6 +267,9 @@ impl Board {
                 primary.role.effective() == MemberRole::Architect && self.has_architect_rules_conflict()?;
             for task in self.ledger.waiting_for_a_slot(primary.project_id)? {
                 if Some(task.id) == but || !self.ledger.task_dependencies_unfinished(task.id)?.is_empty() {
+                    continue;
+                }
+                if task.blind == Some(true) && self.member_blocks_blind(&runner) {
                     continue;
                 }
                 let Some(was) = task.route else { continue };

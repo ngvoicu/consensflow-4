@@ -3,7 +3,20 @@
 use rusqlite::params;
 
 use crate::schema::{from_ms, ms};
-use crate::{Ledger, LedgerError, OperationReceipt, RunGrant};
+use crate::{Ledger, LedgerError, OperationReceipt, Project, RunGrant};
+
+/// Formats a project-incarnation-bound `operation_receipts.caller_scope` so receipts for a deleted
+/// project can be purged cleanly and never replayed by a later project reusing the same slug.
+pub fn project_incarnation_receipt_scope(project: &Project, caller_scope: &str) -> String {
+    format!("p:{}:{}:{caller_scope}", project.id, project.created_at_ms)
+}
+
+/// Exclusive half-open `[low, high)` key range covering every incarnation-bound receipt of
+/// `(project_id, created_at_ms)` on the leading column of `PRIMARY KEY (caller_scope, op_id)`.
+pub(crate) fn project_incarnation_scope_range(project_id: i64, created_at_ms: u64) -> (String, String) {
+    // ASCII ';' (0x3B) is immediately after ':' (0x3A).
+    (format!("p:{project_id}:{created_at_ms}:"), format!("p:{project_id}:{created_at_ms};"))
+}
 
 /// A held assignment reserves its reply before leaving the turn. The host supplies
 /// the blocked reply up front so an interrupted request can never become a success.

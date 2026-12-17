@@ -6,7 +6,7 @@ use rusqlite::Row;
 use crate::{Check, LedgerError, Member, Message, Party, Project, Route, Task};
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-pub const SCHEMA_VERSION: i64 = 44;
+pub const SCHEMA_VERSION: i64 = 45;
 
 /// The first layout a store is brought up from (the owner, 2026-12-01: "preserve the previous
 /// board layout before asking me to put a real project on it"). A store of it or of a later
@@ -40,6 +40,7 @@ pub(crate) const UPGRADES: &[&str] = &[
     include_str!("../upgrades/42.sql"),
     include_str!("../upgrades/43.sql"),
     include_str!("../upgrades/44.sql"),
+    include_str!("../upgrades/45.sql"),
 ];
 
 pub(crate) const SCHEMA: &str = "
@@ -124,7 +125,8 @@ CREATE TABLE tasks (
     route_asked   TEXT,
     parent_feature_id INTEGER REFERENCES tasks(id),
     continue_from_task_id INTEGER REFERENCES tasks(id),
-    outcome       TEXT CHECK (outcome IS NULL OR outcome IN ('success', 'partial', 'blocked'))
+    outcome       TEXT CHECK (outcome IS NULL OR outcome IN ('success', 'partial', 'blocked')),
+    blind         INTEGER CHECK (blind IS NULL OR blind IN (0, 1))
 );
 -- A message. To and from a member, or the person where none is named; from the board where
 -- from_board is set. read_at_ms is the receipt: the member's own read. said_unreached:
@@ -412,6 +414,39 @@ CREATE TABLE app_settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE task_checks (
+    task_id   INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    target_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    PRIMARY KEY (task_id, target_id),
+    CHECK (task_id <> target_id)
+);
+CREATE INDEX checks_by_target ON task_checks (target_id);
+CREATE TABLE project_memory (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id     INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    seq            INTEGER NOT NULL CHECK (seq > 0),
+    author_id      INTEGER REFERENCES members(id),
+    author_name    TEXT NOT NULL,
+    author_role    TEXT NOT NULL,
+    created_at_ms  INTEGER NOT NULL,
+    origin         TEXT NOT NULL CHECK (origin IN ('save', 'finish', 'check')),
+    scope          TEXT NOT NULL CHECK (scope IN ('project', 'task')),
+    source_task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    kind           TEXT NOT NULL CHECK (kind IN ('decision', 'finding', 'attempt', 'verification')),
+    topic          TEXT NOT NULL CHECK (topic IN ('requirement', 'choice', 'change', 'risk', 'test', 'gap')),
+    summary        TEXT CHECK (summary IS NULL OR length(CAST(summary AS BLOB)) BETWEEN 1 AND 1024),
+    limitation     TEXT NOT NULL DEFAULT 'unknown' CHECK (limitation IN ('unknown', 'partial', 'sample', 'environment', 'none_stated')),
+    basis          TEXT NOT NULL DEFAULT 'reported' CHECK (basis IN ('reported', 'observed')),
+    task_outcome   TEXT CHECK (task_outcome IS NULL OR task_outcome IN ('success', 'partial', 'blocked')),
+    attempt        TEXT CHECK ((kind = 'attempt' AND attempt IS NOT NULL AND attempt IN ('tried', 'failed', 'succeeded', 'cancelled')) OR (kind <> 'attempt' AND attempt IS NULL)),
+    verdict        TEXT CHECK ((kind = 'verification' AND verdict IS NOT NULL AND verdict IN ('pass', 'fail', 'inconclusive', 'not_run')) OR (kind <> 'verification' AND verdict IS NULL)),
+    supersedes_id  INTEGER UNIQUE REFERENCES project_memory(id) ON DELETE SET NULL,
+    UNIQUE (project_id, seq),
+    CHECK (scope = 'task' OR (source_task_id IS NULL AND origin = 'save'))
+);
+CREATE INDEX memory_by_project ON project_memory (project_id, created_at_ms DESC, id DESC);
+CREATE INDEX memory_by_author ON project_memory (author_id);
+CREATE INDEX memory_by_source ON project_memory (source_task_id);
 ";
 
 /// In `conversations.task_id` and `reminders.task_id`: the member's own, not a task's. Tasks are
@@ -422,13 +457,13 @@ pub(crate) const NO_TASK: i64 = 0;
 pub(crate) const THE_PERSON: i64 = 0;
 
 pub(crate) const PROJECT_COLS: &str =
-    "id, slug, name, dir, description, specs_on, specs_folder, specs_variant, archived_at_ms";
+    "id, slug, name, dir, description, specs_on, specs_folder, specs_variant, archived_at_ms, created_at_ms";
 pub(crate) const MEMBER_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped, tier, effort, \
      model_name, roles, backup_of, left_at_ms";
 pub(crate) const TASK_COLS: &str =
     "id, project_id, title, brief, state, assignee, result, nudged, told, said, given_by, updated_at_ms, \
      checked, checked_by, first_given_to, route_role, route_tier, route_asked, parent_feature_id, lined_seq, \
-     continue_from_task_id, outcome";
+     continue_from_task_id, outcome, blind";
 /// A message's columns as [`message_row`] reads them, with `$task` for the task it is about.
 macro_rules! message_cols {
     ($task:literal) => {
@@ -567,6 +602,7 @@ pub(crate) fn project_row(row: &Row<'_>) -> rusqlite::Result<Project> {
         specs_folder,
         specs_variant,
         archived: row.get::<_, Option<i64>>(8)?.is_some(),
+        created_at_ms: from_ms(row.get(9)?),
     })
 }
 
@@ -624,6 +660,12 @@ pub(crate) fn task_row(row: &Row<'_>) -> Raw<Task> {
         Ok(outcome) => outcome,
         Err(e) => return Ok(Err(e)),
     };
+    let blind = match row.get::<_, Option<i64>>(22)? {
+        None => None,
+        Some(0) => Some(false),
+        Some(1) => Some(true),
+        Some(other) => return Ok(Err(LedgerError::Unknown(format!("task blind flag {other}")))),
+    };
     let parsed_role = match route_role.as_deref() {
         Some(role) => match role_from(role) {
             Ok(role) => Some(role),
@@ -662,6 +704,7 @@ pub(crate) fn task_row(row: &Row<'_>) -> Raw<Task> {
         lined_seq,
         continue_from_task_id,
         outcome,
+        blind,
     }))
 }
 

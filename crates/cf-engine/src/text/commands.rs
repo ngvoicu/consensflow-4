@@ -64,14 +64,14 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
             op: "task_new",
             // A lead holding two or more features names the one a task is for.
             cli: if role == MemberRole::Lead {
-                "cf4 task new \"<title>\" --brief \"<text>\" [--tier <t>] [--role <r>] [--to <name>] [--needs <T-12,T-19>] [--after <T-n>] [--for <T-n>]"
+                "cf4 task new \"<title>\" --brief \"<text>\" [--tier <t>] [--role <r>] [--to <name>] [--needs <T-12,T-19>] [--after <T-n>] [--checks <T-1,T-2>] [--blind] [--for <T-n>]"
             } else {
-                "cf4 task new \"<title>\" --brief \"<text>\" [--tier <t>] [--role <r>] [--to <name>] [--needs <T-12,T-19>] [--after <T-n>]"
+                "cf4 task new \"<title>\" --brief \"<text>\" [--tier <t>] [--role <r>] [--to <name>] [--needs <T-12,T-19>] [--after <T-n>] [--checks <T-1,T-2>] [--blind]"
             },
             what: if role == MemberRole::Chief && has_leads {
-                "Create and route a task by tier/role, a feature to leads (role lead, no tier), or directly to one member."
+                "Create and route a task by tier/role, a feature to leads (role lead, no tier), or directly to one member. Optional checks link non-blocking review target IDs; blind mode enforces CF4 host/board/memory isolation only (shared workspace files, external tools, and personal harness memory lie outside CF4's host boundary)."
             } else {
-                "Create and route a task by tier/role or assign directly to one member."
+                "Create and route a task by tier/role or assign directly to one member. Optional checks link non-blocking review target IDs; blind mode enforces CF4 host/board/memory isolation only (shared workspace files, external tools, and personal harness memory lie outside CF4's host boundary)."
             },
         });
         out.push(Command {
@@ -81,8 +81,8 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
         });
         out.push(Command {
             op: "task_edit",
-            cli: "cf4 task edit <T-n> [--brief \"<text>\"] [--needs <T-12,T-19|none>]",
-            what: "Correct the brief, the needs, or both of a task you own before it is given out (backlog or in line); needs are replaced whole.",
+            cli: "cf4 task edit <T-n> [--brief \"<text>\"] [--needs <T-12,T-19|none>] [--checks <T-1,T-2|none>]",
+            what: "Correct the brief, needs, or non-blocking checks of a task you own before it is given out (backlog or in line); needs and checks are replaced whole.",
         });
     }
     out.push(match role {
@@ -106,14 +106,14 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
         out.push(if role == MemberRole::Lead {
             Command {
                 op: "task_finish",
-                cli: "cf4 task finish [T-n] [--outcome success|partial|blocked] \"<result>\"",
-                what: "Finish your feature and send its single result to the Chief (name T-n when finishing a reworked feature; optional outcome: success, partial, or blocked).",
+                cli: "cf4 task finish [T-n] [--outcome success|partial|blocked] [--memory <kind> --topic <t> [--summary \"...\"] [--basis ...] [--limitation ...] [--verdict ...] [--attempt ...]] \"<result>\"",
+                what: "Finish your feature and send its single result to the Chief (name T-n when finishing a reworked feature; optional outcome and optional atomic project-memory entry).",
             }
         } else {
             Command {
                 op: "task_finish",
-                cli: "cf4 task finish [--outcome success|partial|blocked] \"<result>\"",
-                what: "Report your finished result to your delegator (optional outcome: success, partial, or blocked).",
+                cli: "cf4 task finish [--outcome success|partial|blocked] [--memory <kind> --topic <t> [--summary \"...\"] [--basis ...] [--limitation ...] [--verdict ...] [--attempt ...]] \"<result>\"",
+                what: "Report your finished result to your delegator (optional outcome and optional atomic project-memory entry).",
             }
         });
     }
@@ -136,8 +136,8 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
     if role == MemberRole::Chief && has_leads {
         out.push(Command {
             op: "task_check",
-            cli: "cf4 task check <T-n> [--outcome success|partial|blocked] \"<what you verified>\"",
-            what: "Record what you verified of a lead's finished feature (optional outcome override: success, partial, or blocked).",
+            cli: "cf4 task check <T-n> [--outcome success|partial|blocked] [--memory <kind> --topic <t> [--summary \"...\"] [--basis ...] [--limitation ...] [--verdict ...] [--attempt ...]] \"<what you verified>\"",
+            what: "Record what you verified of a lead's finished feature (optional outcome override and optional atomic project-memory entry).",
         });
     }
     if role.coordinates() {
@@ -200,6 +200,20 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
             op: "message_revise",
             cli: "cf4 message revise <m-n> \"<text>\"",
             what: "Rewrite your own draft to the Chief in place while it awaits user approval (same id, still held; refused once approved or declined).",
+        });
+    }
+    out.push(Command {
+        op: "memory_search",
+        cli: "cf4 memory search [query] [--task T-n] [--kind <k>] [--topic <t>] [--id M-n] [--history] [--limit N]",
+        what: "Search this project's CF4 Memory (lexical search with strict filters; history includes superseded and \
+               cancelled memory entries alongside current memory, never raw board history; denied on blind or \
+               unclassified tasks).",
+    });
+    if !role.is_counsel() {
+        out.push(Command {
+            op: "memory_save",
+            cli: "cf4 memory save --kind <k> --topic <t> [--summary \"<text>\" | --summary - | --file <path>] [--basis reported|observed] [--limitation <l>] [--verdict <v>] [--attempt <a>] [--task T-n] [--supersedes M-n]",
+            what: "Save an explicit project-scoped CF4 Memory entry (plain-text summary <= 1024 bytes; keep secrets and diagnostics out).",
         });
     }
     out

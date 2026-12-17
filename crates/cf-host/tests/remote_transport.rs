@@ -193,6 +193,8 @@ async fn rm15_mandatory_hello_gate_protocol_negotiation_and_persisted_host_id() 
         "question-dismiss",
         "message-revise",
         "task-outcomes",
+        "project-memory",
+        "task-checks",
     ] {
         assert!(info1.capabilities.iter().any(|c| c == capability), "missing {capability} in {:?}", info1.capabilities);
     }
@@ -606,6 +608,8 @@ async fn rm15_local_cli_proxy_multiplexes_concurrent_clients_and_fs_browse_rpcs(
             // The remote host's capabilities reach a CLI through the proxy: `cf4` sends a
             // revision-bound approval only to a host that advertises them (`T-606`).
             assert!(info.capabilities.iter().any(|c| c == "message-revise"), "{:?}", info.capabilities);
+            assert!(info.capabilities.iter().any(|c| c == "project-memory"), "{:?}", info.capabilities);
+            assert!(info.capabilities.iter().any(|c| c == "task-checks"), "{:?}", info.capabilities);
             assert!(matches!(cli.request(HostRequest::Ping).await.unwrap(), HostResponse::Pong));
             let HostResponse::FsRoots { roots, .. } = cli.request(HostRequest::FsRoots).await.unwrap() else {
                 panic!("expected FsRoots");

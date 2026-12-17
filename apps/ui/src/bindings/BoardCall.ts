@@ -2,6 +2,13 @@
 import type { BoardTaskFilter } from "./BoardTaskFilter";
 import type { MemberRole } from "./MemberRole";
 import type { MemberSpec } from "./MemberSpec";
+import type { MemoryAttempt } from "./MemoryAttempt";
+import type { MemoryBasis } from "./MemoryBasis";
+import type { MemoryContribution } from "./MemoryContribution";
+import type { MemoryKind } from "./MemoryKind";
+import type { MemoryLimitation } from "./MemoryLimitation";
+import type { MemoryTopic } from "./MemoryTopic";
+import type { MemoryVerdict } from "./MemoryVerdict";
 import type { RoleRules } from "./RoleRules";
 import type { RulesConflictChoice } from "./RulesConflictChoice";
 import type { SpecVariant } from "./SpecVariant";
@@ -111,7 +118,16 @@ after?: string,
  * The lead's feature (`T-<n>`) this task is for: named only by a lead that holds two or
  * more features at once (one sent back beside the one in hand); with one, it is that one.
  */
-for_feature?: string, } | { "call": "taskAssign", task_id: string, member: string, } | { "call": "taskEdit", task_id: string, brief?: string, needs?: Array<string>, } | { "call": "taskShow", task_id: string | null, } | { "call": "taskAccept", task_id: string, 
+for_feature?: string, 
+/**
+ * Optional non-blocking task references (`T-<n>`) being checked (metadata only; max 8).
+ */
+checks?: Array<string>, 
+/**
+ * Persisted blind-review isolation (`tasks.blind = 1`): fresh session only, incompatible
+ * with `--after` or standing seats (`B2`).
+ */
+blind?: boolean, } | { "call": "taskAssign", task_id: string, member: string, } | { "call": "taskEdit", task_id: string, brief?: string, needs?: Array<string>, checks?: Array<string>, } | { "call": "taskShow", task_id: string | null, } | { "call": "taskAccept", task_id: string, 
 /**
  * Confirms or corrects how its work came out (`TO-01`); absent leaves it as it was said.
  */
@@ -119,11 +135,19 @@ outcome?: TaskOutcome, } | { "call": "taskRework", task_id: string, note: string
 /**
  * Confirms or corrects how the feature came out (`TO-01`); absent leaves it as it was said.
  */
-outcome?: TaskOutcome, } | { "call": "taskFinish", task_id: string | null, result: string, 
+outcome?: TaskOutcome, 
+/**
+ * Optional structured CF4 Memory contribution saved atomically with the check (`[OE-06]`).
+ */
+memory?: MemoryContribution, } | { "call": "taskFinish", task_id: string | null, result: string, 
 /**
  * How the work came out (`TO-01`); absent, a success.
  */
-outcome?: TaskOutcome, } | { "call": "taskCancel", task_id: string, reason?: string, } | { "call": "inbox" } | { "call": "forYou" } | { "call": "started" } | { "call": "teamNews", told?: string, } | { "call": "logPage", task_id?: string, before_id?: string, limit?: number, find?: string, 
+outcome?: TaskOutcome, 
+/**
+ * Optional structured CF4 Memory contribution saved atomically with the finish (`[OE-06]`).
+ */
+memory?: MemoryContribution, } | { "call": "taskCancel", task_id: string, reason?: string, } | { "call": "inbox" } | { "call": "forYou" } | { "call": "started" } | { "call": "teamNews", told?: string, } | { "call": "logPage", task_id?: string, before_id?: string, limit?: number, find?: string, 
 /**
  * Return compact single-line previews instead of full message bodies (`ITCS-01`).
  */
@@ -145,4 +169,4 @@ roles?: Array<RoleRules>, } | { "call": "globalRulesResolve", choice: RulesConfl
  * the draft as first written. Approval of any other revision is refused, and nothing is
  * sent, even with `body` (`T-606`).
  */
-reviewed?: number, } | { "call": "messageRevise", message_id: string, body: string, } | { "call": "messageDecline", message_id: string, reason?: string, } | { "call": "screen", member: string, task_id?: string, } | { "call": "counselCopy", to: string, body: string, source?: string, };
+reviewed?: number, } | { "call": "messageRevise", message_id: string, body: string, } | { "call": "messageDecline", message_id: string, reason?: string, } | { "call": "screen", member: string, task_id?: string, } | { "call": "counselCopy", to: string, body: string, source?: string, } | { "call": "memorySearch", query?: string, task_id?: string, kind?: MemoryKind, topic?: MemoryTopic, handle?: string, history?: boolean, limit?: number, } | { "call": "memorySave", kind: MemoryKind, topic: MemoryTopic, summary?: string, basis?: MemoryBasis, limitation?: MemoryLimitation, attempt?: MemoryAttempt, verdict?: MemoryVerdict, task_id?: string, supersedes?: string, };

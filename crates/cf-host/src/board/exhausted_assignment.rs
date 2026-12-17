@@ -132,6 +132,12 @@ impl BoardRuntime {
                 self.live_exhausted_proof(slot, live, now, newest, &label, &holder.name)?
             };
             let (task, holder, to, _sole) = self.board.may_assign_exhausted(caller, project, task_id, member, proof)?;
+            if task.blind == Some(true) && self.member_names_a_conversation(&to) {
+                return Err(refused(format!(
+                    "cannot assign blind task {label} to @{}: its harness arguments specify a conversation or resume flag",
+                    to.name
+                )));
+            }
             let why = proof.handoff_why();
             let now_wall = self.board.now();
             let (run, stage) = self
@@ -175,7 +181,9 @@ impl BoardRuntime {
                 owner,
             });
             self.announce(holder.id);
-            return Ok(BoardReply::Task { task: self.board.task_view(&task)? });
+            let mut reply = BoardReply::Task { task: self.board.task_view(&task)? };
+            views::strip_checks_from_reply(&mut reply);
+            return Ok(reply);
         }
 
         // Dead pane (`slot.live == None`).
@@ -228,6 +236,12 @@ impl BoardRuntime {
             }
         };
         let (task, holder, to, _sole) = self.board.may_assign_exhausted(caller, project, task_id, member, proof)?;
+        if task.blind == Some(true) && self.member_names_a_conversation(&to) {
+            return Err(refused(format!(
+                "cannot assign blind task {label} to @{}: its harness arguments specify a conversation or resume flag",
+                to.name
+            )));
+        }
         if proven_retry.is_none() && !self.end_removed_pane(key, None) {
             self.slots().entry(key).or_default().ends_unconfirmed = true;
             self.announce(holder.id);
@@ -255,7 +269,8 @@ impl BoardRuntime {
                 None => ExhaustedStage::None,
             };
             let moved = self.board.move_exhausted_task(caller, project, task.id, &to.name, proof, staged_for_move)?;
-            let reply = views::scope_reply(caller, BoardReply::Task { task: self.board.task_view(&moved)? });
+            let mut reply = views::scope_reply(caller, BoardReply::Task { task: self.board.task_view(&moved)? });
+            views::strip_checks_from_reply(&mut reply);
             if let Some((scope, op_id, digest)) = &ask.receipt {
                 ledger.operation_receipt_put(scope, op_id, digest, &json(&reply)?, now_wall)?;
             }
@@ -357,6 +372,17 @@ impl BoardRuntime {
             }
         };
         let committed = ledger.atomic(|| -> Result<(cf_ledger::Task, BoardReply), BoardError> {
+            // Re-validate conversation/resume args on the fresh target row AFTER the off-turn stop
+            // in case `MemberChange` updated `to` while the previous terminal was stopping (`B2`).
+            if let (Some(fresh_task), Some(fresh_to)) = (ledger.task(stop.task_id)?, ledger.member(stop.to_id)?) {
+                if fresh_task.blind == Some(true) && self.member_names_a_conversation(&fresh_to) {
+                    return Err(refused(format!(
+                        "cannot assign blind task {label} to @{}: its harness arguments specify a conversation or \
+                         resume flag",
+                        fresh_to.name
+                    )));
+                }
+            }
             let moved = self.board.move_exhausted_task(
                 &caller,
                 &project,
@@ -365,7 +391,8 @@ impl BoardRuntime {
                 stop.proof,
                 ExhaustedStage::Live { stage_id: stop.stage, run: &stop.run },
             )?;
-            let reply = views::scope_reply(&caller, BoardReply::Task { task: self.board.task_view(&moved)? });
+            let mut reply = views::scope_reply(&caller, BoardReply::Task { task: self.board.task_view(&moved)? });
+            views::strip_checks_from_reply(&mut reply);
             if let Some((scope, op_id, digest)) = &stop.receipt {
                 ledger.operation_receipt_put(scope, op_id, digest, &json(&reply)?, now_wall)?;
             }

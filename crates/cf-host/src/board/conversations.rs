@@ -370,6 +370,11 @@ impl BoardRuntime {
             if member.harness != launch.harness || !launch.granted(ledger)? {
                 return Ok(None);
             }
+            // Persisted `--blind` (`B2` / T-1500): NEVER adopt an externally discovered record
+            // session name onto a blind task.
+            if self.key_is_blind_task(launch.of_task) {
+                return Ok(None);
+            }
             let written = ledger.conversation_of(key.member, launch.of_task)?;
             let began = ledger.conversation_began(key.member, launch.of_task)?;
             let expected = work.known.as_ref().map(|c| (c.of.harness.clone(), c.of.name.clone()));
@@ -491,6 +496,9 @@ impl BoardRuntime {
         let ledger = self.board.ledger();
         let Ok(Some(member)) = ledger.member(key.member) else { return true };
         if member.harness != harness_id {
+            return true;
+        }
+        if self.key_is_blind_task(of_task) {
             return true;
         }
         let Some(scan) = self.harnesses.get(harness_id).and_then(|h| h.session_scan()) else { return true };

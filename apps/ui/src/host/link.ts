@@ -103,6 +103,7 @@ const DURABLE_BOARD_MUTATIONS = new Set([
   "messageRevise",
   "messageDecline",
   "counselCopy",
+  "memorySave",
 ]);
 
 /**
@@ -136,20 +137,82 @@ const archivingProjects = (done: "archived" | "restored"): Need => ({
   refusedAgain: `The reconnected host does not support archiving projects. It was not sent again; we could not confirm whether the project was ${done}.`,
 });
 
-function needOf(call: BoardCall): Need | null {
+const TASK_OUTCOMES: Need = {
+  capability: "task-outcomes",
+  refused: "This host does not support partial or blocked task outcomes. Nothing was sent.",
+  refusedAgain:
+    "The reconnected host does not support partial or blocked task outcomes. It was not sent again; we could not confirm whether the first try was applied.",
+};
+
+const PROJECT_MEMORY_SEARCH: Need = {
+  capability: "project-memory",
+  refused: "This host does not support project memory. Nothing was sent.",
+  refusedAgain: "The reconnected host does not support project memory.",
+};
+
+const PROJECT_MEMORY_SAVE: Need = {
+  capability: "project-memory",
+  refused: "This host does not support project memory. Nothing was sent.",
+  refusedAgain:
+    "The reconnected host does not support project memory. It was not sent again; we could not confirm whether the memory entry was saved.",
+};
+
+const projectMemoryAttached = (done: "finished" | "checked"): Need => ({
+  capability: "project-memory",
+  refused: "This host does not support project memory. Nothing was sent.",
+  refusedAgain: `The reconnected host does not support project memory. It was not sent again; we could not confirm whether the task was ${done} or its memory saved.`,
+});
+
+const taskChecksNeed = (done: "created" | "updated"): Need => ({
+  capability: "task-checks",
+  refused: "This host does not support check references or blind tasks. Nothing was sent.",
+  refusedAgain: `The reconnected host does not support check references or blind tasks. It was not sent again; we could not confirm whether the task was ${done}.`,
+});
+
+function needsOf(call: BoardCall): Need[] {
   switch (call.call) {
     case "questionDismiss":
-      return DISMISSING_QUESTIONS;
+      return [DISMISSING_QUESTIONS];
     case "messageRevise":
-      return REVISED_DRAFTS;
+      return [REVISED_DRAFTS];
     case "messageApprove":
-      return call.reviewed === undefined ? null : REVISED_DRAFTS;
+      return call.reviewed === undefined ? [] : [REVISED_DRAFTS];
     case "projectArchive":
-      return archivingProjects("archived");
+      return [archivingProjects("archived")];
     case "projectRestore":
-      return archivingProjects("restored");
+      return [archivingProjects("restored")];
+    case "memorySearch":
+      return [PROJECT_MEMORY_SEARCH];
+    case "memorySave":
+      return [PROJECT_MEMORY_SAVE];
+    case "taskNew":
+      return call.checks !== undefined || call.blind === true ? [taskChecksNeed("created")] : [];
+    case "taskEdit":
+      return call.checks !== undefined ? [taskChecksNeed("updated")] : [];
+    case "taskAccept":
+      return call.outcome === "partial" || call.outcome === "blocked" ? [TASK_OUTCOMES] : [];
+    case "taskFinish": {
+      const needs: Need[] = [];
+      if (call.outcome === "partial" || call.outcome === "blocked") {
+        needs.push(TASK_OUTCOMES);
+      }
+      if (call.memory !== undefined) {
+        needs.push(projectMemoryAttached("finished"));
+      }
+      return needs;
+    }
+    case "taskCheck": {
+      const needs: Need[] = [];
+      if (call.outcome === "partial" || call.outcome === "blocked") {
+        needs.push(TASK_OUTCOMES);
+      }
+      if (call.memory !== undefined) {
+        needs.push(projectMemoryAttached("checked"));
+      }
+      return needs;
+    }
     default:
-      return null;
+      return [];
   }
 }
 
@@ -242,6 +305,12 @@ export class ShellLink implements Link {
       request.op === "board" && !request.op_id && DURABLE_BOARD_MUTATIONS.has(request.call.call)
         ? { ...request, op_id: nextOpId() }
         : request;
+    if (outgoing.op === "board") {
+      const missing = this.missingNeed(outgoing.call);
+      if (missing) {
+        return Promise.reject(new Error(missing.refused));
+      }
+    }
     if (outgoing.op !== "board" || !outgoing.op_id) {
       return this.shell.request(outgoing);
     }
@@ -252,6 +321,10 @@ export class ShellLink implements Link {
     return !this.disposed && this.current.kind === "connected" && this.current.host?.capabilities?.includes(capability) === true;
   }
 
+  private missingNeed(call: BoardCall): Need | undefined {
+    return needsOf(call).find((need) => !this.hostCan(need.capability));
+  }
+
   /**
    * Sends a board change keyed by its `op_id`. When the connection drops before it is answered, it
    * is sent once more, with the same `op_id` (which the host applies only once), as soon as the link
@@ -259,9 +332,11 @@ export class ShellLink implements Link {
    * even with an error, is never sent again.
    */
   private async requestKeyed(outgoing: HostRequest): Promise<HostResponse> {
-    const need = outgoing.op === "board" ? needOf(outgoing.call) : null;
-    if (need && !this.hostCan(need.capability)) {
-      throw new Error(need.refused);
+    if (outgoing.op === "board") {
+      const missing = this.missingNeed(outgoing.call);
+      if (missing) {
+        throw new Error(missing.refused);
+      }
     }
     const connectionBefore = this.connections;
     const hostIdBefore = this.hostId;
@@ -273,8 +348,11 @@ export class ShellLink implements Link {
       }
       await this.connectedAgain(connectionBefore, hostIdBefore, error);
       // The same machine can reconnect on an older build. The first request may have reached it.
-      if (need && !this.hostCan(need.capability)) {
-        throw new Error(need.refusedAgain);
+      if (outgoing.op === "board") {
+        const missing = this.missingNeed(outgoing.call);
+        if (missing) {
+          throw new Error(missing.refusedAgain);
+        }
       }
       return this.shell.request(outgoing);
     }

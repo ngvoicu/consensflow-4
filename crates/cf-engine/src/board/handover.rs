@@ -699,6 +699,9 @@ impl Board {
         if reads_now(given) {
             return Ok(None);
         }
+        if task.blind == Some(true) {
+            return Ok(Some(text::standing_task(&task_label(task.id), &task.title, &task.brief, &[], None, channel)));
+        }
         let earlier: Vec<&str> =
             sent_back.iter().filter(|note| !reads_now(note)).map(|note| note.body.as_str()).collect();
         let reported = (task.state == TaskState::Done).then(|| task.result.as_deref().unwrap_or(""));
@@ -868,6 +871,9 @@ impl Board {
         let Some(backup) = backup else {
             return Ok(None);
         };
+        if task.blind == Some(true) && self.member_blocks_blind(&backup) {
+            return Ok(None);
+        }
         Ok(self.ledger.open_task_of(backup.id)?.is_none().then_some(backup))
     }
 
@@ -879,7 +885,14 @@ impl Board {
         {
             return Ok(Err(HeldWhy::AlreadyMoved));
         }
-        self.refusal_reserve(member)
+        let backup = match self.refusal_reserve(member)? {
+            Ok(backup) => backup,
+            Err(why) => return Ok(Err(why)),
+        };
+        if self.ledger.task(task)?.is_some_and(|t| t.blind == Some(true)) && self.member_blocks_blind(&backup) {
+            return Ok(Err(HeldWhy::BackupHeld(BackupHold::Other)));
+        }
+        Ok(Ok(backup))
     }
 
     /// The configured backup alone, ignoring historical quota rows. A
@@ -959,31 +972,36 @@ impl Board {
                 said,
                 backup_why: None,
             };
+            let hold = |why: HeldWhy| -> Result<Option<Member>, BoardError> {
+                // Consume this exact proven stage before replacing the moving
+                // fact. The coordinator's note and told bit share this commit.
+                self.ledger.pending_handoff_finish(
+                    task,
+                    stage,
+                    cf_ledger::HandoffOutcome::MoveNotCommitted,
+                    None,
+                    now,
+                )?;
+                self.ledger.refusal_end(member.id, Some(task))?;
+                self.ledger.refusal_record(&cf_ledger::Refusal {
+                    coverage: RefusalCoverage::Held(why),
+                    stage_id: None,
+                    ..fact.clone()
+                })?;
+                self.tell_of(member.id, Some(task), &Trouble::Refused(cause))?;
+                Ok(None)
+            };
             let backup = match self.refusal_backup(&member, task)? {
                 Ok(backup) if backup.id == h.to_member => backup,
-                changed => {
-                    let why = changed.err().unwrap_or(HeldWhy::BackupLeft);
-                    // Consume this exact proven stage before replacing the moving
-                    // fact. The coordinator's note and told bit share this commit.
-                    self.ledger.pending_handoff_finish(
-                        task,
-                        stage,
-                        cf_ledger::HandoffOutcome::MoveNotCommitted,
-                        None,
-                        now,
-                    )?;
-                    self.ledger.refusal_end(member.id, Some(task))?;
-                    self.ledger.refusal_record(&cf_ledger::Refusal {
-                        coverage: RefusalCoverage::Held(why),
-                        stage_id: None,
-                        ..fact.clone()
-                    })?;
-                    self.tell_of(member.id, Some(task), &Trouble::Refused(cause))?;
-                    return Ok(None);
-                }
+                changed => return hold(changed.err().unwrap_or(HeldWhy::BackupLeft)),
+            };
+            // Only commit the stage as `Moved` once the transfer itself succeeds; if transfer
+            // declines (`Ok(None)`), never mark the refusal `Moved` or discard the stage as moved.
+            let Some(moved) = self.transfer_to_backup(member.id, task, backup, &cause, Transfer::Refusal)? else {
+                return hold(HeldWhy::MoveNotCommitted);
             };
             self.ledger.pending_handoff_finish(task, stage, cf_ledger::HandoffOutcome::Moved, None, now)?;
-            self.transfer_to_backup(member.id, task, backup, &cause, Transfer::Refusal)
+            Ok(Some(moved))
         })
     }
 
@@ -1123,6 +1141,9 @@ impl Board {
             let (Some(task), Some(member)) = (self.ledger.task(task_id)?, self.ledger.member(member_id)?) else {
                 return Ok(None);
             };
+            if task.blind == Some(true) && self.member_blocks_blind(&backup) {
+                return Ok(None);
+            }
             let now = self.now();
             // Nothing of it is the member's any more: what it had not read, and its conversation.
             let unread: Vec<Message> = self
@@ -1209,6 +1230,11 @@ impl Board {
     /// reassignment, given at once ([`Board::move_held_task`]) or later from the line
     /// ([`Board::given_body`]).
     fn moved_brief(&self, task: &Task, from: &Member, how: MovedBrief) -> Result<String, BoardError> {
+        // Blind tasks emit ONLY their neutral brief — never prior worker messages, rework notes,
+        // refusal/move context, or sibling/prior task history (`B2`).
+        if task.blind == Some(true) {
+            return Ok(text::task_body(&task_label(task.id), &task.title, &task.brief));
+        }
         let history = self.task_history(task)?;
         let before = |message: &Message| how.upto.is_none_or(|upto| message.id < upto);
         // Each time a member held it, in order, with what it was told to do then: the task as
@@ -1504,6 +1530,9 @@ impl Board {
         self.ledger.atomic(|| {
             let HeldMove { task, from, to, stop } = self.held_move_current(caller, project, run, to_member, stage)?;
             let label = task_label(task.id);
+            if task.blind == Some(true) {
+                self.refuse_blind_resume_runner(Some(&label), &to)?;
+            }
             if stop.proven_at_ms.is_none() || self.ledger.stop_unproven(from.id, Some(task.id))? {
                 return refused(format!("{label} was not moved: @{}'s terminal did not confirm its stop", from.name));
             }

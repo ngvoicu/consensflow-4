@@ -134,6 +134,8 @@ fn task_with_diagnostics(id: &str, hold: BackupHold, resting: bool) -> cf_proto:
         caller_owns: true,
         outcome: None,
         outcome_needs: Vec::new(),
+        checks: Vec::new(),
+        blind: false,
     }
 }
 
@@ -866,6 +868,8 @@ mod unix_behavior {
                     needs: None,
                     after: None,
                     for_feature: None,
+                    checks: None,
+                    blind: false,
                 },
             )
             .unwrap()
@@ -952,6 +956,8 @@ mod unix_behavior {
                     needs: None,
                     after: None,
                     for_feature: None,
+                    checks: None,
+                    blind: false,
                 },
             )
             .unwrap()
@@ -1197,6 +1203,8 @@ mod unix_behavior {
                         needs: None,
                         after: None,
                         for_feature: None,
+                        checks: None,
+                        blind: false,
                     },
                 )
                 .unwrap()
@@ -1289,6 +1297,8 @@ mod unix_behavior {
                     needs: None,
                     after: None,
                     for_feature: None,
+                    checks: None,
+                    blind: false,
                 },
             )
             .unwrap()

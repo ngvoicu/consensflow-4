@@ -74,6 +74,13 @@ use crate::osc7501::Osc7501Record;
 // keeping stored `advisor` rows/receipts read-compatible via `stored_role`), up to 3 Counsel,
 // `SlotWait::RulesConflict`, typed `GlobalRulesView` conflict/origin/archive fields, and durable
 // person-only `BoardCall::GlobalRulesResolve` (`T-1479`, `v4.0.0-alpha.34`).
+// Later, additive under 23 (no bump, so an older 23 host stays usable):
+// - `"project-memory"`: project-scoped CF4 Memory (`BoardCall::MemorySearch`, `BoardCall::MemorySave`,
+//   `BoardReply::MemorySearch`, `BoardReply::MemorySaved`, and optional `memory` on `TaskFinish` /
+//   `TaskCheck`, left out of the wire when absent).
+// - `"task-checks"`: optional non-blocking `checks` on `TaskNew` / `TaskEdit` / `TaskView` (left out
+//   when absent/empty) and persisted blind-review isolation `blind` on `TaskNew` / `TaskView` (left
+//   out when false).
 pub const PROTOCOL_VERSION: u32 = 23;
 pub const MIN_PROTOCOL_VERSION: u32 = 23;
 /// Only send `MemberMcpBind` and `MemberMcpReady` to a host advertising this capability.
@@ -81,6 +88,12 @@ pub const MEMBER_MCP_CAPABILITY: &str = "member-mcp";
 /// Only send `BoardCall::ProjectArchive` and `BoardCall::ProjectRestore` to a host advertising
 /// this capability: one from before does not know them.
 pub const PROJECT_ARCHIVE_CAPABILITY: &str = "project-archive";
+/// Only send `BoardCall::MemorySearch`, `BoardCall::MemorySave`, or optional `memory` on
+/// `TaskFinish` / `TaskCheck` to a host advertising this capability.
+pub const PROJECT_MEMORY_CAPABILITY: &str = "project-memory";
+/// Only send non-blocking `checks` on `TaskNew` / `TaskEdit` or `blind: true` on `TaskNew`
+/// to a host advertising this capability.
+pub const TASK_CHECKS_CAPABILITY: &str = "task-checks";
 /// Hard ceiling on a single client request or chunked replay wire frame (1 MiB, `RM-01`/`RM-02`).
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Maximum raw byte payload inside a single `PaneAttached` / `PaneReplayChunk` replay frame (256 KiB).

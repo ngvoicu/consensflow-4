@@ -16,6 +16,7 @@ mod delivery;
 mod failover;
 mod inspection;
 mod leads;
+mod memory;
 mod messages;
 mod projects;
 mod routing;

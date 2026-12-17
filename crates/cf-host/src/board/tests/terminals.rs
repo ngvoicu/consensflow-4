@@ -3272,6 +3272,8 @@ async fn a_leads_own_task_racing_its_fire_over_the_host_either_blocks_the_fire_o
         needs: None,
         after: None,
         for_feature: None,
+        checks: None,
+        blind: false,
     };
     // lead2's task lands first: its fire is refused, naming it.
     let reply = rt.handle(Some("rg-lead2"), Some("p"), None, None, new_task()).unwrap();

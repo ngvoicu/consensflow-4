@@ -2,7 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
-use cf_proto::{BoardCall, BoardTaskFilter, MemberRole, TaskOutcome, Tier};
+use cf_proto::{
+    BoardCall, BoardTaskFilter, MemberRole, MemoryAttempt, MemoryBasis, MemoryContribution, MemoryKind,
+    MemoryLimitation, MemoryTopic, MemoryVerdict, TaskOutcome, Tier,
+};
 
 pub const USAGE: &str = "\
 cf4: the ConsensFlow board from the command line
@@ -11,9 +14,31 @@ For an agent on the team
   cf4 inbox                           read what is new for you
   cf4 role                            read your live role brief and team capabilities
   cf4 task show [T-n]                 read the task you hold (or a named task) again
-  cf4 task finish [--outcome success|partial|blocked] [\"<result>\"|-|--file <path>]
+  cf4 task finish [--outcome success|partial|blocked]
+                  [--memory <kind> --topic <t> [--summary \"<text>\"] [--basis reported|observed]
+                   [--limitation unknown|partial|sample|environment|none_stated]
+                   [--verdict pass|fail|inconclusive|not_run]
+                   [--attempt tried|failed|succeeded|cancelled]]
+                  [\"<result>\"|-|--file <path>]
                                       report your task's result (summary, verification, gaps);
-                                      --outcome defaults to success (partial/blocked holds --needs dependents)
+                                      --outcome defaults to success (partial/blocked holds --needs dependents);
+                                      optional --memory atomically records a project-memory entry
+  cf4 memory search [query] [--task <T-n>] [--kind decision|finding|attempt|verification]
+                    [--topic requirement|choice|change|risk|test|gap] [--id <M-n>]
+                    [--history] [--limit <N>]
+                                      search this project's CF4 Memory (lexical search; default limit 5,
+                                      max 20; --history includes superseded and cancelled memory entries
+                                      alongside current memory, never raw board history; denied on blind
+                                      or unclassified tasks)
+  cf4 memory save --kind <k> --topic <t> [--summary \"<text>\" | --summary - | --file <path>]
+                  [--basis reported|observed]
+                  [--limitation unknown|partial|sample|environment|none_stated]
+                  [--verdict pass|fail|inconclusive|not_run]
+                  [--attempt tried|failed|succeeded|cancelled]
+                  [--task <T-n>] [--supersedes <M-n>]
+                                      save an explicit project-scoped CF4 Memory entry (plain-text summary
+                                      at most 1024 UTF-8 bytes; keep secrets, tokens, and provider
+                                      quota/diagnostics out; Counsel cannot publish)
   cf4 ask [T-n] [\"<question>\"|-|--file <path>]
                                       ask whoever gave you your work (the Chief asks the
                                       person); a lead names the feature it is about when one
@@ -29,10 +54,14 @@ For an agent on the team
                                       goes to whoever gave you your task, whatever name you write
 
 For a lead
-  cf4 task finish [T-n] [--outcome success|partial|blocked] [\"<result>\"|-|--file <path>]
+  cf4 task finish [T-n] [--outcome success|partial|blocked]
+                  [--memory <kind> --topic <t> [--summary \"<text>\"] [--basis ...]
+                   [--limitation ...] [--verdict ...] [--attempt ...]]
+                  [\"<result>\"|-|--file <path>]
                                       finish it: its single result goes to the Chief,
                                       freeing you for your next. Name it when one was sent back;
-                                      --outcome defaults to success (partial/blocked holds --needs dependents)
+                                      --outcome defaults to success (partial/blocked holds --needs dependents);
+                                      optional --memory atomically records a project-memory entry
 
 For Counsel
   cf4 message revise <m-n> [\"<text>\"|-|--file <path>]
@@ -46,7 +75,7 @@ For the Chief, a lead, and for you
                                       tasks; --waiting shows tasks waiting on work or review)
   cf4 task new \"<title>\" [--brief \"<text>\"|- | --file <path>]
                [--to <name> | --role lead | --role designer | --tier <tier> [--role <role>]]
-               [--needs <T-12,T-19>] [--after <T-n>] [--for <T-n>]
+               [--needs <T-12,T-19>] [--checks <T-1,T-2>] [--blind] [--after <T-n>] [--for <T-n>]
                                       give it to a member by name, to the shared Lead queue
                                       (--role lead, Chief only, no tier), to the image designer
                                       (--role designer, no tier), or by tier (critical, complex,
@@ -56,9 +85,14 @@ For the Chief, a lead, and for you
                                       fanning out to free instances and queuing FIFO when busy.
                                       --needs holds the task until prerequisites finish (IDs
                                       returned by the board, which are not consecutive; create
-                                      prerequisite tasks in an earlier call); --after
-                                      continues a worker's archived session; --for names the
-                                      feature it is for, needed only by a lead holding two or more
+                                      prerequisite tasks in an earlier call); --checks links up to
+                                      8 non-blocking review/inspection target IDs (never holds
+                                      dispatch); --blind enforces CF4 host/board/memory isolation
+                                      only (shared workspace files, external tools, and personal
+                                      harness memory lie outside CF4's host boundary; cannot
+                                      combine with --after or standing roles); --after continues a
+                                      worker's archived session; --for names the feature it is for,
+                                      needed only by a lead holding two or more
   cf4 task assign <T-n> <name>        give a task in the backlog to a worker. The task's owner
                                       (whoever gave it if still a coordinator, otherwise the
                                       Chief) or the user may also reassign it while it is still
@@ -71,12 +105,12 @@ For the Chief, a lead, and for you
                                       rules, and stopped, in-progress, waiting, or
                                       protected-input tasks are refused). A question asked or a
                                       rate limit alone never makes a task assignable
-  cf4 task edit <T-n> [--brief \"<text>\"|- | --file <path>] [--needs <T-12,T-19|none>]
-                                      correct a task's brief, its needs, or both, in one change,
-                                      while it is in the backlog or in line: its owner or the
-                                      user only. --needs replaces every need (none clears them);
-                                      a task continuing another (--after) keeps it while it is
-                                      unfinished. To add to a brief, use cf4 say <T-n>
+  cf4 task edit <T-n> [--brief \"<text>\"|- | --file <path>] [--needs <T-12,T-19|none>] [--checks <T-1,T-2|none>]
+                                      correct a task's brief, needs, or non-blocking checks, in one
+                                      change, while it is in the backlog or in line: its owner or
+                                      the user only. --needs and --checks replace their whole list
+                                      (none clears them); a task continuing another (--after) keeps
+                                      it in --needs while unfinished. To add to a brief, use cf4 say <T-n>
   cf4 task show [T-n]
   cf4 task accept <T-n> [--outcome success|partial|blocked]
                                       accept a done task's result: it is finished. The work is
@@ -100,11 +134,15 @@ For the Chief, a lead, and for you
                                       while that worker holds a task the lead owns
 
 For the Chief, and for you
-  cf4 task check <T-n> [--outcome success|partial|blocked] [\"<what>\"|-|--file <path>]
+  cf4 task check <T-n> [--outcome success|partial|blocked]
+                 [--memory <kind> --topic <t> [--summary \"<text>\"] [--basis ...]
+                  [--limitation ...] [--verdict ...] [--attempt ...]]
+                 [\"<what>\"|-|--file <path>]
                                       record what you verified yourself of a lead's finished
                                       feature: it is shown checked. Optional --outcome confirms or
                                       overrides the feature's outcome (success releases held --needs
-                                      dependents; partial/blocked holds them)
+                                      dependents; partial/blocked holds them); optional --memory
+                                      atomically records a project-memory entry
 
 You only, from a terminal of your own
   cf4 screen <name> [<T-n>]           what a team member's terminal shows now: a member that
@@ -470,23 +508,69 @@ fn shape_of(verb: &[&str]) -> Shape {
         }
         ["team", "use-backup"] => Shape { switches: &["--now"], ..Shape::default() },
         ["task", "new"] => Shape {
-            values: &["--brief", "--file", "--to", "--tier", "--role", "--needs", "--after", "--for"],
+            values: &["--brief", "--file", "--to", "--tier", "--role", "--needs", "--checks", "--after", "--for"],
+            switches: &["--blind"],
             text_from: Some(2),
             ..Shape::default()
         },
-        ["task", "edit"] => Shape { values: &["--brief", "--file", "--needs"], ..Shape::default() },
+        ["task", "edit"] => Shape { values: &["--brief", "--file", "--needs", "--checks"], ..Shape::default() },
         ["ask", ..] => Shape { values: &["--file"], text_from: Some(1), ..Shape::default() },
         ["say", ..] => Shape { values: &["--task", "--file"], text_from: Some(2), ..Shape::default() },
         ["answer", ..] => Shape { values: &["--file"], text_from: Some(2), ..Shape::default() },
         ["task", "finish"] => Shape {
-            values: &["--file", "--outcome"],
+            values: &[
+                "--file",
+                "--outcome",
+                "--memory",
+                "--topic",
+                "--summary",
+                "--basis",
+                "--limitation",
+                "--verdict",
+                "--attempt",
+            ],
             text_from: Some(2),
             optional_task_before_text: true,
             ..Shape::default()
         },
         ["task", "accept"] => Shape { values: &["--outcome"], ..Shape::default() },
         ["project", "rename" | "describe"] => Shape { text_from: Some(2), ..Shape::default() },
-        ["task", "check"] => Shape { values: &["--file", "--outcome"], text_from: Some(3), ..Shape::default() },
+        ["task", "check"] => Shape {
+            values: &[
+                "--file",
+                "--outcome",
+                "--memory",
+                "--topic",
+                "--summary",
+                "--basis",
+                "--limitation",
+                "--verdict",
+                "--attempt",
+            ],
+            text_from: Some(3),
+            ..Shape::default()
+        },
+        ["memory", "search"] => Shape {
+            values: &["--task", "--kind", "--topic", "--id", "--limit"],
+            switches: &["--history"],
+            text_from: Some(2),
+            ..Shape::default()
+        },
+        ["memory", "save"] => Shape {
+            values: &[
+                "--kind",
+                "--topic",
+                "--summary",
+                "--file",
+                "--basis",
+                "--limitation",
+                "--verdict",
+                "--attempt",
+                "--task",
+                "--supersedes",
+            ],
+            ..Shape::default()
+        },
         ["task", "rework" | "cancel"] => Shape { values: &["--file"], text_from: Some(3), ..Shape::default() },
         ["message", "approve"] => Shape { values: &["--file", "--reviewed"], text_from: Some(3), ..Shape::default() },
         ["message", "decline" | "revise"] => Shape { values: &["--file"], text_from: Some(3), ..Shape::default() },
@@ -725,7 +809,7 @@ impl Line {
     /// the command's name. Never run as the command with "--help" for its text.
     fn asks_for_help(&self) -> bool {
         let named = match self.words.first().map(String::as_str) {
-            Some("project" | "team" | "task" | "host") => 2,
+            Some("project" | "team" | "task" | "host" | "memory") => 2,
             _ => 1,
         };
         self.help
@@ -805,7 +889,7 @@ fn parse_brief_or_source(brief: Option<String>, file: Option<String>) -> Result<
     Ok((brief.unwrap_or_default(), None))
 }
 
-fn parse_needs(raw: Option<String>) -> Result<Option<Vec<String>>, String> {
+fn parse_task_id_list(raw: Option<String>, flag: &str) -> Result<Option<Vec<String>>, String> {
     let Some(raw) = raw else {
         return Ok(None);
     };
@@ -813,14 +897,103 @@ fn parse_needs(raw: Option<String>) -> Result<Option<Vec<String>>, String> {
     for part in raw.split(',') {
         let trimmed = part.trim();
         if trimmed.is_empty() {
-            return Err("--needs takes comma-separated task IDs like T-12,T-19".to_owned());
+            return Err(format!("{flag} takes comma-separated task IDs like T-12,T-19"));
         }
         ids.push(trimmed.to_owned());
     }
     if ids.is_empty() {
-        return Err("--needs takes comma-separated task IDs like T-12,T-19".to_owned());
+        return Err(format!("{flag} takes comma-separated task IDs like T-12,T-19"));
     }
     Ok(Some(ids))
+}
+
+fn memory_kind_of(word: &str) -> Result<MemoryKind, String> {
+    MemoryKind::from_word(word)
+        .ok_or_else(|| format!("a memory kind is decision, finding, attempt, or verification, not {word}"))
+}
+
+fn memory_topic_of(word: &str) -> Result<MemoryTopic, String> {
+    MemoryTopic::from_word(word)
+        .ok_or_else(|| format!("a memory topic is requirement, choice, change, risk, test, or gap, not {word}"))
+}
+
+fn memory_basis_of(word: Option<String>) -> Result<Option<MemoryBasis>, String> {
+    word.map(|w| MemoryBasis::from_word(&w).ok_or_else(|| format!("a memory basis is reported or observed, not {w}")))
+        .transpose()
+}
+
+fn memory_limitation_of(word: Option<String>) -> Result<Option<MemoryLimitation>, String> {
+    word.map(|w| {
+        MemoryLimitation::from_word(&w).ok_or_else(|| {
+            format!("a memory limitation is unknown, partial, sample, environment, or none_stated, not {w}")
+        })
+    })
+    .transpose()
+}
+
+fn memory_attempt_of(word: Option<String>) -> Result<Option<MemoryAttempt>, String> {
+    word.map(|w| {
+        MemoryAttempt::from_word(&w)
+            .ok_or_else(|| format!("a memory attempt status is tried, failed, succeeded, or cancelled, not {w}"))
+    })
+    .transpose()
+}
+
+fn memory_verdict_of(word: Option<String>) -> Result<Option<MemoryVerdict>, String> {
+    word.map(|w| {
+        MemoryVerdict::from_word(&w)
+            .ok_or_else(|| format!("a memory verdict is pass, fail, inconclusive, or not_run, not {w}"))
+    })
+    .transpose()
+}
+
+fn parse_summary_or_source(
+    summary: Option<String>,
+    file: Option<String>,
+) -> Result<(Option<String>, Option<TextSource>), String> {
+    if summary.is_some() && file.is_some() {
+        return Err("pass --summary or --file, not both".to_owned());
+    }
+    if let Some(path) = file {
+        if path.trim().is_empty() {
+            return Err("--file needs a path".to_owned());
+        }
+        return Ok((None, Some(TextSource::File(PathBuf::from(path)))));
+    }
+    if summary.as_deref() == Some("-") {
+        return Ok((None, Some(TextSource::Stdin)));
+    }
+    Ok((summary, None))
+}
+
+fn parse_task_memory_flags(line: &mut Line) -> Result<Option<MemoryContribution>, String> {
+    let memory_kind = line.option("--memory");
+    let topic = line.option("--topic");
+    let summary = line.option("--summary");
+    let basis = line.option("--basis");
+    let limitation = line.option("--limitation");
+    let verdict = line.option("--verdict");
+    let attempt = line.option("--attempt");
+    let Some(kind_word) = memory_kind else {
+        if topic.is_some()
+            || summary.is_some()
+            || basis.is_some()
+            || limitation.is_some()
+            || verdict.is_some()
+            || attempt.is_some()
+        {
+            return Err("--topic, --summary, --basis, --limitation, --verdict, and --attempt require --memory <kind>"
+                .to_owned());
+        }
+        return Ok(None);
+    };
+    let kind = memory_kind_of(&kind_word)?;
+    let topic = memory_topic_of(&topic.ok_or("--memory requires --topic <requirement|choice|change|risk|test|gap>")?)?;
+    let basis = memory_basis_of(basis)?;
+    let limitation = memory_limitation_of(limitation)?;
+    let attempt = memory_attempt_of(attempt)?;
+    let verdict = memory_verdict_of(verdict)?;
+    Ok(Some(MemoryContribution { kind, topic, summary, basis, limitation, attempt, verdict }))
 }
 
 pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
@@ -1466,7 +1639,9 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             let assignee = line.option("--to");
             let tier = tier_of(line.option("--tier"))?;
             let role = line.option("--role").map(|word| role_of(Some(word))).transpose()?;
-            let needs = parse_needs(line.option("--needs"))?;
+            let needs = parse_task_id_list(line.option("--needs"), "--needs")?;
+            let checks = parse_task_id_list(line.option("--checks"), "--checks")?;
+            let blind = line.switch("--blind");
             let after = line.option("--after");
             let for_feature = line.option("--for");
             Command::Call(BoardCall::TaskNew {
@@ -1478,6 +1653,8 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 needs,
                 after,
                 for_feature,
+                checks,
+                blind,
             })
         }
         ["task", "assign"] => {
@@ -1487,8 +1664,8 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 member: one(&all, 3, "which team member")?.to_owned(),
             })
         }
-        // A brief given (inline, `-` or `--file`) replaces it; `--needs` replaces every need, and
-        // `none` (or nothing) clears them. Left out, each stays as it is.
+        // A brief given (inline, `-` or `--file`) replaces it; `--needs` and `--checks` replace
+        // their whole list, and `none` (or nothing) clears them. Left out, each stays as it is.
         ["task", "edit"] => {
             no_more(&all, 3, &written)?;
             let task_id = one(&all, 2, "which task (T-<n>)")?.to_owned();
@@ -1498,14 +1675,18 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             text_source = src;
             let needs = match line.option("--needs") {
                 Some(raw) if raw.trim().is_empty() || raw.trim().eq_ignore_ascii_case("none") => Some(Vec::new()),
-                raw => parse_needs(raw)?,
+                raw => parse_task_id_list(raw, "--needs")?,
             };
-            if !edits_brief && needs.is_none() {
+            let checks = match line.option("--checks") {
+                Some(raw) if raw.trim().is_empty() || raw.trim().eq_ignore_ascii_case("none") => Some(Vec::new()),
+                raw => parse_task_id_list(raw, "--checks")?,
+            };
+            if !edits_brief && needs.is_none() && checks.is_none() {
                 return Err("say what to edit: --brief \"<text>\" (or - or --file <path>), --needs <T-12,T-19|none>, \
-                            or both"
+                            --checks <T-1,T-2|none>, or any combination"
                     .to_owned());
             }
-            Command::Call(BoardCall::TaskEdit { task_id, brief: edits_brief.then_some(brief), needs })
+            Command::Call(BoardCall::TaskEdit { task_id, brief: edits_brief.then_some(brief), needs, checks })
         }
         // With no task named, a member's own.
         ["task", "show"] => {
@@ -1532,6 +1713,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         ["task", "check"] => {
             let file = line.option("--file");
             let outcome = outcome_of(line.option("--outcome"))?;
+            let memory = parse_task_memory_flags(&mut line)?;
             let task_id = one(&all, 2, "which feature (T-<n>)")?.to_owned();
             let (before_body, after_body): (&[String], &[String]) = if words.len() >= 3 {
                 (words.get(3..).unwrap_or(&[]), &after)
@@ -1541,7 +1723,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             let (what, src) =
                 parse_text_or_source(before_body, after_body, file, "what you verified yourself, and how", true)?;
             text_source = src;
-            Command::Call(BoardCall::TaskCheck { task_id, what, outcome })
+            Command::Call(BoardCall::TaskCheck { task_id, what, outcome, memory })
         }
         ["task", "cancel"] => {
             let file = line.option("--file");
@@ -1568,6 +1750,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         ["task", "finish"] => {
             let file = line.option("--file");
             let outcome = outcome_of(line.option("--outcome"))?;
+            let memory = parse_task_memory_flags(&mut line)?;
             // A task may be named first; without one it is the task the member holds. Named
             // before `--` only: after it every word is the result's, one that looks like a
             // task's name too.
@@ -1582,7 +1765,55 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             };
             let (result, src) = parse_text_or_source(before, &after, file, "the result", true)?;
             text_source = src;
-            Command::Call(BoardCall::TaskFinish { task_id, result, outcome })
+            Command::Call(BoardCall::TaskFinish { task_id, result, outcome, memory })
+        }
+        ["memory", "search"] => {
+            let task_id = line.option("--task");
+            let kind = line.option("--kind").map(|w| memory_kind_of(&w)).transpose()?;
+            let topic = line.option("--topic").map(|w| memory_topic_of(&w)).transpose()?;
+            let handle = line.option("--id");
+            let history = line.switch("--history");
+            let limit = match line.option("--limit") {
+                Some(raw) => {
+                    Some(raw.parse::<u32>().ok().filter(|n| *n > 0).ok_or("--limit takes a positive integer")?)
+                }
+                None => None,
+            };
+            let query_text = all.get(2..).unwrap_or(&[]).join(" ");
+            let query = (!query_text.trim().is_empty()).then_some(query_text);
+            Command::Call(BoardCall::MemorySearch { query, task_id, kind, topic, handle, history, limit })
+        }
+        ["memory", "save"] => {
+            no_more(&all, 2, &written)?;
+            let kind = memory_kind_of(
+                &line
+                    .option("--kind")
+                    .ok_or("say what kind of memory entry: --kind <decision|finding|attempt|verification>")?,
+            )?;
+            let topic = memory_topic_of(
+                &line
+                    .option("--topic")
+                    .ok_or("say the memory topic: --topic <requirement|choice|change|risk|test|gap>")?,
+            )?;
+            let (summary, src) = parse_summary_or_source(line.option("--summary"), line.option("--file"))?;
+            text_source = src;
+            let basis = memory_basis_of(line.option("--basis"))?;
+            let limitation = memory_limitation_of(line.option("--limitation"))?;
+            let attempt = memory_attempt_of(line.option("--attempt"))?;
+            let verdict = memory_verdict_of(line.option("--verdict"))?;
+            let task_id = line.option("--task");
+            let supersedes = line.option("--supersedes");
+            Command::Call(BoardCall::MemorySave {
+                kind,
+                topic,
+                summary,
+                basis,
+                limitation,
+                attempt,
+                verdict,
+                task_id,
+                supersedes,
+            })
         }
         other => return Err(format!("cf4 has no command {:?}", other.join(" "))),
     };
@@ -1659,23 +1890,29 @@ mod tests {
         );
         assert_eq!(
             call(&["task", "finish", "--", "Implemented", "--dry-run", "support"]),
-            BoardCall::TaskFinish { task_id: None, result: "Implemented --dry-run support".to_owned(), outcome: None }
+            BoardCall::TaskFinish {
+                task_id: None,
+                result: "Implemented --dry-run support".to_owned(),
+                outcome: None,
+                memory: None
+            }
         );
         assert_eq!(
             call(&["task", "finish", "--", "T-99", "now", "passes"]),
-            BoardCall::TaskFinish { task_id: None, result: "T-99 now passes".to_owned(), outcome: None }
+            BoardCall::TaskFinish { task_id: None, result: "T-99 now passes".to_owned(), outcome: None, memory: None }
         );
         assert_eq!(
             call(&["task", "finish", "T-3", "--", "T-99", "now", "passes"]),
             BoardCall::TaskFinish {
                 task_id: Some("T-3".to_owned()),
                 result: "T-99 now passes".to_owned(),
-                outcome: None
+                outcome: None,
+                memory: None,
             }
         );
         assert_eq!(
             call(&["task", "finish", "--", "--help"]),
-            BoardCall::TaskFinish { task_id: None, result: "--help".to_owned(), outcome: None }
+            BoardCall::TaskFinish { task_id: None, result: "--help".to_owned(), outcome: None, memory: None }
         );
         // A harness's hook is never an error.
         assert!(matches!(parsed(&["session-role", "/x", "--", "y"]).unwrap().command, Command::SessionRole { .. }));
@@ -1744,6 +1981,8 @@ mod tests {
                 needs: None,
                 after: None,
                 for_feature: None,
+                checks: None,
+                blind: false,
             })
         );
         assert_eq!(
@@ -1757,6 +1996,8 @@ mod tests {
                 needs: None,
                 after: None,
                 for_feature: None,
+                checks: None,
+                blind: false,
             }
         );
         assert_eq!(
@@ -1770,6 +2011,8 @@ mod tests {
                 needs: None,
                 after: None,
                 for_feature: None,
+                checks: None,
+                blind: false,
             }
         );
         assert_eq!(
@@ -1783,6 +2026,8 @@ mod tests {
                 needs: None,
                 after: None,
                 for_feature: None,
+                checks: None,
+                blind: false,
             }
         );
 
@@ -1882,7 +2127,8 @@ mod tests {
             BoardCall::TaskFinish {
                 task_id: None,
                 result: "--help=warnings now lists the new diagnostic".to_owned(),
-                outcome: None
+                outcome: None,
+                memory: None,
             }
         );
         // A word of the text that is `-h` is a word.
@@ -1982,20 +2228,26 @@ mod tests {
         assert!(parsed(&["feature", "open", "Say", "hi"]).is_err());
         assert_eq!(
             call(&["task", "finish", "hello.txt", "says", "hi"]),
-            BoardCall::TaskFinish { task_id: None, result: "hello.txt says hi".to_owned(), outcome: None }
+            BoardCall::TaskFinish {
+                task_id: None,
+                result: "hello.txt says hi".to_owned(),
+                outcome: None,
+                memory: None
+            }
         );
         assert_eq!(
             call(&["task", "finish", "T-3", "done as asked"]),
             BoardCall::TaskFinish {
                 task_id: Some("T-3".to_owned()),
                 result: "done as asked".to_owned(),
-                outcome: None
+                outcome: None,
+                memory: None,
             }
         );
         // A result that is only a task's name is a result.
         assert_eq!(
             call(&["task", "finish", "T-3"]),
-            BoardCall::TaskFinish { task_id: None, result: "T-3".to_owned(), outcome: None }
+            BoardCall::TaskFinish { task_id: None, result: "T-3".to_owned(), outcome: None, memory: None }
         );
         assert_eq!(
             call(&["ask", "Which greeting?"]),
@@ -2283,6 +2535,8 @@ mod tests {
                 needs: None,
                 after: None,
                 for_feature: None,
+                checks: None,
+                blind: false,
             }
         );
         assert_eq!(
@@ -2295,7 +2549,8 @@ mod tests {
             BoardCall::TaskCheck {
                 task_id: "T-1".to_owned(),
                 what: "read hello.txt: 2 bytes".to_owned(),
-                outcome: None
+                outcome: None,
+                memory: None,
             }
         );
         assert!(parsed(&["task", "check", "T-1"]).is_err());
@@ -2342,6 +2597,8 @@ mod tests {
                 needs: None,
                 after: None,
                 for_feature: None,
+                checks: None,
+                blind: false,
             }
         );
         assert!(parsed(&["task", "new", "Look", "--tier", "hard"]).is_err());
@@ -2356,6 +2613,8 @@ mod tests {
                 needs: None,
                 after: None,
                 for_feature: Some("T-3".to_owned()),
+                checks: None,
+                blind: false,
             }
         );
         // `T-606`: the person approves the revision reviewed; a Counsel revises its own draft.
@@ -2705,7 +2964,8 @@ mod tests {
             BoardCall::TaskFinish {
                 task_id: None,
                 result: "Half done".to_owned(),
-                outcome: Some(TaskOutcome::Partial)
+                outcome: Some(TaskOutcome::Partial),
+                memory: None,
             }
         );
         assert_eq!(
@@ -2713,7 +2973,8 @@ mod tests {
             BoardCall::TaskFinish {
                 task_id: Some("T-3".to_owned()),
                 result: "Blocked on push".to_owned(),
-                outcome: Some(TaskOutcome::Blocked)
+                outcome: Some(TaskOutcome::Blocked),
+                memory: None,
             }
         );
         assert_eq!(
@@ -2721,7 +2982,8 @@ mod tests {
             BoardCall::TaskFinish {
                 task_id: Some("T-3".to_owned()),
                 result: "All good".to_owned(),
-                outcome: Some(TaskOutcome::Success)
+                outcome: Some(TaskOutcome::Success),
+                memory: None,
             }
         );
         let piped = parsed(&["task", "finish", "T-3", "--outcome", "blocked", "-"]).unwrap();
@@ -2732,6 +2994,7 @@ mod tests {
                 task_id: Some("T-3".to_owned()),
                 result: String::new(),
                 outcome: Some(TaskOutcome::Blocked),
+                memory: None,
             })
         );
         let filed = parsed(&["task", "finish", "--outcome", "partial", "--file", "res.md"]).unwrap();
@@ -2742,6 +3005,7 @@ mod tests {
                 task_id: None,
                 result: String::new(),
                 outcome: Some(TaskOutcome::Partial),
+                memory: None,
             })
         );
         assert_eq!(
@@ -2758,6 +3022,7 @@ mod tests {
                 task_id: "T-4".to_owned(),
                 what: "Verified tests".to_owned(),
                 outcome: Some(TaskOutcome::Success),
+                memory: None,
             }
         );
         assert_eq!(
@@ -2766,6 +3031,7 @@ mod tests {
                 task_id: "T-4".to_owned(),
                 what: "Docs pending".to_owned(),
                 outcome: Some(TaskOutcome::Partial),
+                memory: None,
             }
         );
         // Invalid outcome word is refused across all three commands.
@@ -2918,8 +3184,71 @@ mod tests {
         assert!(err.contains("--active") && err.contains("--waiting"), "{err}");
 
         // Help text documents the new inspection flags cleanly.
-        for snippet in ["--active", "--waiting", "--compact", "--message <m-n>", "--participant", "--dialogue"] {
-            assert!(USAGE.contains(snippet), "USAGE missing {snippet:?}");
+        let usage_flat = USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
+        for snippet in [
+            "--active",
+            "--waiting",
+            "--compact",
+            "--message <m-n>",
+            "--participant",
+            "--dialogue",
+            "cf4 memory search",
+            "cf4 memory save",
+            "--checks",
+            "--blind",
+            "shared workspace files, external tools, and personal harness memory lie outside CF4's host boundary",
+        ] {
+            assert!(usage_flat.contains(snippet), "USAGE missing {snippet:?}");
         }
+    }
+
+    #[test]
+    fn memory_checks_and_blind_cli_flags_validate_and_reject_orphan_companion_flags() {
+        let cwd = Path::new("/work/demo");
+        let parsed = |words: &[&str]| parse(&words.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), cwd);
+
+        // `memory save` supports `--summary -` (stdin) and `--file <path>`, refusing both together.
+        let stdin_inv = parsed(&["memory", "save", "--kind", "finding", "--topic", "gap", "--summary", "-"]).unwrap();
+        assert_eq!(stdin_inv.text_source, Some(TextSource::Stdin));
+        let file_inv =
+            parsed(&["memory", "save", "--kind", "finding", "--topic", "gap", "--file", "note.txt"]).unwrap();
+        assert_eq!(file_inv.text_source, Some(TextSource::File(PathBuf::from("note.txt"))));
+        assert!(parsed(&[
+            "memory",
+            "save",
+            "--kind",
+            "finding",
+            "--topic",
+            "gap",
+            "--summary",
+            "inline",
+            "--file",
+            "note.txt",
+        ])
+        .is_err());
+
+        // Orphan memory companion flags on `task finish` and `task check` without `--memory` are refused.
+        for bad in [
+            &["task", "finish", "--topic", "gap", "Done"][..],
+            &["task", "finish", "--summary", "Note", "Done"],
+            &["task", "finish", "--basis", "observed", "Done"],
+            &["task", "finish", "--limitation", "sample", "Done"],
+            &["task", "finish", "--verdict", "pass", "Done"],
+            &["task", "finish", "--attempt", "tried", "Done"],
+            &["task", "check", "T-1", "--topic", "test", "Checked"],
+            &["task", "check", "T-1", "--verdict", "pass", "Checked"],
+        ] {
+            let err = parsed(bad).unwrap_err();
+            assert!(err.contains("require --memory"), "{bad:?}: {err}");
+        }
+        // `--memory` without `--topic` is refused on both `task finish` and `task check`.
+        assert!(parsed(&["task", "finish", "--memory", "finding", "Done"]).unwrap_err().contains("--topic"));
+        assert!(parsed(&["task", "check", "T-1", "--memory", "verification", "Checked"])
+            .unwrap_err()
+            .contains("--topic"));
+
+        // `memory search -h` and `memory save -h` ask for help.
+        assert_eq!(parsed(&["memory", "search", "-h"]).unwrap().command, Command::Help);
+        assert_eq!(parsed(&["memory", "save", "-h"]).unwrap().command, Command::Help);
     }
 }

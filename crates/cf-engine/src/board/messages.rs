@@ -693,15 +693,19 @@ impl Board {
             if holds(asker.id) {
                 return Ok(Ok(AnswerRoute::Asker));
             }
-            if let Some(backup) = self.ledger.backup_of(asker.id)?.filter(|backup| holds(backup.id)) {
-                return Ok(Ok(AnswerRoute::Moved { to: backup.id, asker: asker.name, task: task.id }));
-            }
-            if let Some(holder) = self.carried_to(question, &task)? {
-                return Ok(Ok(if task.state == TaskState::Lined {
-                    AnswerRoute::InLine { to: holder.id, asker: asker.name, task: task.id }
-                } else {
-                    AnswerRoute::Moved { to: holder.id, asker: asker.name, task: task.id }
-                }));
+            // A blind task never forwards a prior worker's question/answer to a backup or
+            // reassigned worker (`B2`).
+            if task.blind != Some(true) {
+                if let Some(backup) = self.ledger.backup_of(asker.id)?.filter(|backup| holds(backup.id)) {
+                    return Ok(Ok(AnswerRoute::Moved { to: backup.id, asker: asker.name, task: task.id }));
+                }
+                if let Some(holder) = self.carried_to(question, &task)? {
+                    return Ok(Ok(if task.state == TaskState::Lined {
+                        AnswerRoute::InLine { to: holder.id, asker: asker.name, task: task.id }
+                    } else {
+                        AnswerRoute::Moved { to: holder.id, asker: asker.name, task: task.id }
+                    }));
+                }
             }
             let about = if in_hand(task.state) {
                 format!("{}, which it no longer holds", task_label(task.id))

@@ -161,6 +161,13 @@ impl BoardRuntime {
     ) -> Result<BoardReply, BoardError> {
         let ledger = self.board.ledger();
         let (task, to, fact) = self.board.may_assign_held(caller, project, task_id, member)?;
+        if task.blind == Some(true) && self.member_names_a_conversation(&to) {
+            return Err(refused(format!(
+                "cannot assign blind task {} to @{}: its harness arguments specify a conversation or resume flag",
+                cf_proto::board::task_label(task.id),
+                to.name
+            )));
+        }
         let holder = fact.member_id;
         let key = PaneKey { member: holder, task: Some(task.id) };
         let label = cf_proto::board::task_label(task.id);
@@ -178,7 +185,9 @@ impl BoardRuntime {
         let now = self.board.now();
         let view_for = |id: i64, party: Party| -> Result<BoardReply, BoardError> {
             let task = ledger.task(id)?.ok_or_else(|| BoardError::NotFound(format!("{label} is gone")))?;
-            Ok(BoardReply::Task { task: self.board.task_view_for_party(&task, party)? })
+            let mut reply = BoardReply::Task { task: self.board.task_view_for_party(&task, party)? };
+            views::strip_checks_from_reply(&mut reply);
+            Ok(reply)
         };
         // Held while the case is decided and a waiting stage registered: the word of the stop's
         // owner is given only once this is let go, so it is never given to nobody.
@@ -194,10 +203,12 @@ impl BoardRuntime {
             _ => None,
         };
         let reply_from = |task: &cf_ledger::Task| -> Result<String, BoardError> {
-            json(&views::scope_reply(
+            let mut reply = views::scope_reply(
                 caller,
                 BoardReply::Task { task: self.board.task_view_for_party(task, caller.party())? },
-            ))
+            );
+            views::strip_checks_from_reply(&mut reply);
+            json(&reply)
         };
         let proven = stop.proven_at_ms.is_some() && !ledger.stop_unproven(holder, Some(task.id))?;
         let ending = !proven && self.ends_now(key, &run);
@@ -280,10 +291,11 @@ impl BoardRuntime {
             } else {
                 self.board.block_held_move(caller, project, &run, to.id, stage, None)?.0
             };
-            let reply = views::scope_reply(
+            let mut reply = views::scope_reply(
                 caller,
                 BoardReply::Task { task: self.board.task_view_for_party(&recorded, caller.party())? },
             );
+            views::strip_checks_from_reply(&mut reply);
             if let Some((scope, op_id, digest)) = &ask.receipt {
                 ledger.operation_receipt_put(scope, op_id, digest, &json(&reply)?, now)?;
             }
@@ -419,6 +431,12 @@ impl BoardRuntime {
                 .member(join.to)?
                 .ok_or_else(|| BoardError::NotFound(format!("no team member {} is on this board", join.to)))?;
             let (task, named, fact) = self.board.may_assign_held(&caller, &project, join.task, &target.name)?;
+            if task.blind == Some(true) && self.member_names_a_conversation(&named) {
+                return Err(refused(format!(
+                    "cannot assign blind task {label} to @{}: its harness arguments specify a conversation or resume flag",
+                    named.name
+                )));
+            }
             if caller.party() != join.asked_by
                 || project.id != join.project
                 || named.id != join.to
@@ -437,10 +455,12 @@ impl BoardRuntime {
         // blocked, a proof come since or not (`QM-A33`): only a fresh request moves it after that.
         let moves = confirmed && proven;
         let reply_from = |task: &cf_ledger::Task| -> Result<String, BoardError> {
-            json(&views::scope_reply_for_flag(
+            let mut reply = views::scope_reply_for_flag(
                 join.reads_diagnostics,
                 BoardReply::Task { task: self.board.task_view_for_party(task, join.asked_by)? },
-            ))
+            );
+            views::strip_checks_from_reply(&mut reply);
+            json(&reply)
         };
         let reply: Option<ReplyFrom<'_>> = join.reserved.then_some(&reply_from);
         let made = match &still {
@@ -454,7 +474,10 @@ impl BoardRuntime {
                     match said {
                         Some(said) => reply_of(&said),
                         None => {
-                            Ok(BoardReply::Task { task: self.board.task_view_for_party(&recorded, join.asked_by)? })
+                            let mut reply =
+                                BoardReply::Task { task: self.board.task_view_for_party(&recorded, join.asked_by)? };
+                            views::strip_checks_from_reply(&mut reply);
+                            Ok(reply)
                         }
                     }
                 }))
@@ -489,10 +512,12 @@ impl BoardRuntime {
         let view = || -> Result<BoardReply, BoardError> {
             let label = cf_proto::board::task_label(join.task);
             let task = ledger.task(join.task)?.ok_or_else(|| BoardError::NotFound(format!("{label} is gone")))?;
-            Ok(views::scope_reply_for_flag(
+            let mut reply = views::scope_reply_for_flag(
                 join.reads_diagnostics,
                 BoardReply::Task { task: self.board.task_view_for_party(&task, join.asked_by)? },
-            ))
+            );
+            views::strip_checks_from_reply(&mut reply);
+            Ok(reply)
         };
         ledger.atomic(|| -> Result<BoardReply, BoardError> {
             let said = ledger.pending_handoff_finish_with(join.task, join.stage, outcome, now, || {

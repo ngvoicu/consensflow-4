@@ -2839,7 +2839,7 @@ fn worker_read_before_enter(person: bool) {
     let b = send();
     rt.step_at(key, || at);
     assert!(owed());
-    let finish = BoardCall::TaskFinish { task_id: None, result: "done".into(), outcome: None };
+    let finish = BoardCall::TaskFinish { task_id: None, result: "done".into(), outcome: None, memory: None };
     assert!(matches!(call("finish", finish), Err(BoardError::UnreadBeforeFinish(reason))
         if reason.contains(&message_label(b))));
     assert!(matches!(call("B", BoardCall::Inbox).unwrap(), BoardReply::Inbox { again: false, messages, .. }

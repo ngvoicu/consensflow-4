@@ -65,6 +65,8 @@ async fn project_remove_clears_all_rows_and_launches_without_touching_project_di
             needs: None,
             after: None,
             for_feature: None,
+            checks: None,
+            blind: false,
         },
     )
     .unwrap();
@@ -104,6 +106,8 @@ async fn project_remove_clears_all_rows_and_launches_without_touching_project_di
             needs: None,
             after: Some("T-1".into()),
             for_feature: None,
+            checks: None,
+            blind: false,
         },
     )
     .unwrap();
@@ -370,6 +374,8 @@ async fn reassigning_a_lined_task_starts_it_once_when_its_needs_are_met() {
                 needs,
                 after: None,
                 for_feature: None,
+                checks: None,
+                blind: false,
             })
         };
         create("A", None);
@@ -439,6 +445,8 @@ async fn an_accept_retried_with_its_op_id_while_the_first_holds_the_turn_gets_th
         needs: None,
         after: None,
         for_feature: None,
+        checks: None,
+        blind: false,
     };
     rt.handle(None, Some("p"), None, None, task_new).unwrap();
     rt.board.task_finish(&Caller::Member(w.clone()), Some(1), "done").unwrap();
@@ -709,6 +717,8 @@ async fn a_task_edit_retried_with_its_op_id_is_done_once_and_task_show_names_its
         needs,
         after: None,
         for_feature: None,
+        checks: None,
+        blind: false,
     };
     rt.handle(None, Some("p"), None, None, task_new("Need", None, None)).unwrap();
     rt.handle(None, Some("p"), None, None, task_new("Dep", Some("w1"), Some(vec!["T-1".into()]))).unwrap();
@@ -732,7 +742,12 @@ async fn a_task_edit_retried_with_its_op_id_is_done_once_and_task_show_names_its
     };
     assert_eq!((task.owner.as_deref(), task.caller_owns), (Some("chief"), true));
 
-    let edit = BoardCall::TaskEdit { task_id: "T-2".into(), brief: Some("Fixed".into()), needs: Some(Vec::new()) };
+    let edit = BoardCall::TaskEdit {
+        task_id: "T-2".into(),
+        brief: Some("Fixed".into()),
+        needs: Some(Vec::new()),
+        checks: None,
+    };
     let first = rt.handle(None, Some("p"), None, Some("op-edit"), edit.clone()).unwrap();
     let BoardReply::Task { task } = &first else { panic!("{first:?}") };
     assert_eq!((task.state, task.brief.as_str(), task.needs.as_ref()), (cf_proto::TaskState::Queued, "Fixed", None));
@@ -799,6 +814,8 @@ fn task_for_w1(title: &str) -> BoardCall {
         needs: None,
         after: None,
         for_feature: None,
+        checks: None,
+        blind: false,
     }
 }
 

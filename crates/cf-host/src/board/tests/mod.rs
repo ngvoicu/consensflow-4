@@ -28,6 +28,7 @@ mod global_rules;
 mod held_assignment;
 mod history;
 mod inspection;
+mod memory_checks_blind;
 mod move_receipts;
 mod own_args;
 #[cfg(unix)]

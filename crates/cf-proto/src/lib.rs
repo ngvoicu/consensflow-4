@@ -1,6 +1,7 @@
 pub mod board;
 pub mod host;
 pub mod lease;
+pub mod memory;
 pub mod models;
 pub mod osc7501;
 pub mod rules;
@@ -15,9 +16,16 @@ pub use board::{
 };
 pub use host::{
     negotiate_protocol, FsEntry, FsRoot, HostErrorCode, HostEvent, HostRequest, HostResponse, PaneSummary, SessionMode,
-    UpdateBlocker, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, REPLAY_CHUNK_BYTES,
+    UpdateBlocker, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROJECT_MEMORY_CAPABILITY, PROTOCOL_VERSION,
+    REPLAY_CHUNK_BYTES, TASK_CHECKS_CAPABILITY,
 };
 pub use lease::{DesktopLeaseHolder, DesktopLeaseSnapshot, DesktopLeaseWaiter};
+pub use memory::{
+    memory_label, parse_memory_label, MemoryAttempt, MemoryBasis, MemoryContribution, MemoryFreshness, MemoryKind,
+    MemoryLimitation, MemoryOrigin, MemoryRecordView, MemorySavedAck, MemoryScope, MemorySearchHit, MemoryTopic,
+    MemoryVerdict, MEMORY_QUERY_MAX_BYTES, MEMORY_QUERY_MAX_TERMS, MEMORY_SEARCH_DEFAULT_LIMIT,
+    MEMORY_SEARCH_MAX_LIMIT, MEMORY_SUMMARY_MAX_BYTES, TASK_CHECKS_MAX,
+};
 pub use models::{Freshness, ModelChoice, ModelListing};
 pub use osc7501::{BlockedKind, Osc7501Record, ProgramState};
 pub use rules::{

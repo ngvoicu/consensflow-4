@@ -634,6 +634,14 @@ impl BoardRuntime {
                         return Ok(());
                     }
                     ledger.conversation_set(member_id, of_task, &harness, &name, now)?;
+                    // For persisted `--blind` tasks (`B2` / T-1500), record that this exact
+                    // `(project, member, task, harness, name)` was created fresh by the host so
+                    // `lifecycle.rs` never takes up an unrelated or client-forged session name.
+                    if let Some(tid) = of_task {
+                        if let Some(task) = ledger.task(tid)?.filter(|t| t.blind == Some(true)) {
+                            ledger.blind_session_mark(task.project_id, member_id, tid, &harness, &name)?;
+                        }
+                    }
                     ledger.conversation_launched(member_id, of_task, model.as_deref(), effort.as_deref(), now)
                 }),
             );

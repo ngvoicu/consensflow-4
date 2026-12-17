@@ -10,10 +10,12 @@ pub mod text;
 pub mod unsent;
 
 pub use board::{
-    compact_preview, reads_diagnostics, require_selectable_role, task_matches_filter, Attention, Board, BoardError,
-    Caller, Cause, ExhaustedDispatch, ExhaustedStage, MemberRemoval, OwnedCause, RefusalCause, Runs, Said, SwitchCause,
-    Switching, Trouble, ARCHITECT_RULES_CONFLICT_EDIT_REFUSAL, ARCHITECT_RULES_CONFLICT_TASK_REFUSAL,
-    COMPACT_PREVIEW_CHARS, COUNSEL_COPY_MAX_BYTES,
+    compact_preview, memory_record_view, normalize_search_text, reads_diagnostics, require_selectable_role,
+    task_matches_filter, tokenize_query, validate_memory_summary, Attention, Board, BoardError, Caller, Cause,
+    ExhaustedDispatch, ExhaustedStage, MemberRemoval, MemorySaveInput, MemorySearchQuery, MemorySearchResult,
+    NamesConversation, OwnedCause, RefusalCause, Runs, Said, SwitchCause, Switching, TaskNewOptions, Trouble,
+    ARCHITECT_RULES_CONFLICT_EDIT_REFUSAL, ARCHITECT_RULES_CONFLICT_TASK_REFUSAL, COMPACT_PREVIEW_CHARS,
+    COUNSEL_COPY_MAX_BYTES,
 };
 pub use delivery::{may_point, turn_ended, GaveUp, Hold, PaneFacts};
 pub use telling::{Outcome, Proof, RestBlocker, Step, Telling, Way};

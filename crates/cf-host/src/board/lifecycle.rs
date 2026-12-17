@@ -2793,24 +2793,33 @@ impl BoardRuntime {
 
     /// Reads the candidate conversation `(name, from_after_task_id)` for `(member, of_task)`
     /// without mutating the ledger or touching the filesystem.
-    fn candidate_conversation(
+    pub(super) fn candidate_conversation(
         &self,
         member: &Member,
         of_task: Option<i64>,
     ) -> Result<Option<(String, Option<i64>)>, String> {
         let ledger = self.board.ledger();
+        let task = of_task.map(|tid| ledger.task(tid)).transpose().map_err(|e| e.to_string())?.flatten();
+        let is_blind = task.as_ref().is_some_and(|t| t.blind == Some(true));
         if let Some(name) = ledger
             .conversation_of(member.id, of_task)
             .map_err(|e| e.to_string())?
             .filter(|(on, _)| *on == member.harness)
             .map(|(_, name)| name)
         {
+            // Persisted `--blind` (`B2` / T-1500): ONLY allow `TakeUp` when the stored
+            // conversation matches a host-created fresh session for this exact `(member, task)`.
+            if is_blind {
+                let Some(tid) = of_task else { return Ok(None) };
+                let ok = ledger
+                    .blind_session_matches(member.project_id, member.id, tid, &member.harness, &name)
+                    .map_err(|e| e.to_string())?;
+                return Ok(ok.then_some((name, None)));
+            }
             return Ok(Some((name, None)));
         }
-        if let Some(task_id) = of_task {
-            if let Some(prev_id) =
-                ledger.task(task_id).map_err(|e| e.to_string())?.and_then(|t| t.continue_from_task_id)
-            {
+        if !is_blind {
+            if let Some(prev_id) = task.and_then(|t| t.continue_from_task_id) {
                 if let Some(prev_name) = ledger
                     .earlier_conversation_for_task(member.id, prev_id, &member.harness)
                     .map_err(|e| e.to_string())?
@@ -2904,7 +2913,7 @@ impl BoardRuntime {
     /// Uses `pre_checked` when it matches the candidate name (so production callers run zero disk
     /// lookups under `self.turn`). A missing record starts fresh with zero note, keeping any
     /// copied conversation of a standing seat in History.
-    fn conversation_to_take_up(
+    pub(super) fn conversation_to_take_up(
         &self,
         project: &Project,
         member: &Member,
@@ -2913,6 +2922,17 @@ impl BoardRuntime {
         harness: &dyn cf_harness::Harness,
         pre_checked: &ConvCheck,
     ) -> Result<Option<TakeUp>, String> {
+        let ledger = self.board.ledger();
+        let is_blind = of_task
+            .map(|tid| ledger.task(tid).map(|t| t.is_some_and(|t| t.blind == Some(true))))
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .unwrap_or(false);
+        // Persisted `--blind` (`B2` / T-1500): on recovery (`ConvCheck::Recover`), NEVER resume
+        // a recovered session — always force `Conversation::New`.
+        if is_blind && matches!(pre_checked, ConvCheck::Recover(_)) {
+            return Ok(None);
+        }
         let candidate = match pre_checked {
             ConvCheck::ForceNew => None,
             ConvCheck::Recover(prior) => prior.clone(),
@@ -2921,6 +2941,16 @@ impl BoardRuntime {
         let Some((name, prev_task)) = candidate else {
             return Ok(None);
         };
+        if is_blind {
+            let Some(tid) = of_task else { return Ok(None) };
+            if prev_task.is_some()
+                || !ledger
+                    .blind_session_matches(project.id, member.id, tid, &member.harness, &name)
+                    .map_err(|e| e.to_string())?
+            {
+                return Ok(None);
+            }
+        }
         let exists = match pre_checked {
             ConvCheck::Recover(_) => true,
             ConvCheck::Checked(checked, ok) if *checked == name => *ok,
@@ -2930,8 +2960,13 @@ impl BoardRuntime {
                 crate::history::record_exists(harness, &f.place(cwd, Some(&record_dir)), &name)
             }),
         };
-        let ledger = self.board.ledger();
         if prev_task.is_some() {
+            // Defense-in-depth (`B2`): a blind task never adopts an earlier task's archived conversation.
+            if let Some(tid) = of_task {
+                if ledger.task(tid).map_err(|e| e.to_string())?.is_some_and(|t| t.blind == Some(true)) {
+                    return Ok(None);
+                }
+            }
             if !exists {
                 return Ok(None);
             }
@@ -2980,6 +3015,20 @@ impl BoardRuntime {
             .ok_or_else(|| format!("this host has no harness named {}", member.harness))?;
         // Also where the arguments were set before another board came to the folder.
         self.check_latest_in_shared_folder(&project.dir, Some(project.id), &member.harness, &member.args)?;
+        // Persisted `--blind` (`B2`): refuse to start a blind task if the member's own harness
+        // arguments explicitly name/resume a conversation.
+        let is_blind_task = key
+            .task
+            .map(|tid| ledger.task(tid).map(|t| t.is_some_and(|t| t.blind == Some(true))))
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .unwrap_or(false);
+        if is_blind_task && harness.names_a_conversation(&member.args) {
+            return Err(format!(
+                "cannot start blind task on @{}: its harness arguments specify a conversation or resume flag",
+                member.name
+            ));
+        }
 
         let socket = self.socket_path.to_string_lossy().into_owned();
         let cf4_dir = self.cfg.cf4.parent().unwrap_or(Path::new("/"));
@@ -3293,12 +3342,14 @@ impl BoardRuntime {
                 early_read: None,
                 submitted_after: None,
                 to_keep,
-                named_by_the_agent: (spec.conversation == Named::FromTheAgent && named)
+                named_by_the_agent: (!is_blind_task && spec.conversation == Named::FromTheAgent && named)
                     .then(|| (of_task, member.harness.clone())),
-                session_slot: (matches!(spec.conversation, Named::FromTheAgent | Named::AsAsked) && named)
+                session_slot: (!is_blind_task
+                    && matches!(spec.conversation, Named::FromTheAgent | Named::AsAsked)
+                    && named)
                     .then(|| (of_task, member.harness.clone())),
                 session_used: took_up.is_some(),
-                named_by_its_record: (spec.conversation == Named::FromItsRecord && named)
+                named_by_its_record: (!is_blind_task && spec.conversation == Named::FromItsRecord && named)
                     .then(|| (of_task, member.harness.clone())),
                 launched_at_ms,
                 launch_dir,

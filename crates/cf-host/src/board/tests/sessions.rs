@@ -544,6 +544,8 @@ async fn a2_04_after_task_launch_takes_up_archived_conversation_and_persists_it_
             needs: None,
             after: None,
             for_feature: None,
+            checks: None,
+            blind: false,
         },
     )
     .unwrap();
@@ -566,6 +568,8 @@ async fn a2_04_after_task_launch_takes_up_archived_conversation_and_persists_it_
             needs: None,
             after: Some("T-1".into()),
             for_feature: None,
+            checks: None,
+            blind: false,
         },
     )
     .unwrap();
@@ -594,6 +598,8 @@ async fn a2_04_after_task_launch_takes_up_archived_conversation_and_persists_it_
             needs: None,
             after: Some("T-2".into()),
             for_feature: None,
+            checks: None,
+            blind: false,
         },
     )
     .unwrap();
@@ -830,6 +836,8 @@ async fn a_continued_agy_task_runs_in_the_folder_that_began_its_conversation_and
                 needs: None,
                 after: after.map(str::to_owned),
                 for_feature: None,
+                checks: None,
+                blind: false,
             },
         )
         .unwrap();

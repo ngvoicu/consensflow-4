@@ -579,7 +579,7 @@ mod tests {
             project: None,
             session: None,
             op_id: Some("op".into()),
-            call: BoardCall::TaskFinish { task_id: None, result, outcome: None },
+            call: BoardCall::TaskFinish { task_id: None, result, outcome: None, memory: None },
         };
         let line = |req: HostRequest| serde_json::to_string(&WireFrame::Request { id, req }).unwrap().len() + 1;
         let empty = line(with(String::new()));

@@ -6,11 +6,16 @@ pub use inspection::{
     compact_preview, reads_diagnostics, task_matches_filter, COMPACT_PREVIEW_CHARS, COUNSEL_COPY_MAX_BYTES,
 };
 mod members;
+pub mod memory;
+pub use memory::{
+    memory_record_view, normalize_search_text, tokenize_query, validate_memory_summary, MemorySaveInput,
+    MemorySearchQuery, MemorySearchResult,
+};
 mod messages;
 mod projects;
 mod routing;
 mod tasks;
-pub use tasks::{ExhaustedDispatch, ExhaustedStage};
+pub use tasks::{ExhaustedDispatch, ExhaustedStage, TaskNewOptions};
 mod views;
 
 #[cfg(test)]
@@ -158,9 +163,15 @@ impl Caller {
     }
 }
 
+/// Host-supplied predicate telling whether `(harness_id, args)` explicitly names or resumes a
+/// harness conversation (used to enforce fresh-session isolation for persisted `--blind` tasks
+/// inside atomic board mutations and deferred slot dispatch, `B2` / T-1500).
+pub type NamesConversation = Arc<dyn Fn(&str, &[String]) -> bool + Send + Sync>;
+
 pub struct Board {
     ledger: Ledger,
     clock: Arc<dyn Clock>,
+    names_conversation: Option<NamesConversation>,
     #[cfg(any(test, feature = "fault-inject"))]
     stop: Option<StopAt>,
 }
@@ -539,9 +550,37 @@ impl Board {
         Self {
             ledger,
             clock,
+            names_conversation: None,
             #[cfg(any(test, feature = "fault-inject"))]
             stop: None,
         }
+    }
+
+    /// Installs the host's harness-level conversation/resume flag predicate so atomic task
+    /// creation, assignment, handoff, failover, and deferred slot dispatch refuse or skip any
+    /// runner whose own harness arguments name/resume a conversation for a persisted `--blind`
+    /// task (`B2` / T-1500).
+    #[must_use]
+    pub fn with_names_conversation(mut self, check: NamesConversation) -> Self {
+        self.names_conversation = Some(check);
+        self
+    }
+
+    /// Returns `true` when `member`'s persisted harness arguments explicitly name or resume a
+    /// conversation, disqualifying `member` from running a persisted `--blind` task.
+    pub fn member_blocks_blind(&self, member: &Member) -> bool {
+        self.names_conversation.as_ref().is_some_and(|check| check(&member.harness, &member.args))
+    }
+
+    pub(super) fn refuse_blind_resume_runner(&self, label: Option<&str>, member: &Member) -> Result<(), BoardError> {
+        if !self.member_blocks_blind(member) {
+            return Ok(());
+        }
+        let what = label.map_or_else(|| "a blind task".to_owned(), |l| format!("blind task {l}"));
+        refused(format!(
+            "cannot assign {what} to @{}: its harness arguments specify a conversation or resume flag",
+            member.name
+        ))
     }
 
     /// A board that does `stop` at each named step of a change: for a test of a crash there.

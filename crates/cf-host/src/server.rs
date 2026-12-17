@@ -6,7 +6,9 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use cf_panes::{PaneConfig, PaneEvent, PaneHandle};
-use cf_proto::host::{MEMBER_MCP_CAPABILITY, PROJECT_ARCHIVE_CAPABILITY};
+use cf_proto::host::{
+    MEMBER_MCP_CAPABILITY, PROJECT_ARCHIVE_CAPABILITY, PROJECT_MEMORY_CAPABILITY, TASK_CHECKS_CAPABILITY,
+};
 use cf_proto::{
     negotiate_protocol, HostErrorCode, HostEvent, HostRequest, HostResponse, SessionMode, MAX_FRAME_BYTES,
     MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, REPLAY_CHUNK_BYTES,
@@ -119,6 +121,8 @@ impl HostIdentity {
             "task-outcomes".to_owned(),
             PROJECT_ARCHIVE_CAPABILITY.to_owned(),
             MEMBER_MCP_CAPABILITY.to_owned(),
+            PROJECT_MEMORY_CAPABILITY.to_owned(),
+            TASK_CHECKS_CAPABILITY.to_owned(),
         ];
         Self {
             host_id,

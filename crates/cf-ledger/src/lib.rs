@@ -14,6 +14,7 @@ use rusqlite::{Connection, OptionalExtension, Row};
 use thiserror::Error;
 
 mod members;
+mod memory;
 mod messages;
 mod migrate;
 mod processes;
@@ -27,9 +28,10 @@ mod tasks;
 #[cfg(test)]
 mod tests;
 
+pub use memory::{MemoryRecord, NewMemoryRecord};
 pub use migrate::{inspect_readonly, LedgerHealth};
 pub use projects::GlobalRulesState;
-pub use receipts::Reservation;
+pub use receipts::{project_incarnation_receipt_scope, Reservation};
 pub use refusals::{BackupHold, HeldWhy, Refusal, RefusalCoverage, RefusalKind, StopProtection, StopRun};
 pub use reminders::{Reminder, ReminderSet};
 pub use schema::SCHEMA_VERSION;
@@ -112,6 +114,14 @@ pub enum LedgerError {
     RulesRepairRequired(String),
     #[error("{0}")]
     RulesBlockTooLarge(String),
+    #[error("memory {0} does not belong to this project")]
+    MemoryCrossProject(&'static str),
+    #[error("this memory record has already been superseded")]
+    MemoryAlreadySuperseded,
+    #[error("check target does not belong to this project")]
+    TaskCheckCrossProject,
+    #[error("a task cannot check itself")]
+    TaskCheckSelfReference,
     #[error("the board's store failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("the board's store file operation failed: {0}")]
@@ -141,6 +151,8 @@ pub struct Project {
     pub specs_variant: Option<cf_proto::SpecVariant>,
     /// Archived by the person: kept whole and out of the way, and never started, until restored.
     pub archived: bool,
+    /// Wall-clock creation timestamp of this project row (binds incarnation-scoped receipts).
+    pub created_at_ms: u64,
 }
 
 impl Project {
@@ -289,6 +301,10 @@ pub struct Task {
     /// How its work came out, as whoever finished or decided on it said; `None` when nobody
     /// said, as of every task finished before layout 42 ([`Task::effective_outcome`]).
     pub outcome: Option<TaskOutcome>,
+    /// Persisted blind-review isolation flag (`B2`, layout 45): `None` for pre-upgrade legacy
+    /// tasks (unclassified — conservative memory-read denial applies), `Some(false)` for ordinary
+    /// informed tasks, `Some(true)` for explicitly blind review assignments.
+    pub blind: Option<bool>,
 }
 
 impl Task {
@@ -609,9 +625,40 @@ impl Drop for Begun<'_> {
     }
 }
 
+/// A read-only snapshot transaction begun by [`Ledger::read_snapshot`] (`BEGIN DEFERRED` at depth
+/// 0). Always rolls back on drop so it never commits writes or acquires a write lock.
+struct ReadSnapshot<'a> {
+    held: &'a Held,
+    depth: u32,
+}
+
+impl Drop for ReadSnapshot<'_> {
+    fn drop(&mut self) {
+        self.held.tx_depth.set(self.depth);
+        if self.depth == 0 {
+            let _ = self.held.conn.execute_batch("ROLLBACK");
+        }
+    }
+}
+
 impl Ledger {
     pub(crate) fn conn(&self) -> Conn<'_> {
         Conn(self.held.lock())
+    }
+
+    /// Runs `read` inside one consistent read-only SQLite snapshot (`BEGIN DEFERRED` / `ROLLBACK`
+    /// on exit, never taking a write lock). When already nested inside an open transaction or
+    /// snapshot (`tx_depth > 0`), reuses the surrounding consistent snapshot without touching its
+    /// transaction boundary.
+    pub fn read_snapshot<T, E: From<LedgerError>>(&self, read: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        let held = self.held.lock();
+        let depth = held.tx_depth.get();
+        if depth == 0 {
+            held.conn.execute_batch("BEGIN DEFERRED").map_err(LedgerError::from)?;
+        }
+        held.tx_depth.set(depth + 1);
+        let _guard = ReadSnapshot { held: &held, depth };
+        read()
     }
 
     /// Makes one change of several writes: all of what `change` writes is kept, or, when it

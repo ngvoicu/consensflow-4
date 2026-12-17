@@ -3,6 +3,11 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+pub use crate::memory::{
+    memory_label, parse_memory_label, MemoryAttempt, MemoryBasis, MemoryContribution, MemoryFreshness, MemoryKind,
+    MemoryLimitation, MemoryOrigin, MemoryRecordView, MemorySavedAck, MemoryScope, MemorySearchHit, MemoryTopic,
+    MemoryVerdict,
+};
 use crate::osc7501::Osc7501Record;
 use crate::rules::{GlobalRulesView, RoleRules, RulesConflictChoice};
 use crate::specs::{EffectiveSpecs, SpecVariant, SpecsFileView, SpecsOverride, SpecsSettingsView, SpecsTreeView};
@@ -866,6 +871,16 @@ pub struct TaskView {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<OutcomeNeed>>", optional)]
     pub outcome_needs: Vec<OutcomeNeed>,
+    /// Non-blocking task references (`T-<n>`) this task checks (metadata only; never gates dispatch).
+    /// Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<String>>", optional)]
+    pub checks: Vec<String>,
+    /// Whether this task runs under persisted blind-review isolation (`tasks.blind = 1`).
+    /// Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub blind: bool,
 }
 
 /// What a member's limit is (`QM-07`): `usage` and `credit` from an attempt of its own that its
@@ -1426,14 +1441,24 @@ pub enum BoardCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         for_feature: Option<String>,
+        /// Optional non-blocking task references (`T-<n>`) being checked (metadata only; max 8).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        checks: Option<Vec<String>>,
+        /// Persisted blind-review isolation (`tasks.blind = 1`): fresh session only, incompatible
+        /// with `--after` or standing seats (`B2`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        blind: bool,
     },
     TaskAssign {
         task_id: String,
         member: String,
     },
-    /// Corrects a task's brief, its needs, or both, in one change, before it is given out: in
-    /// the backlog or in line, by its owner or the person (`BCC-03`). `needs` replaces every
-    /// prerequisite (`T-<n>`); empty clears them, and absent leaves them as they are.
+    /// Corrects a task's brief, its needs, its check references, or any combination, in one
+    /// change, before it is given out: in the backlog or in line, by its owner or the person
+    /// (`BCC-03`). `needs` and `checks` replace the existing list; empty clears, absent leaves
+    /// unchanged.
     TaskEdit {
         task_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1442,6 +1467,9 @@ pub enum BoardCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         needs: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        checks: Option<Vec<String>>,
     },
     /// One task. With none named, the task the calling member holds.
     TaskShow {
@@ -1471,6 +1499,10 @@ pub enum BoardCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         outcome: Option<TaskOutcome>,
+        /// Optional structured CF4 Memory contribution saved atomically with the check (`[OE-06]`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        memory: Option<MemoryContribution>,
     },
     TaskFinish {
         task_id: Option<String>,
@@ -1479,6 +1511,10 @@ pub enum BoardCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         outcome: Option<TaskOutcome>,
+        /// Optional structured CF4 Memory contribution saved atomically with the finish (`[OE-06]`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        memory: Option<MemoryContribution>,
     },
     /// Cancels an unfinished task or feature, stopping its terminal and revoking its grant (`ARCH-21`).
     TaskCancel {
@@ -1660,6 +1696,57 @@ pub enum BoardCall {
         #[ts(optional)]
         source: Option<String>,
     },
+    /// Searches project-scoped CF4 Memory over authorized rows only (`[OE-05]`). Read-only.
+    MemorySearch {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        task_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        kind: Option<MemoryKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        topic: Option<MemoryTopic>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        handle: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        history: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        limit: Option<u32>,
+    },
+    /// Explicitly saves one project-scoped CF4 Memory entry (`[OE-05]`, `[OE-06]`).
+    /// Durable mutation (returns non-sensitive [`MemorySavedAck`] with no `summary`).
+    MemorySave {
+        kind: MemoryKind,
+        topic: MemoryTopic,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        basis: Option<MemoryBasis>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        limitation: Option<MemoryLimitation>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        attempt: Option<MemoryAttempt>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        verdict: Option<MemoryVerdict>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        task_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        supersedes: Option<String>,
+    },
 }
 
 impl BoardCall {
@@ -1706,7 +1793,8 @@ impl BoardCall {
             | Self::MessageApprove { .. }
             | Self::MessageRevise { .. }
             | Self::MessageDecline { .. }
-            | Self::CounselCopy { .. } => true,
+            | Self::CounselCopy { .. }
+            | Self::MemorySave { .. } => true,
             // Change the board, yet keep no receipt: each leaves the board as it finds it when
             // sent again (a stopped member stays stopped, a started one started, a flushed team
             // notice has nothing left to send, and an already-executed pending switch is gone),
@@ -1732,7 +1820,8 @@ impl BoardCall {
             | Self::SpecsTree
             | Self::SpecsFile { .. }
             | Self::GlobalRulesGet
-            | Self::Screen { .. } => false,
+            | Self::Screen { .. }
+            | Self::MemorySearch { .. } => false,
         }
     }
 
@@ -1758,7 +1847,8 @@ impl BoardCall {
             | Self::SpecsTree
             | Self::SpecsFile { .. }
             | Self::GlobalRulesGet
-            | Self::Screen { .. } => true,
+            | Self::Screen { .. }
+            | Self::MemorySearch { .. } => true,
             Self::ProjectStart { .. }
             | Self::ProjectClose
             | Self::ProjectResume
@@ -1800,7 +1890,8 @@ impl BoardCall {
             | Self::MessageApprove { .. }
             | Self::MessageRevise { .. }
             | Self::MessageDecline { .. }
-            | Self::CounselCopy { .. } => false,
+            | Self::CounselCopy { .. }
+            | Self::MemorySave { .. } => false,
         }
     }
 }
@@ -2089,6 +2180,16 @@ pub enum BoardReply {
         task: Option<String>,
         text: String,
     },
+    /// Project-scoped CF4 Memory search hits (`[OE-05]`).
+    MemorySearch {
+        hits: Vec<MemorySearchHit>,
+        total_matched: u32,
+        truncated: bool,
+    },
+    /// Non-sensitive acknowledgment for `BoardCall::MemorySave` (never contains `summary`).
+    MemorySaved {
+        saved: MemorySavedAck,
+    },
 }
 
 /// `T-<n>` for a task's number.
@@ -2277,14 +2378,16 @@ mod tests {
                 needs: None,
                 after: None,
                 for_feature: None,
+                checks: None,
+                blind: false,
             },
             BoardCall::TaskAssign { task_id: s(), member: s() },
-            BoardCall::TaskEdit { task_id: s(), brief: None, needs: None },
+            BoardCall::TaskEdit { task_id: s(), brief: None, needs: None, checks: None },
             BoardCall::TaskShow { task_id: None },
             BoardCall::TaskAccept { task_id: s(), outcome: None },
             BoardCall::TaskRework { task_id: s(), note: s() },
-            BoardCall::TaskCheck { task_id: s(), what: s(), outcome: None },
-            BoardCall::TaskFinish { task_id: None, result: s(), outcome: None },
+            BoardCall::TaskCheck { task_id: s(), what: s(), outcome: None, memory: None },
+            BoardCall::TaskFinish { task_id: None, result: s(), outcome: None, memory: None },
             BoardCall::TaskCancel { task_id: s(), reason: None },
             BoardCall::Inbox,
             BoardCall::ForYou,
@@ -2318,6 +2421,26 @@ mod tests {
             BoardCall::MessageDecline { message_id: s(), reason: None },
             BoardCall::Screen { member: s(), task_id: None },
             BoardCall::CounselCopy { to: s(), body: s(), source: None },
+            BoardCall::MemorySearch {
+                query: None,
+                task_id: None,
+                kind: None,
+                topic: None,
+                handle: None,
+                history: false,
+                limit: None,
+            },
+            BoardCall::MemorySave {
+                kind: MemoryKind::Finding,
+                topic: MemoryTopic::Gap,
+                summary: None,
+                basis: None,
+                limitation: None,
+                attempt: None,
+                verdict: None,
+                task_id: None,
+                supersedes: None,
+            },
         ]
     }
 
@@ -2359,6 +2482,7 @@ mod tests {
             task_id: "T-2".to_owned(),
             brief: brief.map(str::to_owned),
             needs: needs.map(|needs| needs.into_iter().map(str::to_owned).collect()),
+            checks: None,
         };
         for (call, wire) in [
             (edit(Some("New"), None), serde_json::json!({"call": "taskEdit", "task_id": "T-2", "brief": "New"})),
@@ -2449,7 +2573,7 @@ mod tests {
         let neither: Vec<String> =
             calls.iter().filter(|call| !call.is_read_only() && !call.is_durable_mutation()).map(wire_tag).collect();
         assert_eq!(neither, ["memberSwitchNow", "memberStop", "memberStart", "teamNotify"]);
-        assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 17);
+        assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 18);
     }
 
     #[test]
@@ -2599,9 +2723,9 @@ mod tests {
         let (task_id, result) = ("T-1".to_owned(), "Half of it.".to_owned());
         let calls = |outcome: Option<TaskOutcome>| {
             [
-                BoardCall::TaskFinish { task_id: Some(task_id.clone()), result: result.clone(), outcome },
+                BoardCall::TaskFinish { task_id: Some(task_id.clone()), result: result.clone(), outcome, memory: None },
                 BoardCall::TaskAccept { task_id: task_id.clone(), outcome },
-                BoardCall::TaskCheck { task_id: task_id.clone(), what: "ran it".to_owned(), outcome },
+                BoardCall::TaskCheck { task_id: task_id.clone(), what: "ran it".to_owned(), outcome, memory: None },
             ]
         };
         let old = [
@@ -3341,5 +3465,152 @@ mod tests {
         let retry_ts = HeldRetry::decl(&config);
         assert!(retry_ts.contains("\"state\": \"taken\""), "{retry_ts}");
         assert!(retry_ts.contains("\"state\": \"notTaken\""), "{retry_ts}");
+    }
+
+    #[test]
+    fn memory_checks_and_blind_wire_fields_are_additive_and_round_trip() {
+        use serde_json::{from_value, json, to_value};
+        let config = ts_rs::Config::default();
+
+        assert_eq!(crate::host::PROJECT_MEMORY_CAPABILITY, "project-memory");
+        assert_eq!(crate::host::TASK_CHECKS_CAPABILITY, "task-checks");
+
+        // Legacy TaskNew/TaskEdit/TaskFinish/TaskCheck/TaskView omit new fields and parse cleanly.
+        let old_new = json!({
+            "call": "taskNew", "title": "Fix", "brief": "Do it", "assignee": null, "tier": null, "role": null, "needs": null
+        });
+        let parsed_new: BoardCall = from_value(old_new.clone()).unwrap();
+        assert!(matches!(parsed_new, BoardCall::TaskNew { checks: None, blind: false, .. }));
+        assert_eq!(to_value(&parsed_new).unwrap(), old_new);
+
+        let blind_new = BoardCall::TaskNew {
+            title: "Audit".to_owned(),
+            brief: "Verify behavior.".to_owned(),
+            assignee: None,
+            tier: Some(Tier::Complex),
+            role: Some(MemberRole::Reviewer),
+            needs: None,
+            after: None,
+            for_feature: None,
+            checks: Some(vec!["T-10".to_owned(), "T-11".to_owned()]),
+            blind: true,
+        };
+        let blind_wire = to_value(&blind_new).unwrap();
+        assert_eq!(blind_wire["checks"], json!(["T-10", "T-11"]));
+        assert_eq!(blind_wire["blind"], json!(true));
+        assert_eq!(from_value::<BoardCall>(blind_wire).unwrap(), blind_new);
+
+        let edit_clear =
+            BoardCall::TaskEdit { task_id: "T-2".to_owned(), brief: None, needs: None, checks: Some(Vec::new()) };
+        assert_eq!(to_value(&edit_clear).unwrap(), json!({"call": "taskEdit", "task_id": "T-2", "checks": []}));
+        assert_eq!(from_value::<BoardCall>(to_value(&edit_clear).unwrap()).unwrap(), edit_clear);
+
+        let contrib = MemoryContribution {
+            kind: MemoryKind::Verification,
+            topic: MemoryTopic::Test,
+            summary: Some("Offline suite green.".to_owned()),
+            basis: Some(MemoryBasis::Observed),
+            limitation: Some(MemoryLimitation::Sample),
+            attempt: None,
+            verdict: Some(MemoryVerdict::Pass),
+        };
+        let finish_mem = BoardCall::TaskFinish {
+            task_id: Some("T-5".to_owned()),
+            result: "Done.".to_owned(),
+            outcome: Some(TaskOutcome::Partial),
+            memory: Some(contrib.clone()),
+        };
+        let finish_wire = to_value(&finish_mem).unwrap();
+        assert_eq!(finish_wire["memory"]["kind"], json!("verification"));
+        assert_eq!(from_value::<BoardCall>(finish_wire).unwrap(), finish_mem);
+
+        let check_mem = BoardCall::TaskCheck {
+            task_id: "T-5".to_owned(),
+            what: "Verified tests.".to_owned(),
+            outcome: None,
+            memory: Some(contrib),
+        };
+        let check_wire = to_value(&check_mem).unwrap();
+        assert_eq!(check_wire["memory"]["verdict"], json!("pass"));
+        assert_eq!(from_value::<BoardCall>(check_wire).unwrap(), check_mem);
+
+        // MemorySearch is read-only; MemorySave is a durable mutation.
+        let search = BoardCall::MemorySearch {
+            query: Some("metric".to_owned()),
+            task_id: Some("T-7".to_owned()),
+            kind: Some(MemoryKind::Decision),
+            topic: Some(MemoryTopic::Choice),
+            handle: None,
+            history: false,
+            limit: Some(5),
+        };
+        assert!(search.is_read_only() && !search.is_durable_mutation());
+        let search_wire = to_value(&search).unwrap();
+        assert!(search_wire.get("history").is_none());
+        assert_eq!(from_value::<BoardCall>(search_wire).unwrap(), search);
+
+        let save = BoardCall::MemorySave {
+            kind: MemoryKind::Finding,
+            topic: MemoryTopic::Risk,
+            summary: Some("Shared folder isolation.".to_owned()),
+            basis: Some(MemoryBasis::Observed),
+            limitation: Some(MemoryLimitation::NoneStated),
+            attempt: None,
+            verdict: None,
+            task_id: Some("T-7".to_owned()),
+            supersedes: Some("M-1".to_owned()),
+        };
+        assert!(save.is_durable_mutation() && !save.is_read_only());
+        assert_eq!(from_value::<BoardCall>(to_value(&save).unwrap()).unwrap(), save);
+
+        // TaskView additive checks & blind omit when empty/false.
+        let legacy_task = json!({
+            "id": "T-2", "title": "Next", "brief": "", "state": "lined", "assignee": null, "result": null,
+            "changedAtMs": 0, "checked": null, "routed": null
+        });
+        let plain: TaskView = from_value(legacy_task.clone()).unwrap();
+        assert!(plain.checks.is_empty() && !plain.blind);
+        assert_eq!(to_value(&plain).unwrap(), legacy_task);
+        let blind_view = TaskView { checks: vec!["T-1".to_owned()], blind: true, ..plain };
+        let blind_view_wire = to_value(&blind_view).unwrap();
+        assert_eq!(blind_view_wire["checks"], json!(["T-1"]));
+        assert_eq!(blind_view_wire["blind"], json!(true));
+        assert_eq!(from_value::<TaskView>(blind_view_wire).unwrap(), blind_view);
+
+        // BoardReply variants round-trip.
+        let saved_reply = BoardReply::MemorySaved {
+            saved: MemorySavedAck {
+                handle: "M-1".to_owned(),
+                origin: MemoryOrigin::Save,
+                scope: MemoryScope::Project,
+                kind: MemoryKind::Decision,
+                topic: MemoryTopic::Choice,
+                source_task_id: None,
+                supersedes: None,
+            },
+        };
+        let saved_wire = to_value(&saved_reply).unwrap();
+        assert_eq!(saved_wire["reply"], json!("memorySaved"));
+        assert!(saved_wire["saved"].get("summary").is_none());
+        assert_eq!(from_value::<BoardReply>(saved_wire).unwrap(), saved_reply);
+
+        let search_reply = BoardReply::MemorySearch { hits: Vec::new(), total_matched: 0, truncated: false };
+        let search_reply_wire = to_value(&search_reply).unwrap();
+        assert_eq!(
+            search_reply_wire,
+            json!({"reply": "memorySearch", "hits": [], "total_matched": 0, "truncated": false})
+        );
+        assert_eq!(from_value::<BoardReply>(search_reply_wire).unwrap(), search_reply);
+
+        // TS declarations expose the new optional fields & variants.
+        let call_ts = BoardCall::decl(&config);
+        assert!(call_ts.contains("\"call\": \"memorySearch\""), "{call_ts}");
+        assert!(call_ts.contains("\"call\": \"memorySave\""), "{call_ts}");
+        assert!(call_ts.contains("checks?: Array<string>"), "{call_ts}");
+        assert!(call_ts.contains("blind?: boolean"), "{call_ts}");
+        assert!(call_ts.contains("memory?: MemoryContribution"), "{call_ts}");
+        let task_ts = TaskView::decl(&config);
+        assert!(task_ts.contains("checks?: Array<string>"), "{task_ts}");
+        assert!(task_ts.contains("blind?: boolean"), "{task_ts}");
     }
 }

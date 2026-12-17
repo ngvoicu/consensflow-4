@@ -960,6 +960,19 @@ fn as_layout_44(
     rows
 }
 
+/// Rows of a store before layout 45, as that layout has them: pre-upgrade tasks have `blind = NULL`,
+/// and `project_memory` / `task_checks` begin empty.
+fn as_layout_45(
+    mut rows: Vec<(String, Vec<Vec<rusqlite::types::Value>>)>,
+) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
+    let (_, tasks) = rows.iter_mut().find(|(table, _)| table == "tasks").unwrap();
+    tasks.iter_mut().for_each(|task| task.push(rusqlite::types::Value::Null));
+    rows.push(("project_memory".to_owned(), Vec::new()));
+    rows.push(("task_checks".to_owned(), Vec::new()));
+    rows.sort_by(|(one, _), (other, _)| one.cmp(other));
+    rows
+}
+
 /// A store of layout 39 (alpha.30) with rows in every table, brought up: each row is there
 /// as it was, ids, keys and counters with it; every child still points at `projects`; and the
 /// folder of a project may hold another, while a short name stays its project's own (`MPSF-01`).
@@ -980,7 +993,7 @@ fn a_populated_store_of_layout_39_brought_up_keeps_every_row_and_lets_projects_s
         let conn = store.conn();
         let pragma = |name: &str| conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get::<_, i64>(0)).unwrap();
         assert_eq!((pragma("user_version"), pragma("foreign_keys")), (SCHEMA_VERSION, 1));
-        assert_eq!(SCHEMA_VERSION, 44);
+        assert_eq!(SCHEMA_VERSION, 45);
         assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
         let integrity: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0)).unwrap();
         assert_eq!(integrity, "ok");
@@ -993,7 +1006,7 @@ fn a_populated_store_of_layout_39_brought_up_keeps_every_row_and_lets_projects_s
                 rows.iter_mut().for_each(|row| row.push(rusqlite::types::Value::Null));
             }
         }
-        kept = as_layout_44(as_layout_43(as_layout_42(kept)));
+        kept = as_layout_45(as_layout_44(as_layout_43(as_layout_42(kept))));
         // `reminders` came with layout 41: no reminder stood before it.
         kept.push(("reminders".to_owned(), Vec::new()));
         kept.sort_by(|(one, _), (other, _)| one.cmp(other));
@@ -2188,7 +2201,7 @@ fn role_rules(role: MemberRole, text: &str) -> cf_proto::RoleRules {
 /// opened again, empty blocks left out of the row, and read back in canonical form.
 #[test]
 fn global_rules_read_empty_until_written_and_back_in_role_order() {
-    assert_eq!(crate::schema::SCHEMA_VERSION, 44);
+    assert_eq!(crate::schema::SCHEMA_VERSION, 45);
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
     {
@@ -3214,7 +3227,7 @@ fn a_populated_store_of_layout_41_brought_up_keeps_every_row_and_reads_finished_
     };
 
     let store = Ledger::open(&path).unwrap();
-    assert_eq!(rows_of(&store.conn()), as_layout_44(as_layout_43(as_layout_42(before))));
+    assert_eq!(rows_of(&store.conn()), as_layout_45(as_layout_44(as_layout_43(as_layout_42(before)))));
     assert_eq!(store.conn().query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
     for (id, satisfies) in [(11, true), (12, true), (13, false), (14, false)] {
         let task = store.task(id).unwrap().unwrap();
@@ -3328,7 +3341,7 @@ fn a_populated_store_of_layout_42_brought_up_loses_own_hands_alone() {
     let empty: Vec<&str> = before.iter().filter(|(_, rows)| rows.is_empty()).map(|(table, _)| table.as_str()).collect();
     assert!(empty.is_empty(), "every table holds a row before: {empty:?}");
 
-    let kept = as_layout_44(as_layout_43(before));
+    let kept = as_layout_45(as_layout_44(as_layout_43(before)));
     for _ in 0..2 {
         let store = Ledger::open(&path).unwrap();
         let conn = store.conn();
@@ -3383,7 +3396,7 @@ fn a_populated_store_of_layout_43_brought_up_keeps_every_row_unarchived() {
     let empty: Vec<&str> = before.iter().filter(|(_, rows)| rows.is_empty()).map(|(table, _)| table.as_str()).collect();
     assert!(empty.is_empty(), "every table holds a row before: {empty:?}");
 
-    let kept = as_layout_44(before);
+    let kept = as_layout_45(as_layout_44(before));
     for _ in 0..2 {
         let store = Ledger::open(&path).unwrap();
         let conn = store.conn();
@@ -3501,7 +3514,7 @@ fn legacy_advisor_rows_reopen_without_rewrite_and_pool_in_slots_and_holds() {
     let path = tmp.path().join("board.sqlite3");
     {
         let store = Ledger::open(&path).unwrap();
-        assert_eq!(SCHEMA_VERSION, 44);
+        assert_eq!(SCHEMA_VERSION, 45);
         let project = store.project_add("demo", "Demo", "/demo", 1).unwrap();
         let adv = store
             .member_add(
@@ -3835,7 +3848,7 @@ fn legacy_layout_44_mixed_store_reopens_every_row_and_state_as_written() {
     };
 
     let store = Ledger::open(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 44);
+    assert_eq!(SCHEMA_VERSION, 45);
     let members = store.all_members_in_project(project_id).unwrap();
     assert_eq!(members, written.0);
     for member in &members {
@@ -4020,5 +4033,491 @@ fn global_rules_refuses_empty_replace_non_string_architect_and_preexisting_archi
         let err = ledger.global_rules_resolve(&RulesConflictChoice::KeepArchitect, &tok, 9_999).unwrap_err();
         assert!(matches!(err, LedgerError::RulesRepairRequired(_)), "{archive}: {err:?}");
         assert_eq!(raw_string(), json, "{archive}");
+    }
+}
+
+/// A populated layout-44 store upgrades cleanly to layout 45, matching fresh 45 (schema, FKs,
+/// CHECKs, indexes), survives twice-reopened Rust decoding, and keeps pre-upgrade `tasks.blind == None`.
+#[test]
+fn a_populated_store_of_layout_44_brought_up_to_45_keeps_blind_null_and_matches_fresh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    let before = {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(concat!(include_str!("../layouts/42.sql"), "PRAGMA user_version = 42;")).unwrap();
+        conn.execute_batch(A_ROW_IN_EVERY_TABLE).unwrap();
+        conn.execute_batch(
+            "INSERT INTO reminders (member_id, task_id, head, run_gen, thread, sent_at_ms) VALUES (2, 3, 2, 3, 'thread', 88);",
+        )
+        .unwrap();
+        conn.execute_batch(concat!(
+            include_str!("../upgrades/43.sql"),
+            "\n",
+            include_str!("../upgrades/44.sql"),
+            "\nPRAGMA user_version = 44;"
+        ))
+        .unwrap();
+        // Verify frozen layouts/44.sql matches the upgraded 42->43->44 layout identically.
+        let frozen = Connection::open_in_memory().unwrap();
+        frozen.execute_batch(include_str!("../layouts/44.sql")).unwrap();
+        assert_eq!(layout_of(&conn), layout_of(&frozen));
+        rows_of(&conn)
+    };
+    let kept = as_layout_45(before);
+    for _ in 0..2 {
+        let store = Ledger::open(&path).unwrap();
+        let conn = store.conn();
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
+        assert_eq!(rows_of(&conn), kept, "every row kept identically across reopen");
+        assert_eq!(layout_of(&conn), layout_of(&Ledger::in_memory().unwrap().conn()));
+        assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
+        drop(conn);
+        // Pre-upgrade tasks decode cleanly with `blind == None`.
+        let alpha_tasks = store.tasks(1).unwrap();
+        assert_eq!(alpha_tasks.len(), 3);
+        assert!(alpha_tasks.iter().all(|t| t.blind.is_none()));
+        let beta_tasks = store.tasks(4).unwrap();
+        assert_eq!(beta_tasks.len(), 1);
+        assert_eq!(beta_tasks[0].blind, None);
+    }
+    // New tasks after upgrade explicitly store `blind = Some(false | true)`.
+    let store = Ledger::open(&path).unwrap();
+    let informed = store.task_add(1, "Informed", "b", 100).unwrap();
+    let blind = store.task_add_with_blind(1, "Blind", "b", true, 101).unwrap();
+    assert_eq!(informed.blind, Some(false));
+    assert_eq!(blind.blind, Some(true));
+    assert_eq!(store.task(informed.id).unwrap().unwrap().blind, Some(false));
+    assert_eq!(store.task(blind.id).unwrap().unwrap().blind, Some(true));
+    // CHECK rejects invalid values for `tasks.blind`.
+    assert!(store.conn().execute("UPDATE tasks SET blind = 2 WHERE id = ?1", [blind.id]).is_err());
+}
+
+/// Project-scoped `project_memory` CRUD: per-project monotonic `seq` starting at 1, strict
+/// same-project FK enforcement, double-supersession rejection, DB CHECK invariants, task deletion
+/// detachment, and `project_remove` cleanup with populated memory and `task_checks`.
+#[test]
+fn project_memory_and_task_checks_enforce_project_isolation_supersession_and_cleanup() {
+    use cf_proto::{
+        MemoryAttempt, MemoryBasis, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryScope, MemoryTopic, MemoryVerdict,
+    };
+
+    let store = Ledger::in_memory().unwrap();
+    let a = store.project_add("alpha", "Alpha", "/shared", 1).unwrap();
+    let b = store.project_add("beta", "Beta", "/shared", 2).unwrap();
+    let a_chief = store.member_add(&member(a.id, "chief", MemberRole::Chief, "pa-chief"), 3).unwrap();
+    let a_w1 = store.member_add(&member(a.id, "w1", MemberRole::Worker, "pa-w1"), 4).unwrap();
+    let b_chief = store.member_add(&member(b.id, "chief", MemberRole::Chief, "pb-chief"), 5).unwrap();
+    let a_t1 = store.task_add(a.id, "A1", "brief", 6).unwrap();
+    let a_t2 = store.task_add(a.id, "A2", "brief", 7).unwrap();
+    let b_t1 = store.task_add(b.id, "B1", "brief", 8).unwrap();
+
+    // Per-project seq starts at 1 independently for each project.
+    let m_a1 = store
+        .memory_add(&NewMemoryRecord {
+            project_id: a.id,
+            author_id: None,
+            author_name: "you",
+            author_role: "person",
+            created_at_ms: 100,
+            origin: MemoryOrigin::Save,
+            scope: MemoryScope::Project,
+            source_task_id: None,
+            kind: MemoryKind::Decision,
+            topic: MemoryTopic::Requirement,
+            summary: Some("Use metric units."),
+            limitation: MemoryLimitation::NoneStated,
+            basis: MemoryBasis::Observed,
+            task_outcome: None,
+            attempt: None,
+            verdict: None,
+            supersedes_id: None,
+        })
+        .unwrap();
+    assert_eq!(m_a1.seq, 1);
+    assert_eq!(m_a1.author_name, "you");
+    assert_eq!(m_a1.author_role, "person");
+
+    let m_b1 = store
+        .memory_add(&NewMemoryRecord {
+            project_id: b.id,
+            author_id: Some(b_chief.id),
+            author_name: "chief",
+            author_role: "chief",
+            created_at_ms: 101,
+            origin: MemoryOrigin::Finish,
+            scope: MemoryScope::Task,
+            source_task_id: Some(b_t1.id),
+            kind: MemoryKind::Verification,
+            topic: MemoryTopic::Test,
+            summary: Some("Beta check."),
+            limitation: MemoryLimitation::Sample,
+            basis: MemoryBasis::Observed,
+            task_outcome: Some(TaskOutcome::Success),
+            attempt: None,
+            verdict: Some(MemoryVerdict::Fail),
+            supersedes_id: None,
+        })
+        .unwrap();
+    assert_eq!(m_b1.seq, 1, "beta's seq starts independently at 1");
+
+    // Cross-project author_id, source_task_id, and supersedes_id are all refused cleanly.
+    let bad_author = store
+        .memory_add(&NewMemoryRecord {
+            project_id: a.id,
+            author_id: Some(b_chief.id),
+            author_name: "chief",
+            author_role: "chief",
+            created_at_ms: 102,
+            origin: MemoryOrigin::Save,
+            scope: MemoryScope::Project,
+            source_task_id: None,
+            kind: MemoryKind::Finding,
+            topic: MemoryTopic::Gap,
+            summary: None,
+            limitation: MemoryLimitation::Unknown,
+            basis: MemoryBasis::Reported,
+            task_outcome: None,
+            attempt: None,
+            verdict: None,
+            supersedes_id: None,
+        })
+        .unwrap_err();
+    assert!(matches!(bad_author, LedgerError::MemoryCrossProject("author")), "{bad_author:?}");
+
+    let bad_source = store
+        .memory_add(&NewMemoryRecord {
+            project_id: a.id,
+            author_id: Some(a_chief.id),
+            author_name: "chief",
+            author_role: "chief",
+            created_at_ms: 102,
+            origin: MemoryOrigin::Save,
+            scope: MemoryScope::Task,
+            source_task_id: Some(b_t1.id),
+            kind: MemoryKind::Finding,
+            topic: MemoryTopic::Gap,
+            summary: None,
+            limitation: MemoryLimitation::Unknown,
+            basis: MemoryBasis::Reported,
+            task_outcome: None,
+            attempt: None,
+            verdict: None,
+            supersedes_id: None,
+        })
+        .unwrap_err();
+    assert!(matches!(bad_source, LedgerError::MemoryCrossProject("source task")), "{bad_source:?}");
+
+    let bad_supersedes = store
+        .memory_add(&NewMemoryRecord {
+            project_id: a.id,
+            author_id: None,
+            author_name: "you",
+            author_role: "person",
+            created_at_ms: 102,
+            origin: MemoryOrigin::Save,
+            scope: MemoryScope::Project,
+            source_task_id: None,
+            kind: MemoryKind::Decision,
+            topic: MemoryTopic::Choice,
+            summary: None,
+            limitation: MemoryLimitation::Unknown,
+            basis: MemoryBasis::Reported,
+            task_outcome: None,
+            attempt: None,
+            verdict: None,
+            supersedes_id: Some(m_b1.id),
+        })
+        .unwrap_err();
+    assert!(matches!(bad_supersedes, LedgerError::MemoryCrossProject("supersedes target")), "{bad_supersedes:?}");
+
+    // Valid supersession succeeds, populates supersedes_seq / superseded_by_seq, and rejects double-supersession.
+    let m_a2 = store
+        .memory_add(&NewMemoryRecord {
+            project_id: a.id,
+            author_id: Some(a_w1.id),
+            author_name: "w1",
+            author_role: "worker",
+            created_at_ms: 110,
+            origin: MemoryOrigin::Save,
+            scope: MemoryScope::Task,
+            source_task_id: Some(a_t1.id),
+            kind: MemoryKind::Attempt,
+            topic: MemoryTopic::Change,
+            summary: Some("Updated metric parsing."),
+            limitation: MemoryLimitation::Partial,
+            basis: MemoryBasis::Observed,
+            task_outcome: None,
+            attempt: Some(MemoryAttempt::Failed),
+            verdict: None,
+            supersedes_id: Some(m_a1.id),
+        })
+        .unwrap();
+    assert_eq!((m_a2.seq, m_a2.supersedes_seq, m_a2.superseded_by_seq), (2, Some(1), None));
+
+    let double_sup = store
+        .memory_add(&NewMemoryRecord {
+            project_id: a.id,
+            author_id: None,
+            author_name: "you",
+            author_role: "person",
+            created_at_ms: 115,
+            origin: MemoryOrigin::Save,
+            scope: MemoryScope::Project,
+            source_task_id: None,
+            kind: MemoryKind::Decision,
+            topic: MemoryTopic::Choice,
+            summary: None,
+            limitation: MemoryLimitation::Unknown,
+            basis: MemoryBasis::Reported,
+            task_outcome: None,
+            attempt: None,
+            verdict: None,
+            supersedes_id: Some(m_a1.id),
+        })
+        .unwrap_err();
+    assert!(matches!(double_sup, LedgerError::MemoryAlreadySuperseded), "{double_sup:?}");
+
+    // DB CHECK constraints reject >1024 UTF-8 bytes summary, empty summary, mismatched attempt/verdict.
+    let too_long = "é".repeat(513); // 1026 bytes
+    assert!(store
+        .memory_add(&NewMemoryRecord {
+            project_id: a.id,
+            author_id: None,
+            author_name: "you",
+            author_role: "person",
+            created_at_ms: 116,
+            origin: MemoryOrigin::Save,
+            scope: MemoryScope::Project,
+            source_task_id: None,
+            kind: MemoryKind::Finding,
+            topic: MemoryTopic::Risk,
+            summary: Some(&too_long),
+            limitation: MemoryLimitation::Unknown,
+            basis: MemoryBasis::Reported,
+            task_outcome: None,
+            attempt: None,
+            verdict: None,
+            supersedes_id: None,
+        })
+        .is_err());
+
+    // Source task cancellation is reflected in `memory_list_project` in one query.
+    store.task_set_state(a_t1.id, TaskState::Cancelled, 120).unwrap();
+    let list_a = store.memory_list_project(a.id).unwrap();
+    assert_eq!(list_a.len(), 2);
+    assert_eq!(list_a[0].seq, 2);
+    assert!(list_a[0].source_task_cancelled);
+    assert_eq!(list_a[1].seq, 1);
+    assert_eq!(list_a[1].superseded_by_seq, Some(2));
+    assert!(!list_a[1].source_task_cancelled);
+
+    // Deleting a_t1 detaches m_a2's source_task_id via ON DELETE SET NULL while keeping m_a2.
+    store.task_delete(a_t1.id, 130).unwrap();
+    let detached = store.memory_get_by_seq(a.id, 2).unwrap().unwrap();
+    assert_eq!(
+        (detached.scope, detached.source_task_id, detached.source_task_cancelled),
+        (MemoryScope::Task, None, false)
+    );
+
+    // task_checks: self-ref and cross-project targets rejected atomically; valid links cascade on task delete.
+    let a_t3 = store.task_add(a.id, "A3", "brief", 131).unwrap();
+    assert!(matches!(store.task_checks_set(a.id, a_t2.id, &[a_t2.id]), Err(LedgerError::TaskCheckSelfReference)));
+    assert!(matches!(
+        store.task_checks_set(a.id, a_t2.id, &[a_t3.id, b_t1.id]),
+        Err(LedgerError::TaskCheckCrossProject)
+    ));
+    assert!(store.task_checks_of(a_t2.id).unwrap().is_empty(), "failed batch rolled back cleanly");
+    store.task_checks_set(a.id, a_t2.id, &[a_t3.id, a_t3.id]).unwrap();
+    assert_eq!(store.task_checks_of(a_t2.id).unwrap(), vec![a_t3.id]);
+    assert_eq!(store.task_checks_for_project(a.id).unwrap(), vec![(a_t2.id, a_t3.id)]);
+    assert!(store.task_checks_for_project(b.id).unwrap().is_empty());
+
+    // `project_remove` succeeds cleanly with populated `project_memory` (including supersedes chain
+    // and member author FKs), incarnation-scoped `operation_receipts`, and `task_checks`, leaving
+    // project B completely untouched.
+    let scope_a = project_incarnation_receipt_scope(&a, "person");
+    let scope_b = project_incarnation_receipt_scope(&b, "person");
+    store.operation_receipt_put(&scope_a, "op-mem-1", "dig-a", r#"{"ok":1}"#, 135).unwrap();
+    store.operation_receipt_put(&scope_b, "op-mem-1", "dig-b", r#"{"ok":2}"#, 136).unwrap();
+    store.operation_receipt_put("person", "op-global", "dig-g", r#"{"ok":3}"#, 137).unwrap();
+
+    store.project_remove(a.id).unwrap();
+    assert!(store.memory_list_project(a.id).unwrap().is_empty());
+    assert!(store.task_checks_for_project(a.id).unwrap().is_empty());
+    assert!(store.operation_receipt_get(&scope_a, "op-mem-1").unwrap().is_none());
+    assert!(store.operation_receipt_get(&scope_b, "op-mem-1").unwrap().is_some());
+    assert!(store.operation_receipt_get("person", "op-global").unwrap().is_some());
+    let list_b = store.memory_list_project(b.id).unwrap();
+    assert_eq!(list_b.len(), 1);
+    assert_eq!(list_b[0].seq, 1);
+    assert_eq!(store.conn().prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
+}
+
+#[test]
+fn read_snapshot_runs_consistent_read_only_transactions_and_nests_cleanly() {
+    let store = Ledger::in_memory().unwrap();
+    let project = store.project_add("snap", "Snap", "/snap", 1_234).unwrap();
+    assert_eq!(project.created_at_ms, 1_234);
+    assert_eq!(store.project(project.id).unwrap().unwrap().created_at_ms, 1_234);
+
+    // Top-level read_snapshot with nested read_snapshot and normal exit.
+    let seen = store
+        .read_snapshot(|| -> Result<_, LedgerError> {
+            let p1 = store.project(project.id)?.unwrap();
+            let p2 = store.read_snapshot(|| store.project_by_slug("snap"))?.unwrap();
+            Ok((p1.id, p2.created_at_ms))
+        })
+        .unwrap();
+    assert_eq!(seen, (project.id, 1_234));
+
+    // Error exit cleanly rolls back and resets tx_depth so subsequent atomic writes succeed.
+    let err: Result<(), LedgerError> = store.read_snapshot(|| Err(LedgerError::TaskCheckSelfReference));
+    assert!(matches!(err, Err(LedgerError::TaskCheckSelfReference)));
+    let after = store
+        .atomic(|| -> Result<_, LedgerError> {
+            let nested = store.read_snapshot(|| store.project(project.id))?;
+            assert!(nested.is_some());
+            store.task_add(project.id, "T1", "brief", 2_000)
+        })
+        .unwrap();
+    assert_eq!(after.title, "T1");
+}
+
+#[test]
+fn memory_read_side_guards_suppress_cross_project_edges_while_keeping_detached_null_rows() {
+    use cf_proto::{MemoryBasis, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryScope, MemoryTopic};
+    use rusqlite::params;
+    let store = Ledger::in_memory().unwrap();
+    let a = store.project_add("a", "A", "/shared", 10).unwrap();
+    let b = store.project_add("b", "B", "/shared", 11).unwrap();
+    let m_a = store.member_add(&member(a.id, "chief", MemberRole::Chief, "pa"), 12).unwrap();
+    let m_b = store.member_add(&member(b.id, "chief", MemberRole::Chief, "pb"), 13).unwrap();
+    let t_a = store.task_add(a.id, "TA", "brief", 14).unwrap();
+    let t_b = store.task_add(b.id, "TB", "brief", 15).unwrap();
+
+    // Legitimate task-scoped record in A whose task will be deleted (genuinely detached NULL edge).
+    let detached = store
+        .memory_add(&NewMemoryRecord {
+            project_id: a.id,
+            author_id: Some(m_a.id),
+            author_name: "chief",
+            author_role: "chief",
+            created_at_ms: 20,
+            origin: MemoryOrigin::Save,
+            scope: MemoryScope::Task,
+            source_task_id: Some(t_a.id),
+            kind: MemoryKind::Finding,
+            topic: MemoryTopic::Gap,
+            summary: Some("genuinely detached after task delete"),
+            limitation: MemoryLimitation::Unknown,
+            basis: MemoryBasis::Reported,
+            task_outcome: None,
+            attempt: None,
+            verdict: None,
+            supersedes_id: None,
+        })
+        .unwrap();
+    store.task_delete(t_a.id, 21).unwrap();
+    // Legitimate record in B used as a cross-project supersedes target.
+    let mem_b = store
+        .memory_add(&NewMemoryRecord {
+            project_id: b.id,
+            author_id: Some(m_b.id),
+            author_name: "chief",
+            author_role: "chief",
+            created_at_ms: 22,
+            origin: MemoryOrigin::Save,
+            scope: MemoryScope::Project,
+            source_task_id: None,
+            kind: MemoryKind::Decision,
+            topic: MemoryTopic::Choice,
+            summary: Some("project B memory"),
+            limitation: MemoryLimitation::Unknown,
+            basis: MemoryBasis::Reported,
+            task_outcome: None,
+            attempt: None,
+            verdict: None,
+            supersedes_id: None,
+        })
+        .unwrap();
+
+    // Directly inject three tampered rows in project A via raw SQL with cross-project edges:
+    // seq=2: cross-project source_task_id (t_b.id)
+    // seq=3: cross-project author_id (m_b.id)
+    // seq=4: cross-project supersedes_id (mem_b.id)
+    store
+        .conn()
+        .execute(
+            "INSERT INTO project_memory (
+                project_id, seq, author_id, author_name, author_role, created_at_ms,
+                origin, scope, source_task_id, kind, topic, summary, limitation, basis
+             ) VALUES (?1, 2, ?2, 'chief', 'chief', 30, 'save', 'task', ?3, 'finding', 'risk', 'bad src', 'unknown', 'reported')",
+            params![a.id, m_a.id, t_b.id],
+        )
+        .unwrap();
+    store
+        .conn()
+        .execute(
+            "INSERT INTO project_memory (
+                project_id, seq, author_id, author_name, author_role, created_at_ms,
+                origin, scope, source_task_id, kind, topic, summary, limitation, basis
+             ) VALUES (?1, 3, ?2, 'chief', 'chief', 31, 'save', 'project', NULL, 'finding', 'risk', 'bad author', 'unknown', 'reported')",
+            params![a.id, m_b.id],
+        )
+        .unwrap();
+    store
+        .conn()
+        .execute(
+            "INSERT INTO project_memory (
+                project_id, seq, author_id, author_name, author_role, created_at_ms,
+                origin, scope, source_task_id, kind, topic, summary, limitation, basis, supersedes_id
+             ) VALUES (?1, 4, ?2, 'chief', 'chief', 32, 'save', 'project', NULL, 'finding', 'risk', 'bad sup', 'unknown', 'reported', ?3)",
+            params![a.id, m_a.id, mem_b.id],
+        )
+        .unwrap();
+
+    // Both `memory_list_project` AND `memory_get_by_seq` suppress all 3 tampered rows while
+    // preserving the genuinely detached row (seq=1, source_task_id=NULL).
+    let list_a = store.memory_list_project(a.id).unwrap();
+    assert_eq!(list_a.len(), 1, "tampered cross-project edges must be suppressed: {list_a:?}");
+    assert_eq!(list_a[0].seq, detached.seq);
+    assert_eq!(list_a[0].source_task_id, None);
+    assert_eq!(store.memory_get_by_seq(a.id, 1).unwrap().map(|r| r.seq), Some(1));
+    for bad_seq in [2, 3, 4] {
+        assert!(
+            store.memory_get_by_seq(a.id, bad_seq).unwrap().is_none(),
+            "memory_get_by_seq must suppress tampered seq={bad_seq}"
+        );
+    }
+}
+
+#[test]
+fn project_memory_check_rejects_null_attempt_and_verdict_on_fresh_and_upgraded_45() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fresh = tmp.path().join("fresh45.sqlite3");
+    let upgraded = tmp.path().join("upgraded45.sqlite3");
+    a_store_of_layout(&upgraded, 44);
+
+    for (label, path) in [("fresh", fresh), ("upgraded-44-to-45", upgraded)] {
+        let store = Ledger::open(&path).unwrap();
+        let p = store.project_add("chk45", "Check 45", "/chk45", 10).unwrap();
+
+        let bad_attempt = store.conn().execute(
+            "INSERT INTO project_memory (
+                project_id, seq, author_id, author_name, author_role, created_at_ms,
+                origin, scope, source_task_id, kind, topic, summary, limitation, basis, attempt, verdict
+             ) VALUES (?1, 1, NULL, 'you', 'person', 11, 'save', 'project', NULL, 'attempt', 'change', 'x', 'unknown', 'reported', NULL, NULL)",
+            [p.id],
+        );
+        assert!(bad_attempt.is_err(), "{label}: kind='attempt' with attempt=NULL must fail SQLite CHECK");
+
+        let bad_verdict = store.conn().execute(
+            "INSERT INTO project_memory (
+                project_id, seq, author_id, author_name, author_role, created_at_ms,
+                origin, scope, source_task_id, kind, topic, summary, limitation, basis, attempt, verdict
+             ) VALUES (?1, 2, NULL, 'you', 'person', 12, 'save', 'project', NULL, 'verification', 'test', 'x', 'unknown', 'reported', NULL, NULL)",
+            [p.id],
+        );
+        assert!(bad_verdict.is_err(), "{label}: kind='verification' with verdict=NULL must fail SQLite CHECK");
     }
 }

@@ -2,7 +2,9 @@ use cf_ledger::{
     HandoffOutcome, Member, Message, NewMessage, Party, Project, Refusal, RefusalCoverage, Route, StopRun, Task,
 };
 use cf_proto::board::task_label;
-use cf_proto::{MemberRole, MessageKind, TaskOutcome, TaskState, Tier, Withheld};
+use cf_proto::{
+    MemberRole, MemoryContribution, MemoryOrigin, MessageKind, TaskOutcome, TaskState, Tier, Withheld, TASK_CHECKS_MAX,
+};
 
 use super::{refused, require_selectable_role, state_word, Board, BoardError, Caller};
 use crate::delivery::GaveUp;
@@ -64,6 +66,16 @@ pub enum ExhaustedStage<'a> {
     ProvenRetry { stage_id: i64, run: &'a StopRun },
 }
 
+/// Optional dependencies, non-blocking check references, feature parent, and blind-review
+/// isolation when creating a task (`[OE-06]`, `B2`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TaskNewOptions<'a> {
+    pub needs: &'a [i64],
+    pub checks: &'a [i64],
+    pub for_feature: Option<i64>,
+    pub blind: bool,
+}
+
 /// What a `task assign` gives, as [`Board::may_assign_inner`] checks it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Giving {
@@ -107,9 +119,28 @@ impl Board {
         needs: &[i64],
         for_feature: Option<i64>,
     ) -> Result<Task, BoardError> {
+        self.task_new_with_options(
+            caller,
+            project,
+            title,
+            brief,
+            TaskNewOptions { needs, for_feature, ..Default::default() },
+        )
+    }
+
+    /// Creates a backlog task with optional `needs`, non-blocking `checks`, `for_feature`, and
+    /// persisted `blind` isolation (`[OE-06]`, `B2`).
+    pub fn task_new_with_options(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        title: &str,
+        brief: &str,
+        opts: TaskNewOptions<'_>,
+    ) -> Result<Task, BoardError> {
         self.ledger.atomic(|| {
-            let parent = self.feature_for(caller, for_feature)?;
-            self.task_written(caller, project, title, brief, needs, parent)
+            let parent = self.feature_for(caller, opts.for_feature)?;
+            self.task_written(caller, project, title, brief, opts.needs, opts.checks, parent, opts.blind)
         })
     }
 
@@ -124,8 +155,37 @@ impl Board {
         }
     }
 
-    /// [`Board::task_new_with_needs`], for the feature `parent` resolved already
+    /// Validates non-blocking check targets (`--checks`, `B2`): deduplicated preserving order,
+    /// capped at [`TASK_CHECKS_MAX`] (8), no self-reference, all targets belonging to `project`
+    /// with a uniform content-free refusal for missing or cross-project IDs. Metadata only:
+    /// unfinished, failed, and cancelled targets are all permitted.
+    fn validate_checks(&self, project: &Project, task_id: Option<i64>, checks: &[i64]) -> Result<Vec<i64>, BoardError> {
+        let mut unique = Vec::with_capacity(checks.len().min(TASK_CHECKS_MAX));
+        for &target_id in checks {
+            if unique.contains(&target_id) {
+                continue;
+            }
+            if task_id == Some(target_id) {
+                return refused("a task cannot check itself");
+            }
+            if unique.len() >= TASK_CHECKS_MAX {
+                return refused(format!("a task may check at most {TASK_CHECKS_MAX} targets"));
+            }
+            let exists = self.ledger.task(target_id)?.is_some_and(|t| t.project_id == project.id);
+            if !exists {
+                return refused("check target is not available on this board");
+            }
+            unique.push(target_id);
+        }
+        Ok(unique)
+    }
+
+    /// [`Board::task_new_with_options`], for the feature `parent` resolved already
     /// ([`Board::feature_for`]).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal task write helper with needs, checks, parent, and blind flag"
+    )]
     fn task_written(
         &self,
         caller: &Caller,
@@ -133,15 +193,19 @@ impl Board {
         title: &str,
         brief: &str,
         needs: &[i64],
+        checks: &[i64],
         parent: Option<i64>,
+        blind: bool,
     ) -> Result<Task, BoardError> {
         self.lead(caller, project, "write a task")?;
         if title.trim().is_empty() {
             return refused("a task needs a title");
         }
+        // Validate non-blocking check references before allocating a task row.
+        let unique_checks = if checks.is_empty() { Vec::new() } else { self.validate_checks(project, None, checks)? };
         // Who gave it (and any active Lead feature provenance) is written down with it.
         self.ledger.atomic(|| {
-            let task = self.ledger.task_add(project.id, title.trim(), brief.trim(), self.now())?;
+            let task = self.ledger.task_add_with_blind(project.id, title.trim(), brief.trim(), blind, self.now())?;
             if let Caller::Member(member) = caller {
                 self.ledger.task_set_given_by(task.id, Some(member.id))?;
             }
@@ -150,6 +214,9 @@ impl Board {
             }
             if !needs.is_empty() {
                 self.attach_dependencies(project, task.id, needs)?;
+            }
+            if !unique_checks.is_empty() {
+                self.ledger.task_checks_set(project.id, task.id, &unique_checks)?;
             }
             self.reread(task.id)
         })
@@ -270,6 +337,21 @@ impl Board {
         brief: Option<&str>,
         needs: Option<&[i64]>,
     ) -> Result<Task, BoardError> {
+        self.task_edit_with_checks(caller, project, task_id, brief, needs, None)
+    }
+
+    /// [`Board::task_edit`], additionally allowing optional replacement of non-blocking `checks`
+    /// (`None` leaves them unchanged; `Some(&[])` clears them). Changing `checks` never affects
+    /// `task_dependencies`, continuation, or dispatch (`B2`).
+    pub fn task_edit_with_checks(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        task_id: i64,
+        brief: Option<&str>,
+        needs: Option<&[i64]>,
+        checks: Option<&[i64]>,
+    ) -> Result<Task, BoardError> {
         self.ledger.atomic(|| {
             self.lead(caller, project, "edit a task")?;
             let task = self.task_in(project, task_id)?;
@@ -282,14 +364,19 @@ impl Board {
                 ));
             }
             let brief = brief.map(str::trim);
-            match (brief, needs) {
-                (None, None) => return refused(format!("say what to edit of {label}: its brief, its needs, or both")),
-                (Some(""), _) => {
+            match (brief, needs, checks) {
+                (None, None, None) => {
+                    return refused(format!(
+                        "say what to edit of {label}: its brief, its needs, its checks, or any combination"
+                    ))
+                }
+                (Some(""), _, _) => {
                     return refused(format!("the new brief of {label} is empty; to keep its brief, leave it out"))
                 }
                 _ => {}
             }
             let needs = needs.map(|needs| self.validate_dependencies(project, task.id, needs)).transpose()?;
+            let checks = checks.map(|checks| self.validate_checks(project, Some(task.id), checks)).transpose()?;
             // Its needs dropping the task it continues: refused while that is unfinished; once it
             // was cancelled, the continuation ends with it.
             let ends_continuation = match (&needs, task.continue_from_task_id) {
@@ -311,6 +398,9 @@ impl Board {
             };
             if let Some(brief) = brief {
                 self.ledger.task_set_brief(task.id, brief)?;
+            }
+            if let Some(checks) = &checks {
+                self.ledger.task_checks_set(project.id, task.id, checks)?;
             }
             if let Some(needs) = &needs {
                 let before = self.ledger.task_dependencies_of(task.id)?;
@@ -379,11 +469,36 @@ impl Board {
         needs: &[i64],
         for_feature: Option<i64>,
     ) -> Result<Task, BoardError> {
-        self.task_new_given_continuing(caller, project, title, brief, member, role, needs, None, for_feature)
+        self.task_new_given_with_options(
+            caller,
+            project,
+            title,
+            brief,
+            member,
+            role,
+            TaskNewOptions { needs, for_feature, ..Default::default() },
+        )
     }
 
-    /// [`Board::task_new_given_as`], continuing `continue_from`'s archived session when given:
-    /// written down before the task is given, so it is never moved to a resting member's backup.
+    /// Creates and assigns a task to a named member with optional `needs`, non-blocking `checks`,
+    /// `for_feature`, and persisted `blind` isolation (`[OE-06]`, `B2`).
+    #[allow(clippy::too_many_arguments, reason = "named task creation with role and TaskNewOptions")]
+    pub fn task_new_given_with_options(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        title: &str,
+        brief: &str,
+        member: &str,
+        role: Option<MemberRole>,
+        opts: TaskNewOptions<'_>,
+    ) -> Result<Task, BoardError> {
+        self.task_new_given_continuing(caller, project, title, brief, member, role, opts, None)
+    }
+
+    /// [`Board::task_new_given_with_options`], continuing `continue_from`'s archived session when
+    /// given: written down before the task is given, so it is never moved to a resting member's
+    /// backup.
     #[allow(clippy::too_many_arguments, reason = "named assignment parameters plus the task it continues")]
     fn task_new_given_continuing(
         &self,
@@ -393,12 +508,17 @@ impl Board {
         brief: &str,
         member: &str,
         role: Option<MemberRole>,
-        needs: &[i64],
+        opts: TaskNewOptions<'_>,
         continue_from: Option<i64>,
-        for_feature: Option<i64>,
     ) -> Result<Task, BoardError> {
         if let Some(wanted_role) = role {
             require_selectable_role(wanted_role)?;
+        }
+        if opts.blind && continue_from.is_some() {
+            return refused("a blind task requires a fresh session and cannot continue from an earlier task (--after)");
+        }
+        if opts.blind && role.is_some_and(|r| !r.takes_tasks()) {
+            return refused("a blind task must be assigned to a task-taking role, not a standing seat");
         }
         self.ledger.atomic(|| {
             let giver = match caller {
@@ -406,6 +526,14 @@ impl Board {
                 Caller::Person => None,
             };
             let target = self.ledger.member_by_name(project.id, member)?;
+            if opts.blind {
+                if let Some(target) = &target {
+                    if target.standing() || !target.role.takes_tasks() {
+                        return refused("a blind task must be assigned to a task-taking member, not a standing seat");
+                    }
+                    self.refuse_blind_resume_runner(None, target)?;
+                }
+            }
             let to = target.as_ref().map(|to| to.id);
             // Given to the backup while its member rested, it is the same task all the same.
             let backup = match to {
@@ -428,7 +556,7 @@ impl Board {
                 self.lead(caller, project, "give out a task")?;
                 self.refuse_if_architect_rules_conflict()?;
             }
-            let parent = self.feature_for(caller, for_feature)?;
+            let parent = self.feature_for(caller, opts.for_feature)?;
             let same = self.ledger.tasks(project.id)?.into_iter().find(|task| {
                 task.title == title.trim()
                     && text::written_with(&task.brief, brief.trim())
@@ -450,7 +578,8 @@ impl Board {
                     task_label(same.id)
                 ));
             }
-            let task = self.task_written(caller, project, title, brief, needs, parent)?;
+            let task =
+                self.task_written(caller, project, title, brief, opts.needs, opts.checks, parent, opts.blind)?;
             if continue_from.is_some() {
                 self.ledger.task_set_continue_from(task.id, continue_from)?;
             }
@@ -490,7 +619,34 @@ impl Board {
         needs: &[i64],
         for_feature: Option<i64>,
     ) -> Result<Task, BoardError> {
+        self.task_new_after_with_options(
+            caller,
+            project,
+            title,
+            brief,
+            after_task_id,
+            role,
+            TaskNewOptions { needs, for_feature, ..Default::default() },
+        )
+    }
+
+    /// [`Board::task_new_after`], supporting optional non-blocking `checks` and rejecting `blind: true`
+    /// (a blind task always requires a fresh session, never `--after`, `B2`).
+    #[allow(clippy::too_many_arguments, reason = "continuation task creation with role and TaskNewOptions")]
+    pub fn task_new_after_with_options(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        title: &str,
+        brief: &str,
+        after_task_id: i64,
+        role: Option<MemberRole>,
+        opts: TaskNewOptions<'_>,
+    ) -> Result<Task, BoardError> {
         self.lead(caller, project, "give out a task")?;
+        if opts.blind {
+            return refused("a blind task requires a fresh session and cannot continue from an earlier task (--after)");
+        }
         if let Some(wanted) = role {
             require_selectable_role(wanted)?;
         }
@@ -507,7 +663,7 @@ impl Board {
             }
             // Nobody's yet, waiting after a routed task in line: the task its session comes from.
             let source = self.session_from(project, prev.clone())?;
-            let mut all_needs: Vec<i64> = needs.to_vec();
+            let mut all_needs: Vec<i64> = opts.needs.to_vec();
             let prev_finished_short =
                 matches!(prev.state, TaskState::Finished | TaskState::Checked) && !prev.satisfies_need();
             if !prev_finished_short && !all_needs.contains(&prev.id) {
@@ -547,7 +703,7 @@ impl Board {
                     Caller::Member(member) => Some(member.id),
                     Caller::Person => None,
                 };
-                let parent = self.feature_for(caller, for_feature)?;
+                let parent = self.feature_for(caller, opts.for_feature)?;
                 let same = continuing.iter().find(|task| {
                     task.title == title.trim()
                         && text::written_with(&task.brief, brief.trim())
@@ -568,7 +724,7 @@ impl Board {
                         task_label(same.id)
                     ));
                 }
-                let task = self.task_written(caller, project, title, brief, &all_needs, parent)?;
+                let task = self.task_written(caller, project, title, brief, &all_needs, opts.checks, parent, false)?;
                 self.ledger.task_set_continue_from(task.id, Some(prev.id))?;
                 self.ledger.task_line_up(task.id, self.now())?;
                 return self.reread(task.id);
@@ -603,6 +759,7 @@ impl Board {
             if member.role.effective() == MemberRole::Architect {
                 self.refuse_if_architect_rules_conflict()?;
             }
+            let next_opts = TaskNewOptions { needs: &all_needs, ..opts };
             self.task_new_given_continuing(
                 caller,
                 project,
@@ -610,9 +767,8 @@ impl Board {
                 brief,
                 &member.name,
                 role,
-                &all_needs,
+                next_opts,
                 Some(prev.id),
-                for_feature,
             )
         })
     }
@@ -646,8 +802,35 @@ impl Board {
         needs: &[i64],
         for_feature: Option<i64>,
     ) -> Result<Task, BoardError> {
+        self.task_new_routed_with_options(
+            caller,
+            project,
+            title,
+            brief,
+            role,
+            asked,
+            TaskNewOptions { needs, for_feature, ..Default::default() },
+        )
+    }
+
+    /// [`Board::task_new_routed_with_needs`], supporting optional non-blocking `checks` and
+    /// persisted `blind` isolation (rejecting standing/Lead/Counsel routes when `blind == true`).
+    #[allow(clippy::too_many_arguments, reason = "routed task creation with role, tier, and TaskNewOptions")]
+    pub fn task_new_routed_with_options(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        title: &str,
+        brief: &str,
+        role: MemberRole,
+        asked: Option<Tier>,
+        opts: TaskNewOptions<'_>,
+    ) -> Result<Task, BoardError> {
         self.lead(caller, project, "give out a task")?;
         require_selectable_role(role)?;
+        if opts.blind && !role.takes_tasks() {
+            return refused("a blind task must be assigned to a task-taking role, not a standing seat");
+        }
         if !role.holds_work() {
             return refused(format!("a task cannot be given by role to a {}", role.name()));
         }
@@ -682,7 +865,7 @@ impl Board {
                 Caller::Member(member) => Some(member.id),
                 Caller::Person => None,
             };
-            let parent = self.feature_for(caller, for_feature)?;
+            let parent = self.feature_for(caller, opts.for_feature)?;
             let same = self.ledger.tasks(project.id)?.into_iter().find(|task| {
                 task.title == title.trim()
                     && text::written_with(&task.brief, brief.trim())
@@ -709,18 +892,37 @@ impl Board {
                     Self::route_words(&was)
                 ));
             }
-            let task = self.task_written(caller, project, title, brief, needs, parent)?;
+            let task = self.task_written(caller, project, title, brief, opts.needs, opts.checks, parent, opts.blind)?;
             self.ledger.task_set_route(task.id, Some(route))?;
             let blocked = !self.ledger.task_dependencies_unfinished(task.id)?.is_empty();
             if blocked {
+                if opts.blind {
+                    let holders = self.holders(project.id, route.role, route.tier)?;
+                    if !holders.is_empty() && holders.iter().all(|h| self.member_blocks_blind(h)) {
+                        return self.refuse_blind_resume_runner(None, &holders[0]).map(|()| unreachable!());
+                    }
+                }
                 self.ledger.task_line_up(task.id, self.now())?;
                 return self.reread(task.id);
             }
             let task = self.reread(task.id)?;
-            match self.free_member_for(project.id, &route)? {
-                Some(member) => self.assigned_as_one(caller, &task, &member),
-                None => {
-                    // Its slot is empty, or its member stopped: it waits in the slot's line.
+            match self.free_member_for_blind(project.id, &route, opts.blind)? {
+                (Some(member), _) => self.assigned_as_one(caller, &task, &member),
+                (None, Some(blocked_runner)) => {
+                    // The resolved free runner (primary or resting-primary's backup) has resume
+                    // args and no other clean free runner exists: roll back cleanly instead of
+                    // stranding a blind task (`B2` / T-1500).
+                    self.refuse_blind_resume_runner(None, &blocked_runner)?;
+                    unreachable!()
+                }
+                (None, None) => {
+                    if opts.blind {
+                        let holders = self.holders(project.id, route.role, route.tier)?;
+                        if !holders.is_empty() && holders.iter().all(|h| self.member_blocks_blind(h)) {
+                            self.refuse_blind_resume_runner(None, &holders[0])?;
+                        }
+                    }
+                    // Its slot is empty, or its member stopped/busy: it waits in the slot's line.
                     self.ledger.task_line_up(task.id, self.now())?;
                     self.reread(task.id)
                 }
@@ -1003,6 +1205,9 @@ impl Board {
                 "{} is a backup: it takes {of}'s tasks only when the board moves one to it, as {of} cannot run it. Give it to {of}",
                 member.name
             ));
+        }
+        if task.blind == Some(true) && (member.standing() || !member.role.takes_tasks()) {
+            return refused("a blind task must be assigned to a task-taking member, not a standing seat");
         }
         match member.role {
             // A feature is the Chief's alone to give; the human talks only to Chief and Counsel.
@@ -1328,22 +1533,26 @@ impl Board {
             let now = self.now();
             let owner = self.owner_of(&task)?;
             // Fold any unread non-Board follow-up notes addressed to `holder` on this task into
-            // `task.brief` (`unread_for_member` already excludes withheld messages).
+            // `task.brief` (`unread_for_member` already excludes withheld messages). For persisted
+            // `--blind` tasks (`B2`), NEVER fold prior-holder follow-up notes into `task.brief` so
+            // the next holder receives ONLY the original neutral brief.
             let unread_for_task: Vec<Message> = self
                 .ledger
                 .unread_for_member(holder.id)?
                 .into_iter()
                 .filter(|msg| msg.task_id == Some(task.id))
                 .collect();
-            let mut brief = task.brief.clone();
-            for msg in &unread_for_task {
-                if msg.kind == MessageKind::Note && msg.from != Party::Board {
-                    let who = self.writer_name(msg.from)?;
-                    brief = text::brief_told(&brief, &who, &msg.body);
+            if task.blind != Some(true) {
+                let mut brief = task.brief.clone();
+                for msg in &unread_for_task {
+                    if msg.kind == MessageKind::Note && msg.from != Party::Board {
+                        let who = self.writer_name(msg.from)?;
+                        brief = text::brief_told(&brief, &who, &msg.body);
+                    }
                 }
-            }
-            if brief != task.brief {
-                self.ledger.task_set_brief(task.id, &brief)?;
+                if brief != task.brief {
+                    self.ledger.task_set_brief(task.id, &brief)?;
+                }
             }
             // Retire `sole` and those unread follow-up messages with `Withheld::Replaced` and
             // `said_unreached = false` — NOT `mark_read` — so `read_at_ms` stays `None` truthfully
@@ -1469,9 +1678,16 @@ impl Board {
         // park the new task in FIFO `Lined` order on `member`; otherwise give it now, to the backup
         // while `member` rests.
         let now = self.now();
+        // Re-read `member` fresh inside the atomic transaction so any concurrent `MemberChange`
+        // that added conversation/resume flags is observed before assigning a blind task (`B2`).
+        let fresh_member = self.ledger.member(member.id)?.unwrap_or_else(|| member.clone());
+        let label = task_label(task.id);
+        if task.blind == Some(true) {
+            self.refuse_blind_resume_runner(Some(&label), &fresh_member)?;
+        }
         // A task given to a lead is a feature of its own, the Chief's (only the Chief gives one):
         // part of no other lead's feature, and no other lead's to cancel.
-        if member.role == MemberRole::Lead {
+        if fresh_member.role == MemberRole::Lead {
             if task.parent_feature_id.is_some() {
                 self.ledger.task_set_parent_feature(task.id, None)?;
             }
@@ -1481,14 +1697,21 @@ impl Board {
                 }
             }
         }
-        self.ledger.task_set_assignee(task.id, Some(member.id), now)?;
+        self.ledger.task_set_assignee(task.id, Some(fresh_member.id), now)?;
         let blocked = !self.ledger.task_dependencies_unfinished(task.id)?.is_empty();
-        let runner = if !blocked && self.slot_is_free(member)? { self.named_runner(task, member, now)? } else { None };
+        let runner = if !blocked && self.slot_is_free(&fresh_member)? {
+            self.named_runner(task, &fresh_member, now)?
+        } else {
+            None
+        };
         let Some(runner) = runner else {
             self.ledger.task_line_up(task.id, now)?;
             return self.reread(task.id);
         };
-        if runner.id != member.id {
+        if task.blind == Some(true) {
+            self.refuse_blind_resume_runner(Some(&label), &runner)?;
+        }
+        if runner.id != fresh_member.id {
             self.ledger.task_set_assignee(task.id, Some(runner.id), now)?;
         }
         let task = self.reread(task.id)?;
@@ -1519,6 +1742,12 @@ impl Board {
     /// held it before, the latest note that sent it back: the defect it still carries
     /// (`T-125 F-06`).
     pub(super) fn given_body(&self, task: &Task) -> Result<String, BoardError> {
+        // Blind tasks emit ONLY their neutral brief — never prior worker messages, rework/refusal
+        // context, `checks` IDs, or sibling/prior task history across initial dispatch, retries,
+        // held recovery, failover, and reassignment (`B2`).
+        if task.blind == Some(true) {
+            return Ok(text::task_body(&task_label(task.id), &task.title, &task.brief));
+        }
         let instructions = self.ledger.task_instructions(task.id)?;
         // Given on from a member it was held on, by whoever asked, and given nobody since but the
         // member it is given now (in line, or given on from the line): the move's own re-brief,
@@ -1588,8 +1817,22 @@ impl Board {
         result: &str,
         outcome: Option<TaskOutcome>,
     ) -> Result<Task, BoardError> {
+        self.task_finish_with_memory(caller, task_id, result, outcome, None)
+    }
+
+    /// [`Board::task_finish_with_outcome`], optionally saving a structured CF4 Memory contribution
+    /// inside the exact same atomic transaction (`[OE-06]`). Any invalid memory contribution aborts
+    /// the entire finish with zero state change.
+    pub fn task_finish_with_memory(
+        &self,
+        caller: &Caller,
+        task_id: Option<i64>,
+        result: &str,
+        outcome: Option<TaskOutcome>,
+        memory: Option<&MemoryContribution>,
+    ) -> Result<Task, BoardError> {
         // One change: kept whole, or not at all.
-        self.ledger.atomic(|| self.task_finish_as_one(caller, task_id, result, outcome))
+        self.ledger.atomic(|| self.task_finish_as_one(caller, task_id, result, outcome, memory))
     }
 
     fn task_finish_as_one(
@@ -1598,7 +1841,11 @@ impl Board {
         task_id: Option<i64>,
         result: &str,
         outcome: Option<TaskOutcome>,
+        memory: Option<&MemoryContribution>,
     ) -> Result<Task, BoardError> {
+        if memory.is_some() && matches!(caller, Caller::Member(m) if m.role.is_counsel()) {
+            return Err(BoardError::NotAllowed("Counsel cannot publish to project memory".to_owned()));
+        }
         let Caller::Member(member) = caller else {
             return refused("a task is finished by the team member that holds it");
         };
@@ -1638,6 +1885,12 @@ impl Board {
             | TaskState::Reopened
             | TaskState::Cancelled => return refused(format!("{} is not being worked on", task_label(task.id))),
         }
+        // Validate any optional memory contribution completely BEFORE mutating task state (`[OE-06]`).
+        let prepared_memory = memory
+            .map(|contrib| {
+                self.prepare_task_memory_contribution(caller, task.project_id, MemoryOrigin::Finish, contrib)
+            })
+            .transpose()?;
         let now = self.now();
         // Prevent silently closing a task when mid-turn follow-up messages (`say --task` notes or
         // answers to the member's question) are still unread for this task (`A1`).
@@ -1674,6 +1927,9 @@ impl Board {
         // is free for its next at once. A worker's is a report, for whoever gave it to accept.
         let reported = if is_feature { TaskState::Finished } else { TaskState::Done };
         self.ledger.task_set_state(task.id, reported, now)?;
+        if let Some(prepared) = &prepared_memory {
+            self.persist_prepared_memory(prepared, task.id, recorded_outcome, now)?;
+        }
         if is_feature {
             self.refresh_held_notes(&[&task], now)?;
             // Nobody is brought a question about it any more: its asker is done with it (`T-378`).
@@ -1764,8 +2020,23 @@ impl Board {
         what: &str,
         outcome: Option<TaskOutcome>,
     ) -> Result<Task, BoardError> {
+        self.task_check_with_memory(caller, project, task_id, what, outcome, None)
+    }
+
+    /// [`Board::task_check_with_outcome`], optionally saving a structured CF4 Memory contribution
+    /// inside the exact same atomic transaction (`[OE-06]`). Any invalid memory contribution aborts
+    /// the entire check with zero state change.
+    pub fn task_check_with_memory(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        task_id: i64,
+        what: &str,
+        outcome: Option<TaskOutcome>,
+        memory: Option<&MemoryContribution>,
+    ) -> Result<Task, BoardError> {
         // One change: kept whole, or not at all.
-        self.ledger.atomic(|| self.task_check_as_one(caller, project, task_id, what, outcome))
+        self.ledger.atomic(|| self.task_check_as_one(caller, project, task_id, what, outcome, memory))
     }
 
     fn task_check_as_one(
@@ -1775,7 +2046,11 @@ impl Board {
         task_id: i64,
         what: &str,
         outcome: Option<TaskOutcome>,
+        memory: Option<&MemoryContribution>,
     ) -> Result<Task, BoardError> {
+        if memory.is_some() && matches!(caller, Caller::Member(m) if m.role.is_counsel()) {
+            return Err(BoardError::NotAllowed("Counsel cannot publish to project memory".to_owned()));
+        }
         self.lead(caller, project, "check a feature")?;
         let task = self.task_in(project, task_id)?;
         let label = task_label(task.id);
@@ -1793,12 +2068,19 @@ impl Board {
         if what.is_empty() {
             return refused("say what you verified yourself, and how");
         }
+        // Validate any optional memory contribution completely BEFORE mutating task state (`[OE-06]`).
+        let prepared_memory = memory
+            .map(|contrib| self.prepare_task_memory_contribution(caller, project.id, MemoryOrigin::Check, contrib))
+            .transpose()?;
         let now = self.now();
         let prev_outcome = task.effective_outcome();
         let final_outcome = outcome.unwrap_or(prev_outcome);
         self.ledger.task_set_outcome(task.id, Some(final_outcome), now)?;
         self.ledger.task_set_check(task.id, Some((what, caller.party())), now)?;
         self.ledger.task_set_state(task.id, TaskState::Checked, now)?;
+        if let Some(prepared) = &prepared_memory {
+            self.persist_prepared_memory(prepared, task.id, final_outcome, now)?;
+        }
         self.refresh_held_notes(&[&task], now)?;
         self.ledger.mark_task_questions_read_by_members(task.id, now)?;
         if final_outcome == TaskOutcome::Success {
@@ -1915,6 +2197,12 @@ impl Board {
         let task = self.task_in(project, task_id)?;
         self.owns(caller, &task, "send back")?;
         let label = task_label(task.id);
+        if task.blind == Some(true) {
+            return refused(format!(
+                "{label} is a blind task and cannot be reworked with prior conclusions; open a separate informed task \
+                 instead"
+            ));
+        }
         // A lead's feature is sent back once it is finished, checked or not: a defect found
         // later reopens it, and the lead finishes it again, beside whatever it holds now.
         let lead = self.a_leads(&task)?;

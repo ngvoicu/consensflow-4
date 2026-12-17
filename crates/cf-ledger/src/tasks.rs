@@ -56,12 +56,24 @@ fn handoff_row(row: &rusqlite::Row<'_>) -> crate::schema::Raw<PendingHandoff> {
 
 impl Ledger {
     pub fn task_add(&self, project_id: i64, title: &str, brief: &str, now_ms: u64) -> Result<Task, LedgerError> {
+        self.task_add_with_blind(project_id, title, brief, false, now_ms)
+    }
+
+    /// Creates a new backlog task with an explicit persisted `blind` classification (`0` or `1`).
+    pub fn task_add_with_blind(
+        &self,
+        project_id: i64,
+        title: &str,
+        brief: &str,
+        blind: bool,
+        now_ms: u64,
+    ) -> Result<Task, LedgerError> {
         let conn = self.conn();
         conn.prepare_cached(
-            "INSERT INTO tasks (project_id, title, brief, state, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, 'backlog', ?4, ?4)",
+            "INSERT INTO tasks (project_id, title, brief, state, created_at_ms, updated_at_ms, blind)
+             VALUES (?1, ?2, ?3, 'backlog', ?4, ?4, ?5)",
         )?
-        .execute(params![project_id, title, brief, ms(now_ms)])?;
+        .execute(params![project_id, title, brief, ms(now_ms), i64::from(blind)])?;
         Ok(Task {
             id: conn.last_insert_rowid(),
             project_id,
@@ -82,7 +94,19 @@ impl Ledger {
             lined_seq: None,
             continue_from_task_id: None,
             outcome: None,
+            blind: Some(blind),
         })
+    }
+
+    /// Persists an explicit `blind` classification (`0` or `1`) on a task.
+    pub fn task_set_blind(&self, id: i64, blind: bool) -> Result<(), LedgerError> {
+        self.exec("UPDATE tasks SET blind = ?2 WHERE id = ?1", params![id, i64::from(blind)])
+    }
+
+    /// Clears `tasks.blind` to `NULL` to simulate an unclassified pre-upgrade layout-44 row in tests.
+    #[doc(hidden)]
+    pub fn task_clear_blind_for_test(&self, id: i64) -> Result<(), LedgerError> {
+        self.exec("UPDATE tasks SET blind = NULL WHERE id = ?1", [id])
     }
 
     /// Writes down who gave a task: the member that wrote it, or `None` for the person.
@@ -386,6 +410,73 @@ impl Ledger {
              ORDER BY d.needs_task_id",
             [task_id],
             |row| row.get(0).map(Ok),
+        )
+    }
+
+    /// Atomically replaces the non-blocking check references (`task_checks`) for `task_id` inside
+    /// `project_id`. Enforces non-self and same-project membership for both endpoints via
+    /// `INSERT ... SELECT` inside one transaction (an invalid target rolls back the whole update).
+    pub fn task_checks_set(&self, project_id: i64, task_id: i64, targets: &[i64]) -> Result<(), LedgerError> {
+        self.atomic(|| {
+            let conn = self.conn();
+            let owner_ok: bool = conn
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND project_id = ?2)")?
+                .query_row(params![task_id, project_id], |row| row.get(0))?;
+            if !owner_ok {
+                return Err(LedgerError::TaskCheckCrossProject);
+            }
+            conn.prepare_cached("DELETE FROM task_checks WHERE task_id = ?1")?.execute([task_id])?;
+            let mut seen = Vec::with_capacity(targets.len());
+            let mut stmt = conn.prepare_cached(
+                "INSERT INTO task_checks (task_id, target_id)
+                 SELECT t.id, target.id
+                 FROM tasks AS t
+                 JOIN tasks AS target ON target.project_id = t.project_id
+                 WHERE t.id = ?1 AND t.project_id = ?2 AND target.id = ?3",
+            )?;
+            for &target_id in targets {
+                if target_id == task_id {
+                    return Err(LedgerError::TaskCheckSelfReference);
+                }
+                if seen.contains(&target_id) {
+                    continue;
+                }
+                let inserted = stmt.execute(params![task_id, project_id, target_id])?;
+                if inserted != 1 {
+                    return Err(LedgerError::TaskCheckCrossProject);
+                }
+                seen.push(target_id);
+            }
+            Ok(())
+        })
+    }
+
+    /// Non-blocking check target task IDs attached to `task_id`, ordered by `target_id`.
+    pub fn task_checks_of(&self, task_id: i64) -> Result<Vec<i64>, LedgerError> {
+        self.many(
+            "SELECT c.target_id
+             FROM task_checks AS c
+             JOIN tasks AS t ON t.id = c.task_id
+             JOIN tasks AS target ON target.id = c.target_id AND target.project_id = t.project_id
+             WHERE c.task_id = ?1
+             ORDER BY c.target_id",
+            [task_id],
+            |row| row.get(0).map(Ok),
+        )
+    }
+
+    /// All `(task_id, target_id)` check-reference pairs within `project_id`, ordered by
+    /// `task_id, target_id` (avoids N+1 queries on board views).
+    pub fn task_checks_for_project(&self, project_id: i64) -> Result<Vec<(i64, i64)>, LedgerError> {
+        self.many(
+            "SELECT c.task_id, c.target_id
+             FROM task_checks AS c
+             JOIN tasks AS t ON t.id = c.task_id
+             JOIN tasks AS target ON target.id = c.target_id
+             WHERE t.project_id = ?1 AND target.project_id = ?1
+             ORDER BY c.task_id, c.target_id",
+            [project_id],
+            |row| Ok(Ok((row.get(0)?, row.get(1)?))),
         )
     }
 

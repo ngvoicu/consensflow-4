@@ -42,6 +42,7 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
             | BoardCall::MessageRevise { .. }
             | BoardCall::MessageDecline { .. }
             | BoardCall::CounselCopy { .. }
+            | BoardCall::MemorySave { .. }
     )
 }
 
@@ -146,12 +147,28 @@ pub(super) fn caller_scope(caller: &Caller) -> String {
     }
 }
 
+/// Uniform content-free refusal used whenever a persisted `--blind` task caller attempts an
+/// unauthorized read or references any foreign/non-own task or member (`B2`).
+const BLIND_DENIED: &str =
+    "blind tasks are isolated to their own task and cannot access other tasks, memory, or history";
+
 /// SHA-256 hex digest of `(project, call)` so reusing an `op_id` for a different request is refused.
 pub(super) fn request_digest(project: Option<&str>, call: &BoardCall) -> String {
+    request_digest_with_incarnation(project, None, call)
+}
+
+/// SHA-256 hex digest of `(project, incarnation, call)` — binds `MemorySave` digests to the exact
+/// project incarnation `(project.id, project.created_at_ms)` so deleting and recreating a project
+/// with the same slug can never replay an earlier incarnation's receipt.
+fn request_digest_with_incarnation(project: Option<&str>, incarnation: Option<(i64, u64)>, call: &BoardCall) -> String {
     use sha2::{Digest, Sha256};
     use std::fmt::Write as _;
     let mut hasher = Sha256::new();
-    if let Ok(bytes) = serde_json::to_vec(&(project, call)) {
+    let encoded = match incarnation {
+        Some((id, created_at_ms)) => serde_json::to_vec(&(project, id, created_at_ms, call)),
+        None => serde_json::to_vec(&(project, call)),
+    };
+    if let Ok(bytes) = encoded {
         hasher.update(bytes);
     }
     let digest = hasher.finalize();
@@ -327,6 +344,148 @@ impl InboxRead {
 }
 
 impl BoardRuntime {
+    /// Whether `args` on `harness_id` explicitly specify a conversation or resume flag.
+    pub(super) fn harness_names_a_conversation(&self, harness_id: &str, args: &[String]) -> bool {
+        self.harnesses.get(harness_id).is_some_and(|harness| harness.names_a_conversation(args))
+    }
+
+    /// Whether `member`'s persisted harness arguments explicitly specify a conversation or resume flag.
+    pub(super) fn member_names_a_conversation(&self, member: &Member) -> bool {
+        self.harness_names_a_conversation(&member.harness, &member.args)
+    }
+
+    /// Computes the `(caller_scope, op_id, digest)` receipt key for `call`.
+    /// For `BoardCall::MemorySave`, binds the scope and digest to the resolved project incarnation
+    /// `(project.id, project.created_at_ms)` so deleting and recreating a project with the same
+    /// slug can never replay an earlier incarnation's receipt.
+    fn receipt_key_for(
+        &self,
+        caller: &Caller,
+        project: Option<&str>,
+        op_id: Option<&str>,
+        call: &BoardCall,
+    ) -> Option<(String, String, String)> {
+        if only_looks(call) {
+            return None;
+        }
+        let id = op_id.filter(|id| !id.is_empty())?;
+        if matches!(call, BoardCall::MemorySave { .. }) {
+            let proj = self.project_for(caller, project).ok()?;
+            let scope = cf_ledger::project_incarnation_receipt_scope(&proj, &caller_scope(caller));
+            let digest = request_digest_with_incarnation(project, Some((proj.id, proj.created_at_ms)), call);
+            return Some((scope, id.to_owned(), digest));
+        }
+        Some((caller_scope(caller), id.to_owned(), request_digest(project, call)))
+    }
+
+    /// Host-enforced persisted `--blind` (`B2`) pre-lookup / pre-prefetch / pre-receipt gate.
+    ///
+    /// Runs from the authenticated terminal's persisted task before ANY lookup, prefetch, or
+    /// receipt replay across CLI, MCP, remote transport, and raw `HostRequest::Board` frames.
+    /// Exhaustively classifies every [`BoardCall`] variant so new calls fail to compile until
+    /// explicitly reviewed for blind-task isolation.
+    fn authorize_blind_call(&self, caller: &Caller, call: &BoardCall) -> Result<Option<cf_ledger::Task>, BoardError> {
+        let Some(own_blind) = self.board.blind_caller_task(caller)? else {
+            return Ok(None);
+        };
+        let deny = || Err(BoardError::NotAllowed(BLIND_DENIED.to_owned()));
+        let own_task_ok =
+            |task_id: &Option<String>| task_id.as_deref().is_none_or(|raw| parse_label('T', raw) == Some(own_blind.id));
+        match call {
+            BoardCall::Inbox | BoardCall::Started | BoardCall::RoleBrief | BoardCall::Show { .. } => {
+                Ok(Some(own_blind))
+            }
+            BoardCall::TaskShow { task_id }
+            | BoardCall::TaskFinish { task_id, .. }
+            | BoardCall::Ask { task_id, .. }
+            | BoardCall::MemorySave { task_id, .. } => {
+                if !own_task_ok(task_id) {
+                    return deny();
+                }
+                Ok(Some(own_blind))
+            }
+            BoardCall::Say { to, task_id, .. } => {
+                if !own_task_ok(task_id) {
+                    return deny();
+                }
+                let to_trimmed = to.trim();
+                if to_trimmed.is_empty() || to_trimmed.starts_with("T-") {
+                    return deny();
+                }
+                let owner = self.board.owner_of(&own_blind)?;
+                let target_ok = match owner {
+                    Party::Person => {
+                        matches!(to_trimmed.to_ascii_lowercase().as_str(), "person" | "you" | "human")
+                    }
+                    Party::Member(owner_id) => self.board.ledger().member(owner_id)?.is_some_and(|owner_m| {
+                        to_trimmed == owner_m.name
+                            || (owner_m.role == MemberRole::Chief && to_trimmed.eq_ignore_ascii_case("chief"))
+                    }),
+                    Party::Board => false,
+                };
+                if !target_ok {
+                    return deny();
+                }
+                Ok(Some(own_blind))
+            }
+            // Hard-deny every other board call (memory search, history, log page, screen,
+            // for_you, team_news, project lookup/list, specs, global rules, coordinator/person
+            // mutations) with a uniform content-free error before any lookup or receipt replay.
+            BoardCall::MemorySearch { .. }
+            | BoardCall::History { .. }
+            | BoardCall::LogPage { .. }
+            | BoardCall::Screen { .. }
+            | BoardCall::ForYou
+            | BoardCall::TeamNews { .. }
+            | BoardCall::ProjectLookup { .. }
+            | BoardCall::ProjectList
+            | BoardCall::Harnesses
+            | BoardCall::Models { .. }
+            | BoardCall::SpecsGet
+            | BoardCall::SpecsSet { .. }
+            | BoardCall::ProjectSpecsSet { .. }
+            | BoardCall::SpecsTree
+            | BoardCall::SpecsFile { .. }
+            | BoardCall::GlobalRulesGet
+            | BoardCall::GlobalRulesSet { .. }
+            | BoardCall::GlobalRulesResolve { .. }
+            | BoardCall::ProjectStart { .. }
+            | BoardCall::ProjectRename { .. }
+            | BoardCall::ProjectDescribe { .. }
+            | BoardCall::ProjectRemove
+            | BoardCall::ProjectResume
+            | BoardCall::ProjectClose
+            | BoardCall::ProjectArchive
+            | BoardCall::ProjectRestore
+            | BoardCall::MemberAdd { .. }
+            | BoardCall::MemberChange { .. }
+            | BoardCall::MemberSwitch { .. }
+            | BoardCall::MemberSwitchNow { .. }
+            | BoardCall::MemberToBackup { .. }
+            | BoardCall::MemberTier { .. }
+            | BoardCall::MemberBackup { .. }
+            | BoardCall::MemberRemove { .. }
+            | BoardCall::MemberStop { .. }
+            | BoardCall::MemberStart { .. }
+            | BoardCall::TeamNotify
+            | BoardCall::TaskNew { .. }
+            | BoardCall::TaskAssign { .. }
+            | BoardCall::TaskEdit { .. }
+            | BoardCall::TaskAccept { .. }
+            | BoardCall::TaskRework { .. }
+            | BoardCall::TaskCheck { .. }
+            | BoardCall::TaskCancel { .. }
+            | BoardCall::TaskDelete { .. }
+            | BoardCall::TasksDeleteFinished
+            | BoardCall::Answer { .. }
+            | BoardCall::QuestionDismiss { .. }
+            | BoardCall::MessageApprove { .. }
+            | BoardCall::MessageRevise { .. }
+            | BoardCall::MessageDecline { .. }
+            | BoardCall::CounselCopy { .. } => deny(),
+        }
+    }
+
     // Calls
 
     pub(super) fn replay_receipt(
@@ -390,6 +549,11 @@ impl BoardRuntime {
         self.keep_the_agents_session_with_proof(member, key, heard, session, checked, None);
     }
 
+    /// Returns `true` when `task_id` names a persisted blind task (`tasks.blind == Some(true)`).
+    pub(super) fn key_is_blind_task(&self, task_id: Option<i64>) -> bool {
+        task_id.is_some_and(|tid| self.board.ledger().task(tid).ok().flatten().is_some_and(|t| t.blind == Some(true)))
+    }
+
     fn keep_the_agents_session_with_proof(
         self: &Arc<Self>,
         member: &Member,
@@ -399,6 +563,11 @@ impl BoardRuntime {
         checked: &lifecycle::ConvCheck,
         proved: Option<(String, u64, Option<u64>)>,
     ) {
+        // Persisted `--blind` (`B2` / T-1500): NEVER adopt an arbitrary/unverified client-supplied
+        // session string into `conversations(member_id, task_id)`.
+        if self.key_is_blind_task(key.task) || self.key_is_blind_task(heard.named.0) {
+            return;
+        }
         let SessionToKeep { named: (of_task, harness), runs, used: session_used, replaced_new } = heard;
         let ledger = self.board.ledger();
         // Written down already under the same name (each call of an agent's carries it, and
@@ -547,8 +716,13 @@ impl BoardRuntime {
         op_id: Option<&str>,
         call: BoardCall,
     ) -> Result<BoardReply, BoardError> {
+        let is_explicit_task_read = matches!(call, BoardCall::Show { .. } | BoardCall::TaskShow { .. });
         let (caller, reply) = self.dispatch_raw(bound, pass, project, session, op_id, call)?;
-        Ok(views::scope_reply(&caller, reply))
+        let mut reply = views::scope_reply(&caller, reply);
+        if !is_explicit_task_read || !views::may_see_checks(&caller) {
+            views::strip_checks_from_reply(&mut reply);
+        }
+        Ok(reply)
     }
 
     fn dispatch_raw(
@@ -585,6 +759,9 @@ impl BoardRuntime {
             }
             _ => None,
         };
+        // Persisted `--blind` (`B2`): authorize from the authenticated terminal's persisted task
+        // BEFORE receipt lookup/replay, model/conversation prefetch, or any task/message lookup.
+        let _ = self.authorize_blind_call(&caller, &call)?;
         // A dismissal changes only the person's read receipt. Refuse a member before
         // recording a session and leave failed terminal starts alone.
         let dismissing = matches!(call, BoardCall::QuestionDismiss { .. });
@@ -610,24 +787,27 @@ impl BoardRuntime {
             return Err(BoardError::NotAllowed("only the person may resolve the global rules conflict".to_owned()));
         }
         let looks = only_looks(&call);
-        let receipt_key = (!looks)
-            .then(|| op_id.filter(|id| !id.is_empty()))
-            .flatten()
-            .map(|id| (caller_scope(&caller), id.to_owned(), request_digest(project, &call)));
+        let is_explicit_task_read = matches!(call, BoardCall::Show { .. } | BoardCall::TaskShow { .. });
+        let saving_memory = matches!(call, BoardCall::MemorySave { .. });
+        let is_memory_call = matches!(call, BoardCall::MemorySearch { .. } | BoardCall::MemorySave { .. });
+        let caller_is_blind_task =
+            matches!(&caller, Caller::Member(member) if self.key_is_blind_task(self.key_of_caller(member).task));
+        let skip_session_side_effects = is_memory_call || caller_is_blind_task;
+        let mut receipt_key = self.receipt_key_for(&caller, project, op_id, &call);
         // Fast-path replay before any pre-turn checks (e.g. a retried `TaskAccept` whose task
         // is already finished).
-        let replay = || -> Result<Option<BoardReply>, BoardError> {
+        let replay = |key: &Option<(String, String, String)>| -> Result<Option<BoardReply>, BoardError> {
             if let Some(run) = &legacy {
                 run.check(self, pass)?;
             }
-            let Some((scope, id, digest)) = &receipt_key else { return Ok(None) };
+            let Some((scope, id, digest)) = key else { return Ok(None) };
             let reply = self.replay_receipt(scope, id, digest)?;
             if let Some(scope) = bound {
                 self.check_member_line(scope, pass).map_err(route)?;
             }
             Ok(reply)
         };
-        if let Some(reply) = replay()? {
+        if let Some(reply) = replay(&receipt_key)? {
             return Ok((caller, reply));
         }
         drop(auth);
@@ -659,15 +839,20 @@ impl BoardRuntime {
             }
         }
         // What is on disk of a conversation the session this call names would leave, looked at
-        // before the board's turn, and only where it may be left unused.
+        // before the board's turn, and only where it may be left unused. Never runs on memory
+        // calls or blind tasks (`B2` / T-1500).
         let checked_before = match (&caller, session) {
-            (Caller::Member(member), Some(session)) => self.checked_before_leaving(member, session),
+            (Caller::Member(member), Some(session)) if !skip_session_side_effects => {
+                self.checked_before_leaving(member, session)
+            }
             _ => lifecycle::ConvCheck::Unchecked,
         };
         // Whether `session` names a Codex root rollout on disk (`CID-06`), checked off-turn and
         // off-slots only when a live command-door pane could accept proof from this call.
         let root_rollout = match (&caller, session) {
-            (Caller::Member(member), Some(session)) if bound.is_some() || matches!(call, BoardCall::Started) => {
+            (Caller::Member(member), Some(session))
+                if !skip_session_side_effects && (bound.is_some() || matches!(call, BoardCall::Started)) =>
+            {
                 let key = self.key_of_caller(member);
                 let is_command_door = self
                     .slots()
@@ -687,6 +872,9 @@ impl BoardRuntime {
             let _look = looks.then(lock_turn);
             caller = Caller::Member(self.bound_caller(scope, pass)?);
         }
+        // Re-enforce persisted `--blind` (`B2`) under `self.turn` after re-validating `caller`
+        // and BEFORE any second receipt replay or ledger mutation.
+        let _ = self.authorize_blind_call(&caller, &call)?;
         // A held task's assignment may wait for its hold's stop off the turn: not one transaction
         // (`QM-05`). Its caller is the one it is now: a plain terminal's pass, looked at before the
         // turn, is looked at again under it, before any receipt is replayed or anything is done.
@@ -704,7 +892,12 @@ impl BoardRuntime {
             caller = self.held_caller_again(&caller, pass)?;
         }
         if !looks {
-            if let Some(reply) = replay()? {
+            // Recompute incarnation-bound `MemorySave` receipt key under `self.turn` so a project
+            // removed & recreated while waiting on `self.turn` never matches a stale incarnation.
+            if saving_memory {
+                receipt_key = self.receipt_key_for(&caller, project, op_id, &call);
+            }
+            if let Some(reply) = replay(&receipt_key)? {
                 return Ok((caller, reply));
             }
         }
@@ -750,11 +943,17 @@ impl BoardRuntime {
         let is_started = matches!(call, BoardCall::Started);
         let mut woke_proof = false;
         let mut hear_session = || {
+            // `MemorySearch` and `MemorySave` NEVER persist sessions, prove threads, or wake
+            // delivery; persisted `--blind` tasks NEVER adopt arbitrary client-supplied session
+            // strings (`B2` / T-1500).
+            if skip_session_side_effects {
+                return;
+            }
             let (Caller::Member(member), Some(session)) = (&caller, session) else { return };
-            // The agent's own call says what its harness calls its session. Where that is
-            // the name its conversation is taken up by (Codex), it is written down as it is
-            // heard: kept in the store, for a host that comes after this one.
             let key = self.key_of_caller(member);
+            if self.key_is_blind_task(key.task) {
+                return;
+            }
             // A call made while its terminal is being started (Muse Code starts the board's
             // server as it starts, before its pane is in its slot; Claude Code's and Pi's hooks
             // run as it starts) is kept for that pane, which is told it as it is put in its
@@ -1022,10 +1221,18 @@ impl BoardRuntime {
                             | BoardCall::MemberSwitchNow { .. }
                             | BoardCall::MemberToBackup { .. }
                     );
-                    // Archiving or restoring starts nothing: neither lets a failed start be tried again.
+                    // Archiving, restoring, or saving project memory starts nothing: none of them
+                    // rearms failed terminal starts or wakes terminals/delivery.
                     let archiving = matches!(other, BoardCall::ProjectArchive | BoardCall::ProjectRestore);
                     // Reading what waits for the person is no act on the team either.
-                    if caller == Caller::Person && !looks && !dismissing && !starting && !inbox && !archiving {
+                    if caller == Caller::Person
+                        && !looks
+                        && !dismissing
+                        && !starting
+                        && !inbox
+                        && !archiving
+                        && !saving_memory
+                    {
                         // Reset failed_starts ONLY for this project's members (`ARCH-09`).
                         let member_ids: HashSet<i64> =
                             self.board.ledger().members(project.id)?.into_iter().map(|member| member.id).collect();
@@ -1060,7 +1267,7 @@ impl BoardRuntime {
                         // Publish the new unread count, or the draft's new text, only once its
                         // receipt is saved.
                         changes.touched_after_commit = Some(project);
-                    } else if !looks {
+                    } else if !looks && !saving_memory {
                         self.touched(&project);
                     }
                     Ok(reply)
@@ -1071,7 +1278,10 @@ impl BoardRuntime {
             // Validate the run last, inside the same transaction as mark_read, the
             // turn marker and any op_id. A lost pane rolls all of them back.
             self.board.ledger().atomic(|| -> Result<BoardReply, BoardError> {
-                let reply = views::scope_reply(&caller, execute(&mut changes)?);
+                let mut reply = views::scope_reply(&caller, execute(&mut changes)?);
+                if !is_explicit_task_read || !views::may_see_checks(&caller) {
+                    views::strip_checks_from_reply(&mut reply);
+                }
                 if let Some((scope, id, digest)) = &receipt_key {
                     let reply_json = serde_json::to_string(&reply)
                         .map_err(|e| BoardError::Refused(format!("failed to serialize receipt: {e}")))?;
@@ -1268,7 +1478,10 @@ impl BoardRuntime {
                     live.rules_owed = changes.rules_owed;
                 }
             }
-            let reply = views::scope_reply(&caller, reply);
+            let mut reply = views::scope_reply(&caller, reply);
+            if !is_explicit_task_read || !views::may_see_checks(&caller) {
+                views::strip_checks_from_reply(&mut reply);
+            }
             if let Some((scope, id, digest)) = &receipt_key {
                 if let Ok(reply_json) = serde_json::to_string(&reply) {
                     let _ = self.board.ledger().operation_receipt_put(scope, id, digest, &reply_json, self.board.now());
@@ -1328,7 +1541,8 @@ impl BoardRuntime {
         drop(claim);
         // Release `self.turn` BEFORE notifying the delivery loop so any `try_lock()` in `deliver()`
         // that raced with this mutation is guaranteed a fresh pass after `_turn` is free.
-        let wake = _turn.is_some() || woke_proof;
+        // `MemorySave` NEVER wakes terminals or the delivery loop.
+        let wake = (_turn.is_some() && !saving_memory) || woke_proof;
         drop(_turn);
         if wake {
             self.wake.notify_one();
@@ -1512,6 +1726,14 @@ impl BoardRuntime {
         parse_label('T', text).ok_or_else(|| BoardError::NotFound(format!("{text:?} does not name a task (T-<n>)")))
     }
 
+    fn task_id_no_echo(text: &str, what: &str) -> Result<i64, BoardError> {
+        parse_label('T', text).ok_or_else(|| refused(format!("invalid {what} (expected T-<n>)")))
+    }
+
+    fn memory_handle_no_echo(text: &str) -> Result<i64, BoardError> {
+        cf_proto::parse_memory_label(text).ok_or_else(|| refused("invalid memory handle (expected M-<n>)"))
+    }
+
     /// Whether `msg`'s recipient terminal is currently mid-turn (`Hold::Working`), so the newly
     /// queued message will wait until the current turn ends or before finish (`ITCS-02`).
     ///
@@ -1564,11 +1786,19 @@ impl BoardRuntime {
         let message = |m| -> Result<BoardReply, BoardError> {
             Ok(BoardReply::Message { message: board.message_view(&m)?, queued_while_working: false, held_retry: None })
         };
-        let task = |t| -> Result<BoardReply, BoardError> { Ok(BoardReply::Task { task: board.task_view(&t)? }) };
+        let task = |t| -> Result<BoardReply, BoardError> {
+            let mut view = board.task_view(&t)?;
+            view.checks.clear();
+            Ok(BoardReply::Task { task: view })
+        };
         // `task show`'s alone: who owns the task, and whether its caller does, so that the next
-        // step it may take is said (`BCC-04`).
+        // step it may take is said (`BCC-04`). `checks` (IDs only) are kept ONLY for the person
+        // and authorized coordinators (`Chief`, `Lead`).
         let shown = |t| -> Result<BoardReply, BoardError> {
             let mut view = board.task_view(&t)?;
+            if !views::may_see_checks(caller) {
+                view.checks.clear();
+            }
             let owner = board.owner_of(&t)?;
             view.owner = Some(board.party_name(owner)?);
             view.caller_owns = owner == caller.party();
@@ -1649,6 +1879,49 @@ impl BoardRuntime {
                         }
                     }
                     Self::validate_member_runs(was.role, &harness, model.as_deref(), effort.as_deref())?;
+                    // Persisted `--blind` (`B2` / T-1500): refuse adding conversation-naming/resume
+                    // args onto a member if any open or lined blind task in the project targets
+                    // this member directly, its primary (when `was` is a backup), its slot via an
+                    // unassigned lined route, or a pending handoff targeting `was`.
+                    if self.harness_names_a_conversation(&harness, &args) {
+                        let mut targets_blind = false;
+                        for t in board.ledger().tasks(project.id)? {
+                            let active_or_lined = t.blind == Some(true)
+                                && matches!(
+                                    t.state,
+                                    cf_proto::TaskState::Lined
+                                        | cf_proto::TaskState::Queued
+                                        | cf_proto::TaskState::Working
+                                        | cf_proto::TaskState::Waiting
+                                        | cf_proto::TaskState::Done
+                                );
+                            if !active_or_lined {
+                                continue;
+                            }
+                            if t.assignee == Some(was.id)
+                                || was.backup_of.is_some_and(|primary_id| t.assignee == Some(primary_id))
+                                || board.ledger().pending_handoff_get(t.id)?.is_some_and(|h| h.to_member == was.id)
+                            {
+                                targets_blind = true;
+                                break;
+                            }
+                            if t.state == cf_proto::TaskState::Lined && t.assignee.is_none() {
+                                if let Some(route) = t.route {
+                                    if board.member_holds_route_slot(project.id, was, route)? {
+                                        targets_blind = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if targets_blind {
+                            return Err(refused(format!(
+                                "cannot set conversation-naming or resume arguments on @{} while an open or lined \
+                                 blind task targets it or its slot",
+                                was.name
+                            )));
+                        }
+                    }
                 }
                 // A Chief or a lead goes to another harness by a Switch alone, which hands its
                 // work over to the new conversation; a change would leave it with none.
@@ -2486,13 +2759,19 @@ impl BoardRuntime {
                     cf_engine::Said::Brief(t) => task(t),
                 }
             }
-            BoardCall::TaskNew { title, brief, assignee, tier, role, needs, after, for_feature } => {
+            BoardCall::TaskNew { title, brief, assignee, tier, role, needs, after, for_feature, checks, blind } => {
                 if let Some(role) = role {
                     cf_engine::require_selectable_role(role)?;
                 }
                 let need_ids: Vec<i64> =
                     needs.unwrap_or_default().iter().map(|t| Self::task_id(t)).collect::<Result<_, _>>()?;
+                let check_ids: Vec<i64> = checks
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|t| Self::task_id_no_echo(t, "check target task id"))
+                    .collect::<Result<_, _>>()?;
                 let for_feature = for_feature.as_deref().map(Self::task_id).transpose()?;
+                let opts = cf_engine::TaskNewOptions { needs: &need_ids, checks: &check_ids, for_feature, blind };
                 if let Some(prev_label) = after {
                     if assignee.is_some() || tier.is_some() {
                         // Said in no channel's own words: an MCP caller has no `--` flags (`T-415`).
@@ -2502,55 +2781,48 @@ impl BoardRuntime {
                     }
                     let prev_id = Self::task_id(&prev_label)?;
                     let given =
-                        board.task_new_after(caller, project, &title, &brief, prev_id, role, &need_ids, for_feature)?;
+                        board.task_new_after_with_options(caller, project, &title, &brief, prev_id, role, opts)?;
                     return task(given);
                 }
                 match (assignee, tier) {
                     (Some(_), Some(_)) => Err(refused("specify either a member (to) or a tier, not both")),
                     // Written and given in one change, optionally selecting one of the member's roles (`ARCH-21`).
                     (Some(member), None) => {
-                        let given = board.task_new_given_as(
-                            caller,
-                            project,
-                            &title,
-                            &brief,
-                            &member,
-                            role,
-                            &need_ids,
-                            for_feature,
-                        )?;
+                        if blind {
+                            if let Some(target) = board.ledger().member_by_name(project.id, &member)? {
+                                if self.member_names_a_conversation(&target) {
+                                    return Err(refused(format!(
+                                        "cannot assign a blind task to @{}: its harness arguments specify a \
+                                         conversation or resume flag",
+                                        target.name
+                                    )));
+                                }
+                            }
+                        }
+                        let given =
+                            board.task_new_given_with_options(caller, project, &title, &brief, &member, role, opts)?;
                         task(given)
                     }
                     // The board picks the member: by role and tier (defaulting role to worker).
                     (None, Some(tier)) => {
-                        let given = board.task_new_routed_with_needs(
+                        let given = board.task_new_routed_with_options(
                             caller,
                             project,
                             &title,
                             &brief,
                             role.unwrap_or_default(),
                             Some(tier),
-                            &need_ids,
-                            for_feature,
+                            opts,
                         )?;
                         task(given)
                     }
                     // Tier-less role routing (`lead`, `designer`) uses the unified FIFO dispatcher;
-                    // tiered roles without `--tier` are refused cleanly inside `task_new_routed_with_needs`.
+                    // tiered roles without `--tier` are refused cleanly inside `task_new_routed_with_options`.
                     (None, None) => {
                         let given = if let Some(role) = role {
-                            board.task_new_routed_with_needs(
-                                caller,
-                                project,
-                                &title,
-                                &brief,
-                                role,
-                                None,
-                                &need_ids,
-                                for_feature,
-                            )?
+                            board.task_new_routed_with_options(caller, project, &title, &brief, role, None, opts)?
                         } else {
-                            board.task_new_with_needs(caller, project, &title, &brief, &need_ids, for_feature)?
+                            board.task_new_with_options(caller, project, &title, &brief, opts)?
                         };
                         task(given)
                     }
@@ -2561,22 +2833,48 @@ impl BoardRuntime {
                 (_, Some(ask)) => self.assign_exhausted(caller, project, Self::task_id(&task_id)?, &member, ask),
                 (None, None) => task(self.assign(caller, project, Self::task_id(&task_id)?, &member)?),
             },
-            BoardCall::TaskEdit { task_id, brief, needs } => {
+            BoardCall::TaskEdit { task_id, brief, needs, checks } => {
                 let need_ids = needs
                     .map(|needs| needs.iter().map(|t| Self::task_id(t)).collect::<Result<Vec<_>, _>>())
                     .transpose()?;
+                let check_ids = checks
+                    .map(|checks| {
+                        checks
+                            .iter()
+                            .map(|t| Self::task_id_no_echo(t, "check target task id"))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .transpose()?;
                 let id = Self::task_id(&task_id)?;
-                let edited = board.task_edit(caller, project, id, brief.as_deref(), need_ids.as_deref())?;
+                let edited = board.task_edit_with_checks(
+                    caller,
+                    project,
+                    id,
+                    brief.as_deref(),
+                    need_ids.as_deref(),
+                    check_ids.as_deref(),
+                )?;
                 // A task in line its edit let go may have been given: its terminal comes up.
                 self.wake.notify_one();
                 task(edited)
             }
-            BoardCall::TaskShow { task_id: None } => match caller {
-                // With none named, a member's own.
-                Caller::Member(member) => shown(board.task_of(member)?),
-                Caller::Person => Err(refused("name the task (T-<n>)")),
-            },
+            BoardCall::TaskShow { task_id: None } => {
+                if let Some(own_blind) = board.blind_caller_task(caller)? {
+                    return Ok(BoardReply::Task { task: board.blind_task_view(&own_blind)? });
+                }
+                match caller {
+                    // With none named, a member's own.
+                    Caller::Member(member) => shown(board.task_of(member)?),
+                    Caller::Person => Err(refused("name the task (T-<n>)")),
+                }
+            }
             BoardCall::TaskShow { task_id: Some(task_id) } => {
+                if let Some(own_blind) = board.blind_caller_task(caller)? {
+                    if parse_label('T', &task_id) != Some(own_blind.id) {
+                        return Err(BoardError::NotAllowed(BLIND_DENIED.to_owned()));
+                    }
+                    return Ok(BoardReply::Task { task: board.blind_task_view(&own_blind)? });
+                }
                 let id = Self::task_id(&task_id)?;
                 // Whoever reads the project's log finds a deleted task's messages by its id there.
                 let reads_the_log = match caller {
@@ -2601,9 +2899,14 @@ impl BoardRuntime {
             BoardCall::TaskRework { task_id, note } => {
                 task(board.rework(caller, project, Self::task_id(&task_id)?, &note)?)
             }
-            BoardCall::TaskCheck { task_id, what, outcome } => {
-                task(board.task_check_with_outcome(caller, project, Self::task_id(&task_id)?, &what, outcome)?)
-            }
+            BoardCall::TaskCheck { task_id, what, outcome, memory } => task(board.task_check_with_memory(
+                caller,
+                project,
+                Self::task_id(&task_id)?,
+                &what,
+                outcome,
+                memory.as_ref(),
+            )?),
             BoardCall::TaskCancel { task_id, reason } => {
                 let id = Self::task_id(&task_id)?;
                 // Read under the board's turn, before cancel archives them: whether it was
@@ -2623,8 +2926,10 @@ impl BoardRuntime {
                     self.cancelled_terminal_ended(project, one, pre_convs.remove(&one.id))?;
                 }
                 self.wake.notify_one();
+                let mut cancelled_view = board.task_view(&cancelled)?;
+                cancelled_view.checks.clear();
                 Ok(BoardReply::TaskCancelled {
-                    task: board.task_view(&cancelled)?,
+                    task: cancelled_view,
                     cascaded: cascaded.iter().map(|t| cf_proto::board::task_label(t.id)).collect(),
                     already_cancelled,
                 })
@@ -2660,9 +2965,9 @@ impl BoardRuntime {
                 let deleted = deleted_ids.into_iter().map(cf_proto::board::task_label).collect();
                 Ok(BoardReply::TasksDeleted { deleted, kept })
             }
-            BoardCall::TaskFinish { task_id, result, outcome } => {
+            BoardCall::TaskFinish { task_id, result, outcome, memory } => {
                 let id = task_id.as_deref().map(Self::task_id).transpose()?;
-                match board.task_finish_with_outcome(caller, id, &result, outcome) {
+                match board.task_finish_with_memory(caller, id, &result, outcome, memory.as_ref()) {
                     Ok(done) => {
                         // A result: its member got over any harness errors in a row.
                         if let Caller::Member(member) = caller {
@@ -2677,6 +2982,14 @@ impl BoardRuntime {
                                     slot.fresh_proven();
                                 }
                             }
+                        }
+                        // Persisted `--blind` (`B2` / T-1500): return strictly the neutral
+                        // `blind_task_view` BEFORE building a full `TaskView` and BEFORE
+                        // serializing `operation_receipts` so neither the raw reply, stored
+                        // receipt, nor `op_id` replay ever exposes `needs`, `parent_feature_id`,
+                        // `checks`, `refusal`, `outcome`, or `result`.
+                        if done.blind == Some(true) {
+                            return Ok(BoardReply::Task { task: board.blind_task_view(&done)? });
                         }
                         task(done)
                     }
@@ -3038,6 +3351,84 @@ impl BoardRuntime {
                 let queued_while_working = self.recipient_is_working(&sent);
                 Ok(BoardReply::Message { message: board.message_view(&sent)?, queued_while_working, held_retry })
             }
+            BoardCall::MemorySearch { query, task_id, kind, topic, handle, history, limit } => {
+                let task_id = task_id.as_deref().map(|raw| Self::task_id_no_echo(raw, "memory task id")).transpose()?;
+                let handle_seq = handle.as_deref().map(Self::memory_handle_no_echo).transpose()?;
+                // Revalidate live grant, member identity, project incarnation, blind/unclassified
+                // state, and search results inside ONE consistent read-only SQLite snapshot.
+                let found = board.ledger().read_snapshot(|| -> Result<_, BoardError> {
+                    if let Caller::Member(was) = caller {
+                        match board.caller(pass)? {
+                            Caller::Member(now)
+                                if !now.left
+                                    && now.id == was.id
+                                    && now.scope == was.scope
+                                    && now.role == was.role
+                                    && now.project_id == project.id => {}
+                            _ => {
+                                return Err(BoardError::NotAllowed(
+                                    "this terminal's pass is no longer valid for memory search".to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                    if board
+                        .ledger()
+                        .project(project.id)?
+                        .is_none_or(|p| p.created_at_ms != project.created_at_ms || p.slug != project.slug)
+                    {
+                        return Err(BoardError::NotFound("this project is no longer on this board".to_owned()));
+                    }
+                    board.memory_search(
+                        caller,
+                        project,
+                        &cf_engine::MemorySearchQuery {
+                            query: query.as_deref(),
+                            task_id,
+                            kind,
+                            topic,
+                            handle_seq,
+                            history,
+                            limit,
+                        },
+                    )
+                })?;
+                Ok(BoardReply::MemorySearch {
+                    hits: found.hits,
+                    total_matched: found.total_matched,
+                    truncated: found.truncated,
+                })
+            }
+            BoardCall::MemorySave {
+                kind,
+                topic,
+                summary,
+                basis,
+                limitation,
+                attempt,
+                verdict,
+                task_id,
+                supersedes,
+            } => {
+                let task_id = task_id.as_deref().map(|raw| Self::task_id_no_echo(raw, "memory task id")).transpose()?;
+                let supersedes_seq = supersedes.as_deref().map(Self::memory_handle_no_echo).transpose()?;
+                let saved = board.memory_save(
+                    caller,
+                    project,
+                    &cf_engine::MemorySaveInput {
+                        kind,
+                        topic,
+                        summary: summary.as_deref(),
+                        basis,
+                        limitation,
+                        attempt,
+                        verdict,
+                        task_id,
+                        supersedes_seq,
+                    },
+                )?;
+                Ok(BoardReply::MemorySaved { saved })
+            }
         }
     }
 
@@ -3049,6 +3440,13 @@ impl BoardRuntime {
         member: &str,
     ) -> Result<cf_ledger::Task, BoardError> {
         let (task, member) = self.board.may_assign(caller, project, task_id, member)?;
+        if task.blind == Some(true) && self.member_names_a_conversation(&member) {
+            return Err(refused(format!(
+                "cannot assign blind task {} to @{}: its harness arguments specify a conversation or resume flag",
+                cf_proto::board::task_label(task.id),
+                member.name
+            )));
+        }
         self.board.assigned(caller, &task, &member)
     }
 
@@ -3138,6 +3536,8 @@ impl BoardRuntime {
                 self.remove_launch_dir_if_unused(&dir);
             }
         }
-        Ok(BoardReply::Accept { task: self.board.task_view(&finished)? })
+        let mut view = self.board.task_view(&finished)?;
+        view.checks.clear();
+        Ok(BoardReply::Accept { task: view })
     }
 }

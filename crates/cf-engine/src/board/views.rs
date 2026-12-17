@@ -460,6 +460,7 @@ impl Board {
             Some(fact) => Some(task_refusal_shown(&fact, |party| self.party_name(party))?),
             None => None,
         };
+        let checks = self.ledger.task_checks_of(task.id)?.into_iter().map(task_label).collect();
         Ok(TaskView {
             id: task_label(task.id),
             title: task.title.clone(),
@@ -485,6 +486,8 @@ impl Board {
             caller_owns: false,
             outcome: task_outcome_shown(task),
             outcome_needs,
+            checks,
+            blind: task.blind == Some(true),
         })
     }
 
@@ -559,6 +562,10 @@ impl Board {
         for (task_id, needs_id) in self.ledger.task_dependencies_in_project(project_id)? {
             deps_by_task.entry(task_id).or_default().push(needs_id);
         }
+        let mut checks_by_task: HashMap<i64, Vec<i64>> = HashMap::new();
+        for (task_id, target_id) in self.ledger.task_checks_for_project(project_id)? {
+            checks_by_task.entry(task_id).or_default().push(target_id);
+        }
         let task_map: HashMap<i64, &Task> = tasks.iter().map(|t| (t.id, t)).collect();
         let mut active_sorted: Vec<&Member> = members.values().filter(|m| !m.left).collect();
         active_sorted.sort_by_key(|m| m.id);
@@ -613,6 +620,7 @@ impl Board {
             } else {
                 None
             };
+            let checks = checks_by_task.remove(&task.id).unwrap_or_default().into_iter().map(task_label).collect();
             out.push(TaskView {
                 id: task_label(task.id),
                 title: task.title.clone(),
@@ -638,6 +646,8 @@ impl Board {
                 caller_owns: false,
                 outcome: task_outcome_shown(task),
                 outcome_needs,
+                checks,
+                blind: task.blind == Some(true),
             });
         }
         Ok(out)

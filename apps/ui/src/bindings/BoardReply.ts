@@ -7,6 +7,8 @@ import type { HeldRetry } from "./HeldRetry";
 import type { HistoryItemView } from "./HistoryItemView";
 import type { KeptTask } from "./KeptTask";
 import type { MemberView } from "./MemberView";
+import type { MemorySavedAck } from "./MemorySavedAck";
+import type { MemorySearchHit } from "./MemorySearchHit";
 import type { MessageView } from "./MessageView";
 import type { ModelListing } from "./ModelListing";
 import type { MoveView } from "./MoveView";
@@ -98,4 +100,4 @@ already_cancelled?: boolean, } | { "reply": "roleBrief", brief: string, revision
 /**
  * Each standing member told to read its role brief again (`<project-slug>/@<member>`).
  */
-notified?: Array<string>, } | { "reply": "screen", member: string, task?: string, text: string, };
+notified?: Array<string>, } | { "reply": "screen", member: string, task?: string, text: string, } | { "reply": "memorySearch", hits: Array<MemorySearchHit>, total_matched: number, truncated: boolean, } | { "reply": "memorySaved", saved: MemorySavedAck, };

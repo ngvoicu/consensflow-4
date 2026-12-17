@@ -547,6 +547,11 @@ impl BoardRuntime {
         // Read before the board is: the board may then be newer than its number says, which
         // costs one more asking, and never older.
         let change = self.changes.load(std::sync::atomic::Ordering::SeqCst);
+        // Persisted `--blind` (`B2`): return ONLY project header + own neutral `blind_task_view`
+        // (empty `members`, `unread_for_you: 0`, `pending_approvals: None`, stripped `checks`).
+        if let Some(own_blind) = self.board.blind_caller_task(caller)? {
+            return self.board.blind_board_view(project, caller, &own_blind, change);
+        }
         let ledger = self.board.ledger();
         let mut members = Vec::new();
         for member in ledger.members(project.id)? {
@@ -557,6 +562,11 @@ impl BoardRuntime {
         }
         let raw_tasks = ledger.tasks(project.id)?;
         let mut tasks = self.board.task_views(project.id, &raw_tasks)?;
+        if !may_see_checks(caller) {
+            for task in &mut tasks {
+                task.checks.clear();
+            }
+        }
         self.board.stamp_task_owners(project.id, caller, &raw_tasks, &mut tasks)?;
         let pending_approvals = if matches!(caller, Caller::Person) {
             let pending = ledger.pending_approvals(project.id)?;
@@ -580,6 +590,33 @@ impl BoardRuntime {
             change,
             pending_approvals,
         })
+    }
+}
+
+/// Whether `caller` may see non-blocking `TaskView::checks` IDs on explicit reads
+/// (`BoardCall::Show` and `BoardCall::TaskShow`): strictly `Caller::Person` and authorized
+/// standing coordinators (`Chief`, `Lead`). Counsel, taking workers, and blind callers never see
+/// `checks`.
+pub(super) fn may_see_checks(caller: &Caller) -> bool {
+    match caller {
+        Caller::Person => true,
+        Caller::Member(member) => member.standing() && member.role.coordinates(),
+    }
+}
+
+/// Strips non-blocking `checks` from any [`TaskView`] embedded in `reply` so `checks` NEVER
+/// appear in mutation replies, `operation_receipts`, non-coordinator reads, or blind views.
+pub(super) fn strip_checks_from_reply(reply: &mut BoardReply) {
+    match reply {
+        BoardReply::Board { board } => {
+            for task in &mut board.tasks {
+                task.checks.clear();
+            }
+        }
+        BoardReply::Task { task } | BoardReply::Accept { task } | BoardReply::TaskCancelled { task, .. } => {
+            task.checks.clear();
+        }
+        _ => {}
     }
 }
 
@@ -748,6 +785,8 @@ fn scope_task(task: cf_proto::TaskView) -> cf_proto::TaskView {
         caller_owns,
         outcome,
         outcome_needs,
+        checks,
+        blind,
     } = task;
     cf_proto::TaskView {
         id,
@@ -771,6 +810,8 @@ fn scope_task(task: cf_proto::TaskView) -> cf_proto::TaskView {
         caller_owns,
         outcome,
         outcome_needs,
+        checks,
+        blind,
     }
 }
 
@@ -850,6 +891,10 @@ fn scope_reply_non_diagnostic(reply: BoardReply) -> BoardReply {
         BoardReply::SpecsFile { file } => BoardReply::SpecsFile { file },
         BoardReply::GlobalRules { settings, notified } => BoardReply::GlobalRules { settings, notified },
         BoardReply::Screen { member, task, text } => BoardReply::Screen { member, task, text },
+        BoardReply::MemorySearch { hits, total_matched, truncated } => {
+            BoardReply::MemorySearch { hits, total_matched, truncated }
+        }
+        BoardReply::MemorySaved { saved } => BoardReply::MemorySaved { saved },
     }
 }
 

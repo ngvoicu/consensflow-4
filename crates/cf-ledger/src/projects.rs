@@ -1,8 +1,9 @@
 //! Project rows in the board store (`ARCH-25`).
 
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension as _};
 
-use crate::schema::{ms, project_row, PROJECT_COLS};
+use crate::receipts::project_incarnation_scope_range;
+use crate::schema::{from_ms, ms, project_row, PROJECT_COLS};
 use crate::{Ledger, LedgerError, Project};
 
 /// Structured read-only state of the person's host-wide global rules from
@@ -168,6 +169,7 @@ impl Ledger {
             specs_folder: None,
             specs_variant: None,
             archived: false,
+            created_at_ms: now_ms,
         })
     }
 
@@ -440,11 +442,67 @@ impl Ledger {
         .transpose()
     }
 
-    /// Removes a project and all of its board rows (messages, earlier conversations, tasks,
-    /// members, and cascading per-member/per-task tables) atomically. Never touches disk folders.
+    /// Records that this host created a fresh `Named::AsAsked` session `name` on `harness` for a
+    /// blind task `(project_id, member_id, task_id)` so `lifecycle.rs` only ever allows `TakeUp`
+    /// of host-originated blind sessions (`B2` / T-1500).
+    pub fn blind_session_mark(
+        &self,
+        project_id: i64,
+        member_id: i64,
+        task_id: i64,
+        harness: &str,
+        name: &str,
+    ) -> Result<(), LedgerError> {
+        let key = format!("blind_session:{project_id}:{task_id}:{member_id}");
+        let value = format!("{harness}\n{name}");
+        self.conn()
+            .prepare_cached(
+                "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )?
+            .execute(params![key, value])?;
+        Ok(())
+    }
+
+    /// Returns `true` iff `(harness, name)` matches the host-created fresh blind session recorded
+    /// for `(project_id, member_id, task_id)`.
+    pub fn blind_session_matches(
+        &self,
+        project_id: i64,
+        member_id: i64,
+        task_id: i64,
+        harness: &str,
+        name: &str,
+    ) -> Result<bool, LedgerError> {
+        let key = format!("blind_session:{project_id}:{task_id}:{member_id}");
+        let expected = format!("{harness}\n{name}");
+        let stored: Option<String> =
+            self.one("SELECT value FROM app_settings WHERE key = ?1", [key], |row| Ok(Ok(row.get(0)?)))?;
+        Ok(stored.as_deref() == Some(expected.as_str()))
+    }
+
+    /// Removes a project and all of its board rows (incarnation-scoped receipts, memory, messages,
+    /// earlier conversations, tasks, members, and cascading per-member/per-task tables) atomically.
+    /// Never touches disk folders.
     pub fn project_remove(&self, id: i64) -> Result<(), LedgerError> {
         self.atomic(|| {
             let conn = self.conn();
+            let created_at_ms: Option<i64> = conn
+                .prepare_cached("SELECT created_at_ms FROM projects WHERE id = ?1")?
+                .query_row([id], |row| row.get(0))
+                .optional()?;
+            if let Some(created_at_ms) = created_at_ms {
+                let (low, high) = project_incarnation_scope_range(id, from_ms(created_at_ms));
+                conn.prepare_cached("DELETE FROM operation_receipts WHERE caller_scope >= ?1 AND caller_scope < ?2")?
+                    .execute(params![low, high])?;
+            }
+            let blind_low = format!("blind_session:{id}:");
+            let blind_high = format!("blind_session:{id};");
+            conn.prepare_cached("DELETE FROM app_settings WHERE key >= ?1 AND key < ?2")?
+                .execute(params![blind_low, blind_high])?;
+            conn.prepare_cached("UPDATE project_memory SET supersedes_id = NULL WHERE project_id = ?1")?
+                .execute([id])?;
+            conn.prepare_cached("DELETE FROM project_memory WHERE project_id = ?1")?.execute([id])?;
             conn.prepare_cached("UPDATE messages SET reply_to = NULL WHERE project_id = ?1")?.execute([id])?;
             conn.prepare_cached("DELETE FROM messages WHERE project_id = ?1")?.execute([id])?;
             conn.prepare_cached(

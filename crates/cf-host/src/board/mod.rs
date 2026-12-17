@@ -1481,8 +1481,13 @@ impl BoardRuntime {
         panes: Arc<PaneRegistry>,
         rt: tokio::runtime::Handle,
     ) -> Result<Arc<Self>, BoardError> {
+        let harnesses: HashMap<&'static str, Arc<dyn Harness>> =
+            cfg.harnesses.iter().map(|harness| (harness.id(), Arc::clone(harness))).collect();
+        let harnesses_for_board = harnesses.clone();
         #[cfg_attr(not(feature = "fault-inject"), allow(unused_mut))]
-        let mut board = Board::new(ledger, clock);
+        let mut board = Board::new(ledger, clock).with_names_conversation(Arc::new(move |harness_id, args| {
+            harnesses_for_board.get(harness_id).is_some_and(|h| h.names_a_conversation(args))
+        }));
         #[cfg(feature = "fault-inject")]
         if let Some(at) = cfg.crash_at.clone() {
             // At once, with nothing run on the way out: a change not yet kept is not kept.
@@ -1495,7 +1500,6 @@ impl BoardRuntime {
         // No terminal outlives the host that started it: every grant an earlier host issued is
         // revoked before this one launches any (`A11-08`).
         board.ledger().run_grant_revoke_all(board.now())?;
-        let harnesses = cfg.harnesses.iter().map(|harness| (harness.id(), Arc::clone(harness))).collect();
         let (changed, _) = broadcast::channel(64);
         // Every project the store holds opens paused: its members come back on the person's
         // word, each in its own conversation, and not by themselves for what is unread.
