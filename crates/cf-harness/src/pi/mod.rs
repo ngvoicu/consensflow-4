@@ -161,6 +161,14 @@ impl Harness for Pi {
     }
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+        self.launch_with_capabilities(member, &crate::capabilities::LaunchCapabilities::default())
+    }
+
+    fn launch_with_capabilities(
+        &self,
+        member: &MemberLaunch<'_>,
+        caps: &crate::capabilities::LaunchCapabilities,
+    ) -> LaunchSpec {
         let extension = member.launch_dir.join("cf4-door.mjs");
         let door = member.launch_dir.join("door.txt");
 
@@ -197,7 +205,50 @@ impl Harness for Pi {
         if let Some(placed) = member.specmint.filter(|s| s.own_root.is_some()) {
             args.extend(["--skill".to_owned(), placed.skill_file.to_string_lossy().into_owned()]);
         }
-        args.extend(own_args);
+        if caps.pi.exclude_tools.is_empty() {
+            args.extend(own_args);
+        } else {
+            let mut merged: Vec<String> = Vec::new();
+            let mut rest: Vec<String> = Vec::with_capacity(own_args.len());
+            let mut iter = own_args.into_iter();
+            let mut after_sep = false;
+            while let Some(arg) = iter.next() {
+                if !after_sep && arg == "--" {
+                    after_sep = true;
+                    rest.push(arg);
+                    continue;
+                }
+                if !after_sep && arg == "--exclude-tools" {
+                    if let Some(val) = iter.next() {
+                        for part in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            if !merged.iter().any(|x| x == part) {
+                                merged.push(part.to_owned());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if !after_sep {
+                    if let Some(val) = arg.strip_prefix("--exclude-tools=") {
+                        for part in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            if !merged.iter().any(|x| x == part) {
+                                merged.push(part.to_owned());
+                            }
+                        }
+                        continue;
+                    }
+                }
+                rest.push(arg);
+            }
+            for pat in &caps.pi.exclude_tools {
+                if !merged.iter().any(|x| x == pat) {
+                    merged.push(pat.clone());
+                }
+            }
+            args.push("--exclude-tools".to_owned());
+            args.push(merged.join(","));
+            args.extend(rest);
+        }
 
         let mut env = vec![
             ("PI_PROGRAM_STATUS".to_owned(), "1".to_owned()),
@@ -282,6 +333,18 @@ mod tests {
         assert_eq!(board.args, native.args);
         assert!(board.args.ends_with(&own));
         assert_eq!(board.args.iter().filter(|arg| *arg == "--exclude-tools").count(), 1);
+    }
+
+    #[test]
+    fn capability_exclude_tools_merges_with_member_exclude_tools() {
+        let mut caps = crate::capabilities::LaunchCapabilities::default();
+        caps.pi.exclude_tools = vec!["mcp__chrome_devtools__*".to_owned(), "mcp__playwright__*".to_owned()];
+        let own = ["--exclude-tools".to_owned(), "edit".to_owned(), "--verbose".to_owned()];
+        let spec = Pi.launch_with_capabilities(&crate::tests::member_launch(&own, false), &caps);
+        assert_eq!(spec.args.iter().filter(|a| *a == "--exclude-tools").count(), 1);
+        let at = spec.args.iter().position(|a| a == "--exclude-tools").unwrap();
+        assert_eq!(spec.args[at + 1], "edit,mcp__chrome_devtools__*,mcp__playwright__*");
+        assert_eq!(spec.args.last().map(String::as_str), Some("--verbose"));
     }
 
     #[test]

@@ -287,6 +287,34 @@ impl Drop for Launching<'_> {
     }
 }
 
+/// Records `launched_capabilities` BEFORE `panes.spawn` so even the very first `BrowserRun` /
+/// `BrowserDiagnose` call from a newly spawned terminal observes its exact launched effective
+/// integration, rolling back automatically via `clear_launched_capabilities` if spawning or
+/// finalization fails.
+struct RecordedCapabilities<'a> {
+    runtime: &'a BoardRuntime,
+    key: Option<PaneKey>,
+}
+
+impl<'a> RecordedCapabilities<'a> {
+    fn record(runtime: &'a BoardRuntime, key: PaneKey, launched: LaunchedCapabilities) -> Self {
+        runtime.record_launched_capabilities(key, launched);
+        Self { runtime, key: Some(key) }
+    }
+
+    fn commit(mut self) {
+        self.key = None;
+    }
+}
+
+impl Drop for RecordedCapabilities<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.runtime.clear_launched_capabilities(key);
+        }
+    }
+}
+
 impl From<Option<(String, bool)>> for ConvCheck {
     fn from(value: Option<(String, bool)>) -> Self {
         match value {
@@ -466,6 +494,8 @@ impl BoardRuntime {
                 }
             }
         };
+        self.clear_launched_capabilities(key);
+        let _ = self.browser.stop_member_sessions(key.member, key.task);
         Ok((run, operation))
     }
 
@@ -1002,6 +1032,8 @@ impl BoardRuntime {
                 }
             }
         }
+        self.clear_launched_capabilities(key);
+        let _ = self.browser.stop_member_sessions(member_id, key.task);
         live.map(|live| live.pane_id)
     }
 
@@ -3129,30 +3161,74 @@ impl BoardRuntime {
         // (`A2-05`, `#14`): Codex and Claude omit multi-KB CLI briefs under a batch shim and
         // return `briefed: false` for safe first-inbox delivery.
         let meta_program = harness.meta().program;
-        let pre_resolved = (!meta_program.is_empty())
-            .then(|| find_program(&self.cfg.env, meta_program).map(|p| harness.resolve_executable(p)))
-            .flatten();
+        let found_program = (!meta_program.is_empty()).then(|| find_program(&self.cfg.env, meta_program)).flatten();
+        let pre_resolved = found_program.clone().map(|p| harness.resolve_executable(p));
         let via_batch_shim = pre_resolved.as_ref().is_some_and(|p| p.as_deref().is_ok_and(cf_harness::is_batch_shim));
-        let spec = harness.launch(&MemberLaunch {
-            conversation,
-            model: runs.model.as_deref(),
-            effort: runs.effort.as_deref(),
-            args: &own_args,
-            cwd: &cwd,
-            launch_dir: &launch_dir,
-            cf4: &self.cfg.cf4,
-            agent_env: &agent_env,
-            mcp: Some(&mcp),
-            role_brief: &brief,
-            board_only_ask: role_in.asks_on_board_only(),
-            own_settings: own.as_own(),
-            global_settings: global.as_own(),
-            via_batch_shim,
-            specmint: placed_specs.as_ref(),
-            // A Chief's, a lead's or a Counsel's own terminal is told what changed of its team
-            // before each turn, where its harness has a hook for it (`BCC-05`).
-            pre_turn: member.standing() && key.task.is_none(),
+        let cap_settings = ledger.host_capabilities().unwrap_or_default();
+        let cap_scan = folders
+            .as_ref()
+            .map(|f| cf_harness::capabilities::scan_harness_config(harness.id(), &f.host_env(), Some(&cwd)))
+            .unwrap_or_else(|| cf_harness::capabilities::HarnessConfigScan::empty(harness.id()));
+        let cap_fp = crate::capabilities::harness_cache_fingerprint(&cap_scan, found_program.as_deref());
+        let cap_browser_probe = self.browser.probe_in_env(&self.cfg.env);
+        let cap_runtime_fp = self.browser.runtime_fingerprint_in_env(&self.cfg.env);
+        let cap_engine_key = crate::capabilities::browser_engine_state_key(&cap_browser_probe, &cap_runtime_fp);
+        let cached_verify = self.verified_capabilities_get().filter(|cache| {
+            cache.revision == cap_settings.revision
+                && cache.browser_engine_state == cap_engine_key
+                && cache.per_harness_fingerprints.get(harness.id()).is_some_and(|fp| fp == &cap_fp)
         });
+        let cap_surface = cached_verify.as_ref().and_then(|cache| cache.probe_outcomes.get(harness.id()).cloned());
+        let cap_engine = match cached_verify.as_ref().and_then(|cache| cache.browser_self_test.as_ref()) {
+            Some(self_test_probe) => crate::capabilities::engine_readiness(
+                std::env::consts::OS,
+                &self.cfg.env,
+                self_test_probe,
+                self_test_probe.available,
+            ),
+            None => {
+                crate::capabilities::engine_readiness(std::env::consts::OS, &self.cfg.env, &cap_browser_probe, false)
+            }
+        };
+        let cap_machine = cf_harness::capabilities::MachineFacts {
+            os: std::env::consts::OS.to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            desktop: crate::capabilities::desktop_session_kind(std::env::consts::OS, &self.cfg.env),
+            harness_installed: true,
+            machine_label: format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
+            launch_dir_has_percent: cf_harness::agy::hook_path_unsupported(&launch_dir, cfg!(windows)),
+        };
+        let cap_plan = cf_harness::capabilities::plan_harness_capabilities(
+            harness.id(),
+            cap_settings,
+            &cap_scan,
+            &cap_machine,
+            &cap_engine,
+            cap_surface.as_ref(),
+        );
+        let spec = harness.launch_with_capabilities(
+            &MemberLaunch {
+                conversation,
+                model: runs.model.as_deref(),
+                effort: runs.effort.as_deref(),
+                args: &own_args,
+                cwd: &cwd,
+                launch_dir: &launch_dir,
+                cf4: &self.cfg.cf4,
+                agent_env: &agent_env,
+                mcp: Some(&mcp),
+                role_brief: &brief,
+                board_only_ask: role_in.asks_on_board_only(),
+                own_settings: own.as_own(),
+                global_settings: global.as_own(),
+                via_batch_shim,
+                specmint: placed_specs.as_ref(),
+                // A Chief's, a lead's or a Counsel's own terminal is told what changed of its team
+                // before each turn, where its harness has a hook for it (`BCC-05`).
+                pre_turn: member.standing() && key.task.is_none(),
+            },
+            &cap_plan.launch,
+        );
         let resolved = if spec.program == meta_program {
             pre_resolved.or_else(|| find_program(&self.cfg.env, &spec.program).map(|p| harness.resolve_executable(p)))
         } else {
@@ -3211,6 +3287,19 @@ impl BoardRuntime {
                 let from = std::fs::metadata(&log).map(|meta| meta.len()).unwrap_or(0);
                 (log, from)
             });
+        // Persist this terminal's effective capability snapshot BEFORE spawning the pane so even
+        // its very first `BrowserRun`/`BrowserDiagnose` call observes the exact launched mode.
+        // Rolled back automatically if `panes.spawn` or finalization returns `Err`.
+        let recorded_caps = RecordedCapabilities::record(
+            self,
+            key,
+            LaunchedCapabilities {
+                harness: member.harness.clone(),
+                revision: cap_settings.revision,
+                effective_browser: cap_plan.launch.browser_effective,
+                effective_computer: cap_plan.launch.computer_effective,
+            },
+        );
         let mut programs = self.programs();
         let pane_id = match self.panes.spawn(config) {
             Ok(id) => id,
@@ -3300,13 +3389,14 @@ impl BoardRuntime {
         // Said on this terminal's line, which is shown from now: what of it was left alone is
         // not said again at the member's next starts while it runs.
         self.left_alone_said(member.id, &seen_to.left_alone_newly);
-        // Started: its slot holds the folder until the pane is put in it, in the same lock
-        // ([`Self::start_pane_with`]).
-        launching.started();
         let reminder_standing = ledger
             .reminder_of(member.id, key.task)
             .map_err(|e| format!("failed to check standing reminder: {e}"))?
             .is_some();
+        // Started: its slot holds the folder until the pane is put in it, in the same lock
+        // ([`Self::start_pane_with`]), and its recorded capabilities stay live with the pane.
+        launching.started();
+        recorded_caps.commit();
         let mut telling = Telling::new(way_of(&spec.door), spec.status.settle_ms, self.uptime_ms().as_u64())
             .with_first_turn_within_ms(spec.status.first_turn_within_ms);
         telling.reminder_unresolved(reminder_standing);

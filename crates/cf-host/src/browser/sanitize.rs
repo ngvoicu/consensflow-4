@@ -1,0 +1,864 @@
+//! Defense-in-depth input validation, URL sanitization, secret scrubbing, and payload bounding for
+//! host-managed browser operations (`BCU-08`, `m-4533`, `eval-bcu-04b`).
+//!
+//! All text returning from browser engines, diagnostics, and errors passes through these functions
+//! so passwords, OTPs, cookies, bearer tokens, sensitive query parameters, fragments, raw vendor
+//! flags, and CDP/WS endpoints never cross into board replies, errors, logs, or recovery manifests.
+//!
+//! For `BrowserTarget::Authenticated`, enforces the strict structural boundary from `eval-bcu-04b`
+//! §4: URLs stripped strictly to `origin + pathname`, `console_errors` always cleared,
+//! `failed_requests` reduced to `<status> <METHOD> <origin><pathname>`, and all metadata scrubbed
+//! of query/fragment strings and OTP-like digit sequences.
+
+use std::path::Path;
+
+use cf_proto::{BrowserActionResult, BrowserDiagnosticResult, BrowserFailureDiagnostics, BrowserTarget};
+
+/// Maximum UTF-8 byte size for a single browser observation string.
+pub const MAX_OBSERVATION_BYTES: usize = 16 * 1024;
+/// Maximum UTF-8 byte size for page titles or URLs in results.
+pub const MAX_META_FIELD_BYTES: usize = 512;
+/// Maximum UTF-8 byte size for authenticated page titles.
+pub const MAX_AUTH_TITLE_BYTES: usize = 128;
+/// Maximum UTF-8 byte size for individual failure/issue items.
+pub const MAX_ITEM_BYTES: usize = 256;
+/// Maximum number of items kept in each structured failure vector.
+pub const MAX_FAILURE_ITEMS: usize = 16;
+/// Maximum number of tab references reported in `open_tabs`.
+pub const MAX_OPEN_TABS: usize = 32;
+/// Maximum UTF-8 byte size for diagnostic summary text.
+pub const MAX_DIAG_SUMMARY_BYTES: usize = 2048;
+/// Maximum number of diagnostic issues reported.
+pub const MAX_DIAG_ISSUES: usize = 24;
+/// Maximum UTF-8 byte size for sanitized error strings.
+pub const MAX_ERROR_BYTES: usize = 512;
+/// Maximum accepted URL length from callers.
+pub const MAX_URL_BYTES: usize = 4096;
+
+/// Sensitive URL query parameter keys whose values are always redacted in outputs.
+const SENSITIVE_QUERY_KEYS: &[&str] = &[
+    "token",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "auth",
+    "authorization",
+    "password",
+    "passwd",
+    "pass",
+    "pwd",
+    "secret",
+    "client_secret",
+    "key",
+    "api_key",
+    "apikey",
+    "session",
+    "session_id",
+    "sessionid",
+    "sid",
+    "cookie",
+    "jwt",
+    "bearer",
+    "otp",
+    "totp",
+    "code",
+    "pin",
+    "sig",
+    "signature",
+];
+
+/// Validates a project slug before using it as a single directory component under `profiles/`.
+///
+/// Rejects empty strings, overly long slugs, path separators, parent/current directory segments,
+/// leading dots, whitespace, NUL, and control characters.
+pub fn validate_project_slug(slug: &str) -> Result<&str, String> {
+    if slug.is_empty() {
+        return Err("project_slug must not be empty".to_owned());
+    }
+    if slug.len() > 128 {
+        return Err("project_slug exceeds maximum length of 128 bytes".to_owned());
+    }
+    if slug == "." || slug == ".." || slug.starts_with('.') || slug.contains("..") {
+        return Err("project_slug contains disallowed relative path segment".to_owned());
+    }
+    if slug.contains('/') || slug.contains('\\') || slug.contains('\0') {
+        return Err("project_slug must not contain path separators or NUL bytes".to_owned());
+    }
+    if !slug.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
+        return Err("project_slug may contain only ASCII letters, digits, '-', '_', and '.'".to_owned());
+    }
+    Ok(slug)
+}
+
+/// Validates that a caller-supplied URL uses strictly `http://` or `https://` with a non-empty host
+/// and no control characters or embedded whitespace.
+pub fn validate_http_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("URL must not be empty".to_owned());
+    }
+    if trimmed.len() > MAX_URL_BYTES {
+        return Err(format!("URL exceeds maximum length of {MAX_URL_BYTES} bytes"));
+    }
+    if trimmed.bytes().any(|b| b < 0x21 || b == 0x7f) {
+        return Err("URL must not contain whitespace or control characters".to_owned());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(after) = lower.strip_prefix("http://") {
+        after
+    } else if let Some(after) = lower.strip_prefix("https://") {
+        after
+    } else {
+        let scheme = trimmed.split(':').next().unwrap_or("unknown");
+        return Err(format!("unsupported URL scheme {scheme:?}: only http:// and https:// URLs are allowed"));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_part = authority.rsplit('@').next().unwrap_or("");
+    if host_part.is_empty() || host_part == ":" || host_part.starts_with(':') {
+        return Err("URL must include a non-empty host".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Truncates `text` to at most `max_bytes` on a valid UTF-8 character boundary.
+pub fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = text[..end].to_owned();
+    if max_bytes >= 3 {
+        let suffix = "...";
+        while out.len() + suffix.len() > max_bytes {
+            out.pop();
+        }
+        out.push_str(suffix);
+    }
+    out
+}
+
+const SENSITIVE_PATH_MARKERS: &[&str] =
+    &["otp", "code", "token", "auth", "verify", "callback", "session", "magic", "reset"];
+
+fn percent_decode_segment(seg: &str) -> Option<String> {
+    let bytes = seg.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            decoded.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn is_sensitive_path_token(decoded: &str) -> bool {
+    if decoded.is_empty() {
+        return false;
+    }
+    // Any non-ASCII or ASCII control character in an authenticated path segment -> redact.
+    if decoded.bytes().any(|b| !(0x20..=0x7e).contains(&b)) {
+        return true;
+    }
+    // Any segment containing 4+ consecutive ASCII digits (e.g. OTP / PIN / confirmation code).
+    let mut digit_run = 0usize;
+    for b in decoded.bytes() {
+        if b.is_ascii_digit() {
+            digit_run += 1;
+            if digit_run >= 4 {
+                return true;
+            }
+        } else {
+            digit_run = 0;
+        }
+    }
+    // Long hex / base64 / opaque token segments (>= 16 token chars).
+    if decoded.len() >= 16 {
+        if decoded.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return true;
+        }
+        let all_token_chars = decoded
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-'));
+        if all_token_chars {
+            let has_digit = decoded.bytes().any(|b| b.is_ascii_digit());
+            let has_upper = decoded.bytes().any(|b| b.is_ascii_uppercase());
+            let has_lower = decoded.bytes().any(|b| b.is_ascii_lowercase());
+            let has_opaque_punct = decoded.bytes().any(|b| matches!(b, b'+' | b'/' | b'='));
+            let long_alnum = decoded.len() >= 24 && decoded.bytes().all(|b| b.is_ascii_alphanumeric());
+            if has_digit || has_opaque_punct || (has_upper && has_lower) || long_alnum {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Scrubs sensitive URL path segments for authenticated mode: percent-decodes each segment first
+/// (failing closed to `[redacted]` on malformed escapes or non-ASCII/control characters), replaces
+/// any segment containing 4+ consecutive digits or long hex/base64/opaque tokens (>= 16 chars),
+/// and redacts segments following (even chained!) sensitive path markers (`otp`, `code`, `token`,
+/// `auth`, `verify`, `callback`, `session`, `magic`, `reset`).
+pub fn scrub_authenticated_pathname(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut redact_next = false;
+    for (idx, seg) in path.split('/').enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        if seg.is_empty() {
+            continue;
+        }
+        let Some(decoded) = percent_decode_segment(seg) else {
+            out.push_str("[redacted]");
+            redact_next = false;
+            continue;
+        };
+        let lower = decoded.to_ascii_lowercase();
+        if SENSITIVE_PATH_MARKERS.iter().any(|m| *m == lower) {
+            out.push_str(&decoded);
+            // Keep `redact_next = true` across chained markers (e.g. `/auth/callback/<secret>`).
+            redact_next = true;
+            continue;
+        }
+        if redact_next {
+            out.push_str("[redacted]");
+            redact_next = false;
+            continue;
+        }
+        if is_sensitive_path_token(&decoded) {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(seg);
+        }
+    }
+    if out.is_empty() {
+        "/".to_owned()
+    } else {
+        out
+    }
+}
+
+/// Strictly reduces an `http://` or `https://` URL to `origin + pathname` ONLY (dropping userinfo,
+/// query strings, and fragments). Returns `None` for non-`http(s)` or malformed URLs.
+pub fn strict_origin_pathname(raw: &str) -> Option<String> {
+    strict_origin_pathname_inner(raw, false)
+}
+
+/// Strictly reduces an `http://` or `https://` URL to `origin + scrubbed_pathname` for
+/// `BrowserTarget::Authenticated` (`eval-bcu-04b` §4), redacting OTPs, opaque tokens, and
+/// sensitive path-parameter values (e.g. `/otp/526372` -> `/otp/[redacted]`).
+pub fn strict_authenticated_origin_pathname(raw: &str) -> Option<String> {
+    strict_origin_pathname_inner(raw, true)
+}
+
+fn strict_origin_pathname_inner(raw: &str, scrub_auth_path: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let scheme_len = if lower.starts_with("http://") {
+        7
+    } else if lower.starts_with("https://") {
+        8
+    } else {
+        return None;
+    };
+    let scheme = &trimmed[..scheme_len];
+    let after_scheme = &trimmed[scheme_len..];
+    // Cut at the earliest `?` or `#` (or whitespace).
+    let no_qf = after_scheme.split(['?', '#', ' ', '\t', '\r', '\n']).next().unwrap_or("");
+    let (authority, path) = match no_qf.find('/') {
+        Some(idx) => (&no_qf[..idx], &no_qf[idx..]),
+        None => (no_qf, "/"),
+    };
+    // Strip any `user:pass@` userinfo.
+    let host = authority.rsplit('@').next().unwrap_or("");
+    if host.is_empty() || host == ":" || host.starts_with(':') {
+        return None;
+    }
+    let clean_path = if scrub_auth_path { scrub_authenticated_pathname(path) } else { path.to_owned() };
+    Some(truncate_utf8(&format!("{scheme}{host}{clean_path}"), MAX_META_FIELD_BYTES))
+}
+
+/// Sanitizes a URL before returning it to agents or logs.
+///
+/// Always strips userinfo (`user:pass@`) and URL fragments (`#...`). When `strip_all_query` is
+/// `true` (e.g. authenticated sessions, failed requests, and diagnostics), strips the entire query
+/// string; otherwise redacts values of sensitive query parameters.
+pub fn sanitize_url_for_output(raw: &str, strip_all_query: bool) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("ws://")
+        || lower.starts_with("wss://")
+        || lower.starts_with("devtools://")
+        || lower.starts_with("chrome-devtools://")
+    {
+        return "[redacted-debug-url]".to_owned();
+    }
+    if strip_all_query {
+        return strict_origin_pathname(trimmed).unwrap_or_default();
+    }
+    // Strip fragment unconditionally.
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let (base, query_opt) = match without_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (without_frag, None),
+    };
+
+    // Strip any `user:pass@` authority prefix.
+    let clean_base = if let Some(scheme_end) = base.find("://") {
+        let scheme = &base[..scheme_end + 3];
+        let after_scheme = &base[scheme_end + 3..];
+        let (authority, path) = match after_scheme.find('/') {
+            Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+            None => (after_scheme, ""),
+        };
+        let host = authority.rsplit('@').next().unwrap_or(authority);
+        format!("{scheme}{host}{path}")
+    } else {
+        base.to_owned()
+    };
+
+    let Some(query) = query_opt else {
+        return truncate_utf8(&clean_base, MAX_META_FIELD_BYTES);
+    };
+
+    let mut clean_pairs = Vec::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = pair.split_once('=') {
+            let k_lower = k.to_ascii_lowercase();
+            let is_sensitive = SENSITIVE_QUERY_KEYS.iter().any(|needle| k_lower == *needle || k_lower.contains(needle));
+            if is_sensitive {
+                clean_pairs.push(format!("{k}=[redacted]"));
+            } else {
+                clean_pairs.push(format!("{k}={v}"));
+            }
+        } else {
+            clean_pairs.push(pair.to_owned());
+        }
+    }
+    if clean_pairs.is_empty() {
+        truncate_utf8(&clean_base, MAX_META_FIELD_BYTES)
+    } else {
+        truncate_utf8(&format!("{clean_base}?{}", clean_pairs.join("&")), MAX_META_FIELD_BYTES)
+    }
+}
+
+/// Scrubs credentials, cookies, auth headers, CDP/WS URLs, and raw vendor CLI flags from free-form
+/// text and bounds the output to `max_bytes`.
+pub fn sanitize_text(input: &str, max_bytes: usize) -> String {
+    let mut s = input.to_owned();
+
+    // 1. Redact CDP / WebSocket / DevTools URLs.
+    for prefix in ["ws://", "wss://", "devtools://", "chrome-devtools://"] {
+        s = redact_prefixed_token_ci(&s, prefix, "[redacted-debug-url]");
+    }
+    // Redact `/devtools/browser/...` or `/devtools/page/...` paths even inside http URLs.
+    s = redact_prefixed_token_ci(&s, "/devtools/", "[redacted-devtools]");
+
+    // 2. Redact Authorization / Cookie / Set-Cookie header lines or inline phrases.
+    for header in ["authorization:", "proxy-authorization:", "cookie:", "set-cookie:", "x-api-key:", "x-auth-token:"] {
+        s = redact_header_value_ci(&s, header);
+    }
+
+    // 3. Redact Bearer / Basic tokens.
+    for scheme in ["bearer ", "basic "] {
+        s = redact_prefixed_token_ci(&s, scheme, "[redacted-auth]");
+    }
+
+    // 4. Redact JSON-style secret fields (`"password":"..."`, `"token": "..."`, etc.).
+    for key in [
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "cookie",
+        "cookies",
+        "authorization",
+        "api_key",
+        "apikey",
+        "otp",
+        "totp",
+        "code",
+        "session_id",
+        "sessionid",
+    ] {
+        s = redact_json_field_ci(&s, key);
+    }
+
+    // 5. Redact key=value secret assignments (`password=...`, `PLAYWRIGHT_MCP_EXTENSION_TOKEN=...`, etc.).
+    for key in [
+        "playwright_mcp_extension_token=",
+        "password=",
+        "passwd=",
+        "secret=",
+        "access_token=",
+        "refresh_token=",
+        "id_token=",
+        "auth_token=",
+        "api_key=",
+        "apikey=",
+        "token=",
+        "cookie=",
+        "session=",
+        "session_id=",
+        "otp=",
+        "totp=",
+        "code=",
+        "pin=",
+        "jwt=",
+    ] {
+        s = redact_kv_ci(&s, key);
+    }
+
+    // 6. Redact sensitive vendor Chromium flags that might accidentally appear in child errors.
+    for flag in [
+        "--user-data-dir=",
+        "--remote-debugging-port=",
+        "--remote-debugging-pipe",
+        "--proxy-server=",
+        "--load-extension=",
+    ] {
+        s = redact_prefixed_token_ci(&s, flag, "[redacted-flag]");
+    }
+
+    truncate_utf8(&s, max_bytes)
+}
+
+/// Strict host-side scrubber for `BrowserTarget::Authenticated` text fields (`eval-bcu-04b` §4):
+/// strips ALL embedded URLs to `origin + scrubbed_pathname`, strips standalone `?query` / `#fragment`
+/// tokens, redacts 4+ digit numeric sequences (OTPs/PINs/codes), and applies [`sanitize_text`].
+pub fn sanitize_authenticated_text(input: &str, max_bytes: usize) -> String {
+    let urls_stripped = sanitize_embedded_urls_inner(input, true, true);
+    let no_qf = strip_query_and_fragment_tokens(&urls_stripped);
+    let no_otp = redact_digit_runs(&no_qf, 4);
+    sanitize_text(&no_otp, max_bytes)
+}
+
+/// Strips a failed-request entry in authenticated mode strictly to
+/// `<status> <METHOD> <origin><scrubbed_pathname>`.
+pub fn sanitize_failed_request_authenticated(entry: &str) -> String {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut status_or_tag = None;
+    let mut method = None;
+    let mut origin_path = None;
+    for token in trimmed.split_whitespace() {
+        if origin_path.is_none() && (token.starts_with("http://") || token.starts_with("https://")) {
+            let clean_tok = token.trim_end_matches([')', ']', '>', ',', '"', '\'']);
+            origin_path = strict_authenticated_origin_pathname(clean_tok);
+            continue;
+        }
+        if status_or_tag.is_none() {
+            if token.len() == 3 && token.bytes().all(|b| b.is_ascii_digit()) {
+                status_or_tag = Some(token.to_owned());
+                continue;
+            }
+            if token.eq_ignore_ascii_case("FAILED") {
+                status_or_tag = Some("FAILED".to_owned());
+                continue;
+            }
+        }
+        if method.is_none()
+            && matches!(
+                token.to_ascii_uppercase().as_str(),
+                "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+            )
+        {
+            method = Some(token.to_ascii_uppercase());
+        }
+    }
+    let s = status_or_tag.unwrap_or_else(|| "FAILED".to_owned());
+    let m = method.unwrap_or_else(|| "REQ".to_owned());
+    let u = origin_path.unwrap_or_else(|| "[redacted-url]".to_owned());
+    truncate_utf8(&format!("{s} {m} {u}"), MAX_ITEM_BYTES)
+}
+
+/// Replaces any exact occurrence of `redacted_inputs` (length >= 4 to avoid clobbering single
+/// punctuation or short words) with `[redacted]`.
+fn scrub_known_inputs(mut text: String, redacted_inputs: &[&str]) -> String {
+    for secret in redacted_inputs {
+        let trimmed = secret.trim();
+        if trimmed.len() >= 4 && text.contains(trimmed) {
+            text = text.replace(trimmed, "[redacted]");
+        }
+    }
+    text
+}
+
+/// Sanitizes an error message before returning it on the wire or logging it.
+pub fn sanitize_error_message(msg: &str) -> String {
+    sanitize_text(msg, MAX_ERROR_BYTES)
+}
+
+/// Sanitizes and bounds a [`BrowserActionResult`] before returning it to an agent.
+///
+/// When `target == BrowserTarget::Authenticated`, strictly enforces `eval-bcu-04b` §4:
+/// - `url` reduced strictly to `origin + pathname`
+/// - `failure.console_errors` always cleared
+/// - `failure.failed_requests` reduced strictly to `<status> <METHOD> <origin><pathname>`
+/// - `title`, `observation`, `failing_step`, and `dom_changes` scrubbed of queries, fragments,
+///   OTPs/4+ digit runs, and known `Fill` inputs.
+pub fn sanitize_action_result(
+    mut result: BrowserActionResult,
+    target: BrowserTarget,
+    redacted_inputs: &[&str],
+) -> BrowserActionResult {
+    let is_auth = target == BrowserTarget::Authenticated;
+    result.target = target;
+    result.tab_ref = result.tab_ref.map(|t| truncate_utf8(&t, 64));
+    result.open_tabs = result.open_tabs.into_iter().take(MAX_OPEN_TABS).map(|t| truncate_utf8(&t, 64)).collect();
+
+    if is_auth {
+        result.url = result
+            .url
+            .and_then(|u| strict_authenticated_origin_pathname(&u))
+            .map(|u| scrub_known_inputs(u, redacted_inputs));
+        result.title = result
+            .title
+            .map(|t| scrub_known_inputs(sanitize_authenticated_text(&t, MAX_AUTH_TITLE_BYTES), redacted_inputs));
+        result.observation = scrub_known_inputs(
+            sanitize_authenticated_text(&result.observation, MAX_OBSERVATION_BYTES),
+            redacted_inputs,
+        );
+    } else {
+        result.url =
+            result.url.map(|u| sanitize_url_for_output(&u, false)).map(|u| scrub_known_inputs(u, redacted_inputs));
+        result.title =
+            result.title.map(|t| scrub_known_inputs(sanitize_text(&t, MAX_META_FIELD_BYTES), redacted_inputs));
+        result.observation =
+            scrub_known_inputs(sanitize_text(&result.observation, MAX_OBSERVATION_BYTES), redacted_inputs);
+    }
+
+    if let Some(failure) = result.failure.take() {
+        result.failure = Some(sanitize_failure_diagnostics(failure, target, redacted_inputs));
+    }
+    result
+}
+
+/// Sanitizes and bounds [`BrowserFailureDiagnostics`].
+pub fn sanitize_failure_diagnostics(
+    failure: BrowserFailureDiagnostics,
+    target: BrowserTarget,
+    redacted_inputs: &[&str],
+) -> BrowserFailureDiagnostics {
+    if target == BrowserTarget::Authenticated {
+        return BrowserFailureDiagnostics {
+            failing_step: scrub_known_inputs(
+                sanitize_authenticated_text(&failure.failing_step, MAX_ITEM_BYTES),
+                redacted_inputs,
+            ),
+            // Never forward raw console messages in authenticated mode (`eval-bcu-04b` §4).
+            console_errors: Vec::new(),
+            failed_requests: failure
+                .failed_requests
+                .into_iter()
+                .take(MAX_FAILURE_ITEMS)
+                .map(|r| scrub_known_inputs(sanitize_failed_request_authenticated(&r), redacted_inputs))
+                .collect(),
+            dom_changes: failure
+                .dom_changes
+                .into_iter()
+                .take(MAX_FAILURE_ITEMS)
+                .map(|d| scrub_known_inputs(sanitize_authenticated_text(&d, MAX_ITEM_BYTES), redacted_inputs))
+                .collect(),
+        };
+    }
+
+    BrowserFailureDiagnostics {
+        failing_step: scrub_known_inputs(sanitize_text(&failure.failing_step, MAX_ITEM_BYTES), redacted_inputs),
+        console_errors: failure
+            .console_errors
+            .into_iter()
+            .take(MAX_FAILURE_ITEMS)
+            .map(|e| scrub_known_inputs(sanitize_text(&e, MAX_ITEM_BYTES), redacted_inputs))
+            .collect(),
+        failed_requests: failure
+            .failed_requests
+            .into_iter()
+            .take(MAX_FAILURE_ITEMS)
+            .map(|r| {
+                let scrubbed = sanitize_embedded_urls(&r, true);
+                scrub_known_inputs(sanitize_text(&scrubbed, MAX_ITEM_BYTES), redacted_inputs)
+            })
+            .collect(),
+        dom_changes: failure
+            .dom_changes
+            .into_iter()
+            .take(MAX_FAILURE_ITEMS)
+            .map(|d| scrub_known_inputs(sanitize_text(&d, MAX_ITEM_BYTES), redacted_inputs))
+            .collect(),
+    }
+}
+
+/// Sanitizes and bounds a [`BrowserDiagnosticResult`].
+pub fn sanitize_diagnostic_result(mut result: BrowserDiagnosticResult) -> BrowserDiagnosticResult {
+    result.url = result.url.and_then(|u| strict_origin_pathname(&u));
+    result.summary = sanitize_text(&result.summary, MAX_DIAG_SUMMARY_BYTES);
+    result.issues = result
+        .issues
+        .into_iter()
+        .take(MAX_DIAG_ISSUES)
+        .map(|i| sanitize_text(&sanitize_embedded_urls(&i, true), MAX_ITEM_BYTES))
+        .collect();
+    result
+}
+
+/// Sanitizes any `http://` / `https://` URLs embedded in a single log/request line.
+fn sanitize_embedded_urls(line: &str, strip_all_query: bool) -> String {
+    sanitize_embedded_urls_inner(line, strip_all_query, false)
+}
+
+fn sanitize_embedded_urls_inner(line: &str, strip_all_query: bool, scrub_auth_path: bool) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut cursor = 0;
+    while cursor < line.len() {
+        let rest = &line[cursor..];
+        let next_http = rest.find("http://");
+        let next_https = rest.find("https://");
+        let found = match (next_http, next_https) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some(rel) = found else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..rel]);
+        let url_start = cursor + rel;
+        let url_rest = &line[url_start..];
+        let url_len = url_rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ','))
+            .unwrap_or(url_rest.len());
+        let raw_url = &url_rest[..url_len];
+        if scrub_auth_path {
+            out.push_str(&strict_authenticated_origin_pathname(raw_url).unwrap_or_default());
+        } else {
+            out.push_str(&sanitize_url_for_output(raw_url, strip_all_query));
+        }
+        cursor = url_start + url_len;
+    }
+    out
+}
+
+/// Strips any `?key=val...` or `#fragment...` suffixes from text in authenticated mode.
+fn strip_query_and_fragment_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'?' || bytes[i] == b'#' {
+            // Skip until whitespace or closing delimiter.
+            i += 1;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'"' | b'\'' | b')' | b']' | b'>' | b',')
+            {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Redacts standalone runs of `min_digits` or more ASCII digits (e.g. 6-digit OTP `654321`)
+/// while preserving short indices like `el-1-2` or HTTP status codes (`401`).
+fn redact_digit_runs(input: &str, min_digits: usize) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let len = i - start;
+            if len >= min_digits {
+                out.push_str("[redacted]");
+            } else {
+                out.push_str(&input[start..i]);
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Verifies that `target` is strictly a real (non-symlink) path located directly inside `root`,
+/// and that `root` itself is not a symlink.
+pub fn verify_path_under_root(root: &Path, target: &Path) -> Result<(), String> {
+    if let Ok(root_meta) = std::fs::symlink_metadata(root) {
+        if root_meta.file_type().is_symlink() {
+            return Err("managed root directory must not be a symlink".to_owned());
+        }
+    }
+    if let Ok(target_meta) = std::fs::symlink_metadata(target) {
+        if target_meta.file_type().is_symlink() {
+            return Err("refusing to operate on symlinked browser directory".to_owned());
+        }
+    }
+    let Some(parent) = target.parent() else {
+        return Err("target path has no parent directory".to_owned());
+    };
+    if root.exists() && parent.exists() {
+        let canon_root = std::fs::canonicalize(root).map_err(|e| format!("failed to canonicalize root: {e}"))?;
+        let canon_parent =
+            std::fs::canonicalize(parent).map_err(|e| format!("failed to canonicalize target parent: {e}"))?;
+        if !canon_parent.starts_with(&canon_root) {
+            return Err("target path escapes host-owned browser root".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn redact_prefixed_token_ci(input: &str, prefix_lower: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while cursor < input.len() {
+        let rest = &input[cursor..];
+        let rest_lower = rest.to_ascii_lowercase();
+        let Some(pos) = rest_lower.find(prefix_lower) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..pos]);
+        out.push_str(replacement);
+        let after_prefix = &rest[pos + prefix_lower.len()..];
+        let token_len = after_prefix
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | ',' | ';' | '>'))
+            .unwrap_or(after_prefix.len());
+        cursor += pos + prefix_lower.len() + token_len;
+    }
+    out
+}
+
+fn redact_header_value_ci(input: &str, header_lower: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while cursor < input.len() {
+        let rest = &input[cursor..];
+        let rest_lower = rest.to_ascii_lowercase();
+        let Some(pos) = rest_lower.find(header_lower) else {
+            out.push_str(rest);
+            break;
+        };
+        let header_end = pos + header_lower.len();
+        out.push_str(&rest[..header_end]);
+        out.push_str(" [redacted]");
+        let after = &rest[header_end..];
+        let val_len = after.find(['\r', '\n', ';', ',', '}']).unwrap_or(after.len());
+        cursor += header_end + val_len;
+    }
+    out
+}
+
+fn redact_kv_ci(input: &str, key_eq_lower: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while cursor < input.len() {
+        let rest = &input[cursor..];
+        let rest_lower = rest.to_ascii_lowercase();
+        let Some(pos) = rest_lower.find(key_eq_lower) else {
+            out.push_str(rest);
+            break;
+        };
+        // Avoid matching the middle of an unrelated identifier when preceded by ASCII alphanumeric.
+        let prev_is_ident = pos > 0 && rest.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        let key_end = pos + key_eq_lower.len();
+        if prev_is_ident {
+            out.push_str(&rest[..key_end]);
+            cursor += key_end;
+            continue;
+        }
+        out.push_str(&rest[..key_end]);
+        out.push_str("[redacted]");
+        let after = &rest[key_end..];
+        let val_len = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '&' | ';' | ',' | '"' | '\'' | ')' | ']' | '}'))
+            .unwrap_or(after.len());
+        cursor += key_end + val_len;
+    }
+    out
+}
+
+fn redact_json_field_ci(input: &str, key_lower: &str) -> String {
+    let needle = format!("\"{key_lower}\"");
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while cursor < input.len() {
+        let rest = &input[cursor..];
+        let rest_lower = rest.to_ascii_lowercase();
+        let Some(pos) = rest_lower.find(&needle) else {
+            out.push_str(rest);
+            break;
+        };
+        let after_key_idx = pos + needle.len();
+        let after_key = &rest[after_key_idx..];
+        let ws_and_colon = after_key.trim_start();
+        let Some(after_colon) = ws_and_colon.strip_prefix(':') else {
+            out.push_str(&rest[..after_key_idx]);
+            cursor += after_key_idx;
+            continue;
+        };
+        let after_colon_ws = after_colon.trim_start();
+        if let Some(in_quote) = after_colon_ws.strip_prefix('"') {
+            let mut escaped = false;
+            let mut end_rel = None;
+            for (i, ch) in in_quote.char_indices() {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    end_rel = Some(i);
+                    break;
+                }
+            }
+            if let Some(end_idx) = end_rel {
+                out.push_str(&rest[..after_key_idx]);
+                out.push_str(":\"[redacted]\"");
+                let consumed_after_key = (after_key.len() - in_quote.len()) + end_idx + 1;
+                cursor += after_key_idx + consumed_after_key;
+                continue;
+            }
+        }
+        out.push_str(&rest[..after_key_idx]);
+        cursor += after_key_idx;
+    }
+    out
+}

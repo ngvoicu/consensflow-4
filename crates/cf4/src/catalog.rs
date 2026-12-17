@@ -44,6 +44,8 @@ impl CatalogError {
     pub const HOST_TIMEOUT: &'static str = "HOST_TIMEOUT";
     pub const HOST_PROTOCOL: &'static str = "HOST_PROTOCOL";
     pub const HOST_UNSUPPORTED: &'static str = "HOST_UNSUPPORTED";
+    /// `cf4 spec export --out`: the bundle came back, and was not written whole.
+    pub const EXPORT_NOT_WRITTEN: &'static str = "EXPORT_NOT_WRITTEN";
 
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self { code, message: message.into(), host_code: None }
@@ -270,6 +272,33 @@ pub const OPERATIONS: &[Operation] = &[
     Operation { mcp_name: "message_revise", cli_verb: &["message", "revise"], visibility: Visibility::CounselOnly },
     Operation { mcp_name: "memory_search", cli_verb: &["memory", "search"], visibility: Visibility::All },
     Operation { mcp_name: "memory_save", cli_verb: &["memory", "save"], visibility: Visibility::NotCounsel },
+    // Native Specs (`[NS-02]`, `[NS-04]`): every member reads them on demand; the Chief and leads
+    // keep them. Their schemas and arguments are `specs_cmd`'s.
+    Operation { mcp_name: "spec_list", cli_verb: &["spec", "list"], visibility: Visibility::All },
+    Operation { mcp_name: "spec_get", cli_verb: &["spec", "get"], visibility: Visibility::All },
+    Operation { mcp_name: "spec_create", cli_verb: &["spec", "create"], visibility: Visibility::Coordinators },
+    Operation { mcp_name: "spec_update", cli_verb: &["spec", "update"], visibility: Visibility::Coordinators },
+    Operation { mcp_name: "spec_pause", cli_verb: &["spec", "pause"], visibility: Visibility::Coordinators },
+    Operation { mcp_name: "spec_resume", cli_verb: &["spec", "resume"], visibility: Visibility::Coordinators },
+    Operation { mcp_name: "spec_status", cli_verb: &["spec", "status"], visibility: Visibility::Coordinators },
+    Operation { mcp_name: "spec_accept", cli_verb: &["spec", "accept"], visibility: Visibility::Coordinators },
+    Operation { mcp_name: "spec_link_task", cli_verb: &["spec", "link-task"], visibility: Visibility::Coordinators },
+    Operation {
+        mcp_name: "spec_unlink_task",
+        cli_verb: &["spec", "unlink-task"],
+        visibility: Visibility::Coordinators,
+    },
+    Operation {
+        mcp_name: "spec_link_memory",
+        cli_verb: &["spec", "link-memory"],
+        visibility: Visibility::Coordinators,
+    },
+    Operation {
+        mcp_name: "spec_unlink_memory",
+        cli_verb: &["spec", "unlink-memory"],
+        visibility: Visibility::Coordinators,
+    },
+    Operation { mcp_name: "spec_export", cli_verb: &["spec", "export"], visibility: Visibility::Coordinators },
 ];
 
 /// Returns every operation visible to `role`.
@@ -813,6 +842,7 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
                 "required": ["kind", "topic"]
             }
         }),
+        spec if spec.starts_with("spec_") => crate::specs_cmd::tool_schema(spec),
         other => unreachable!("unknown catalog tool: {other}"),
     }
 }
@@ -1249,6 +1279,7 @@ pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<Board
             task_id: may_task_id_no_echo("task_id")?,
             supersedes: may_memory_handle_no_echo("supersedes")?,
         },
+        spec if spec.starts_with("spec_") => crate::specs_cmd::call_for(spec, arguments)?,
         other => {
             return Err(CatalogError::new(
                 CatalogError::UNKNOWN_TOOL,
@@ -1620,6 +1651,149 @@ mod tests {
                     }
                 }),
             ),
+            ("spec_list", MemberRole::Worker, vec!["spec", "list"], json!({})),
+            (
+                "spec_list",
+                MemberRole::Counsel,
+                vec!["spec", "list", "--status", "paused"],
+                json!({ "status": "paused" }),
+            ),
+            ("spec_get", MemberRole::Reviewer, vec!["spec", "get", "native-specs"], json!({ "slug": "native-specs" })),
+            (
+                "spec_create",
+                MemberRole::Chief,
+                vec![
+                    "spec",
+                    "create",
+                    "native-specs",
+                    "--title",
+                    "Native Specs",
+                    "--priority",
+                    "high",
+                    "--objective",
+                    "Host-stored specs",
+                    "--body",
+                    "## Design",
+                    "--criterion",
+                    "Isolated per project",
+                    "--criterion",
+                    "Ratio 3:1 holds",
+                    "--milestone",
+                    "m1:Schema:done:Layout 46: shipped",
+                    "--milestone",
+                    "m2:CLI",
+                ],
+                json!({
+                    "slug": "native-specs",
+                    "title": "Native Specs",
+                    "priority": "high",
+                    "objective": "Host-stored specs",
+                    "body_md": "## Design",
+                    "criteria": ["Isolated per project", "Ratio 3:1 holds"],
+                    "milestones": [
+                        { "id": "m1", "title": "Schema", "status": "done", "summary": "Layout 46: shipped" },
+                        { "id": "m2", "title": "CLI" }
+                    ]
+                }),
+            ),
+            (
+                "spec_create",
+                MemberRole::Lead,
+                vec!["spec", "create", "auth", "--title", "Auth"],
+                json!({ "slug": "auth", "title": "Auth" }),
+            ),
+            (
+                "spec_update",
+                MemberRole::Lead,
+                vec![
+                    "spec",
+                    "update",
+                    "native-specs",
+                    "--priority",
+                    "low",
+                    "--criterion",
+                    "1:Isolated per project and per folder",
+                    "--criterion",
+                    "New: exported offline",
+                    "--recheck",
+                    "2,3",
+                ],
+                json!({
+                    "slug": "native-specs",
+                    "priority": "low",
+                    "criteria": [
+                        { "seq": 1, "text": "Isolated per project and per folder" },
+                        { "text": "New: exported offline" }
+                    ],
+                    "recheck_seqs": [2, 3]
+                }),
+            ),
+            (
+                "spec_update",
+                MemberRole::Chief,
+                vec!["spec", "update", "native-specs", "--title", "Specs", "--milestone", "m1:Schema:done"],
+                json!({
+                    "slug": "native-specs",
+                    "title": "Specs",
+                    "milestones": [{ "id": "m1", "title": "Schema", "status": "done" }]
+                }),
+            ),
+            ("spec_pause", MemberRole::Chief, vec!["spec", "pause", "native-specs"], json!({ "slug": "native-specs" })),
+            (
+                "spec_resume",
+                MemberRole::Lead,
+                vec!["spec", "resume", "native-specs"],
+                json!({ "slug": "native-specs" }),
+            ),
+            (
+                "spec_status",
+                MemberRole::Chief,
+                vec!["spec", "status", "native-specs", "completed"],
+                json!({ "slug": "native-specs", "status": "completed" }),
+            ),
+            (
+                "spec_accept",
+                MemberRole::Chief,
+                vec!["spec", "accept", "native-specs", "2"],
+                json!({ "slug": "native-specs", "seq": 2 }),
+            ),
+            (
+                "spec_accept",
+                MemberRole::Lead,
+                vec!["spec", "accept", "native-specs", "2", "--undo"],
+                json!({ "slug": "native-specs", "seq": 2, "accepted": false }),
+            ),
+            (
+                "spec_link_task",
+                MemberRole::Chief,
+                vec!["spec", "link-task", "native-specs", "t-7"],
+                json!({ "slug": "native-specs", "task_id": "T-7" }),
+            ),
+            (
+                "spec_unlink_task",
+                MemberRole::Lead,
+                vec!["spec", "unlink-task", "native-specs", "T-7"],
+                json!({ "slug": "native-specs", "task_id": "7" }),
+            ),
+            (
+                "spec_link_memory",
+                MemberRole::Chief,
+                vec!["spec", "link-memory", "native-specs", "M-4"],
+                json!({ "slug": "native-specs", "handle": "M-4" }),
+            ),
+            (
+                "spec_unlink_memory",
+                MemberRole::Lead,
+                vec!["spec", "unlink-memory", "native-specs", "m-4"],
+                json!({ "slug": "native-specs", "handle": "M-4" }),
+            ),
+            ("spec_export", MemberRole::Chief, vec!["spec", "export"], json!({})),
+            (
+                "spec_export",
+                MemberRole::Lead,
+                vec!["spec", "export", "native-specs"],
+                json!({ "slug": "native-specs" }),
+            ),
         ];
 
         // Every operation declared in OPERATIONS must be covered in the parity matrix above.
@@ -1795,6 +1969,8 @@ mod tests {
                         "say",
                         "message_revise",
                         "memory_search",
+                        "spec_list",
+                        "spec_get",
                     ]
                 );
             } else {
@@ -1835,6 +2011,170 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every member reads specs on demand; only the Chief and leads keep them (`[NS-02]`).
+    #[test]
+    fn every_member_reads_specs_and_only_coordinators_keep_them() {
+        const KEEP: [&str; 11] = [
+            "spec_create",
+            "spec_update",
+            "spec_pause",
+            "spec_resume",
+            "spec_status",
+            "spec_accept",
+            "spec_link_task",
+            "spec_unlink_task",
+            "spec_link_memory",
+            "spec_unlink_memory",
+            "spec_export",
+        ];
+        let roles = [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel].into_iter().chain(MemberRole::TAKING);
+        for role in roles {
+            let specs: Vec<&str> = tool_names_for(role).into_iter().filter(|name| name.starts_with("spec_")).collect();
+            if role.coordinates() {
+                assert_eq!(specs, [&["spec_list", "spec_get"][..], &KEEP].concat(), "{role:?}");
+            } else {
+                assert_eq!(specs, ["spec_list", "spec_get"], "{role:?}");
+                for name in KEEP {
+                    let refused = call_for(role, name, &json!({ "slug": "native-specs" })).unwrap_err();
+                    assert_eq!(refused.code, CatalogError::UNKNOWN_TOOL, "{role:?} {name}");
+                }
+            }
+            // Each schema is the tool's own, and says nothing of the command line.
+            for tool in tools_for(role)
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|tool| tool["name"].as_str().unwrap().starts_with("spec_"))
+            {
+                assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
+                assert!(!tool.to_string().contains("--"), "{tool}");
+            }
+        }
+    }
+
+    /// A `spec_*` argument of the wrong type or value is refused, naming the field and never what
+    /// was in it; nothing is sent.
+    #[test]
+    fn spec_tool_arguments_are_strict_and_never_echoed() {
+        const CANARY: &str = "VALUE_CANARY";
+        let refused = |name: &str, args: Value| {
+            let err = call_for(MemberRole::Chief, name, &args).unwrap_err();
+            assert!(!err.message.contains(CANARY) && !err.message.contains("PRIVATE"), "{name}: {err:?}");
+            err
+        };
+        for (name, args) in [
+            ("spec_list", json!({ "status": CANARY })),
+            ("spec_list", json!({ "status": [CANARY] })),
+            ("spec_get", json!({ "slug": "../VALUE_CANARY" })),
+            ("spec_get", json!({ "slug": { "PRIVATE": CANARY } })),
+            ("spec_create", json!({ "slug": "ok", "title": "   " })),
+            ("spec_create", json!({ "slug": "ok", "title": "T", "priority": CANARY })),
+            ("spec_create", json!({ "slug": "ok", "title": "T", "criteria": CANARY })),
+            ("spec_create", json!({ "slug": "ok", "title": "T", "criteria": [{ "text": CANARY }] })),
+            ("spec_create", json!({ "slug": "ok", "title": "T", "criteria": [" "] })),
+            ("spec_create", json!({ "slug": "ok", "title": "T", "milestones": [{ "id": CANARY }] })),
+            (
+                "spec_create",
+                json!({ "slug": "ok", "title": "T", "milestones": [{ "id": "m", "title": "t", "PRIVATE": CANARY }] }),
+            ),
+            ("spec_create", json!({ "slug": "ok", "title": "T", "body_md": [CANARY] })),
+            ("spec_update", json!({ "slug": "ok", "criteria": [{ "seq": 0, "text": CANARY }] })),
+            ("spec_update", json!({ "slug": "ok", "criteria": [{ "seq": "1", "text": CANARY }] })),
+            (
+                "spec_update",
+                json!({ "slug": "ok", "criteria": [{ "seq": 1, "text": "a" }, { "seq": 1, "text": CANARY }] }),
+            ),
+            ("spec_update", json!({ "slug": "ok", "criteria": [CANARY] })),
+            ("spec_update", json!({ "slug": "ok", "recheck_seqs": [0] })),
+            ("spec_update", json!({ "slug": "ok", "recheck_seqs": [CANARY] })),
+            ("spec_status", json!({ "slug": "ok", "status": CANARY })),
+            ("spec_accept", json!({ "slug": "ok", "seq": -1 })),
+            ("spec_accept", json!({ "slug": "ok", "seq": CANARY })),
+            ("spec_accept", json!({ "slug": "ok", "seq": 1, "accepted": CANARY })),
+            ("spec_link_task", json!({ "slug": "ok", "task_id": CANARY })),
+            ("spec_unlink_task", json!({ "slug": "ok", "task_id": "M-1" })),
+            ("spec_link_memory", json!({ "slug": "ok", "handle": CANARY })),
+            ("spec_unlink_memory", json!({ "slug": "ok", "handle": "T-1" })),
+            ("spec_export", json!({ "slug": "VALUE CANARY" })),
+        ] {
+            assert_eq!(refused(name, args.clone()).code, CatalogError::INVALID_ARGUMENT, "{name} {args}");
+        }
+        for (name, args) in [
+            ("spec_get", json!({})),
+            ("spec_create", json!({ "slug": "ok" })),
+            ("spec_status", json!({ "slug": "ok" })),
+            ("spec_accept", json!({ "slug": "ok" })),
+            ("spec_link_task", json!({ "slug": "ok" })),
+            ("spec_link_memory", json!({ "slug": "ok" })),
+            ("spec_update", json!({ "slug": "ok" })),
+        ] {
+            assert_eq!(refused(name, args.clone()).code, CatalogError::MISSING_ARGUMENT, "{name} {args}");
+        }
+        // `accepted` defaults to true; an empty list is given as it is (it empties the spec's list).
+        assert_eq!(
+            call_for(MemberRole::Lead, "spec_accept", &json!({ "slug": "ok", "seq": 3 })).unwrap(),
+            BoardCall::NativeSpecCriterionAccept { slug: "ok".to_owned(), seq: 3, accepted: true }
+        );
+        assert!(matches!(
+            call_for(MemberRole::Chief, "spec_update", &json!({ "slug": "ok", "milestones": [] })).unwrap(),
+            BoardCall::NativeSpecUpdate { milestones: Some(list), criteria: None, .. } if list.is_empty()
+        ));
+    }
+
+    /// `[T-1568 #8]`: a `spec_*` tool takes no field its schema does not list, and a field given
+    /// as `null` is refused rather than taken for one left out. Neither is ever said back.
+    #[test]
+    fn spec_tools_take_only_their_own_fields_and_never_null() {
+        let slugged = |extra: Value| {
+            let mut args = json!({ "slug": "ok" });
+            args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            args
+        };
+        let mut cases = vec![
+            ("spec_accept", json!({ "slug": "x", "seq": 1, "undo": true }), "takes no field but accepted, seq, slug"),
+            (
+                "spec_accept",
+                json!({ "slug": "x", "seq": 1, "accepted": null }),
+                "accepted: must be a boolean, not null",
+            ),
+            ("spec_export", json!({ "slgu": "x" }), "spec_export takes no field but slug"),
+            ("spec_export", json!({ "slug": null }), "slug: must be a string, not null (leave it out for none)"),
+            ("spec_export", json!({ "slug": 123 }), "slug: must be a string, not number"),
+            ("spec_list", json!({ "status": null }), "status: must be a string, not null"),
+            ("spec_list", json!(["active"]), "arguments must be an object, not array"),
+            ("spec_get", json!({ "slug": null }), "slug: must be a string, not null"),
+            ("spec_create", slugged(json!({ "title": "T", "priority": null })), "must be a string, not null"),
+            ("spec_create", slugged(json!({ "title": "T", "criteria": null })), "must be an array, not null"),
+            ("spec_create", slugged(json!({ "title": "T", "milestones": [{ "id": "m", "title": null }] })), "null"),
+            ("spec_update", slugged(json!({ "body_md": null })), "body_md: must be a string, not null"),
+            ("spec_update", slugged(json!({ "criteria": [{ "seq": null, "text": "a" }] })), "positive integer"),
+            ("spec_update", slugged(json!({ "criteria": [{ "text": "a", "PRIVATE_KEY": 1 }] })), "other than seq"),
+            ("spec_update", slugged(json!({ "recheck_seqs": null })), "must be an array, not null"),
+        ];
+        // Every tool refuses a field it does not list.
+        for name in OPERATIONS.iter().map(|op| op.mcp_name).filter(|name| name.starts_with("spec_")) {
+            cases.push((name, json!({ "PRIVATE_KEY": "VALUE_CANARY" }), "takes no field but"));
+        }
+        for (name, args, says) in cases {
+            let err = call_for(MemberRole::Chief, name, &args).unwrap_err();
+            assert_eq!(err.code, CatalogError::INVALID_ARGUMENT, "{name} {args}: {err:?}");
+            assert!(err.message.contains(says) && err.message.ends_with("Nothing was done."), "{name} {args}: {err:?}");
+            assert!(!err.message.contains("PRIVATE_KEY") && !err.message.contains("CANARY"), "{err:?}");
+        }
+        // Each schema says so; a call with no arguments at all is one with no fields.
+        for name in OPERATIONS.iter().map(|op| op.mcp_name).filter(|name| name.starts_with("spec_")) {
+            assert_eq!(tool_schema(MemberRole::Chief, name)["inputSchema"]["additionalProperties"], false, "{name}");
+        }
+        assert_eq!(
+            call_for(MemberRole::Chief, "spec_export", &Value::Null).unwrap(),
+            BoardCall::NativeSpecExport { slug: None }
+        );
+        assert_eq!(
+            call_for(MemberRole::Chief, "spec_list", &json!({})).unwrap(),
+            BoardCall::NativeSpecList { status: None }
+        );
     }
 
     /// `task_new`'s schema says which of its fields go together (`T-415`), so that an MCP caller

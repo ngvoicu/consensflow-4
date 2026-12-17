@@ -129,11 +129,21 @@ impl Board {
         }
     }
 
-    /// Who runs a task given by name to `member` now, its slot being free: `member`; while
-    /// `member` rests, its eligible backup, except for a continuation (`--after`), whose
-    /// archived session is `member`'s, and for a held task moved to `member` by whoever asked
-    /// (QM-05), whose move named `member`; else nobody, and the task waits in `member`'s line.
+    /// Whether a spec linked to `task` is paused: it starts nobody until every such spec is
+    /// resumed or unlinked (`m-4662` #1, pause wins).
+    pub(super) fn held_by_paused_spec(&self, task: &Task) -> Result<bool, BoardError> {
+        Ok(!self.ledger.project_task_blocked_by_paused_spec(task.project_id, task.id)?.is_empty())
+    }
+
+    /// Who runs a task given by name to `member` now, its slot being free: nobody while a spec
+    /// it is linked to is paused; `member`; while `member` rests, its eligible backup, except
+    /// for a continuation (`--after`), whose archived session is `member`'s, and for a held
+    /// task moved to `member` by whoever asked (QM-05), whose move named `member`; else nobody,
+    /// and the task waits in `member`'s line.
     pub(super) fn named_runner(&self, task: &Task, member: &Member, now: u64) -> Result<Option<Member>, BoardError> {
+        if self.held_by_paused_spec(task)? {
+            return Ok(None);
+        }
         if self.ledger.member_cooldown_active(member.id, now)?.is_none() {
             return Ok(Some(member.clone()));
         }
@@ -238,9 +248,9 @@ impl Board {
         };
 
         // 1. Named tasks lined for this slot's primary (or legacy backup line): the first that can
-        // run now. While its member rests one goes to the backup, or waits; a continuation, or a
-        // held task moved to its member by hand, waits for its own member, and the next behind
-        // it may go.
+        // run now. While its member rests one goes to the backup, or waits; a continuation, a
+        // held task moved to its member by hand, or a task of a paused spec waits
+        // ([`Self::named_runner`]), and the next behind it may go.
         let now = self.now();
         let lines = [Some(&primary).filter(|p| !p.stopped), backup.as_ref().filter(|b| !b.stopped && !b.left)];
         for member in lines.into_iter().flatten() {
@@ -258,10 +268,14 @@ impl Board {
             }
         }
 
-        // 2. Routed tasks waiting for a slot that currently resolves to `primary`.
+        // 2. Routed tasks waiting for a slot that currently resolves to `primary`, none of a
+        // paused spec.
         if let Some(runner) = self.slot_runner(&primary)? {
             for task in self.ledger.waiting_for_a_slot(primary.project_id)? {
-                if Some(task.id) == but || !self.ledger.task_dependencies_unfinished(task.id)?.is_empty() {
+                if Some(task.id) == but
+                    || !self.ledger.task_dependencies_unfinished(task.id)?.is_empty()
+                    || self.held_by_paused_spec(&task)?
+                {
                     continue;
                 }
                 if task.blind == Some(true) && self.member_blocks_blind(&runner) {

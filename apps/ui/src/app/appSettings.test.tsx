@@ -413,7 +413,7 @@ describe("AppSettingsDialog", () => {
     expect(page.querySelector(".settings-host")?.textContent).toBe("Host: Local");
     expect(page.querySelector(".settings-host")?.getAttribute("data-remote")).toBeNull();
     expect(page.querySelector(".settings-head")?.textContent).toContain("Do not store secrets or tokens here");
-    expect([...page.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual(["Global rules", "Specs defaults"]);
+    expect([...page.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual(["Global rules", "Specs defaults", "Capabilities"]);
     expect(page.querySelector("#settings-tab-rules")?.getAttribute("aria-selected")).toBe("true");
 
     await show(<AppSettingsDialog key="zeewin2:2" bridge={host.bridge} hostLabel="Windows Box" isRemote host={NEW_HOST} onClose={() => undefined} />);

@@ -259,6 +259,14 @@ impl Harness for Agy {
     }
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+        self.launch_with_capabilities(member, &crate::capabilities::LaunchCapabilities::default())
+    }
+
+    fn launch_with_capabilities(
+        &self,
+        member: &MemberLaunch<'_>,
+        caps: &crate::capabilities::LaunchCapabilities,
+    ) -> LaunchSpec {
         let mut args = Vec::new();
         if let Some(model) = member.model {
             args.push("--model".to_owned());
@@ -328,7 +336,23 @@ impl Harness for Agy {
             crate::LaunchFile { path: settings, contents: settings_with(theirs, trusted_dirs) },
         ];
         let tells_session = member.conversation.is_some() || member.pre_turn;
-        if let Some(contents) = hooks_json(member.cf4, cfg!(windows), tells_session, member.pre_turn) {
+        let deny_browser_cmd = if caps.agy.deny_browser_subagent {
+            let script_path = member.launch_dir.join(deny_browser_hook_filename(cfg!(windows)));
+            if let Some(cmd) = deny_browser_hook_command(&script_path, cfg!(windows)) {
+                files.push(crate::LaunchFile {
+                    path: script_path,
+                    contents: deny_browser_hook_script(cfg!(windows)).to_owned(),
+                });
+                Some(cmd)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(contents) =
+            hooks_json(member.cf4, cfg!(windows), tells_session, member.pre_turn, deny_browser_cmd.as_deref())
+        {
             files.push(crate::LaunchFile { path: role.join(".agents").join("hooks.json"), contents });
         }
 
@@ -408,23 +432,318 @@ fn rule_text(cwd: &std::path::Path, role_brief: &str) -> String {
 /// How long agy lets each of the board's hooks run, in seconds (matches ConsensFlow 3).
 const HOOK_SECONDS: u32 = 10;
 
+/// Reason returned by Antigravity's launch-scoped `PreToolUse` deny hook when Browser Use is
+/// managed by ConsensFlow (`eval-bcu-06.md` §2.3).
+pub const DENY_BROWSER_HOOK_REASON: &str = "Browser Use is managed by ConsensFlow on this host.";
+
+/// Reason returned by Antigravity's launch-scoped `PreToolUse` deny hook when verification fails
+/// closed (missing/failing interpreter, empty stdin, or unparseable/ambiguous JSON payload).
+pub const DENY_BROWSER_HOOK_FAIL_CLOSED_REASON: &str =
+    "Browser Use is managed by ConsensFlow on this host (hook verification failed closed).";
+
+/// Whether `dir` cannot host Antigravity's `PreToolUse` deny hook command safely on `windows`
+/// (`cmd.exe` expands `%VAR%` and double quotes break `-File "<path>"`).
+pub fn hook_path_unsupported(dir: &std::path::Path, windows: bool) -> bool {
+    windows && dir.to_string_lossy().contains(['"', '%'])
+}
+
+/// Filename of the launch-scoped Antigravity browser-subagent deny hook script inside `launch_dir`.
+pub fn deny_browser_hook_filename(windows: bool) -> &'static str {
+    if windows {
+        "cf4-deny-browser.ps1"
+    } else {
+        "cf4-deny-browser.sh"
+    }
+}
+
+/// Cross-platform script content for Antigravity's `PreToolUse` deny hook matching `invoke_subagent`.
+/// Fails closed on any interpreter error, missing runtime, or unparseable/ambiguous payload, and
+/// only exits 0 with empty stdout (allow) when stdin positively parses as valid JSON whose target
+/// subagent/tool is confirmed NOT `browser`.
+pub fn deny_browser_hook_script(windows: bool) -> &'static str {
+    if windows {
+        DENY_BROWSER_HOOK_PS1
+    } else {
+        DENY_BROWSER_HOOK_SH
+    }
+}
+
+/// Shell command invoking `script_path` via its platform interpreter (requiring only `0o600` read
+/// permissions on Unix so `launch_files::write_file` needs no `+x` bit).
+pub fn deny_browser_hook_command(script_path: &std::path::Path, windows: bool) -> Option<String> {
+    let raw = script_path.to_string_lossy();
+    if windows {
+        if hook_path_unsupported(script_path, true) {
+            return None;
+        }
+        Some(format!("powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{raw}\""))
+    } else {
+        Some(format!("/bin/sh {}", crate::sh_quoted(&raw)))
+    }
+}
+
+const DENY_BROWSER_HOOK_SH: &str = r#"#!/bin/sh
+# ConsensFlow 4: fail-closed deny hook for Antigravity's built-in browser subagent.
+FAIL_CLOSED='{"decision":"deny","reason":"Browser Use is managed by ConsensFlow on this host (hook verification failed closed)."}'
+PAYLOAD=$(cat) || { printf '%s\n' "$FAIL_CLOSED"; exit 0; }
+if [ -z "$PAYLOAD" ]; then
+  printf '%s\n' "$FAIL_CLOSED"
+  exit 0
+fi
+unset NODE_OPTIONS NODE_PATH
+if command -v node >/dev/null 2>&1; then
+  OUT=$(printf '%s' "$PAYLOAD" | node -e '
+const fs = require("fs");
+const DENY = JSON.stringify({
+  decision: "deny",
+  reason: "Browser Use is managed by ConsensFlow on this host."
+});
+const FAIL_CLOSED = JSON.stringify({
+  decision: "deny",
+  reason: "Browser Use is managed by ConsensFlow on this host (hook verification failed closed)."
+});
+try {
+  const raw = fs.readFileSync(0, "utf8");
+  const ev = JSON.parse(raw);
+  if (!ev || typeof ev !== "object" || Array.isArray(ev)) {
+    process.stdout.write(FAIL_CLOSED + "\n");
+    process.exit(0);
+  }
+  const toolRaw = ev.tool_name ?? ev.toolName ?? ev.tool ?? "";
+  if (toolRaw !== "" && typeof toolRaw !== "string") {
+    process.stdout.write(FAIL_CLOSED + "\n");
+    process.exit(0);
+  }
+  const tool = toolRaw.trim().toLowerCase();
+  if (tool && tool !== "invoke_subagent") {
+    process.stdout.write("ALLOW\n");
+    process.exit(0);
+  }
+  const inp = ev.tool_input ?? ev.toolInput ?? ev.input ?? ev.args ?? ev;
+  if (!inp || typeof inp !== "object" || Array.isArray(inp)) {
+    process.stdout.write(FAIL_CLOSED + "\n");
+    process.exit(0);
+  }
+  const keys = ["TypeName", "typeName", "type_name", "subagent_type", "subagentType", "agent_type", "agentType", "type"];
+  let sawKind = false;
+  for (const k of keys) {
+    if (Object.prototype.hasOwnProperty.call(inp, k) && inp[k] != null) {
+      if (typeof inp[k] !== "string") {
+        process.stdout.write(FAIL_CLOSED + "\n");
+        process.exit(0);
+      }
+      sawKind = true;
+      if (inp[k].trim().toLowerCase() === "browser") {
+        process.stdout.write(DENY + "\n");
+        process.exit(0);
+      }
+    }
+  }
+  if (!sawKind) {
+    process.stdout.write(FAIL_CLOSED + "\n");
+    process.exit(0);
+  }
+  process.stdout.write("ALLOW\n");
+  process.exit(0);
+} catch (_) {
+  process.stdout.write(FAIL_CLOSED + "\n");
+  process.exit(0);
+}
+' 2>/dev/null)
+  RC=$?
+  if [ "$RC" -eq 0 ]; then
+    case "$OUT" in
+      ALLOW)
+        exit 0
+        ;;
+      '{"decision":"deny"'*)
+        printf '%s\n' "$OUT"
+        exit 0
+        ;;
+    esac
+  fi
+  printf '%s\n' "$FAIL_CLOSED"
+  exit 0
+fi
+if command -v python3 >/dev/null 2>&1; then
+  OUT=$(printf '%s' "$PAYLOAD" | python3 -I -c '
+import json, sys
+DENY = json.dumps({"decision": "deny", "reason": "Browser Use is managed by ConsensFlow on this host."}, separators=(",", ":"))
+FAIL_CLOSED = json.dumps({"decision": "deny", "reason": "Browser Use is managed by ConsensFlow on this host (hook verification failed closed)."}, separators=(",", ":"))
+try:
+    ev = json.load(sys.stdin)
+    if not isinstance(ev, dict):
+        print(FAIL_CLOSED)
+        sys.exit(0)
+    tool_raw = ""
+    for k in ("tool_name", "toolName", "tool"):
+        if k in ev and ev[k] is not None:
+            tool_raw = ev[k]
+            break
+    if not isinstance(tool_raw, str):
+        print(FAIL_CLOSED)
+        sys.exit(0)
+    tool = tool_raw.strip().lower()
+    if tool and tool != "invoke_subagent":
+        print("ALLOW")
+        sys.exit(0)
+    inp = ev
+    for k in ("tool_input", "toolInput", "input", "args"):
+        if k in ev and ev[k] is not None:
+            inp = ev[k]
+            break
+    if not isinstance(inp, dict):
+        print(FAIL_CLOSED)
+        sys.exit(0)
+    saw_kind = False
+    for k in ("TypeName", "typeName", "type_name", "subagent_type", "subagentType", "agent_type", "agentType", "type"):
+        if k in inp and inp[k] is not None:
+            if not isinstance(inp[k], str):
+                print(FAIL_CLOSED)
+                sys.exit(0)
+            saw_kind = True
+            if inp[k].strip().lower() == "browser":
+                print(DENY)
+                sys.exit(0)
+    if not saw_kind:
+        print(FAIL_CLOSED)
+        sys.exit(0)
+    print("ALLOW")
+    sys.exit(0)
+except Exception:
+    print(FAIL_CLOSED)
+    sys.exit(0)
+' 2>/dev/null)
+  RC=$?
+  if [ "$RC" -eq 0 ]; then
+    case "$OUT" in
+      ALLOW)
+        exit 0
+        ;;
+      '{"decision":"deny"'*)
+        printf '%s\n' "$OUT"
+        exit 0
+        ;;
+    esac
+  fi
+  printf '%s\n' "$FAIL_CLOSED"
+  exit 0
+fi
+printf '%s\n' "$FAIL_CLOSED"
+exit 0
+"#;
+
+const DENY_BROWSER_HOOK_PS1: &str = r#"$ErrorActionPreference = 'Stop'
+$deny = '{"decision":"deny","reason":"Browser Use is managed by ConsensFlow on this host."}'
+$failClosed = '{"decision":"deny","reason":"Browser Use is managed by ConsensFlow on this host (hook verification failed closed)."}'
+try {
+    $raw = [Console]::In.ReadToEnd()
+    if ([string]::IsNullOrWhiteSpace($raw)) {
+        Write-Output $failClosed
+        exit 0
+    }
+    $ev = $raw | ConvertFrom-Json
+    if ($null -eq $ev -or $ev -isnot [PSCustomObject]) {
+        Write-Output $failClosed
+        exit 0
+    }
+    $tool = ''
+    foreach ($k in @('tool_name', 'toolName', 'tool')) {
+        if ($ev.PSObject.Properties.Name -contains $k -and $null -ne $ev.$k) {
+            if ($ev.$k -isnot [string]) {
+                Write-Output $failClosed
+                exit 0
+            }
+            $tool = $ev.$k.Trim().ToLowerInvariant()
+            break
+        }
+    }
+    if ($tool -and $tool -ne 'invoke_subagent') {
+        exit 0
+    }
+    $inp = $ev
+    foreach ($k in @('tool_input', 'toolInput', 'input', 'args')) {
+        if ($ev.PSObject.Properties.Name -contains $k -and $null -ne $ev.$k) {
+            $inp = $ev.$k
+            break
+        }
+    }
+    if ($null -eq $inp -or $inp -isnot [PSCustomObject]) {
+        Write-Output $failClosed
+        exit 0
+    }
+    $sawKind = $false
+    foreach ($k in @('TypeName', 'typeName', 'type_name', 'subagent_type', 'subagentType', 'agent_type', 'agentType', 'type')) {
+        if ($inp.PSObject.Properties.Name -contains $k -and $null -ne $inp.$k) {
+            if ($inp.$k -isnot [string]) {
+                Write-Output $failClosed
+                exit 0
+            }
+            $sawKind = $true
+            if ($inp.$k.Trim().ToLowerInvariant() -eq 'browser') {
+                Write-Output $deny
+                exit 0
+            }
+        }
+    }
+    if (-not $sawKind) {
+        Write-Output $failClosed
+        exit 0
+    }
+    exit 0
+} catch {
+    Write-Output $failClosed
+    exit 0
+}
+"#;
+
 /// Per-launch `.agents/hooks.json` in `<launch>/role`. Every launch's runs `cf4 session-role
 /// --stop` on `Stop` ([`stop_answer`], `ITR-04`). With `tells_session`, it runs `cf4 session-role
 /// --quiet` on `SessionStart` and on each turn's first `PreInvocation`, so the board learns agy's
 /// `conversation_id` as soon as the window opens (and again on `/new`), before any board command
 /// is called. With `turn` (`MemberLaunch::pre_turn`, `BCC-05`), `PreInvocation` runs `cf4
 /// session-role --turn` instead, which tells the session too and hands the turn what changed of
-/// the team as it starts. Never writes to `~/.gemini` or the project's own `.agents`.
-fn hooks_json(cf4: &std::path::Path, windows: bool, tells_session: bool, turn: bool) -> Option<String> {
+/// the team as it starts. With `deny_browser_cmd`, adds a `PreToolUse` deny group matching
+/// `invoke_subagent` (`BCU-07`). Never writes to `~/.gemini` or the project's own `.agents`.
+fn hooks_json(
+    cf4: &std::path::Path,
+    windows: bool,
+    tells_session: bool,
+    turn: bool,
+    deny_browser_cmd: Option<&str>,
+) -> Option<String> {
     // agy's own hooks guide: each of these events takes its handlers in a flat list.
     let handler =
         |command: String| serde_json::json!([{ "type": "command", "command": command, "timeout": HOOK_SECONDS }]);
-    let mut hooks = serde_json::json!({ "Stop": handler(crate::session_role::stop_command(cf4, windows)?) });
-    if tells_session {
-        let quiet = handler(crate::session_role::capture_command(cf4, windows)?);
-        hooks["PreInvocation"] =
-            if turn { handler(crate::session_role::turn_command(cf4, windows)?) } else { quiet.clone() };
-        hooks["SessionStart"] = quiet;
+    let mut hooks = serde_json::Map::new();
+    if let Some(stop_cmd) = crate::session_role::stop_command(cf4, windows) {
+        hooks.insert("Stop".to_owned(), handler(stop_cmd));
+        if tells_session {
+            if let Some(quiet_cmd) = crate::session_role::capture_command(cf4, windows) {
+                let quiet = handler(quiet_cmd);
+                let pre = if turn {
+                    crate::session_role::turn_command(cf4, windows).map(handler)
+                } else {
+                    Some(quiet.clone())
+                };
+                if let Some(pre) = pre {
+                    hooks.insert("PreInvocation".to_owned(), pre);
+                    hooks.insert("SessionStart".to_owned(), quiet);
+                }
+            }
+        }
+    }
+    if let Some(deny_cmd) = deny_browser_cmd {
+        hooks.insert(
+            "PreToolUse".to_owned(),
+            serde_json::json!([{
+                "matcher": "invoke_subagent",
+                "hooks": [{ "type": "command", "command": deny_cmd, "timeout": HOOK_SECONDS }],
+            }]),
+        );
+    }
+    if hooks.is_empty() {
+        return None;
     }
     serde_json::to_string_pretty(&serde_json::json!({ "consensflow": hooks })).ok()
 }
@@ -1128,12 +1447,12 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
 
         // Explicit Unix and Windows formatting (same binary logic on every OS).
         let unix: serde_json::Value =
-            serde_json::from_str(&hooks_json(Path::new("/a b/cf4"), false, true, false).unwrap()).unwrap();
+            serde_json::from_str(&hooks_json(Path::new("/a b/cf4"), false, true, false, None).unwrap()).unwrap();
         assert_eq!(unix["consensflow"]["SessionStart"][0]["command"], "'/a b/cf4' session-role --quiet");
         let win: serde_json::Value =
-            serde_json::from_str(&hooks_json(Path::new(r"C:\a b\cf4.exe"), true, true, false).unwrap()).unwrap();
+            serde_json::from_str(&hooks_json(Path::new(r"C:\a b\cf4.exe"), true, true, false, None).unwrap()).unwrap();
         assert_eq!(win["consensflow"]["SessionStart"][0]["command"], r#""C:\a b\cf4.exe" session-role --quiet"#);
-        assert_eq!(hooks_json(Path::new(r"C:\bad%dir\cf4.exe"), true, true, false), None);
+        assert_eq!(hooks_json(Path::new(r"C:\bad%dir\cf4.exe"), true, true, false, None), None);
     }
 
     /// `ITR-04`: a 404 of the model service can end a turn in any agy terminal, so each launch
@@ -1159,7 +1478,7 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
         }
         for tells_session in [false, true] {
             let hooks = |cf4, windows| -> Option<serde_json::Value> {
-                hooks_json(Path::new(cf4), windows, tells_session, false)
+                hooks_json(Path::new(cf4), windows, tells_session, false, None)
                     .map(|text| serde_json::from_str(&text).unwrap())
             };
             let unix = hooks("/Applications/ConsensFlow 4.app/it's/cf4", false).unwrap();
@@ -1206,8 +1525,184 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
             );
         }
         let win: serde_json::Value =
-            serde_json::from_str(&hooks_json(Path::new(r"C:\a b\cf4.exe"), true, true, true).unwrap()).unwrap();
+            serde_json::from_str(&hooks_json(Path::new(r"C:\a b\cf4.exe"), true, true, true, None).unwrap()).unwrap();
         assert_eq!(win["consensflow"]["PreInvocation"][0]["command"], r#""C:\a b\cf4.exe" session-role --turn"#);
+    }
+
+    #[test]
+    fn deny_browser_subagent_merges_pre_tool_use_hook_with_stop_and_turn_hooks() {
+        let mut caps = crate::capabilities::LaunchCapabilities::default();
+        caps.agy.deny_browser_subagent = true;
+        let mut member = crate::tests::member_launch(&[], false);
+        member.pre_turn = true;
+        member.conversation = Some(crate::Conversation::New { name: "c-1" });
+        let spec = Agy.launch_with_capabilities(&member, &caps);
+        let script = spec
+            .files
+            .iter()
+            .find(|f| f.path == Path::new("/launch/w1").join(deny_browser_hook_filename(cfg!(windows))))
+            .expect("deny browser hook script written in launch_dir");
+        assert!(script.contents.contains(DENY_BROWSER_HOOK_REASON));
+        let hooks = hooks_of(&spec);
+        assert!(hooks["consensflow"]["Stop"].is_array());
+        assert!(hooks["consensflow"]["SessionStart"].is_array());
+        assert!(hooks["consensflow"]["PreInvocation"].is_array());
+        let pre = hooks["consensflow"]["PreToolUse"].as_array().expect("PreToolUse hook group");
+        assert_eq!(pre.len(), 1);
+        assert_eq!(pre[0]["matcher"], "invoke_subagent");
+        assert!(pre[0]["hooks"][0]["command"].as_str().unwrap().contains(deny_browser_hook_filename(cfg!(windows))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deny_browser_hook_script_denies_browser_subagent_and_allows_others() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("cf4-deny-browser.sh");
+        // Write with mode 0o600 (non-executable, matching launch_files::write_file!).
+        std::fs::write(&script, deny_browser_hook_script(false)).unwrap();
+        let run = |payload: &str, stripped_path: bool| {
+            use std::io::Write as _;
+            let mut prog = cf_process::Program::new("/bin/sh").arg(&script);
+            if stripped_path {
+                prog = prog.env("PATH", "/usr/bin:/bin");
+            }
+            let mut child = prog.spawn_piped_all().unwrap();
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(payload.as_bytes()).unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let browser_payload = serde_json::json!({
+            "hookEventName": "PreToolUse",
+            "tool_name": "invoke_subagent",
+            "tool_input": { "TypeName": "browser", "Prompt": "open https://example.com" }
+        })
+        .to_string();
+        let research_payload = serde_json::json!({
+            "hookEventName": "PreToolUse",
+            "tool_name": "invoke_subagent",
+            "tool_input": { "TypeName": "research", "Prompt": "check browser docs" }
+        })
+        .to_string();
+        let search_payload = serde_json::json!({
+            "hookEventName": "PreToolUse",
+            "tool_name": "search_web",
+            "tool_input": { "query": "browser" }
+        })
+        .to_string();
+
+        for stripped in [false, true] {
+            let denied: serde_json::Value = serde_json::from_str(&run(&browser_payload, stripped)).unwrap();
+            assert_eq!(denied["decision"], "deny");
+            assert_eq!(denied["reason"], DENY_BROWSER_HOOK_REASON);
+            assert!(run(&research_payload, stripped).trim().is_empty(), "research subagent must be allowed");
+            assert!(run(&search_payload, stripped).trim().is_empty(), "search_web must be allowed");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deny_browser_hook_script_fails_closed_and_strips_node_options() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("cf4-deny-browser.sh");
+        std::fs::write(&script, deny_browser_hook_script(false)).unwrap();
+
+        let run_with_env = |payload: &str, extra_env: &[(&str, &str)]| -> String {
+            let mut prog = cf_process::Program::new("/bin/sh").arg(&script);
+            for &(k, v) in extra_env {
+                prog = prog.env(k, v);
+            }
+            let mut child = prog.spawn_piped_all().unwrap();
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(payload.as_bytes()).unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "hook must exit 0 cleanly: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+
+        let browser_payload = serde_json::json!({
+            "hookEventName": "PreToolUse",
+            "tool_name": "invoke_subagent",
+            "tool_input": { "TypeName": "browser", "Prompt": "open https://example.com" }
+        })
+        .to_string();
+        let research_payload = serde_json::json!({
+            "hookEventName": "PreToolUse",
+            "tool_name": "invoke_subagent",
+            "tool_input": { "TypeName": "research", "Prompt": "read files" }
+        })
+        .to_string();
+
+        // (a) NODE_OPTIONS=--bad-fixture-option + valid browser payload -> MUST deny!
+        let denied_raw = run_with_env(
+            &browser_payload,
+            &[("NODE_OPTIONS", "--bad-fixture-option"), ("NODE_PATH", "/nonexistent/node_modules")],
+        );
+        let denied: serde_json::Value = serde_json::from_str(denied_raw.trim()).unwrap();
+        assert_eq!(denied["decision"], "deny");
+        assert_eq!(denied["reason"], DENY_BROWSER_HOOK_REASON);
+
+        // (b) Malformed JSON, empty stdin, non-object JSON, and missing TypeName -> MUST fail closed!
+        for bad in ["{not-valid-json", "", "   \n", "[]", r#"{"tool_name":"invoke_subagent","tool_input":{}}"#] {
+            let out = run_with_env(bad, &[("NODE_OPTIONS", "--bad-fixture-option")]);
+            let parsed: serde_json::Value = serde_json::from_str(out.trim())
+                .unwrap_or_else(|e| panic!("expected JSON deny for {bad:?}: {e} ({out:?})"));
+            assert_eq!(parsed["decision"], "deny", "must fail closed on {bad:?}");
+            assert_eq!(parsed["reason"], DENY_BROWSER_HOOK_FAIL_CLOSED_REASON, "case {bad:?}");
+        }
+
+        // (c) Valid non-browser subagent payload WITH NODE_OPTIONS=--bad-fixture-option -> strips NODE_OPTIONS & allows!
+        let allowed = run_with_env(
+            &research_payload,
+            &[("NODE_OPTIONS", "--bad-fixture-option"), ("NODE_PATH", "/nonexistent/node_modules")],
+        );
+        assert!(
+            allowed.trim().is_empty(),
+            "non-browser payload should be allowed after stripping NODE_OPTIONS: {allowed:?}"
+        );
+
+        // (d) Broken `node` binary on PATH (exiting non-zero or exiting 0 with empty stdout) -> MUST fail closed!
+        for (idx, body) in ["#!/bin/sh\nexit 1\n", "#!/bin/sh\nexit 0\n"].into_iter().enumerate() {
+            let fake_bin = tmp.path().join(format!("broken-node-{idx}"));
+            std::fs::create_dir_all(&fake_bin).unwrap();
+            let node_path = fake_bin.join("node");
+            std::fs::write(&node_path, body).unwrap();
+            std::fs::set_permissions(&node_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path_env = format!("{}:/usr/bin:/bin", fake_bin.display());
+            let out = run_with_env(&browser_payload, &[("PATH", path_env.as_str())]);
+            let parsed: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+            assert_eq!(parsed["decision"], "deny");
+            assert_eq!(parsed["reason"], DENY_BROWSER_HOOK_FAIL_CLOSED_REASON);
+        }
+
+        // (e) Missing both `node` and `python3` -> MUST fail closed!
+        let empty_bin = tmp.path().join("empty-bin");
+        std::fs::create_dir_all(&empty_bin).unwrap();
+        let out = run_with_env(&browser_payload, &[("PATH", empty_bin.to_string_lossy().as_ref())]);
+        let parsed: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(parsed["decision"], "deny");
+        assert_eq!(parsed["reason"], DENY_BROWSER_HOOK_FAIL_CLOSED_REASON);
+    }
+
+    #[test]
+    fn windows_hook_path_validation_and_ps1_fail_closed_markers() {
+        assert!(hook_path_unsupported(Path::new(r"C:\Users\me%1\launches\w1"), true));
+        assert!(hook_path_unsupported(Path::new(r#"C:\Users\me"1\launches\w1"#), true));
+        assert!(!hook_path_unsupported(Path::new(r"C:\Users\me\launches\w1"), true));
+        assert!(!hook_path_unsupported(Path::new("/tmp/me%1/launches/w1"), false));
+        assert_eq!(deny_browser_hook_command(Path::new(r"C:\Users\me%1\cf4-deny-browser.ps1"), true), None);
+        assert!(deny_browser_hook_command(Path::new(r"C:\Users\me\cf4-deny-browser.ps1"), true).is_some());
+
+        let ps1 = deny_browser_hook_script(true);
+        assert!(ps1.contains("$ErrorActionPreference = 'Stop'"));
+        assert!(!ps1.contains("SilentlyContinue"));
+        assert!(ps1.contains(DENY_BROWSER_HOOK_FAIL_CLOSED_REASON));
     }
 
     #[test]

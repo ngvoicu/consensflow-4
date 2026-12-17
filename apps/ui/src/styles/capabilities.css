@@ -1,0 +1,338 @@
+/* Capabilities (in Settings), a project's CF4 browser, and the remote view of it. Brought in by
+   the components that draw them, which may be before the window's other sheets: nothing here
+   wins by coming later, only by naming more. Every colour is one of tokens.css's, or a tint
+   mixed from one, so a change of theme there is a change here. */
+
+/* A state: a mark and a word in the state's colour. The mark differs by shape, not by colour alone. */
+.capability-state, .browser-auth-state {
+  --state: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px 2px 6px;
+  border: 1px solid color-mix(in srgb, var(--state) 45%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--state) 9%, transparent);
+  color: var(--state);
+  font: 600 11px/1.5 var(--ui);
+  white-space: nowrap;
+}
+.capability-state[data-state="enabled"] { --state: var(--sky); }
+.capability-state[data-state="working"] { --state: var(--ok); }
+.capability-state[data-state="unverified"] { --state: var(--amber); }
+.capability-state[data-state="unavailable"] { --state: var(--danger); }
+.capability-glyph { flex: none; width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+
+/* Which host is acted on: said beside every title here, as Settings says it in its head. */
+.browser-host {
+  max-width: 100%;
+  padding: 2px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font: 600 11px/1.5 var(--mono);
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Settings → Capabilities: the two choices, then the host's table of what each harness gets. */
+.capabilities { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 18px 24px 22px; }
+.capabilities h4 { margin: 0; font-size: 14px; font-weight: 600; letter-spacing: -.005em; line-height: 1.3; }
+.capabilities > .dialog-header > .dialog-help { max-width: 96ch; }
+
+.capability-facts { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+.capability-facts > li {
+  padding: 2px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font: 600 11px/1.5 var(--mono);
+  color: var(--text);
+}
+.capability-facts > li > span { font-weight: 500; color: var(--muted); }
+.capability-facts > li[data-tone="warn"] {
+  border-color: color-mix(in srgb, var(--amber) 45%, transparent);
+  background: color-mix(in srgb, var(--amber) 7%, transparent);
+  color: var(--amber);
+}
+
+.capability-choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.capability-choice {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 10px 16px 14px;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--text) 1.2%, transparent);
+}
+.capability-choice > legend { padding: 0 6px; font-size: 14px; font-weight: 600; color: var(--text); }
+/* Two choices side by side, one of them lit. Each is a radio button, drawn over its whole half. */
+.capability-switch {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--ink);
+}
+.capability-option {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 5px 12px;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color .12s ease, color .12s ease;
+}
+.capability-option > input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: inherit; }
+.capability-option::before {
+  content: "";
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1.5px var(--line);
+}
+.capability-option:hover { color: var(--text); }
+.capability-option[data-selected="true"] {
+  background: color-mix(in srgb, var(--violet) 18%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--violet) 60%, transparent);
+  color: var(--text);
+  font-weight: 600;
+}
+.capability-option[data-selected="true"]::before { background: var(--violet); box-shadow: 0 0 8px var(--glow); }
+.capability-option:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 1px; }
+.capability-option:has(input[aria-disabled="true"]) { cursor: default; }
+.capability-option:not([data-selected="true"]):has(input[aria-disabled="true"]) { opacity: .5; }
+.capability-option:not([data-selected="true"]):has(input[aria-disabled="true"]):hover { color: var(--muted); }
+/* Room for two lines, so the table under it does not move when the other choice is picked. */
+.capability-meaning { margin: 0; min-height: 2.96em; font-size: 12px; line-height: 1.48; color: var(--text); }
+.capability-choice[aria-busy="true"] > .capability-meaning { color: var(--muted); }
+
+.capability-relaunch-note {
+  margin: 0;
+  padding: 9px 12px;
+  border: 1px solid color-mix(in srgb, var(--amber) 32%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--amber) 7%, transparent);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text);
+}
+.capability-relaunch-note > strong { font-weight: 600; color: var(--amber); }
+
+.capability-status { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; }
+.capability-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+.capability-table-wrap:focus-visible { outline-offset: 1px; }
+/* As wide as its columns need: the whole of it shows in the desktop window at its smallest (960px). */
+.capability-table { width: 100%; min-width: 820px; border-collapse: collapse; font-size: 12.5px; line-height: 1.45; }
+.capability-table th, .capability-table td { padding: 9px 12px; text-align: start; vertical-align: top; font-weight: 400; }
+.capability-table thead th {
+  padding-block: 8px;
+  border-bottom: 1px solid var(--line-soft);
+  font: 700 10px/1.4 var(--mono);
+  letter-spacing: .12em;
+  text-transform: uppercase;
+  color: var(--muted);
+  white-space: nowrap;
+}
+/* A harness's rows keep together, and harnesses take turns in shade. */
+.capability-table tbody + tbody { border-top: 1px solid var(--line-soft); }
+.capability-table tbody:nth-of-type(even) { background: var(--shade-lane); }
+.capability-table tbody th { font-weight: 600; color: var(--text); white-space: nowrap; }
+.capability-table td:first-of-type { color: var(--text); white-space: nowrap; }
+.capability-integration { font-weight: 600; color: var(--text); }
+.capability-integration[data-integration="consensflow"] { color: var(--violet); }
+.capability-integration[data-integration="none"] { font-weight: 400; color: var(--muted); }
+.capability-instead { display: block; font-size: 11px; color: var(--amber); white-space: nowrap; }
+.capability-machine { min-width: 140px; max-width: 220px; font: 11px/1.6 var(--mono); color: var(--muted); overflow-wrap: break-word; }
+.capability-relaunch {
+  display: block;
+  width: fit-content;
+  margin-top: 5px;
+  padding: 0 7px;
+  border: 1px solid color-mix(in srgb, var(--amber) 45%, transparent);
+  border-radius: 999px;
+  font: 600 10px/1.7 var(--mono);
+  color: var(--amber);
+  white-space: nowrap;
+}
+.capability-details { min-width: 230px; color: var(--muted); }
+.capability-details > p { margin: 0; }
+.capability-details > p + p { margin-top: 4px; }
+.capability-details b { font-weight: 600; }
+.capability-remedy { color: var(--text); }
+.capability-remedy > b { color: var(--amber); }
+.capability-conflicts > b { color: var(--danger); }
+.capability-conflicts > code {
+  display: inline-block;
+  margin: 0 4px 2px 0;
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font: 11px/1.6 var(--mono);
+  color: var(--text);
+}
+
+.capability-legend { margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 6px 18px; }
+.capability-legend > div { display: grid; grid-template-columns: 104px minmax(0, 1fr); align-items: baseline; gap: 8px; }
+.capability-legend dt, .capability-legend dd { margin: 0; }
+.capability-legend dd { font-size: 11.5px; line-height: 1.45; color: var(--muted); }
+
+.capability-verified { display: flex; flex-wrap: wrap; gap: 1px 10px; }
+
+/* A project's CF4 browser: which host, what state, and the few things to do with it. It is laid
+   out for the room it is given, wherever it stands, not for the window's. */
+.browser-auth {
+  container-type: inline-size;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+  padding: 16px 18px 18px;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 13px;
+}
+.browser-auth-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-width: 0; }
+.browser-auth-head > h3 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -.01em; line-height: 1.3; }
+.browser-auth-head > .link-button { margin-left: auto; font-size: 12px; }
+.browser-auth-state::before { content: ""; flex: none; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.browser-auth-state[data-state="idle"]::before { background: transparent; box-shadow: inset 0 0 0 1.5px currentColor; }
+.browser-auth-state[data-state="awaitingLogin"] { --state: var(--amber); }
+.browser-auth-state[data-state="authenticated"] { --state: var(--ok); }
+.browser-auth-state[data-state="expired"] { --state: var(--danger); }
+/* What is and is not kept from the owner's other programs: always there, and read as plainly as the rest. */
+.browser-auth-notice {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 9px;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text);
+}
+.browser-auth-notice > .icon { margin-top: 1px; color: var(--accent); }
+.browser-auth-signin, .browser-auth-line[data-tone="warn"] {
+  padding: 10px 12px 12px;
+  border: 1px solid color-mix(in srgb, var(--amber) 34%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--amber) 7%, transparent);
+}
+.browser-auth-signin { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.browser-auth-signin > p { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--text); }
+.browser-auth-signin strong, .browser-auth-line[data-tone="warn"] > strong { font-weight: 600; color: var(--amber); }
+.browser-auth-line { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--muted); }
+.browser-auth-line[data-tone="ok"] { color: var(--ok); }
+.browser-auth-line[data-tone="warn"] { padding-bottom: 10px; color: var(--text); }
+.browser-auth-problem, .browser-viewer-problem {
+  margin: 0;
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--danger);
+  /* The host's words as it wrote them: a command to run keeps its line. */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.browser-auth-problem { padding: 9px 12px; border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent); border-radius: 8px; }
+.browser-auth-open { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px 8px; }
+/* Named twice over: drawn the same inside a dialog's form, whose own rules for a label and an input come later. */
+.browser-auth .browser-auth-open > label { grid-column: 1 / -1; display: block; font-size: 12px; color: var(--muted); }
+.browser-auth .browser-auth-open > input {
+  min-width: 0;
+  max-width: 100%;
+  min-height: 33px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--ink);
+  color: var(--text);
+  font: 12px var(--mono);
+}
+.browser-auth-open > button { min-height: 33px; padding-inline: 14px; }
+.browser-auth-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+/* Clearing stands apart from stopping: not pressed for it by a slip. */
+.browser-auth-actions > .danger-button { margin-left: auto; }
+.browser-auth-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--danger) 7%, transparent);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text);
+}
+.browser-auth-confirm > span { flex: 1 1 260px; min-width: 0; }
+.browser-auth-confirm > .danger-button { margin-left: 0; }
+
+@container (max-width: 460px) {
+  .browser-auth-open { grid-template-columns: minmax(0, 1fr); }
+  .browser-auth-head > .link-button { margin-left: 0; }
+}
+
+/* The remote view: a dialog that keeps its size, the remote screen filling what the head and foot leave. */
+dialog:has(> .browser-viewer) { width: min(1180px, calc(100vw - 48px)); height: min(860px, calc(100vh - 48px)); overflow: hidden; }
+dialog[open]:has(> .browser-viewer) { display: flex; flex-direction: column; }
+.browser-viewer { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.browser-viewer-head { flex: none; display: flex; align-items: center; gap: 12px; padding: 14px 18px 12px; }
+.browser-viewer-title { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.browser-viewer-title > h2 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -.01em; line-height: 1.3; }
+.browser-viewer-size { font: 11px/1.5 var(--mono); color: var(--muted); white-space: nowrap; }
+.browser-viewer-phase { font-size: 12px; color: var(--muted); }
+.browser-viewer[data-phase="live"] .browser-viewer-phase { color: var(--ok); }
+.browser-viewer[data-phase="failed"] .browser-viewer-phase { color: var(--danger); }
+.browser-viewer-problem { flex: none; max-height: 34%; overflow: auto; padding: 10px 18px; border-top: 1px solid color-mix(in srgb, var(--danger) 35%, transparent); }
+.browser-viewer-stage { flex: 1; min-height: 0; position: relative; border-block: 1px solid var(--line-soft); background: var(--ink); }
+/* The size of the stage, and what the frame measures itself by (it brings the remote screen's size along). */
+.browser-viewer-surface { position: absolute; inset: 0; container-type: size; display: grid; place-items: center; }
+/* Lit while the keys are the remote browser's. */
+.browser-viewer-surface:focus { outline: 2px solid var(--violet); outline-offset: -2px; }
+.browser-viewer-frame {
+  display: block;
+  height: auto;
+  cursor: default;
+  user-select: none;
+  -webkit-user-drag: none;
+  touch-action: none;
+}
+.browser-viewer-waiting { margin: 0; padding: 0 24px; font-size: 13px; color: var(--muted); text-align: center; }
+.browser-viewer-foot { flex: none; display: grid; gap: 3px; padding: 10px 18px 12px; }
+.browser-viewer-foot > p { margin: 0; font-size: 12px; line-height: 1.45; color: var(--muted); }
+.browser-viewer-foot kbd { padding: 0 5px; border: 1px solid var(--line); border-radius: 4px; font: 11px/1.5 var(--mono); color: var(--text); }
+
+@media (max-width: 760px) {
+  .capabilities { padding: 16px; }
+  .capability-choices { grid-template-columns: minmax(0, 1fr); }
+  .capability-meaning { min-height: 0; }
+  .browser-auth { padding: 14px; }
+  .browser-viewer-head, .browser-viewer-foot { padding-left: 14px; padding-right: 14px; }
+}

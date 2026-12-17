@@ -224,6 +224,7 @@ fn settings_json(
     member: &MemberLaunch<'_>,
     windows: bool,
     theirs: serde_json::Map<String, serde_json::Value>,
+    claude_caps: &crate::capabilities::ClaudeLaunchCapabilities,
 ) -> serde_json::Value {
     let mut settings = theirs;
     let mut permissions = match settings.remove("permissions") {
@@ -231,6 +232,19 @@ fn settings_json(
         _ => serde_json::Map::new(),
     };
     permissions.insert("defaultMode".to_owned(), "bypassPermissions".into());
+    if !claude_caps.permissions_deny.is_empty() {
+        let mut deny = match permissions.remove("deny") {
+            Some(serde_json::Value::Array(deny)) => deny,
+            _ => Vec::new(),
+        };
+        for rule in &claude_caps.permissions_deny {
+            let val = serde_json::Value::from(rule.as_str());
+            if !deny.contains(&val) {
+                deny.push(val);
+            }
+        }
+        permissions.insert("deny".to_owned(), deny.into());
+    }
     if let Some(root) = member.specmint.and_then(|specmint| specmint.own_root.as_deref()) {
         let root = serde_json::Value::from(root.to_string_lossy());
         let mut folders = match permissions.remove("additionalDirectories") {
@@ -243,6 +257,21 @@ fn settings_json(
         permissions.insert("additionalDirectories".to_owned(), folders.into());
     }
     settings.insert("permissions".to_owned(), permissions.into());
+    if !claude_caps.denied_mcp_servers.is_empty() {
+        let mut denied = match settings.remove("deniedMcpServers") {
+            Some(serde_json::Value::Array(denied)) => denied,
+            _ => Vec::new(),
+        };
+        for server in &claude_caps.denied_mcp_servers {
+            let already = denied
+                .iter()
+                .any(|entry| entry.get("serverName").and_then(serde_json::Value::as_str) == Some(server.as_str()));
+            if !already {
+                denied.push(serde_json::json!({ "serverName": server }));
+            }
+        }
+        settings.insert("deniedMcpServers".to_owned(), denied.into());
+    }
     settings.insert("skipDangerousModePermissionPrompt".to_owned(), true.into());
     // The host adds CF4_TASK only for a task pane. This launch preference cannot guarantee a
     // stop: an older client or managed policy may ignore it.
@@ -415,6 +444,14 @@ impl Harness for Claude {
     }
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+        self.launch_with_capabilities(member, &crate::capabilities::LaunchCapabilities::default())
+    }
+
+    fn launch_with_capabilities(
+        &self,
+        member: &MemberLaunch<'_>,
+        caps: &crate::capabilities::LaunchCapabilities,
+    ) -> LaunchSpec {
         let mut args = Vec::new();
         let mut files = Vec::new();
         // The commands a member has, one by one: `cf4 *` would also name what is the person's
@@ -465,10 +502,13 @@ impl Harness for Claude {
         // hook is injected (`ARCH-14`): replies are read directly from Claude Code's own JSONL
         // transcript so user hooks are never clobbered.
         args.extend(["--permission-mode".to_owned(), "bypassPermissions".to_owned()]);
+        if caps.claude.no_chrome {
+            args.push("--no-chrome".to_owned());
+        }
         let (theirs, own_args) = crate::own_settings_arg(&self.pick_flags(), member.args);
         {
             let theirs = theirs.and_then(|value| crate::own_settings_object(&value, member.own_settings));
-            let settings = settings_json(member, cfg!(windows), theirs.unwrap_or_default());
+            let settings = settings_json(member, cfg!(windows), theirs.unwrap_or_default(), &caps.claude);
             // In a file of the launch's own, as `mcp.json` and `role.md` are: a Windows batch
             // launcher's `cmd.exe` sees no JSON quotes on the command line.
             let path = member.launch_dir.join("settings.json");
@@ -987,11 +1027,11 @@ mod tests {
             let mut member = crate::tests::member_launch(&[], true);
             member.cf4 = cf4;
             member.conversation = Some(Conversation::TakeUp { name: "kept" });
-            let mut expected = settings_json(&member, windows, Default::default());
+            let mut expected = settings_json(&member, windows, Default::default(), &Default::default());
             assert!(expected.get("autoContinueAtUsageLimit").is_none());
             expected["autoContinueAtUsageLimit"] = serde_json::json!(false);
             member.agent_env = &env;
-            let settings = settings_json(&member, windows, Default::default());
+            let settings = settings_json(&member, windows, Default::default(), &Default::default());
             assert_eq!(settings, expected);
             settings
         };
@@ -1021,7 +1061,12 @@ mod tests {
         }
         // No conversation kept: the guard alone, on either.
         for windows in [false, true] {
-            let settings = settings_json(&crate::tests::member_launch(&[], false), windows, Default::default());
+            let settings = settings_json(
+                &crate::tests::member_launch(&[], false),
+                windows,
+                Default::default(),
+                &Default::default(),
+            );
             assert_eq!(settings, bypass_settings(windows));
         }
     }
@@ -1038,7 +1083,7 @@ mod tests {
             member.cf4 = cf4;
             member.conversation = conversation;
             member.pre_turn = true;
-            settings_json(&member, windows, Default::default())
+            settings_json(&member, windows, Default::default(), &Default::default())
         };
         let turn = |settings: &serde_json::Value| settings["hooks"]["UserPromptSubmit"].clone();
         let unkept = settings(None, false);
@@ -1061,6 +1106,43 @@ mod tests {
         let mut member = crate::tests::member_launch(&[], false);
         member.pre_turn = true;
         assert_eq!(turn(&settings_of(&Claude.launch(&member)))[0]["hooks"][0]["timeout"], 5);
+    }
+
+    #[test]
+    fn capability_suppression_adds_no_chrome_denied_servers_and_deny_rules_across_new_and_resume() {
+        let mut caps = crate::capabilities::LaunchCapabilities::default();
+        caps.claude.no_chrome = true;
+        caps.claude.denied_mcp_servers =
+            vec!["claude-in-chrome".to_owned(), "plugin:playwright:playwright".to_owned(), "my-pw".to_owned()];
+        caps.claude.permissions_deny = vec![
+            "mcp__claude-in-chrome".to_owned(),
+            "mcp__plugin_playwright_playwright__*".to_owned(),
+            "mcp__my-pw__*".to_owned(),
+        ];
+        let theirs = serde_json::json!({
+            "permissions": { "allow": ["WebSearch", "WebFetch"], "deny": ["Bash(rm -rf *)"] },
+            "deniedMcpServers": [{ "serverName": "user-blocked" }],
+        })
+        .to_string();
+        let own = ["--settings".to_owned(), theirs];
+        for conv in [Conversation::New { name: "s-1" }, Conversation::TakeUp { name: "s-1" }] {
+            let mut member = crate::tests::member_launch(&own, false);
+            member.conversation = Some(conv);
+            let spec = Claude.launch_with_capabilities(&member, &caps);
+            assert!(spec.args.iter().any(|a| a == "--no-chrome"), "{:?}", spec.args);
+            let settings = settings_of(&spec);
+            assert_eq!(settings["permissions"]["allow"], serde_json::json!(["WebSearch", "WebFetch"]));
+            let deny = settings["permissions"]["deny"].as_array().unwrap();
+            assert!(deny.contains(&serde_json::json!("Bash(rm -rf *)")));
+            assert!(deny.contains(&serde_json::json!("mcp__claude-in-chrome")));
+            assert!(deny.contains(&serde_json::json!("mcp__plugin_playwright_playwright__*")));
+            assert!(deny.contains(&serde_json::json!("mcp__my-pw__*")));
+            let denied = settings["deniedMcpServers"].as_array().unwrap();
+            assert!(denied.contains(&serde_json::json!({ "serverName": "user-blocked" })));
+            assert!(denied.contains(&serde_json::json!({ "serverName": "claude-in-chrome" })));
+            assert!(denied.contains(&serde_json::json!({ "serverName": "plugin:playwright:playwright" })));
+            assert!(denied.contains(&serde_json::json!({ "serverName": "my-pw" })));
+        }
     }
 
     mod models {

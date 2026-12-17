@@ -94,19 +94,21 @@ impl BoardRuntime {
                 Ok(BoardReply::NativeSpec { spec })
             }
             BoardCall::NativeSpecLinkMemory { slug, handle } => {
-                let seq = parse_memory_label(&handle)
-                    .ok_or_else(|| BoardError::Refused(format!("invalid memory handle {handle:?} (expected M-<n>)")))?;
-                let spec = board.native_spec_link_memory(caller, project, &slug, seq)?;
+                let spec = board.native_spec_link_memory(caller, project, &slug, Self::memory_seq(&handle)?)?;
                 Ok(BoardReply::NativeSpec { spec })
             }
             BoardCall::NativeSpecUnlinkMemory { slug, handle } => {
-                let seq = parse_memory_label(&handle)
-                    .ok_or_else(|| BoardError::Refused(format!("invalid memory handle {handle:?} (expected M-<n>)")))?;
-                let spec = board.native_spec_unlink_memory(caller, project, &slug, seq)?;
+                let spec = board.native_spec_unlink_memory(caller, project, &slug, Self::memory_seq(&handle)?)?;
                 Ok(BoardReply::NativeSpec { spec })
             }
             _ => Err(BoardError::Refused("unexpected call routed to native specs handler".to_owned())),
         }
+    }
+
+    /// The record an `M-<n>` handle names. A malformed handle is refused without repeating it.
+    fn memory_seq(handle: &str) -> Result<i64, BoardError> {
+        parse_memory_label(handle)
+            .ok_or_else(|| BoardError::Refused("invalid memory handle (expected M-<n>)".to_owned()))
     }
 }
 
@@ -420,6 +422,90 @@ mod tests {
             rt.handle(None, Some(&project.slug), None, None, BoardCall::NativeSpecExport { slug: None }),
             Ok(BoardReply::NativeSpecExport { .. })
         ));
+    }
+
+    /// `m-4662` #1 through the host: a task of a paused spec, given but not yet read, leaves the
+    /// delivery pass with nothing to bring; Resume and Unlink each give it again and wake
+    /// delivery; removing the project deletes its specs.
+    #[tokio::test]
+    async fn a_paused_spec_holds_its_tasks_from_delivery_until_resumed_or_unlinked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(TEST_NOW)), vec![Arc::new(cf_harness::Claude)]);
+        let project = project_of(&rt, tmp.path(), "paused");
+        let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "claude", None, None);
+        let worker = member_on(&rt, &project, "w1", MemberRole::Worker, "claude", None, None);
+        let person = |call: BoardCall| rt.handle(None, Some(&project.slug), None, None, call).unwrap();
+        let set_status = |status| BoardCall::NativeSpecSetStatus { slug: "held".into(), status };
+        // Whether delivery was woken since last asked: takes the one permit `Notify` keeps.
+        let woken = || {
+            let mut notified = std::pin::pin!(rt.wake.notified());
+            notified.as_mut().enable()
+        };
+
+        person(BoardCall::NativeSpecCreate {
+            slug: "held".into(),
+            title: "Held".into(),
+            priority: NativeSpecPriority::High,
+            objective: "Hold its work while paused.".into(),
+            body_md: String::new(),
+            milestones: vec![],
+            criteria: vec![],
+        });
+        let task = rt.board.task_new_given(&Caller::Member(chief), &project, "Build", "Build it.", "w1").unwrap();
+        let key = PaneKey { member: worker.id, task: Some(task.id) };
+        assert!(rt.next_unread(key).is_some());
+        let label = cf_proto::board::task_label(task.id);
+        person(BoardCall::NativeSpecLinkTask { slug: "held".into(), task_id: label.clone() });
+
+        let state = || rt.board.ledger().task(task.id).unwrap().unwrap().state;
+        for release in [
+            set_status(NativeSpecStatus::Active),
+            BoardCall::NativeSpecUnlinkTask { slug: "held".into(), task_id: label.clone() },
+        ] {
+            person(set_status(NativeSpecStatus::Paused));
+            assert_eq!(state(), TaskState::Lined);
+            assert_eq!(rt.next_unread(key), None);
+            assert!(!rt.board.ledger().members_with_unread().unwrap().contains(&worker.id));
+            rt.deliver();
+            assert!(rt.slots().get(&key).is_none_or(|slot| slot.live.is_none()), "nothing is started for it");
+            woken();
+
+            person(release);
+            assert!(woken(), "the release wakes delivery");
+            assert_eq!(state(), TaskState::Queued);
+            assert!(rt.next_unread(key).is_some(), "the delivery pass has it to bring");
+        }
+
+        person(BoardCall::ProjectRemove);
+        assert!(rt.board.ledger().specs_list(project.id, None).unwrap().is_empty());
+    }
+
+    /// A malformed memory handle is refused with a fixed message that never repeats the input.
+    #[tokio::test]
+    async fn a_malformed_memory_handle_is_refused_without_being_repeated() {
+        const CANARY: &str = "PRIVATE_HANDLE_CANARY";
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(TEST_NOW)), vec![Arc::new(cf_harness::Claude)]);
+        let project = project_of(&rt, tmp.path(), "handles");
+        let person = |call: BoardCall| rt.handle(None, Some(&project.slug), None, None, call);
+        person(BoardCall::NativeSpecCreate {
+            slug: "linked".into(),
+            title: "Linked".into(),
+            priority: NativeSpecPriority::Low,
+            objective: String::new(),
+            body_md: String::new(),
+            milestones: vec![],
+            criteria: vec![],
+        })
+        .unwrap();
+        for call in [
+            BoardCall::NativeSpecLinkMemory { slug: "linked".into(), handle: CANARY.into() },
+            BoardCall::NativeSpecUnlinkMemory { slug: "linked".into(), handle: CANARY.into() },
+        ] {
+            let err = person(call).unwrap_err();
+            assert!(matches!(&err, BoardError::Refused(text) if text == "invalid memory handle (expected M-<n>)"));
+            assert!(!err.to_string().contains(CANARY), "{err}");
+        }
     }
 
     /// `T-1549` Blocker 1 end-to-end host dispatch test: invalid UTF-8 bytes in an unlinked spec's

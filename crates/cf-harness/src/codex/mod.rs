@@ -494,6 +494,14 @@ impl Harness for Codex {
     }
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+        self.launch_with_capabilities(member, &crate::capabilities::LaunchCapabilities::default())
+    }
+
+    fn launch_with_capabilities(
+        &self,
+        member: &MemberLaunch<'_>,
+        caps: &crate::capabilities::LaunchCapabilities,
+    ) -> LaunchSpec {
         let mut args = vec!["--no-daemon".to_owned()];
         // The member's own developer instructions, put after the role brief (`instructions_after`).
         let flags = self.pick_flags();
@@ -590,6 +598,10 @@ impl Harness for Codex {
         args.extend(own_args[..end].iter().cloned());
         if member.board_only_ask {
             set(&mut args, "tools.experimental_request_user_input.enabled".to_owned(), "false".to_owned());
+        }
+        for override_kv in &caps.codex.config_overrides {
+            args.push("-c".to_owned());
+            args.push(override_kv.clone());
         }
         args.extend(own_args[end..].iter().cloned());
         // The conversation: Codex names its own session (its thread), and the board hears
@@ -740,6 +752,27 @@ mod tests {
         let prompt = [own[0].clone(), own[1].clone(), "--".to_owned(), "start".to_owned()];
         let board = Codex.launch(&crate::tests::member_launch(&prompt, true));
         assert_eq!(&board.args[board.args.len() - 6..], ["-c", &own[1], "-c", off, "--", "start"]);
+    }
+
+    #[test]
+    fn capability_config_overrides_follow_member_args_and_precede_separator_and_resume() {
+        let mut caps = crate::capabilities::LaunchCapabilities::default();
+        caps.codex.config_overrides = vec![
+            "plugins.unified-computer-use@openai-bundled.enabled=false".to_owned(),
+            "mcp_servers.node_repl.env.NODE_REPL_TRUSTED_SERVICES=\"{}\"".to_owned(),
+        ];
+        let own = ["-c".to_owned(), "plugins.chrome.enabled=true".to_owned()];
+        let mut member = crate::tests::member_launch(&own, false);
+        member.conversation = Some(Conversation::TakeUp { name: "thread-9" });
+        let spec = Codex.launch_with_capabilities(&member, &caps);
+        let member_at = spec.args.windows(2).position(|p| p == ["-c", "plugins.chrome.enabled=true"]).unwrap();
+        let cap_at = spec
+            .args
+            .windows(2)
+            .position(|p| p == ["-c", "plugins.unified-computer-use@openai-bundled.enabled=false"])
+            .unwrap();
+        let resume_at = spec.args.windows(2).position(|p| p == ["resume", "thread-9"]).unwrap();
+        assert!(member_at < cap_at && cap_at < resume_at, "{:?}", spec.args);
     }
 
     #[test]

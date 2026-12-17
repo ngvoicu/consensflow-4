@@ -538,3 +538,99 @@ describe("Offline Mermaid rendering & SVG sanitization", () => {
     expect(renderedInputs.length).toBe(MAX_SPEC_DIAGRAMS);
   });
 });
+
+describe("Native Specs & Legacy .specs/ transition coexistence", () => {
+  it("defaults to Native Specs when supported while keeping Legacy .specs/ readable via source toggle", async () => {
+    const legacy = makeSpecsBridge();
+    const bridge: Bridge = {
+      onEvent: () => () => undefined,
+      request: async (req): Promise<HostResponse> => {
+        if (req.op === "board" && req.call.call === "nativeSpecList") {
+          return {
+            kind: "board",
+            reply: {
+              reply: "nativeSpecs",
+              specs: [
+                {
+                  slug: "native-one",
+                  title: "Host-Stored Spec",
+                  status: "active",
+                  priority: "high",
+                  objective: "Stored on the host.",
+                  progress: {
+                    criteriaTotal: 1,
+                    criteriaAccepted: 0,
+                    criteriaRecheck: 0,
+                    tasksTotal: 0,
+                    tasksFinished: 0,
+                    tasksActive: 0,
+                    tasksCancelled: 0,
+                  },
+                  createdAtMs: 1_700_000_000_000,
+                  updatedAtMs: 1_700_000_000_000,
+                },
+              ],
+            },
+          };
+        }
+        if (req.op === "board" && req.call.call === "nativeSpecGet") {
+          return {
+            kind: "board",
+            reply: {
+              reply: "nativeSpec",
+              spec: {
+                slug: "native-one",
+                title: "Host-Stored Spec",
+                status: "active",
+                priority: "high",
+                objective: "Stored on the host.",
+                bodyMd: "Native details body.",
+                milestones: [],
+                criteria: [{ seq: 1, text: "First criterion", accepted: false, updatedAtMs: 1_700_000_000_000 }],
+                linkedTasks: [],
+                linkedMemory: [],
+                progress: {
+                  criteriaTotal: 1,
+                  criteriaAccepted: 0,
+                  criteriaRecheck: 0,
+                  tasksTotal: 0,
+                  tasksFinished: 0,
+                  tasksActive: 0,
+                  tasksCancelled: 0,
+                },
+                createdAtMs: 1_700_000_000_000,
+                updatedAtMs: 1_700_000_000_000,
+              },
+            },
+          };
+        }
+        return legacy.bridge.request(req);
+      },
+    };
+
+    const page = await mount(
+      <SpecsDialog
+        bridge={bridge}
+        projectSlug="iym"
+        projectName="IYM"
+        onOpenProjectSettings={() => undefined}
+        onClose={() => undefined}
+      />,
+    );
+
+    // Defaults to Native Specs
+    expect(page.querySelector(".ns-detail-title")?.textContent).toBe("Host-Stored Spec");
+    expect(page.textContent).toContain("Native details body.");
+
+    // Switches cleanly to Legacy .specs/ and renders registry.md intact
+    const legacyTab = [...page.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((t) =>
+      t.textContent?.includes("Legacy .specs/"),
+    );
+    expect(legacyTab).toBeDefined();
+    await act(async () => {
+      legacyTab?.click();
+    });
+    await flush();
+    expect(page.querySelector('button.registry-row[data-spec="auth-flow"]')).not.toBeNull();
+  });
+});

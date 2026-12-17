@@ -291,6 +291,14 @@ impl Harness for Devin {
     }
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+        self.launch_with_capabilities(member, &crate::capabilities::LaunchCapabilities::default())
+    }
+
+    fn launch_with_capabilities(
+        &self,
+        member: &MemberLaunch<'_>,
+        _caps: &crate::capabilities::LaunchCapabilities,
+    ) -> LaunchSpec {
         let mut args = vec!["--process-model".to_owned(), "in-process".to_owned()];
         // Without asking first, the folder trusted, always: a member's own mode or trust is
         // dropped before the launch (`pick_flags`).

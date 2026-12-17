@@ -1425,13 +1425,17 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
             | HostRequest::BrowserViewerStart { .. }
             | HostRequest::BrowserViewerInput { .. }
             | HostRequest::BrowserViewerStop { .. }) => {
-                let is_viewer_req = matches!(
+                let needs_owner = matches!(
                     req,
-                    HostRequest::BrowserViewerStart { .. }
+                    HostRequest::BrowserAuthOpen { .. }
+                        | HostRequest::BrowserAuthResume { .. }
+                        | HostRequest::BrowserAuthStop { .. }
+                        | HostRequest::BrowserAuthClear { .. }
+                        | HostRequest::BrowserViewerStart { .. }
                         | HostRequest::BrowserViewerInput { .. }
                         | HostRequest::BrowserViewerStop { .. }
                 );
-                let viewer_owner = if is_viewer_req {
+                let viewer_owner = if needs_owner {
                     let event_tx = match &viewer_bridge {
                         Some((tx, _)) => tx.clone(),
                         None => {

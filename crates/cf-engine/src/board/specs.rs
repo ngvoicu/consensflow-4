@@ -8,18 +8,19 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use cf_ledger::{
-    decode_spec_milestones, encode_spec_milestones, LedgerError, Member, NewProjectSpec, Party, Project, ProjectSpec,
-    SpecCriterion, SpecCriterionInputRow, Task, UpdateProjectSpec,
+    decode_spec_milestones, encode_spec_milestones, LedgerError, Member, Message, NewProjectSpec, Party, Project,
+    ProjectSpec, SpecCriterion, SpecCriterionInputRow, Task, UpdateProjectSpec,
 };
 use cf_proto::board::{task_label, PERSON};
 use cf_proto::memory::memory_label;
 use cf_proto::{
-    check_native_spec_slug, MemberRole, NativeSpecPriority, NativeSpecStatus, NativeSpecSummary, NativeSpecView,
-    SpecCriterionInput, SpecCriterionView, SpecExportBundle, SpecExportFile, SpecLinkedMemoryView, SpecLinkedTaskView,
-    SpecMilestoneView, SpecProgressView, TaskState,
+    check_native_spec_slug, MemberRole, MessageKind, NativeSpecPriority, NativeSpecStatus, NativeSpecSummary,
+    NativeSpecView, SpecCriterionInput, SpecCriterionView, SpecExportBundle, SpecExportFile, SpecLinkedMemoryView,
+    SpecLinkedTaskView, SpecMilestoneView, SpecProgressView, TaskState, Withheld,
 };
 
 use super::{refused, Board, BoardError, Caller};
+use crate::text;
 
 /// Uniform content-free refusal used for all blind-task Native Spec denials so callers gain zero
 /// slug-existence or task-link oracle (`B2`, `m-4662` #3).
@@ -187,11 +188,238 @@ fn render_portable_spec_md(spec: &ProjectSpec, criteria: &[SpecCriterion]) -> St
         let _ = writeln!(out, "## Acceptance Criteria\n");
         for c in criteria {
             let mark = if c.accepted && !c.needs_recheck { "x" } else { " " };
-            let recheck = if c.needs_recheck { " *(needs recheck)*" } else { "" };
+            let recheck = match (c.needs_recheck, c.accepted) {
+                (true, true) => " *(accepted before; needs recheck)*",
+                (true, false) => " *(needs recheck)*",
+                (false, _) => "",
+            };
             let _ = writeln!(out, "- [{mark}] ({}) {}{recheck}", c.seq, c.text);
         }
     }
     out
+}
+
+/// The index of a whole-project portable bundle.
+const INDEX_MD: &str = "INDEX.md";
+
+/// The path of a spec's own file in a portable bundle.
+fn spec_bundle_path(slug: &str) -> String {
+    format!("{slug}/SPEC.md")
+}
+
+/// `INDEX.md` of a whole-project bundle: each spec by relative link, its status, priority and
+/// criteria progress. Nothing of the Board or of CF4 Memory.
+fn render_portable_index_md(project: &Project, specs: &[(&ProjectSpec, SpecProgressView)]) -> String {
+    let mut out = format!("# Specs of {}\n\n", project.name);
+    for (spec, progress) in specs {
+        let title = spec.title.replace('\\', "\\\\").replace('[', "\\[").replace(']', "\\]");
+        let _ = write!(
+            out,
+            "- [{title}](./{}): {}, {} priority, {}/{} criteria accepted",
+            spec_bundle_path(&spec.slug),
+            spec.status.word(),
+            spec.priority.word(),
+            progress.criteria_accepted,
+            progress.criteria_total,
+        );
+        if progress.criteria_recheck > 0 {
+            let _ = write!(out, ", {} to recheck", progress.criteria_recheck);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// A reference written in Markdown: a link or image target (inline, reference definition or
+/// autolink), or the source of an HTML `<img>`.
+#[derive(Debug, PartialEq, Eq)]
+enum MarkdownRef {
+    Link(String),
+    HtmlImage(String),
+}
+
+/// Every reference in `markdown` outside code blocks and code spans, in reading order.
+fn markdown_refs(markdown: &str) -> Vec<MarkdownRef> {
+    let mut refs = Vec::new();
+    let mut fence: Option<&str> = None;
+    for line in markdown.lines() {
+        let trimmed = line.trim_start();
+        let marker = ["```", "~~~"].into_iter().find(|marker| trimmed.starts_with(marker));
+        match (fence, marker) {
+            (None, Some(opened)) => fence = Some(opened),
+            (Some(open), Some(closed)) if open == closed => fence = None,
+            _ => {}
+        }
+        if fence.is_some() || marker.is_some() {
+            continue;
+        }
+        if let Some(target) = reference_definition(trimmed) {
+            refs.push(MarkdownRef::Link(target.to_owned()));
+            continue;
+        }
+        // Text between backticks is code, not a reference.
+        for text in line.split('`').step_by(2) {
+            inline_refs(text, &mut refs);
+        }
+    }
+    refs
+}
+
+/// The target of a reference definition (`[id]: target`); never a footnote (`[^1]: text`).
+fn reference_definition(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix('[').filter(|rest| !rest.starts_with('^'))?;
+    let (_, after) = rest.split_once("]:")?;
+    let target = after.split_whitespace().next()?;
+    Some(target.trim_start_matches('<').trim_end_matches('>'))
+}
+
+/// Inline link and image targets (`](target)`), autolinks (`<scheme:…>`) and HTML `<img src>`.
+fn inline_refs(text: &str, refs: &mut Vec<MarkdownRef>) {
+    let mut at = 0;
+    while let Some(found) = text[at..].find(['(', '<']).map(|i| at + i) {
+        at = found + 1;
+        let rest = &text[at..];
+        if text.as_bytes()[found] == b'(' {
+            if found > 0 && text.as_bytes()[found - 1] == b']' {
+                refs.push(MarkdownRef::Link(inline_target(rest).to_owned()));
+            }
+        } else if is_img_tag(rest) {
+            let tag = rest.split_once('>').map_or(rest, |(tag, _)| tag);
+            refs.push(MarkdownRef::HtmlImage(img_src(tag).to_owned()));
+        } else if let Some((link, _)) = rest.split_once('>').filter(|(link, _)| is_autolink(link)) {
+            refs.push(MarkdownRef::Link(link.to_owned()));
+        }
+    }
+}
+
+/// Whether `rest`, read after a `<`, opens an HTML `<img` tag.
+fn is_img_tag(rest: &str) -> bool {
+    rest.get(..3).is_some_and(|name| name.eq_ignore_ascii_case("img"))
+        && rest[3..].chars().next().is_none_or(|next| next.is_whitespace() || matches!(next, '/' | '>'))
+}
+
+/// An inline target: `<…>`, or up to the first space or the `)` that closes it.
+fn inline_target(rest: &str) -> &str {
+    let rest = rest.trim_start();
+    if let Some(bracketed) = rest.strip_prefix('<') {
+        return bracketed.split('>').next().unwrap_or(bracketed);
+    }
+    let mut depth = 0usize;
+    for (i, ch) in rest.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' if depth == 0 => return &rest[..i],
+            ')' => depth -= 1,
+            ch if ch.is_whitespace() => return &rest[..i],
+            _ => {}
+        }
+    }
+    rest
+}
+
+/// The `src` of an HTML `<img …` tag, quoted or not; empty when it has none.
+fn img_src(tag: &str) -> &str {
+    let Some(at) = tag.to_ascii_lowercase().find("src=") else { return "" };
+    let value = &tag[at + 4..];
+    match value.chars().next() {
+        Some(quote @ ('"' | '\'')) => value[1..].split(quote).next().unwrap_or(""),
+        _ => value.split(char::is_whitespace).next().unwrap_or(""),
+    }
+}
+
+/// The scheme of a URL, as CommonMark reads one: 2 to 32 characters before the first colon. A
+/// drive letter (`C:`) is none.
+fn url_scheme(target: &str) -> Option<&str> {
+    let (scheme, _) = target.split_once(':')?;
+    let valid = (2..=32).contains(&scheme.len())
+        && scheme.starts_with(|ch: char| ch.is_ascii_alphabetic())
+        && scheme.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '.' | '-'));
+    valid.then_some(scheme)
+}
+
+/// A CommonMark autolink body (`<https://…>`): a URL with no spaces.
+fn is_autolink(body: &str) -> bool {
+    url_scheme(body).is_some() && !body.contains(char::is_whitespace)
+}
+
+/// Why a reference from `<from_dir>/SPEC.md` does not travel with a bundle holding `bundle`'s
+/// paths, or `None` when it does: a web or mail link, an anchor, or a relative link to a file
+/// in the bundle.
+fn unportable_reason(target: &str, from_dir: &str, bundle: &HashSet<String>) -> Option<&'static str> {
+    let target = target.trim();
+    if target.is_empty() || target.starts_with('#') {
+        return None;
+    }
+    if let Some(scheme) = url_scheme(target) {
+        return match scheme.to_ascii_lowercase().as_str() {
+            "http" | "https" | "mailto" => None,
+            "data" => Some("embeds a data: URI"),
+            "file" => Some("links to a local file"),
+            _ => Some("uses a link scheme that is not portable"),
+        };
+    }
+    let bytes = target.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/') {
+        return Some("links to a local Windows path");
+    }
+    if target.starts_with(['/', '\\']) {
+        return Some("links to a local absolute path");
+    }
+    let path = target.split(['#', '?']).next().unwrap_or_default();
+    if path.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<&str> = from_dir.split('/').collect();
+    for part in path.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Some("links outside the exported bundle");
+                }
+            }
+            part => parts.push(part),
+        }
+    }
+    if bundle.contains(&parts.join("/")) {
+        return None;
+    }
+    let markdown = std::path::Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+    Some(if markdown {
+        "links to Markdown this export does not include"
+    } else {
+        "references a file this export does not include"
+    })
+}
+
+/// Explicit warnings for every reference of `spec` that does not travel with the bundle, in
+/// the order its `SPEC.md` reads (objective, body, milestones, criteria), each said once.
+fn portable_warnings(spec: &ProjectSpec, criteria: &[SpecCriterion], bundle: &HashSet<String>) -> Vec<String> {
+    let file = spec_bundle_path(&spec.slug);
+    let mut fields = vec![("objective".to_owned(), spec.objective.clone()), ("body".to_owned(), spec.body_md.clone())];
+    for ms in parse_milestones(&spec.milestones_json) {
+        let text = format!("{}\n{}", ms.title, ms.summary.unwrap_or_default());
+        fields.push((format!("milestone {}", ms.id), text));
+    }
+    fields.extend(criteria.iter().map(|c| (format!("criterion {}", c.seq), c.text.clone())));
+    let mut warnings: Vec<String> = Vec::new();
+    for (field, markdown) in &fields {
+        for reference in markdown_refs(markdown) {
+            let warning = match reference {
+                MarkdownRef::HtmlImage(src) => {
+                    format!("{file}: {field} uses an HTML <img> tag, which portable Markdown does not carry: {src}")
+                }
+                MarkdownRef::Link(target) => match unportable_reason(&target, &spec.slug, bundle) {
+                    Some(reason) => format!("{file}: {field} {reason}: {target}"),
+                    None => continue,
+                },
+            };
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+        }
+    }
+    warnings
 }
 
 impl Board {
@@ -350,6 +578,26 @@ impl Board {
         Ok(has_own_task)
     }
 
+    /// A Lead links or unlinks only a task of its own open or reopened feature, on a spec already
+    /// in that feature's scope: never onto a spec with no links (a Chief's, or one whose links
+    /// were all removed), which would make the spec its own.
+    fn require_lead_task_and_spec_scope(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        spec_id: i64,
+        task_id: i64,
+    ) -> Result<(), BoardError> {
+        if let Caller::Member(lead) = caller {
+            if lead.role == MemberRole::Lead && !self.lead_owns_task(lead, project, task_id)? {
+                return Err(BoardError::NotAllowed(
+                    "a Lead may only link or unlink tasks of its own open or reopened feature".to_owned(),
+                ));
+            }
+        }
+        self.require_lead_spec_scope(caller, project, spec_id)
+    }
+
     fn require_lead_spec_scope(&self, caller: &Caller, project: &Project, spec_id: i64) -> Result<(), BoardError> {
         if let Caller::Member(lead) = caller {
             if lead.role == MemberRole::Lead && !self.lead_owns_spec_scope(lead, project, spec_id)? {
@@ -436,7 +684,13 @@ impl Board {
             let memory_seqs = self.ledger.spec_memory_seqs(project.id, spec.id)?;
             let mut rows = Vec::with_capacity(memory_seqs.len());
             for seq in memory_seqs {
-                if let Some(rec) = self.ledger.memory_get_by_seq(project.id, seq)? {
+                // As Memory search shows by default: a superseded record, or one whose source
+                // task was cancelled, is history, and this view has no field to mark it so.
+                let current = self
+                    .ledger
+                    .memory_get_by_seq(project.id, seq)?
+                    .filter(|rec| rec.superseded_by_seq.is_none() && !rec.source_task_cancelled);
+                if let Some(rec) = current {
                     rows.push(SpecLinkedMemoryView {
                         handle: memory_label(rec.seq),
                         kind: rec.kind,
@@ -562,9 +816,9 @@ impl Board {
     }
 
     /// Creates one Native Spec (`Person`, `Chief`, or `Lead` holding an open/reopened feature).
-    /// When a `Lead` holds a single open/reopened feature, automatically links that feature to the
-    /// newly created spec inside the same transaction so the spec is immediately within that
-    /// Lead's scope.
+    /// A `Lead`'s spec is linked to its one open/reopened feature in the same transaction, so it
+    /// is in that Lead's scope from the start; a Lead holding several is refused, as the spec
+    /// would belong to none of them.
     pub fn native_spec_create(
         &self,
         caller: &Caller,
@@ -587,6 +841,21 @@ impl Board {
         }
         self.ledger.atomic(|| {
             let (live_project, live_caller) = self.begin_spec_write(caller, project)?;
+            let lead_feature = match &live_caller {
+                Caller::Member(lead) if lead.role == MemberRole::Lead => {
+                    match self.lead_open_features(lead, &live_project)?.as_slice() {
+                        [feature] => Some(feature.id),
+                        _ => {
+                            return Err(BoardError::NotAllowed(
+                                "a Lead holding several open features cannot create a spec: ask the Chief to \
+                                 create it and link it to the intended feature"
+                                    .to_owned(),
+                            ))
+                        }
+                    }
+                }
+                _ => None,
+            };
             let created = self
                 .ledger
                 .spec_create(&NewProjectSpec {
@@ -607,13 +876,8 @@ impl Board {
                     }
                     other => BoardError::Ledger(other),
                 })?;
-            if let Caller::Member(lead) = &live_caller {
-                if lead.role == MemberRole::Lead {
-                    let open_features = self.lead_open_features(lead, &live_project)?;
-                    if open_features.len() == 1 {
-                        let _ = self.ledger.spec_link_task(live_project.id, created.id, open_features[0].id)?;
-                    }
-                }
+            if let Some(feature_id) = lead_feature {
+                self.ledger.spec_link_task(live_project.id, created.id, feature_id)?;
             }
             self.build_native_spec_view(&live_project, created, true)
         })
@@ -688,8 +952,63 @@ impl Board {
                 .ledger
                 .spec_set_status(live_project.id, spec.id, status, self.now())?
                 .ok_or_else(|| BoardError::NotFound(format!("no spec named {slug:?} in this project")))?;
+            if status == NativeSpecStatus::Paused {
+                self.hold_queued_tasks_for_paused_spec(live_project.id, spec.id)?;
+            } else if spec.status == NativeSpecStatus::Paused {
+                // Resumed: the routing guard rechecks every other linked spec and each `--needs`,
+                // and only lined tasks start, so cancelled work stays cancelled.
+                self.dispatch_all_free_slots(live_project.id)?;
+            }
             self.build_native_spec_view(&live_project, updated, true)
         })
+    }
+
+    /// Holds every task linked to the paused `spec_id` that is given but not yet read (`Queued`)
+    /// back at the head of its member's line, the same member and route kept, then gives each
+    /// slot this frees its next task that may start (`m-4662` #1). Work under way is not
+    /// touched, nor a task sent back for rework or moved on after its member read it: that
+    /// work has started, and its unread instruction carries what it needs.
+    ///
+    /// Its unread messages are retired as replaced, as an exhausted dispatch's are on
+    /// reassignment: never read, so the next give is not taken for a send-back. Unread notes
+    /// from people are kept in the brief (never for a `--blind` task).
+    fn hold_queued_tasks_for_paused_spec(&self, project_id: i64, spec_id: i64) -> Result<(), BoardError> {
+        let now = self.now();
+        let mut held_any = false;
+        // Newest first: each goes to the head of the line, so the oldest ends up first.
+        for task_id in self.ledger.spec_task_ids(project_id, spec_id)?.into_iter().rev() {
+            let Some(task) = self.ledger.task(task_id)?.filter(|task| task.state == TaskState::Queued) else {
+                continue;
+            };
+            let Some(holder) = task.assignee else { continue };
+            if self.ledger.task_instructions(task.id)?.iter().any(|told| told.read_at_ms.is_some()) {
+                continue;
+            }
+            let unread: Vec<Message> =
+                self.ledger.unread_for_member(holder)?.into_iter().filter(|msg| msg.task_id == Some(task.id)).collect();
+            if task.blind != Some(true) {
+                let mut brief = task.brief.clone();
+                for msg in unread.iter().filter(|msg| msg.kind == MessageKind::Note && msg.from != Party::Board) {
+                    brief = text::brief_told(&brief, &self.writer_name(msg.from)?, &msg.body);
+                }
+                if brief != task.brief {
+                    self.ledger.task_set_brief(task.id, &brief)?;
+                }
+            }
+            for msg in &unread {
+                self.ledger.message_set_withheld(msg.id, Some(Withheld::Replaced))?;
+                self.ledger.message_set_said_unreached(msg.id, false)?;
+            }
+            self.ledger.conversation_archive_one(holder, task.id, now, false)?;
+            self.ledger.reminder_clear(holder, Some(task.id))?;
+            self.new_round(task.id)?;
+            self.ledger.task_line_up_head(task.id, now)?;
+            held_any = true;
+        }
+        if held_any {
+            self.dispatch_all_free_slots(project_id)?;
+        }
+        Ok(())
     }
 
     /// Explicitly accepts or unaccepts one acceptance criterion (`Person`, `Chief`, or `Lead`
@@ -748,27 +1067,16 @@ impl Board {
                 .ledger
                 .spec_get_by_slug(live_project.id, &slug)?
                 .ok_or_else(|| BoardError::NotFound(format!("no spec named {slug:?} in this project")))?;
-            if let Caller::Member(lead) = &live_caller {
-                if lead.role == MemberRole::Lead {
-                    if !self.lead_owns_task(lead, &live_project, task_id)? {
-                        return Err(BoardError::NotAllowed(
-                            "a Lead may only link tasks owned by its own open or reopened feature".to_owned(),
-                        ));
-                    }
-                    let existing_links = self.ledger.spec_task_ids(live_project.id, spec.id)?;
-                    if !existing_links.is_empty() && !self.lead_owns_spec_scope(lead, &live_project, spec.id)? {
-                        return Err(BoardError::NotAllowed(
-                            "a Lead may not link tasks onto a spec owned outside its assigned feature".to_owned(),
-                        ));
-                    }
-                }
-            }
+            self.require_lead_task_and_spec_scope(&live_caller, &live_project, spec.id, task_id)?;
             self.ledger.spec_link_task(live_project.id, spec.id, task_id).map_err(|err| match err {
                 LedgerError::SpecCrossProject(_) => {
                     BoardError::NotFound(format!("task {} does not exist in this project", task_label(task_id)))
                 }
                 other => BoardError::Ledger(other),
             })?;
+            if spec.status == NativeSpecStatus::Paused {
+                self.hold_queued_tasks_for_paused_spec(live_project.id, spec.id)?;
+            }
             self.build_native_spec_view(&live_project, spec, true)
         })
     }
@@ -788,22 +1096,11 @@ impl Board {
                 .ledger
                 .spec_get_by_slug(live_project.id, &slug)?
                 .ok_or_else(|| BoardError::NotFound(format!("no spec named {slug:?} in this project")))?;
-            if let Caller::Member(lead) = &live_caller {
-                if lead.role == MemberRole::Lead {
-                    if !self.lead_owns_task(lead, &live_project, task_id)? {
-                        return Err(BoardError::NotAllowed(
-                            "a Lead may only unlink tasks owned by its own open or reopened feature".to_owned(),
-                        ));
-                    }
-                    let existing_links = self.ledger.spec_task_ids(live_project.id, spec.id)?;
-                    if !existing_links.is_empty() && !self.lead_owns_spec_scope(lead, &live_project, spec.id)? {
-                        return Err(BoardError::NotAllowed(
-                            "a Lead may not unlink tasks from a spec owned outside its assigned feature".to_owned(),
-                        ));
-                    }
-                }
+            self.require_lead_task_and_spec_scope(&live_caller, &live_project, spec.id, task_id)?;
+            let unlinked = self.ledger.spec_unlink_task(live_project.id, spec.id, task_id)?;
+            if unlinked && spec.status == NativeSpecStatus::Paused {
+                self.dispatch_all_free_slots(live_project.id)?;
             }
-            let _ = self.ledger.spec_unlink_task(live_project.id, spec.id, task_id)?;
             self.build_native_spec_view(&live_project, spec, true)
         })
     }
@@ -855,9 +1152,13 @@ impl Board {
         })
     }
 
-    /// Exports one or all host-stored Native Specs of `project` as a portable Markdown bundle
-    /// (excluding private Board and CF4 Memory history by default). Permitted for `Person` (even on
-    /// archived projects), `Chief`, and `Lead`; hard-refused for `Counsel` and taking roles.
+    /// Exports one or all host-stored Native Specs of `project` as a portable Markdown bundle,
+    /// in slug order: `<slug>/SPEC.md` for each, and for a whole-project export an `INDEX.md`
+    /// first. Carries no private Board tasks and no CF4 Memory. Each reference that does not
+    /// travel with the bundle (a local path or file, an attachment, Markdown outside it, an HTML
+    /// image, a `data:` URI) is kept as written and named in `warnings`. Permitted for `Person`
+    /// (even on archived projects), `Chief`, and `Lead`; hard-refused for `Counsel` and taking
+    /// roles.
     pub fn native_spec_export(
         &self,
         caller: &Caller,
@@ -867,7 +1168,7 @@ impl Board {
         self.ledger.read_snapshot(|| {
             let (live_project, live_caller) = self.begin_spec_read(caller, project)?;
             require_spec_exporter(&live_caller)?;
-            let specs = match slug {
+            let mut specs = match slug {
                 Some(raw) => {
                     let slug = check_native_spec_slug(raw).map_err(BoardError::Refused)?;
                     let found = self
@@ -878,20 +1179,40 @@ impl Board {
                 }
                 None => self.ledger.specs_list(live_project.id, None)?,
             };
-            let mut files = Vec::with_capacity(specs.len());
+            specs.sort_by(|a, b| a.slug.cmp(&b.slug));
+            let with_index = slug.is_none() && !specs.is_empty();
+            let mut bundle: HashSet<String> = specs.iter().map(|spec| spec_bundle_path(&spec.slug)).collect();
+            if with_index {
+                bundle.insert(INDEX_MD.to_owned());
+            }
+
+            let mut files = Vec::with_capacity(specs.len() + 1);
+            let mut warnings = Vec::new();
+            let mut index = Vec::with_capacity(specs.len());
             for spec in &specs {
                 let criteria = self.ledger.spec_criteria_list(live_project.id, spec.id)?;
+                warnings.extend(portable_warnings(spec, &criteria, &bundle));
                 files.push(SpecExportFile {
-                    path: format!("{}/SPEC.md", spec.slug),
+                    path: spec_bundle_path(&spec.slug),
                     content: render_portable_spec_md(spec, &criteria),
                 });
+                index.push((spec, compute_progress(&criteria, &[])));
+            }
+            if with_index {
+                files.insert(
+                    0,
+                    SpecExportFile {
+                        path: INDEX_MD.to_owned(),
+                        content: render_portable_index_md(&live_project, &index),
+                    },
+                );
             }
             Ok(SpecExportBundle {
                 project_slug: live_project.slug,
                 exported_at_ms: self.now(),
                 spec_count: u32::try_from(specs.len()).unwrap_or(u32::MAX),
                 files,
-                warnings: Vec::new(),
+                warnings,
             })
         })
     }
@@ -934,6 +1255,18 @@ mod tests {
     }
 
     fn seed_memory(board: &Board, project_id: i64, summary: &str) -> cf_ledger::MemoryRecord {
+        memory_record(board, project_id, summary, None, None)
+    }
+
+    /// A verification record, from `source_task_id`'s work when given, superseding
+    /// `supersedes_id` when given.
+    fn memory_record(
+        board: &Board,
+        project_id: i64,
+        summary: &str,
+        source_task_id: Option<i64>,
+        supersedes_id: Option<i64>,
+    ) -> cf_ledger::MemoryRecord {
         board
             .ledger()
             .memory_add(&cf_ledger::NewMemoryRecord {
@@ -943,8 +1276,8 @@ mod tests {
                 author_role: "person",
                 created_at_ms: 11,
                 origin: MemoryOrigin::Save,
-                scope: MemoryScope::Project,
-                source_task_id: None,
+                scope: if source_task_id.is_some() { MemoryScope::Task } else { MemoryScope::Project },
+                source_task_id,
                 kind: MemoryKind::Verification,
                 topic: MemoryTopic::Test,
                 summary: Some(summary),
@@ -953,9 +1286,437 @@ mod tests {
                 task_outcome: None,
                 attempt: None,
                 verdict: Some(MemoryVerdict::Fail),
-                supersedes_id: None,
+                supersedes_id,
             })
             .unwrap()
+    }
+
+    /// A project with its Chief and two workers, each in a slot of its own.
+    struct Team {
+        board: Board,
+        project: Project,
+        chief: Caller,
+        w1: Caller,
+        w2: Caller,
+    }
+
+    fn team() -> Team {
+        let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
+        let project = board.ledger().project_add("demo", "Demo", "/work/demo", 1).unwrap();
+        let chief = Caller::Member(add_member(&board, project.id, "chief", MemberRole::Chief));
+        let w1 = Caller::Member(add_member(&board, project.id, "w1", MemberRole::Worker));
+        let w2 = Caller::Member(add_member(&board, project.id, "w2", MemberRole::Worker));
+        Team { board, project, chief, w1, w2 }
+    }
+
+    impl Team {
+        fn spec(&self, slug: &str) {
+            let input = NativeSpecCreateInput {
+                slug,
+                title: slug,
+                priority: NativeSpecPriority::Medium,
+                objective: "",
+                body_md: "",
+                milestones: &[],
+                criteria: &[],
+            };
+            self.board.native_spec_create(&self.chief, &self.project, &input).unwrap();
+        }
+
+        fn set_status(&self, slug: &str, status: NativeSpecStatus) -> NativeSpecView {
+            self.board.native_spec_set_status(&self.chief, &self.project, slug, status).unwrap()
+        }
+
+        fn link(&self, slug: &str, task: &Task) -> NativeSpecView {
+            self.board.native_spec_link_task(&self.chief, &self.project, slug, task.id).unwrap()
+        }
+
+        fn unlink(&self, slug: &str, task: &Task) -> NativeSpecView {
+            self.board.native_spec_unlink_task(&self.chief, &self.project, slug, task.id).unwrap()
+        }
+
+        /// A task the Chief writes and gives to `to` at once.
+        fn given(&self, title: &str, to: &str) -> Task {
+            self.board.task_new_given(&self.chief, &self.project, title, "Do it.", to).unwrap()
+        }
+
+        /// A written task the Chief gives to `to` by name.
+        fn assign(&self, task: &Task, to: &str) -> Task {
+            let (task, member) = self.board.may_assign(&self.chief, &self.project, task.id, to).unwrap();
+            self.board.assigned(&self.chief, &task, &member).unwrap()
+        }
+
+        fn task(&self, task: &Task) -> Task {
+            self.board.ledger().task(task.id).unwrap().unwrap()
+        }
+
+        fn state(&self, task: &Task) -> TaskState {
+            self.task(task).state
+        }
+
+        fn id_of(caller: &Caller) -> i64 {
+            match caller {
+                Caller::Member(member) => member.id,
+                Caller::Person => panic!("the person is not a team member"),
+            }
+        }
+
+        /// The task messages `task` was given with, withheld ones too, oldest first.
+        fn gives(&self, task: &Task) -> Vec<Message> {
+            let messages = self.board.ledger().task_messages(task.id).unwrap();
+            messages.into_iter().filter(|msg| msg.kind == MessageKind::Task).collect()
+        }
+    }
+
+    #[test]
+    fn pause_wins_across_linked_specs_until_each_is_resumed_or_unlinked() {
+        let t = team();
+        let first = t.board.task_new(&t.chief, &t.project, "First", "Do it.").unwrap();
+        let second = t.board.task_new(&t.chief, &t.project, "Second", "Do it.").unwrap();
+        for slug in ["spec-a", "spec-b"] {
+            t.spec(slug);
+            t.link(slug, &first);
+            t.link(slug, &second);
+            t.set_status(slug, NativeSpecStatus::Paused);
+        }
+
+        // Backlog tasks of a paused spec, given by name, wait in their members' lines.
+        let first = t.assign(&first, "w1");
+        let second = t.assign(&second, "w2");
+        assert_eq!((first.state, first.assignee), (TaskState::Lined, Some(Team::id_of(&t.w1))));
+        assert_eq!((second.state, second.assignee), (TaskState::Lined, Some(Team::id_of(&t.w2))));
+
+        // Resuming one spec is not enough while another linked spec stays paused.
+        let view = t.set_status("spec-a", NativeSpecStatus::Active);
+        assert!(view.linked_tasks.iter().all(|linked| linked.blocked_by_paused_spec));
+        assert_eq!((t.state(&first), t.state(&second)), (TaskState::Lined, TaskState::Lined));
+
+        // Unlinking the last paused spec releases a task; resuming it releases the other.
+        t.unlink("spec-b", &second);
+        assert_eq!((t.state(&first), t.state(&second)), (TaskState::Lined, TaskState::Queued));
+        let view = t.set_status("spec-b", NativeSpecStatus::Active);
+        assert_eq!(t.state(&first), TaskState::Queued);
+        // The view is built after the resume's dispatch.
+        assert_eq!(view.linked_tasks.len(), 1);
+        assert_eq!(view.linked_tasks[0].state, TaskState::Queued);
+        assert!(!view.linked_tasks[0].blocked_by_paused_spec);
+    }
+
+    #[test]
+    fn a_routed_task_of_a_paused_spec_waits_for_its_slot_until_resumed() {
+        let t = team();
+        t.spec("held");
+        let busy = [t.given("Busy 1", "w1"), t.given("Busy 2", "w2")];
+        let routed = t
+            .board
+            .task_new_routed(&t.chief, &t.project, "Routed", "Any worker.", MemberRole::Worker, cf_proto::Tier::Complex)
+            .unwrap();
+        assert_eq!((routed.state, routed.assignee), (TaskState::Lined, None));
+        t.link("held", &routed);
+        t.set_status("held", NativeSpecStatus::Paused);
+
+        // A slot frees: the routed task of the paused spec is not given to it.
+        t.board.task_cancel(&t.chief, &t.project, busy[0].id, None).unwrap();
+        assert_eq!((t.state(&routed), t.task(&routed).assignee), (TaskState::Lined, None));
+
+        t.set_status("held", NativeSpecStatus::Active);
+        let given = t.task(&routed);
+        assert_eq!((given.state, given.assignee), (TaskState::Queued, Some(Team::id_of(&t.w1))));
+    }
+
+    #[test]
+    fn pause_parks_unread_given_tasks_and_gives_their_slot_to_the_next_in_line() {
+        let t = team();
+        t.spec("held");
+        let first = t.given("First", "w1");
+        let behind = t.given("Behind", "w1");
+        assert_eq!((first.state, behind.state), (TaskState::Queued, TaskState::Lined));
+        t.link("held", &first);
+        t.board.say_about(&t.chief, &t.project, "w1", "Use the new API.", Some(first.id)).unwrap();
+
+        t.set_status("held", NativeSpecStatus::Paused);
+        let parked = t.task(&first);
+        assert_eq!((parked.state, parked.assignee), (TaskState::Lined, Some(Team::id_of(&t.w1))));
+        assert!(parked.brief.contains("Use the new API."), "an unread note is kept in the brief");
+        assert_eq!(t.state(&behind), TaskState::Queued, "the freed slot takes the next task in line");
+        let retired = &t.gives(&first)[0];
+        assert_eq!((retired.withheld, retired.read_at_ms), (Some(Withheld::Replaced), None));
+
+        // The worker reads only the task behind, finishes it, and the parked task still waits.
+        let read = t.board.inbox(&t.w1, &t.project).unwrap();
+        assert!(read.iter().all(|msg| msg.task_id != Some(first.id)));
+        t.board.task_finish(&t.w1, Some(behind.id), "Done.").unwrap();
+        t.board.accepted(behind.id).unwrap();
+        assert_eq!(t.state(&first), TaskState::Lined);
+
+        // Each resume gives it anew, as never given before: no send-back text, cycle after cycle.
+        for _ in 0..2 {
+            t.set_status("held", NativeSpecStatus::Active);
+            let given = t.task(&first);
+            assert_eq!(given.state, TaskState::Queued);
+            let latest = t.gives(&first).pop().unwrap();
+            assert_eq!(latest.body, text::task_body(&task_label(first.id), &given.title, &given.brief));
+            assert_eq!(t.board.ledger().task_instructions(first.id).unwrap().len(), 1);
+            t.set_status("held", NativeSpecStatus::Paused);
+            assert_eq!(t.state(&first), TaskState::Lined);
+        }
+
+        // Linking a given, unread task to a paused spec parks it too.
+        let third = t.given("Third", "w2");
+        assert_eq!(third.state, TaskState::Queued);
+        t.link("held", &third);
+        assert_eq!(t.state(&third), TaskState::Lined);
+    }
+
+    #[test]
+    fn pause_lets_work_under_way_finish_and_planning_go_on() {
+        let t = team();
+        t.spec("held");
+        let working = t.given("Working", "w1");
+        let waiting = t.given("Waiting", "w2");
+        t.board.inbox(&t.w1, &t.project).unwrap();
+        t.board.inbox(&t.w2, &t.project).unwrap();
+        t.board.ask(&t.w2, Some(waiting.id), "Which file?").unwrap();
+        t.link("held", &working);
+        t.link("held", &waiting);
+        t.set_status("held", NativeSpecStatus::Paused);
+        assert_eq!((t.state(&working), t.state(&waiting)), (TaskState::Working, TaskState::Waiting));
+
+        // The Chief keeps planning while the spec is paused.
+        let planned = t.board.task_new(&t.chief, &t.project, "Planned", "Later.").unwrap();
+        let view = t.link("held", &planned);
+        assert_eq!(view.linked_tasks.len(), 3);
+        let edit =
+            NativeSpecUpdateInput { objective: Some("Planned while paused."), ..NativeSpecUpdateInput::default() };
+        t.board.native_spec_update(&t.chief, &t.project, "held", &edit).unwrap();
+
+        // Work under way finishes; sent back, it has started already and keeps its note.
+        t.board.task_finish(&t.w1, Some(working.id), "Done.").unwrap();
+        t.board.rework(&t.chief, &t.project, working.id, "Fix the typo.").unwrap();
+        t.set_status("held", NativeSpecStatus::Paused);
+        assert_eq!(t.state(&working), TaskState::Queued);
+        let read = t.board.inbox(&t.w1, &t.project).unwrap();
+        assert!(read.iter().any(|msg| msg.task_id == Some(working.id) && msg.body.contains("Fix the typo.")));
+        assert_eq!(t.state(&working), TaskState::Working);
+    }
+
+    #[test]
+    fn resume_waits_for_needs_and_never_revives_cancelled_work() {
+        let t = team();
+        t.spec("held");
+        let needed = t.board.task_new(&t.chief, &t.project, "Needed", "First this.").unwrap();
+        let needing = t
+            .board
+            .task_new_given_as(&t.chief, &t.project, "Needing", "Then this.", "w1", None, &[needed.id], None)
+            .unwrap();
+        let dropped = t.given("Dropped", "w2");
+        t.link("held", &needing);
+        t.link("held", &dropped);
+        t.set_status("held", NativeSpecStatus::Paused);
+        assert_eq!((t.state(&needing), t.state(&dropped)), (TaskState::Lined, TaskState::Lined));
+        t.board.task_cancel(&t.chief, &t.project, dropped.id, None).unwrap();
+
+        t.set_status("held", NativeSpecStatus::Active);
+        assert_eq!(t.state(&needing), TaskState::Lined, "its need is unfinished");
+        assert_eq!(t.state(&dropped), TaskState::Cancelled);
+
+        // Once what it needs is accepted, it starts.
+        t.assign(&needed, "w2");
+        t.board.inbox(&t.w2, &t.project).unwrap();
+        t.board.task_finish(&t.w2, Some(needed.id), "Done.").unwrap();
+        t.board.accepted(needed.id).unwrap();
+        assert_eq!(t.state(&needing), TaskState::Queued);
+        assert_eq!(t.state(&dropped), TaskState::Cancelled);
+    }
+
+    #[test]
+    fn linked_memory_shows_current_records_and_completion_never_accepts() {
+        let t = team();
+        let criteria = ["Fast", "Safe", "Small"].map(|text| SpecCriterionInput { seq: None, text: text.into() });
+        let input = NativeSpecCreateInput {
+            slug: "evidence",
+            title: "Evidence",
+            priority: NativeSpecPriority::High,
+            objective: "",
+            body_md: "",
+            milestones: &[],
+            criteria: &criteria,
+        };
+        t.board.native_spec_create(&t.chief, &t.project, &input).unwrap();
+        for seq in [1, 2] {
+            t.board.native_spec_criterion_accept(&t.chief, &t.project, "evidence", seq, true).unwrap();
+        }
+
+        let dropped = t.given("Dropped", "w2");
+        let current = seed_memory(&t.board, t.project.id, "Current finding.");
+        let old = seed_memory(&t.board, t.project.id, "Old finding.");
+        let newer = memory_record(&t.board, t.project.id, "Newer finding.", None, Some(old.id));
+        let from_dropped = memory_record(&t.board, t.project.id, "Dropped finding.", Some(dropped.id), None);
+        t.board.task_cancel(&t.chief, &t.project, dropped.id, None).unwrap();
+        for rec in [&current, &old, &newer, &from_dropped] {
+            t.board.native_spec_link_memory(&t.chief, &t.project, "evidence", rec.seq).unwrap();
+        }
+
+        // A linked task finished and accepted accepts no criterion.
+        let built = t.given("Build", "w1");
+        t.link("evidence", &built);
+        t.board.inbox(&t.w1, &t.project).unwrap();
+        t.board.task_finish(&t.w1, Some(built.id), "Built.").unwrap();
+        t.board.accepted(built.id).unwrap();
+
+        let view = t.board.native_spec_get(&t.chief, &t.project, "evidence").unwrap();
+        let handles: Vec<&str> = view.linked_memory.iter().map(|rec| rec.handle.as_str()).collect();
+        assert_eq!(handles, [memory_label(current.seq), memory_label(newer.seq)]);
+        let accepted: Vec<bool> = view.criteria.iter().map(|c| c.accepted).collect();
+        assert_eq!(accepted, [true, true, false]);
+        assert_eq!(view.progress.criteria_accepted, 2);
+
+        // Changing one criterion flags it alone; the other acceptance stands.
+        let edited = [(1, "Fast"), (2, "Safe under load"), (3, "Small")]
+            .map(|(seq, text)| SpecCriterionInput { seq: Some(seq), text: text.into() });
+        let edit = NativeSpecUpdateInput { criteria: Some(&edited), ..NativeSpecUpdateInput::default() };
+        let view = t.board.native_spec_update(&t.chief, &t.project, "evidence", &edit).unwrap();
+        let flags: Vec<(bool, bool)> = view.criteria.iter().map(|c| (c.accepted, c.needs_recheck)).collect();
+        assert_eq!(flags, [(true, false), (true, true), (false, false)]);
+        assert_eq!(view.progress.criteria_accepted, 1);
+    }
+
+    #[test]
+    fn portable_export_is_ordered_indexed_and_names_what_does_not_travel() {
+        let t = team();
+        let body = "\
+See [the other spec](../zeta/SPEC.md#plan), [this one](./SPEC.md), [web](https://example.com/a(b)), \
+[top](#objective) and <https://example.com/auto>.
+Prose stays prose: Pause/Resume, On/Off, BCU-07/08, and/or.
+![diagram](diagram.png) [report](../other/REPORT.md) [abs](/Users/me/notes.md) [win](C:\\docs\\plan.pdf)
+[local](file:///tmp/x.md) <img src=\"shot.jpg\"> ![blob](data:image/png;base64,AAAA) [ide](vscode://open)
+[twice](diagram.png)
+`[code](/in/code/span)`
+
+```mermaid
+graph TD; A[\"x\"] --> B; click A \"/in/fence\"
+```
+
+[ref]: ./assets/spec.zip
+[^1]: A footnote, not a link target.
+";
+        let milestones = [SpecMilestoneView {
+            id: "m1".into(),
+            title: "Phase 1".into(),
+            status: "done".into(),
+            summary: Some("Evidence in [the log](logs/run.txt).".into()),
+        }];
+        let criteria = [SpecCriterionInput { seq: None, text: "Works".into() }];
+        for (slug, title, objective) in
+            [("zeta", "Zeta [beta]", ""), ("alpha", "Alpha", "Read [Zeta](../zeta/SPEC.md).")]
+        {
+            let input = NativeSpecCreateInput {
+                slug,
+                title,
+                priority: NativeSpecPriority::High,
+                objective,
+                body_md: if slug == "alpha" { body } else { "" },
+                milestones: if slug == "alpha" { &milestones } else { &[] },
+                criteria: &criteria,
+            };
+            t.board.native_spec_create(&t.chief, &t.project, &input).unwrap();
+        }
+        t.board.native_spec_criterion_accept(&t.chief, &t.project, "alpha", 1, true).unwrap();
+        let recheck = NativeSpecUpdateInput { recheck_seqs: &[1], ..NativeSpecUpdateInput::default() };
+        t.board.native_spec_update(&t.chief, &t.project, "alpha", &recheck).unwrap();
+        t.set_status("zeta", NativeSpecStatus::Paused);
+        // Private Board and Memory records linked to the specs never travel.
+        let private = t.given("PRIVATE-TASK-TITLE", "w1");
+        let memory = seed_memory(&t.board, t.project.id, "PRIVATE-MEMORY-SUMMARY");
+        for slug in ["alpha", "zeta"] {
+            t.link(slug, &private);
+            t.board.native_spec_link_memory(&t.chief, &t.project, slug, memory.seq).unwrap();
+        }
+
+        let bundle = t.board.native_spec_export(&t.chief, &t.project, None).unwrap();
+        assert_eq!(bundle, t.board.native_spec_export(&t.chief, &t.project, None).unwrap(), "deterministic");
+        let paths: Vec<&str> = bundle.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, ["INDEX.md", "alpha/SPEC.md", "zeta/SPEC.md"]);
+        assert_eq!(bundle.spec_count, 2);
+        assert_eq!(
+            bundle.files[0].content,
+            "# Specs of Demo\n\n\
+             - [Alpha](./alpha/SPEC.md): active, high priority, 0/1 criteria accepted, 1 to recheck\n\
+             - [Zeta \\[beta\\]](./zeta/SPEC.md): paused, high priority, 0/1 criteria accepted\n"
+        );
+        let alpha = &bundle.files[1].content;
+        assert!(alpha.contains(body.trim()), "the body travels exactly as written");
+        assert!(alpha.contains("- [ ] (1) Works *(accepted before; needs recheck)*"));
+        for file in &bundle.files {
+            for private_text in
+                ["PRIVATE-TASK-TITLE", "PRIVATE-MEMORY-SUMMARY", &task_label(private.id), &memory_label(memory.seq)]
+            {
+                assert!(!file.content.contains(private_text), "{} carries {private_text}", file.path);
+            }
+        }
+        assert_eq!(
+            bundle.warnings,
+            [
+                "alpha/SPEC.md: body references a file this export does not include: diagram.png",
+                "alpha/SPEC.md: body links to Markdown this export does not include: ../other/REPORT.md",
+                "alpha/SPEC.md: body links to a local absolute path: /Users/me/notes.md",
+                "alpha/SPEC.md: body links to a local Windows path: C:\\docs\\plan.pdf",
+                "alpha/SPEC.md: body links to a local file: file:///tmp/x.md",
+                "alpha/SPEC.md: body uses an HTML <img> tag, which portable Markdown does not carry: shot.jpg",
+                "alpha/SPEC.md: body embeds a data: URI: data:image/png;base64,AAAA",
+                "alpha/SPEC.md: body uses a link scheme that is not portable: vscode://open",
+                "alpha/SPEC.md: body references a file this export does not include: ./assets/spec.zip",
+                "alpha/SPEC.md: milestone m1 references a file this export does not include: logs/run.txt",
+            ]
+        );
+
+        // One spec alone: no index, and a link to a spec left out is named.
+        let one = t.board.native_spec_export(&t.chief, &t.project, Some("alpha")).unwrap();
+        let paths: Vec<&str> = one.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, ["alpha/SPEC.md"]);
+        assert_eq!(
+            &one.warnings[..2],
+            [
+                "alpha/SPEC.md: objective links to Markdown this export does not include: ../zeta/SPEC.md",
+                "alpha/SPEC.md: body links to Markdown this export does not include: ../zeta/SPEC.md#plan",
+            ]
+        );
+    }
+
+    #[test]
+    fn markdown_references_are_read_outside_code_and_classified_by_where_they_point() {
+        let refs = markdown_refs("[a](x.md \"title\") ![b](<y z.png>) `[c](/code)` <IMG SRC='q.gif'/> <imgur> <a:b>");
+        assert_eq!(
+            refs,
+            [
+                MarkdownRef::Link("x.md".into()),
+                MarkdownRef::Link("y z.png".into()),
+                MarkdownRef::HtmlImage("q.gif".into()),
+            ]
+        );
+        let bundle: HashSet<String> = ["alpha/SPEC.md", "zeta/SPEC.md", "INDEX.md"].map(str::to_owned).into();
+        for (target, reason) in [
+            ("https://example.com", None),
+            ("HTTP://EXAMPLE.COM", None),
+            ("mailto:team@example.com", None),
+            ("#anchor", None),
+            ("?query", None),
+            ("SPEC.md#a", None),
+            ("../zeta/SPEC.md", None),
+            ("../INDEX.md", None),
+            ("../../escape.md", Some("links outside the exported bundle")),
+            ("zeta/SPEC.md", Some("links to Markdown this export does not include")),
+            ("notes.MD", Some("links to Markdown this export does not include")),
+            ("a.pdf", Some("references a file this export does not include")),
+            ("/abs", Some("links to a local absolute path")),
+            ("\\\\server\\share", Some("links to a local absolute path")),
+            ("c:/x", Some("links to a local Windows path")),
+            ("FILE:///x", Some("links to a local file")),
+            ("data:text/plain,hi", Some("embeds a data: URI")),
+            ("ftp://example.com", Some("uses a link scheme that is not portable")),
+        ] {
+            assert_eq!(unportable_reason(target, "alpha", &bundle), reason, "{target}");
+        }
     }
 
     #[test]
@@ -1309,5 +2070,106 @@ mod tests {
         assert_eq!(board.native_specs_list(&Caller::Person, &project, None).unwrap().len(), 2);
         assert_eq!(board.native_spec_get(&Caller::Person, &project, "lead1-spec").unwrap().slug, "lead1-spec");
         assert_eq!(board.native_spec_export(&Caller::Person, &project, None).unwrap().spec_count, 2);
+    }
+
+    /// A task of `project` written by the ledger alone: `assignee`'s, in `state`, given by
+    /// `given_by`, under `parent` when given.
+    fn task_held(
+        board: &Board,
+        project: &Project,
+        title: &str,
+        assignee: &Member,
+        state: TaskState,
+        given_by: &Member,
+        parent: Option<&Task>,
+    ) -> Task {
+        let ledger = board.ledger();
+        let task = ledger.task_add(project.id, title, "b", 10).unwrap();
+        ledger.task_set_assignee(task.id, Some(assignee.id), 10).unwrap();
+        ledger.task_set_state(task.id, state, 10).unwrap();
+        ledger.task_set_given_by(task.id, Some(given_by.id)).unwrap();
+        ledger.task_set_parent_feature(task.id, parent.map(|feature| feature.id)).unwrap();
+        task
+    }
+
+    #[test]
+    fn a_lead_never_takes_a_spec_outside_its_one_feature() {
+        let t = team();
+        let chief = match &t.chief {
+            Caller::Member(chief) => chief.clone(),
+            Caller::Person => unreachable!(),
+        };
+        let lead = add_member(&t.board, t.project.id, "lead1", MemberRole::Lead);
+        let worker = match &t.w1 {
+            Caller::Member(worker) => worker.clone(),
+            Caller::Person => unreachable!(),
+        };
+        let f1 = task_held(&t.board, &t.project, "Feature 1", &lead, TaskState::Working, &chief, None);
+        let sub = task_held(&t.board, &t.project, "Sub", &worker, TaskState::Working, &lead, Some(&f1));
+        let lead_caller = Caller::Member(lead.clone());
+        let not_allowed = |result: Result<NativeSpecView, BoardError>| matches!(result, Err(BoardError::NotAllowed(_)));
+        let spec_input = |slug| NativeSpecCreateInput {
+            slug,
+            title: slug,
+            priority: NativeSpecPriority::Medium,
+            objective: "",
+            body_md: "",
+            milestones: &[],
+            criteria: &[],
+        };
+
+        // (a) Linking its own feature onto the Chief's unlinked spec does not make it the Lead's.
+        t.spec("chief-spec");
+        assert!(not_allowed(t.board.native_spec_link_task(&lead_caller, &t.project, "chief-spec", f1.id)));
+        let chief_spec = t.board.native_spec_get(&t.chief, &t.project, "chief-spec").unwrap();
+        assert!(chief_spec.linked_tasks.is_empty());
+        let pause = |slug| t.board.native_spec_set_status(&lead_caller, &t.project, slug, NativeSpecStatus::Paused);
+        assert!(not_allowed(pause("chief-spec")));
+
+        // (c) Its own spec is linked to its one feature at creation and is its to manage.
+        let created = t.board.native_spec_create(&lead_caller, &t.project, &spec_input("lead-spec")).unwrap();
+        assert_eq!(created.linked_tasks.len(), 1);
+        assert_eq!(created.linked_tasks[0].id, task_label(f1.id));
+        let linked = t.board.native_spec_link_task(&lead_caller, &t.project, "lead-spec", sub.id).unwrap();
+        assert_eq!(linked.linked_tasks.len(), 2);
+        t.board.native_spec_unlink_task(&lead_caller, &t.project, "lead-spec", sub.id).unwrap();
+        pause("lead-spec").unwrap();
+
+        // (b) Once the Chief removes every link, the Lead cannot link its way back onto it.
+        t.board.native_spec_unlink_task(&t.chief, &t.project, "lead-spec", f1.id).unwrap();
+        assert!(not_allowed(t.board.native_spec_link_task(&lead_caller, &t.project, "lead-spec", f1.id)));
+        assert!(not_allowed(t.board.native_spec_link_task(&lead_caller, &t.project, "lead-spec", sub.id)));
+        assert!(t.board.native_spec_get(&t.chief, &t.project, "lead-spec").unwrap().linked_tasks.is_empty());
+
+        // (d) Holding two features, a Lead creates no spec at all; the Chief still links any task.
+        task_held(&t.board, &t.project, "Feature 0", &lead, TaskState::Reopened, &chief, None);
+        assert!(not_allowed(t.board.native_spec_create(&lead_caller, &t.project, &spec_input("two-features"))));
+        assert!(t.board.ledger().spec_get_by_slug(t.project.id, "two-features").unwrap().is_none());
+        t.link("chief-spec", &f1);
+    }
+
+    #[test]
+    fn export_names_unportable_references_in_criteria_too() {
+        let t = team();
+        let criteria = ["See [report](report.pdf).", "Matches ![shot](/tmp/a.png).", "Plain [web](https://x.dev)."]
+            .map(|text| SpecCriterionInput { seq: None, text: text.into() });
+        let input = NativeSpecCreateInput {
+            slug: "checked",
+            title: "Checked",
+            priority: NativeSpecPriority::Low,
+            objective: "",
+            body_md: "",
+            milestones: &[],
+            criteria: &criteria,
+        };
+        t.board.native_spec_create(&t.chief, &t.project, &input).unwrap();
+        let bundle = t.board.native_spec_export(&t.chief, &t.project, Some("checked")).unwrap();
+        assert_eq!(
+            bundle.warnings,
+            [
+                "checked/SPEC.md: criterion 1 references a file this export does not include: report.pdf",
+                "checked/SPEC.md: criterion 2 links to a local absolute path: /tmp/a.png",
+            ]
+        );
     }
 }

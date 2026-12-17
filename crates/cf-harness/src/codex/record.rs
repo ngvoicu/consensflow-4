@@ -143,6 +143,59 @@ struct Rollout {
     inputs: HashMap<String, Vec<Told>>,
 }
 
+/// Recognizes ONLY a whole, single-line, well-formed Codex `::browser-complete{title="..."}`
+/// directive and returns its unescaped plain-text display title (`eval-bcu-04.md`).
+///
+/// Rejects empty or whitespace-only titles, multi-line / fenced / quoted / inline / embedded
+/// occurrences, extra attributes, invalid escapes, and any malformed directive so ordinary text
+/// keeps ordinary rendering. Callers must preserve the raw message text intact for search and copy.
+pub fn parse_browser_complete_directive(text: &str) -> Option<String> {
+    if text.contains(['\n', '\r']) {
+        return None;
+    }
+    let trimmed = text.trim_matches(|c| c == ' ' || c == '\t');
+    let inner = trimmed.strip_prefix("::browser-complete{")?.strip_suffix('}')?;
+    let attr = inner.trim_matches(|c| c == ' ' || c == '\t');
+    let rest = attr.strip_prefix("title=\"")?;
+
+    let mut title = String::with_capacity(rest.len());
+    let mut chars = rest.chars();
+    let mut closed = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                closed = true;
+                break;
+            }
+            '\\' => match chars.next()? {
+                '"' => title.push('"'),
+                '\\' => title.push('\\'),
+                't' => title.push('\t'),
+                _ => return None,
+            },
+            c if c.is_control() => return None,
+            c => title.push(c),
+        }
+    }
+    if !closed || !chars.as_str().is_empty() {
+        return None;
+    }
+    if title.trim().is_empty() {
+        return None;
+    }
+    Some(title)
+}
+
+/// Returns a neutral plain-text display title for a Codex assistant commentary
+/// `::browser-complete{title="..."}` directive ONLY when provenance and phase match strictly
+/// (`harness_id == "codex"`, `who == Who::Agent`, `phase == Some("commentary")`) (`eval-bcu-04.md`).
+pub fn browser_complete_display_title(harness_id: &str, who: Who, phase: Option<&str>, text: &str) -> Option<String> {
+    if harness_id != "codex" || who != Who::Agent || phase != Some("commentary") {
+        return None;
+    }
+    parse_browser_complete_directive(text)
+}
+
 /// What a rollout says.
 pub(super) fn entries(text: &str) -> Vec<Entry> {
     let mut rollout = Rollout::default();
@@ -977,5 +1030,92 @@ mod tests {
         let tool =
             json!({"type":"response_item","payload":{"type":"function_call_output","output":"Usage limit reached"}});
         assert_eq!(refusal(&format!("{prefix}\n{tool}\n{}", answered("Quota exhausted"))), None);
+    }
+
+    #[test]
+    fn browser_complete_directive_handles_all_15_eval_bcu_04_cases_and_preserves_raw_commentary() {
+        // 1. Valid simple directive.
+        assert_eq!(parse_browser_complete_directive(r#"::browser-complete{title="Example"}"#), Some("Example".into()));
+        // 2. Valid escaped quotes and backslashes.
+        assert_eq!(
+            parse_browser_complete_directive(r#"::browser-complete{title="Docs: \"Auth\" \\ Flow"}"#),
+            Some(r#"Docs: "Auth" \ Flow"#.into())
+        );
+        // 3. Valid with horizontal padding only.
+        assert_eq!(
+            parse_browser_complete_directive("  ::browser-complete{title=\"Trimmed\"} \t "),
+            Some("Trimmed".into())
+        );
+        // 4. Valid with HTML/Markdown metacharacters returned verbatim as plain text.
+        assert_eq!(
+            parse_browser_complete_directive(r#"::browser-complete{title="<Dashboard> & [Login]"}"#),
+            Some("<Dashboard> & [Login]".into())
+        );
+        // 5. Empty title rejected.
+        assert_eq!(parse_browser_complete_directive(r#"::browser-complete{title=""}"#), None);
+        // 6. Whitespace-only title rejected.
+        assert_eq!(parse_browser_complete_directive(r#"::browser-complete{title="   "}"#), None);
+        // 7. Markdown blockquote rejected.
+        assert_eq!(parse_browser_complete_directive(r#"> ::browser-complete{title="Example"}"#), None);
+        // 8. Inline code backticks rejected.
+        assert_eq!(parse_browser_complete_directive(r#"`::browser-complete{title="Example"}`"#), None);
+        // 9. Inline prefix/suffix rejected.
+        assert_eq!(parse_browser_complete_directive(r#"Checked ::browser-complete{title="Example"}"#), None);
+        assert_eq!(parse_browser_complete_directive(r#"::browser-complete{title="Example"} done"#), None);
+        // 10. Fenced code block rejected.
+        assert_eq!(parse_browser_complete_directive("```\n::browser-complete{title=\"Example\"}\n```"), None);
+        // 11. Multi-line embedded rejected.
+        assert_eq!(parse_browser_complete_directive("Summary\n::browser-complete{title=\"Example\"}"), None);
+        // 12. Malformed directives rejected (unclosed quote, extra attr, empty braces, double, wrong name, bad escape).
+        for bad in [
+            r#"::browser-complete{title="Example}"#,
+            r#"::browser-complete{}"#,
+            r#"::browser-complete{title="Example" extra="1"}"#,
+            r#"::browser-complete{title="A"}::browser-complete{title="B"}"#,
+            r#"::browser-open{title="Example"}"#,
+            r#"::browser-complete{title="bad\xescape"}"#,
+        ] {
+            assert_eq!(parse_browser_complete_directive(bad), None, "{bad}");
+        }
+        // 13. Provenance: commentary accepted, final_answer and unknown phase rejected.
+        let valid = r#"::browser-complete{title="Example"}"#;
+        assert_eq!(
+            browser_complete_display_title("codex", Who::Agent, Some("commentary"), valid),
+            Some("Example".into())
+        );
+        assert_eq!(browser_complete_display_title("codex", Who::Agent, Some("final_answer"), valid), None);
+        assert_eq!(browser_complete_display_title("codex", Who::Agent, None, valid), None);
+        // 14. Provenance: non-Agent Who (person prompt, tool call, reasoning, summary) rejected.
+        for who in [Who::Person, Who::Tool, Who::Reasoning, Who::Summary] {
+            assert_eq!(browser_complete_display_title("codex", who, Some("commentary"), valid), None, "{who:?}");
+        }
+        // 15. Provenance: non-Codex harness rejected.
+        for harness in ["claude", "pi", "devin", "muse", "agy"] {
+            assert_eq!(
+                browser_complete_display_title(harness, Who::Agent, Some("commentary"), valid),
+                None,
+                "{harness}"
+            );
+        }
+
+        // Rollout ingestion preserves raw commentary directive text intact without dropping,
+        // stripping, duplicating, or misclassifying it.
+        let lines = [
+            completed(
+                "t1",
+                json!({"type": "AgentMessage", "id": "b1", "phase": "commentary", "content": [{"type": "Text", "text": valid}]}),
+                "2026-12-16T08:00:00.000Z",
+            ),
+            json!({"timestamp": "2026-12-16T08:00:00.500Z", "type": "response_item", "payload": {"type": "message", "id": "b1", "role": "assistant", "content": [{"type": "output_text", "text": valid}]}}),
+            completed(
+                "t1",
+                json!({"type": "AgentMessage", "id": "b2", "phase": "final_answer", "content": [{"type": "Text", "text": "Finished."}]}),
+                "2026-12-16T08:00:01.000Z",
+            ),
+        ];
+        assert_eq!(
+            said(&entries(&text(&lines))),
+            [(Who::Agent, valid, Some(1_797_408_000_500)), (Who::Agent, "Finished.", Some(1_797_408_001_000)),]
+        );
     }
 }

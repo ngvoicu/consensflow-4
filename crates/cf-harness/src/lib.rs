@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub mod agy;
+pub mod capabilities;
 pub mod claude;
 pub mod codex;
 pub mod devin;
@@ -110,6 +111,10 @@ impl<'a> HostEnv<'a> {
 
     pub fn path(&self, name: &str) -> Option<PathBuf> {
         self.lookup.path(name)
+    }
+
+    pub fn text(&self, name: &str) -> Option<String> {
+        self.lookup.path(name).and_then(|p| p.into_os_string().into_string().ok()).filter(|v| !v.is_empty())
     }
 
     pub fn config_home(&self) -> PathBuf {
@@ -536,6 +541,18 @@ pub trait Harness: Send + Sync {
     /// Everything this adapter adds to a launch, listed in one place.
     fn flags(&self) -> &'static [Flag];
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec;
+    /// Builds a launch spec with resolved per-host capability suppression additions (`BCU-07`).
+    /// Built-in adapters override this and delegate [`Self::launch`] here with neutral defaults;
+    /// mock/test adapters inherit this default implementation without adding required fields to
+    /// [`MemberLaunch`].
+    fn launch_with_capabilities(
+        &self,
+        member: &MemberLaunch<'_>,
+        caps: &capabilities::LaunchCapabilities,
+    ) -> LaunchSpec {
+        let _ = caps;
+        self.launch(member)
+    }
     /// Whether the board's MCP server is started in member mode for this harness, so that the
     /// host holds each run as unproven until that server shows it reaches the board. Honoured
     /// only for a harness with MCP support. Off unless an adapter opts in. How long the host

@@ -2,28 +2,45 @@ import { type KeyboardEvent, useEffect, useRef, useState } from "react";
 import type { Bridge } from "../../host/bridge";
 import type { HostIdentityInfo } from "../../host/link";
 import { Dialog } from "../parts";
+import { CapabilitiesSection } from "./CapabilitiesSection";
 import { GlobalRulesSection, useGlobalRules } from "./GlobalRulesSection";
 import { type SaveState, SpecsDefaultsSection } from "./SpecsDefaultsSection";
 
 /** A section of the app's settings. */
-export type SettingsSection = "rules" | "specs";
+export type SettingsSection = "rules" | "specs" | "capabilities";
 
 const SECTIONS: ReadonlyArray<{ id: SettingsSection; title: string }> = [
   { id: "rules", title: "Global rules" },
   { id: "specs", title: "Specs defaults" },
+  { id: "capabilities", title: "Capabilities" },
 ];
 
-/** What a host says it can do when it keeps global rules. */
+/** What a host says it can do when it keeps global rules, and when it keeps capability settings. */
 const GLOBAL_RULES = "global-rules";
+const HOST_CAPABILITIES = "host-capabilities";
+
+/** Whether the host could do this when it was last reached: a brief drop does not make it "too old". */
+function useHostCan(host: HostIdentityInfo | undefined, connected: boolean, capability: string): boolean {
+  const can = Boolean(host?.capabilities.includes(capability));
+  const [could, setCould] = useState(can);
+  useEffect(() => {
+    if (connected) {
+      setCould(can);
+    }
+  }, [connected, can]);
+  return could;
+}
 
 /**
  * Settings (the gear): what the person sets once for a whole host, whatever project is open
- * or none. Two sections, both kept on the host named in the head: Global rules and Specs
- * defaults. The window keys it by machine and connection, so another host starts it afresh.
+ * or none. Three sections, all kept on the host named in the head: Global rules, Specs
+ * defaults and Capabilities. The window keys it by machine and connection, so another host
+ * starts it afresh.
  *
  * A section stays mounted once it has been shown, and the rules' drafts are held here, so
- * nothing typed is lost by looking at the other. Specs defaults are not drawn, and so not
- * read, before they are first shown: what a save sends was read when the person looked.
+ * nothing typed is lost by looking at another. Specs defaults and Capabilities are not drawn,
+ * and so not read, before they are first shown: what a save sends was read when the person
+ * looked.
  *
  * Closing asks first, in the dialog itself. A save already sent is waited for, never offered
  * for discarding: it closes when the host has saved, and stays, on that section with the
@@ -54,26 +71,25 @@ export function AppSettingsDialog({
   onClose: () => void;
 }) {
   const [section, setSection] = useState<SettingsSection>(initialSection);
-  // What the host could do when it was last reached: a brief drop does not make it "too old".
-  const hostHasRules = Boolean(host?.capabilities.includes(GLOBAL_RULES));
-  const [supported, setSupported] = useState(hostHasRules);
-  useEffect(() => {
-    if (connected) {
-      setSupported(hostHasRules);
-    }
-  }, [connected, hostHasRules]);
+  const supported = useHostCan(host, connected, GLOBAL_RULES);
+  const capabilitiesSupported = useHostCan(host, connected, HOST_CAPABILITIES);
 
-  // Read when first shown, not while Global rules is looked at: an old read would be saved back.
-  const [specsShown, setSpecsShown] = useState(initialSection === "specs");
-  if (section === "specs" && !specsShown) {
-    setSpecsShown(true);
+  // Read when first shown, not while another section is looked at: an old read would be saved back.
+  const [shown, setShown] = useState<ReadonlySet<SettingsSection>>(() => new Set([initialSection]));
+  if (!shown.has(section)) {
+    setShown(new Set(shown).add(section));
   }
 
   const rules = useGlobalRules(bridge, supported);
   const unsaved = rules.dirty.length;
-  const rulesSave: SaveState = rules.busy ? "saving" : rules.refusal !== null ? "refused" : "idle";
   const [specsSave, setSpecsSave] = useState<SaveState>("idle");
-  const saveOf = (id: SettingsSection) => (id === "rules" ? rulesSave : specsSave);
+  const [capabilitiesSave, setCapabilitiesSave] = useState<SaveState>("idle");
+  const saves: Record<SettingsSection, SaveState> = {
+    rules: rules.busy ? "saving" : rules.refusal !== null ? "refused" : "idle",
+    specs: specsSave,
+    capabilities: capabilitiesSave,
+  };
+  const saveOf = (id: SettingsSection) => saves[id];
   const saving = SECTIONS.filter((one) => saveOf(one.id) === "saving");
   const pending = saving.length > 0;
 
@@ -121,6 +137,15 @@ export function AppSettingsDialog({
       now.current.onClose();
     }
   });
+
+  // Leaves Settings too: not while a save is sent and not answered.
+  const openMachineSettings = onOpenMachineSettings
+    ? () => {
+        if (!now.current.pending) {
+          onOpenMachineSettings();
+        }
+      }
+    : undefined;
 
   const tabs = useRef<HTMLDivElement>(null);
   // Opened on its section's tab, not on Close: the keyboard goes on from there into the section.
@@ -225,25 +250,29 @@ export function AppSettingsDialog({
       </div>
 
       <div className="settings-tabpanel" role="tabpanel" id="settings-panel-rules" aria-labelledby="settings-tab-rules" hidden={section !== "rules"}>
-        <GlobalRulesSection
-          model={rules}
-          supported={supported}
-          connected={connected}
-          hostLabel={hostLabel}
-          onOpenMachineSettings={
-            onOpenMachineSettings
-              ? () => {
-                  // Leaves Settings too: not while a save is sent and not answered.
-                  if (!now.current.pending) {
-                    onOpenMachineSettings();
-                  }
-                }
-              : undefined
-          }
-        />
+        <GlobalRulesSection model={rules} supported={supported} connected={connected} hostLabel={hostLabel} onOpenMachineSettings={openMachineSettings} />
       </div>
       <div className="settings-tabpanel" role="tabpanel" id="settings-panel-specs" aria-labelledby="settings-tab-specs" hidden={section !== "specs"}>
-        {specsShown ? <SpecsDefaultsSection bridge={bridge} onSaid={onSaid} onSaveState={setSpecsSave} /> : null}
+        {shown.has("specs") ? <SpecsDefaultsSection bridge={bridge} onSaid={onSaid} onSaveState={setSpecsSave} /> : null}
+      </div>
+      <div
+        className="settings-tabpanel"
+        role="tabpanel"
+        id="settings-panel-capabilities"
+        aria-labelledby="settings-tab-capabilities"
+        hidden={section !== "capabilities"}
+      >
+        {shown.has("capabilities") ? (
+          <CapabilitiesSection
+            bridge={bridge}
+            supported={capabilitiesSupported}
+            connected={connected}
+            hostLabel={hostLabel}
+            onOpenMachineSettings={openMachineSettings}
+            onSaid={onSaid}
+            onSaveState={setCapabilitiesSave}
+          />
+        ) : null}
       </div>
     </Dialog>
   );

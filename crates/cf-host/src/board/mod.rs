@@ -1278,6 +1278,15 @@ impl OpenAttention {
     }
 }
 
+/// Per-run capability metadata recorded before pane spawn (`BCU-07`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LaunchedCapabilities {
+    pub harness: String,
+    pub revision: u64,
+    pub effective_browser: cf_proto::HarnessEffectiveIntegration,
+    pub effective_computer: cf_proto::HarnessEffectiveIntegration,
+}
+
 /// What a restart of this host would cut now ([`BoardRuntime::update_readiness`], `UPD-17`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UpdateReadiness {
@@ -1372,6 +1381,12 @@ pub struct BoardRuntime {
     /// projects shows. Held alone: the ledger is read before it is taken, and nothing else is
     /// taken while it is held.
     last_inbox_for_you: Mutex<HashMap<i64, u32>>,
+    /// Per-pane capability snapshot recorded BEFORE a terminal spawns so `caller_effective_browser`
+    /// and the host capabilities status view (`needs_relaunch`) observe its exact launched state.
+    launched_capabilities: Mutex<HashMap<PaneKey, LaunchedCapabilities>>,
+    /// In-memory cache of the most recent local `HostCapabilitiesVerify` run (cleared on settings
+    /// change, config/binary fingerprint drift, engine readiness change, or host restart).
+    verified_capabilities: Mutex<Option<crate::capabilities::VerifiedCapabilitiesCache>>,
 }
 
 /// A member's model as its launch passes it, its effort, and the model as its harness's list
@@ -1479,6 +1494,11 @@ impl BoardRuntime {
         &self.browser
     }
 
+    /// Root folder where per-launch files are written on this host.
+    pub(crate) fn launches_root(&self) -> &Path {
+        &self.cfg.launches_root
+    }
+
     /// Opens a `BoardRuntime` with an explicit `Ledger` and `Clock` (used by fast in-memory unit
     /// tests with `ManualClock`, `ARCH-23`).
     #[cfg(test)]
@@ -1577,6 +1597,8 @@ impl BoardRuntime {
             receipts_pruned_at: std::sync::atomic::AtomicU64::new(NEVER_PRUNED),
             error_streaks: ErrorStreaks::default(),
             last_inbox_for_you: Mutex::new(HashMap::new()),
+            launched_capabilities: Mutex::new(HashMap::new()),
+            verified_capabilities: Mutex::new(None),
             closing: std::sync::atomic::AtomicBool::new(false),
             #[cfg(all(test, unix))]
             unconfirmed_ends: Mutex::new(Vec::new()),
@@ -1585,6 +1607,9 @@ impl BoardRuntime {
             rt,
         };
         let runtime = Arc::new(runtime);
+        runtime.browser.seed_host_env(&runtime.cfg.env);
+        let browser_reconcile_dir = runtime.cfg.env.path("CF4_BROWSER_ROOT").unwrap_or_else(|| runtime.specmint_home());
+        let _ = runtime.browser.reconcile_orphans(&browser_reconcile_dir);
         // A Switch that waited for a turn to end, kept across the host that ended: no terminal
         // runs now, so it is done before anything else (with synchronous off-turn transcript copy
         // and active specs lookup so handovers carry the freshest saved context).
@@ -1703,13 +1728,81 @@ impl BoardRuntime {
         Ok(self.board.ledger().host_capabilities()?)
     }
 
-    /// Atomically updates persisted per-host Browser Use / Computer Use settings.
+    /// Atomically updates persisted per-host Browser Use / Computer Use settings, invalidating any
+    /// cached `HostCapabilitiesVerify` result when settings change.
     pub(crate) fn host_capabilities_set(
         &self,
         browser_use: Option<cf_proto::CapabilityMode>,
         computer_use: Option<cf_proto::CapabilityMode>,
     ) -> Result<cf_proto::HostCapabilitiesSettings, BoardError> {
-        Ok(self.board.ledger().host_capabilities_set(browser_use, computer_use)?)
+        let before = self.board.ledger().host_capabilities().ok();
+        let updated = self.board.ledger().host_capabilities_set(browser_use, computer_use)?;
+        if before.as_ref() != Some(&updated) {
+            self.clear_verified_capabilities();
+        }
+        Ok(updated)
+    }
+
+    /// Clears any in-memory `HostCapabilitiesVerify` cache on this host.
+    pub(crate) fn clear_verified_capabilities(&self) {
+        *self.verified_capabilities.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Reads the in-memory `HostCapabilitiesVerify` cache, if populated since host start.
+    pub(crate) fn verified_capabilities_get(&self) -> Option<crate::capabilities::VerifiedCapabilitiesCache> {
+        self.verified_capabilities.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Stores or clears the in-memory `HostCapabilitiesVerify` cache.
+    pub(crate) fn verified_capabilities_set(&self, cache: Option<crate::capabilities::VerifiedCapabilitiesCache>) {
+        *self.verified_capabilities.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = cache;
+    }
+
+    /// Returns the recorded [`LaunchedCapabilities`] for every currently live or launching
+    /// terminal. Reads `slots()` first and drops it before locking `launched_capabilities` to
+    /// preserve lock ordering and automatically exclude panes that exited asynchronously.
+    pub(crate) fn live_launched_capabilities(&self) -> Vec<LaunchedCapabilities> {
+        let live_keys: HashSet<PaneKey> = self
+            .slots()
+            .iter()
+            .filter(|(_, slot)| slot.live.is_some() || slot.launching_dir.is_some())
+            .map(|(&key, _)| key)
+            .collect();
+        self.launched_capabilities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(key, _)| live_keys.contains(key))
+            .map(|(_, entry)| entry.clone())
+            .collect()
+    }
+
+    /// Returns the effective `BrowserUse` integration recorded before `(member_id, task_id)`'s
+    /// live terminal spawned (or `None` when no live/launching run is registered for that key).
+    /// Drops `slots()` before locking `launched_capabilities` to preserve strict lock ordering.
+    pub(crate) fn caller_effective_browser(
+        &self,
+        member_id: i64,
+        task_id: Option<i64>,
+    ) -> Option<cf_proto::HarnessEffectiveIntegration> {
+        let key = PaneKey { member: member_id, task: task_id };
+        let is_live = self.slots().get(&key).is_some_and(|slot| slot.live.is_some() || slot.launching_dir.is_some());
+        if !is_live {
+            return None;
+        }
+        self.launched_capabilities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .map(|entry| entry.effective_browser)
+    }
+
+    fn record_launched_capabilities(&self, key: PaneKey, launched: LaunchedCapabilities) {
+        self.launched_capabilities.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, launched);
+    }
+
+    fn clear_launched_capabilities(&self, key: PaneKey) {
+        self.launched_capabilities.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
     }
 
     /// What a restart of this host would cut, across all its projects (`UPD-17`). Every live
@@ -1788,6 +1881,7 @@ impl BoardRuntime {
             self.pin_bound_runs(None)
         });
         *self.lived_at_closing.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = self.terminals_that_live();
+        let _ = self.browser.stop_all_sessions();
     }
 
     /// Every terminal that lived when this host began to stop was ended by it, with
@@ -1802,6 +1896,7 @@ impl BoardRuntime {
         for (member_id, terminal) in lived {
             warn_err("member_processes_closed", self.board.ledger().member_processes_closed(member_id, terminal));
         }
+        let _ = self.browser.stop_all_sessions();
     }
 
     /// Each change of a board as it happens: which board, the change's number, and whether

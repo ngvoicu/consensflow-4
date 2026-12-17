@@ -17,6 +17,7 @@ import type { MachinesApi, MachinesState } from "../host/machines";
 import { App } from "./App";
 import { activeInboxItems } from "./InboxBanner";
 import { tipSide } from "./ProjectsSidebar";
+import { setExportSaverForTests } from "./specs/exportBundle";
 import { notRunningWords } from "./words";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -163,6 +164,7 @@ afterEach(() => {
   document.body.replaceChildren();
   localStorage.clear();
   sessionStorage.clear();
+  setExportSaverForTests(null);
   vi.restoreAllMocks();
 });
 
@@ -815,5 +817,132 @@ describe("a tool's tip, in the list that scrolls", () => {
     expect([side("live"), side("shut")]).toEqual(["above", "above"]);
     // Still the style sheet's tip, named on its button.
     expect(tools("shut").map((one) => one.dataset.tip)).toEqual(["Delete", "Archive", "Resume"]);
+  });
+});
+
+describe("Native Specs guard and archived Specs wiring in App", () => {
+  it("guards Delete of a closed project with native specs via Export specs and delete, keeping it intact on cancel", async () => {
+    const at = host([listed("live"), listed("shut", "closed")], ["project-archive", "native-specs"]);
+    const baseRequest = at.link.request;
+    let exportCalls = 0;
+    let removeCalls = 0;
+    at.link.request = async (req) => {
+      if (req.op === "board" && req.project === "shut") {
+        if (req.call.call === "nativeSpecList") {
+          return {
+            kind: "board",
+            reply: {
+              reply: "nativeSpecs",
+              specs: [
+                {
+                  slug: "spec-a",
+                  title: "Spec A",
+                  status: "active",
+                  priority: "high",
+                  objective: "Obj",
+                  progress: { criteriaTotal: 1, criteriaAccepted: 0, criteriaRecheck: 0, tasksTotal: 0, tasksFinished: 0, tasksActive: 0, tasksCancelled: 0 },
+                  createdAtMs: 1_700_000_000_000,
+                  updatedAtMs: 1_700_000_000_000,
+                },
+              ],
+            },
+          };
+        }
+        if (req.call.call === "nativeSpecExport") {
+          exportCalls += 1;
+          return {
+            kind: "board",
+            reply: {
+              reply: "nativeSpecExport",
+              bundle: {
+                projectSlug: "shut",
+                exportedAtMs: 1_700_000_000_000,
+                specCount: 1,
+                files: [{ path: "spec-a/SPEC.md", content: "# Spec A\n" }],
+              },
+            },
+          };
+        }
+        if (req.call.call === "projectRemove") {
+          removeCalls += 1;
+        }
+      }
+      return baseRequest(req);
+    };
+
+    setExportSaverForTests(async () => ({ ok: false, cancelled: true }));
+    await mount(at);
+    await press(button("Delete shut"));
+    const dialog = document.querySelector<HTMLElement>("dialog")!;
+    expect(dialog.querySelector(".remove-specs-warning")?.textContent).toContain("1 host-stored native spec");
+    const exportDeleteBtn = all<HTMLButtonElement>(".dialog-actions button", dialog).find(
+      (b) => b.textContent === "Export specs and delete",
+    );
+    expect(exportDeleteBtn).toBeDefined();
+
+    await press(exportDeleteBtn!, false);
+    expect(exportCalls).toBe(1);
+    expect(removeCalls).toBe(0);
+    expect(dialog.textContent).toContain("Export was cancelled");
+    expect(groups()).toEqual(["active: live", "closed: shut"]);
+  });
+
+  it("opens Specs dialog in read-only archived mode when viewing an archived project", async () => {
+    const at = host([listed("old", "archived")], ["project-archive", "native-specs"]);
+    const baseRequest = at.link.request;
+    at.link.request = async (req) => {
+      if (req.op === "board" && req.call.call === "nativeSpecList") {
+        return {
+          kind: "board",
+          reply: {
+            reply: "nativeSpecs",
+            specs: [
+              {
+                slug: "spec-arch",
+                title: "Archived Spec",
+                status: "active",
+                priority: "medium",
+                objective: "Read-only",
+                progress: { criteriaTotal: 1, criteriaAccepted: 0, criteriaRecheck: 0, tasksTotal: 0, tasksFinished: 0, tasksActive: 0, tasksCancelled: 0 },
+                createdAtMs: 1_700_000_000_000,
+                updatedAtMs: 1_700_000_000_000,
+              },
+            ],
+          },
+        };
+      }
+      if (req.op === "board" && req.call.call === "nativeSpecGet") {
+        return {
+          kind: "board",
+          reply: {
+            reply: "nativeSpec",
+            spec: {
+              slug: "spec-arch",
+              title: "Archived Spec",
+              status: "active",
+              priority: "medium",
+              objective: "Read-only",
+              bodyMd: "Details.",
+              milestones: [],
+              criteria: [{ seq: 1, text: "Check", accepted: false, updatedAtMs: 1_700_000_000_000 }],
+              linkedTasks: [],
+              linkedMemory: [],
+              progress: { criteriaTotal: 1, criteriaAccepted: 0, criteriaRecheck: 0, tasksTotal: 0, tasksFinished: 0, tasksActive: 0, tasksCancelled: 0 },
+              createdAtMs: 1_700_000_000_000,
+              updatedAtMs: 1_700_000_000_000,
+            },
+          },
+        };
+      }
+      return baseRequest(req);
+    };
+
+    await mount(at);
+    const specsBtn = all<HTMLButtonElement>(".command-bar button").find((b) => b.textContent === "Specs")!;
+    await press(specsBtn, false);
+    const dialog = document.querySelector<HTMLElement>("dialog")!;
+    expect(dialog.querySelector(".ns-archived-banner")?.textContent).toContain("read-only");
+    expect(dialog.querySelector<HTMLButtonElement>("button.ns-pause-btn")?.disabled).toBe(true);
+    expect(dialog.querySelector<HTMLButtonElement>("button.ns-criterion-btn")?.disabled).toBe(true);
   });
 });

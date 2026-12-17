@@ -58,7 +58,7 @@ impl Reader {
     }
 }
 
-fn state_word(state: TaskState) -> &'static str {
+pub(crate) fn state_word(state: TaskState) -> &'static str {
     match state {
         TaskState::Backlog => "backlog",
         TaskState::Queued => "queued",

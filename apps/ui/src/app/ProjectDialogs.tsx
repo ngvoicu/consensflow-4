@@ -9,7 +9,7 @@ export { LoginTerminalDialog } from "./dialogs/LoginTerminalDialog";
 export { MemberFields, RoleAndTier } from "./dialogs/MemberFields";
 export { NewProjectDialog } from "./dialogs/NewProjectDialog";
 export { ProjectSettingsDialog } from "./dialogs/ProjectSettingsDialog";
-export { RemoveProjectDialog } from "./dialogs/RemoveProjectDialog";
+export { RemoveProjectDialog } from "./specs/RemoveProjectWithSpecsDialog";
 export { RenameDialog } from "./dialogs/RenameDialog";
 export { SpecsDialog } from "./dialogs/SpecsDialog";
 export { SpecsSection } from "./dialogs/SpecsSection";

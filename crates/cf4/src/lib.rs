@@ -94,6 +94,8 @@ fn apply_text_source(invocation: &mut Invocation, cwd: &Path, input: &mut dyn Bu
             BoardCall::MemorySave { summary, .. } => {
                 *summary = Some(require_non_empty("the memory summary")?);
             }
+            BoardCall::NativeSpecCreate { body_md, .. } => *body_md = require_non_empty("the spec's body")?,
+            BoardCall::NativeSpecUpdate { body_md, .. } => *body_md = Some(require_non_empty("the spec's body")?),
             _ => {}
         }
     }
@@ -1020,6 +1022,15 @@ async fn hook_asks(line: &Line, quiet: bool) -> Option<String> {
     }
 }
 
+/// `cf4 spec export --out <dir> --json`: the export's reply as `--json` prints it, with the folder
+/// it was written under (`writtenTo`).
+fn export_written_json(bundle: &cf_proto::SpecExportBundle, dir: &Path) -> String {
+    let reply = BoardReply::NativeSpecExport { bundle: bundle.clone() };
+    let mut value = serde_json::to_value(&reply).unwrap_or_default();
+    value["writtenTo"] = serde_json::Value::String(dir.to_string_lossy().into_owned());
+    serde_json::to_string_pretty(&value).unwrap_or_default() + "\n"
+}
+
 /// A reply as `--json` prints it. The board leaves out each task's `brief` and `result`, which
 /// `cf4 task show <T-n>` gives in full: the whole board of a long project is otherwise hundreds of
 /// kilobytes (`btb` #1). What is left still reads as a [`BoardReply`].
@@ -1545,6 +1556,39 @@ pub fn run(
                 Ok((call, reply)) => {
                     let _ = write!(out, "{}", show(&call, &reply));
                     0
+                }
+                Err(why) => {
+                    let _ = write!(err, "{}", failed(&why));
+                    1
+                }
+            }
+        }
+        Command::SpecExport { ref slug, ref dir } => {
+            let call = BoardCall::NativeSpecExport { slug: slug.clone() };
+            match ask(call.clone(), None) {
+                Ok(BoardReply::NativeSpecExport { bundle }) => {
+                    let dir = cwd.join(dir);
+                    if let Err(why) = specs_cmd::write_export(&bundle, &dir) {
+                        let not_written = catalog::CatalogError::new(catalog::CatalogError::EXPORT_NOT_WRITTEN, why);
+                        let _ = write!(
+                            err,
+                            "{}",
+                            render::call_failed(&not_written, caller_role.is_some(), invocation.json)
+                        );
+                        return 1;
+                    }
+                    let shown = if invocation.json {
+                        export_written_json(&bundle, &dir)
+                    } else {
+                        specs_cmd::render_spec_export_written(&bundle, &dir)
+                    };
+                    let _ = write!(out, "{shown}");
+                    0
+                }
+                // Anything but a bundle is said as it came, and nothing is written.
+                Ok(reply) => {
+                    let _ = write!(err, "{}", show(&call, &reply));
+                    1
                 }
                 Err(why) => {
                     let _ = write!(err, "{}", failed(&why));
@@ -2537,6 +2581,115 @@ mod tests {
             assert_eq!(made.get(), 1);
             assert_eq!(all(&mut heard).len(), 2, "{call:?}: same host_id should retry cleanly");
         }
+    }
+
+    /// Every Native Spec call, the three that only look first (`[NS-02]`, `[NS-04]`).
+    fn native_spec_calls() -> (Vec<BoardCall>, Vec<BoardCall>) {
+        use cf_proto::{NativeSpecPriority, NativeSpecStatus};
+        let s = || "native-specs".to_owned();
+        let reads = vec![
+            BoardCall::NativeSpecList { status: None },
+            BoardCall::NativeSpecGet { slug: s() },
+            BoardCall::NativeSpecExport { slug: None },
+        ];
+        let writes = vec![
+            BoardCall::NativeSpecCreate {
+                slug: s(),
+                title: s(),
+                priority: NativeSpecPriority::High,
+                objective: String::new(),
+                body_md: String::new(),
+                milestones: Vec::new(),
+                criteria: Vec::new(),
+            },
+            BoardCall::NativeSpecUpdate {
+                slug: s(),
+                title: None,
+                priority: None,
+                objective: Some(s()),
+                body_md: None,
+                milestones: None,
+                criteria: None,
+                recheck_seqs: vec![1],
+            },
+            BoardCall::NativeSpecSetStatus { slug: s(), status: NativeSpecStatus::Paused },
+            BoardCall::NativeSpecCriterionAccept { slug: s(), seq: 1, accepted: true },
+            BoardCall::NativeSpecLinkTask { slug: s(), task_id: "T-1".to_owned() },
+            BoardCall::NativeSpecUnlinkTask { slug: s(), task_id: "T-1".to_owned() },
+            BoardCall::NativeSpecLinkMemory { slug: s(), handle: "M-1".to_owned() },
+            BoardCall::NativeSpecUnlinkMemory { slug: s(), handle: "M-1".to_owned() },
+        ];
+        (reads, writes)
+    }
+
+    /// `[NS-02]`: a Native Spec call goes only to a host that has native specs, checked before it
+    /// is sent and again before a call closed under is sent once more. The eight that change specs
+    /// carry an `op_id`, the same when sent again; the three that only look carry none.
+    #[tokio::test]
+    async fn native_spec_calls_need_the_capability_and_only_their_writes_carry_an_op_id() {
+        const SPECS: &[&str] = &[cf_proto::NATIVE_SPECS_CAPABILITY];
+        let (reads, writes) = native_spec_calls();
+        let every = || reads.iter().chain(&writes);
+        // A host from before native specs is sent nothing.
+        let (line, _, mut heard) = line_advertising((Does::Answers, &[]), (Does::Answers, &[])).await;
+        for call in every() {
+            let err = within_typed(&line, call.clone()).await.unwrap_err();
+            assert_eq!(err.code(), "HOST_UNSUPPORTED", "{call:?}");
+            assert!(err.message().contains("native specs") && err.message().contains("nothing was sent"), "{err:?}");
+        }
+        assert!(all(&mut heard).is_empty());
+        // A host that has them: a write with an `op_id`, a read with none.
+        let (line, _, mut heard) = line_advertising((Does::Answers, SPECS), (Does::Answers, SPECS)).await;
+        for call in every() {
+            assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
+            let sent = all(&mut heard);
+            let [HostRequest::Board { call: sent, op_id, .. }] = &sent[..] else { panic!("{sent:?}") };
+            assert_eq!(sent, call);
+            assert_eq!(op_id.is_some(), writes.contains(call), "{call:?}");
+        }
+        // Closed under, and reached again on a host that no longer has them: not sent again.
+        for call in every() {
+            let (line, made, mut heard) = line_advertising((Does::Drops, SPECS), (Does::Answers, &[])).await;
+            let err = within_typed(&line, call.clone()).await.unwrap_err();
+            assert_eq!(err.code(), "HOST_UNSUPPORTED", "{call:?}");
+            assert!(err.message().contains("no longer supports native specs"), "{err:?}");
+            assert_eq!((made.get(), all(&mut heard).len()), (1, 1), "{call:?}");
+        }
+        // Closed under, on the same host with them: sent once more, as it was.
+        for call in every() {
+            let (line, _, mut heard) = line_advertising((Does::Drops, SPECS), (Does::Answers, SPECS)).await;
+            assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
+            let sent = all(&mut heard);
+            assert_eq!(sent.len(), 2, "{call:?}");
+            assert_eq!(sent[0], sent[1], "{call:?}: the same call, the same op_id");
+        }
+    }
+
+    /// A spec's body read from stdin or a file is what is sent; read empty, nothing is sent.
+    #[test]
+    fn a_specs_body_from_stdin_or_a_file_is_what_is_sent() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("body.md"), "## Design\n\n```mermaid\ngraph TD; A-->B\n```\n").unwrap();
+        let read = |line: &[&str], stdin: &str| -> Result<BoardCall, String> {
+            let words: Vec<String> = line.iter().map(|w| (*w).to_owned()).collect();
+            let mut invocation = args::parse(&words, tmp.path())?;
+            apply_text_source(&mut invocation, tmp.path(), &mut std::io::Cursor::new(stdin.as_bytes().to_vec()))?;
+            match invocation.command {
+                Command::Call(call) => Ok(call),
+                other => Err(format!("{other:?}")),
+            }
+        };
+        let created = read(&["spec", "create", "native-specs", "--title", "T", "--file", "body.md"], "").unwrap();
+        assert!(
+            matches!(&created, BoardCall::NativeSpecCreate { body_md, .. } if body_md == "## Design\n\n```mermaid\ngraph TD; A-->B\n```"),
+            "{created:?}"
+        );
+        let updated = read(&["spec", "update", "native-specs", "--body", "-"], "Line one.\nLine two.\n").unwrap();
+        assert!(
+            matches!(&updated, BoardCall::NativeSpecUpdate { body_md: Some(body), .. } if body == "Line one.\nLine two."),
+            "{updated:?}"
+        );
+        assert!(read(&["spec", "update", "native-specs", "--body", "-"], " \n").unwrap_err().contains("empty"));
     }
 
     /// One call on `line`, failing the test rather than hanging it; a failure as its words.

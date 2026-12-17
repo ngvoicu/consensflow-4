@@ -216,6 +216,76 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
             what: "Save an explicit project-scoped CF4 Memory entry (plain-text summary <= 1024 bytes; keep secrets and diagnostics out).",
         });
     }
+    // Native Specs: every member reads them on demand; the Chief and leads keep them.
+    out.push(Command {
+        op: "spec_list",
+        cli: "cf4 spec list [--status active|paused|completed|archived]",
+        what: "List this project's specs with progress derived from their criteria and linked tasks.",
+    });
+    out.push(Command {
+        op: "spec_get",
+        cli: "cf4 spec get <slug>",
+        what: "Read one spec: objective, milestones, acceptance criteria, body, linked tasks and memory.",
+    });
+    if role.coordinates() {
+        out.extend([
+            Command {
+                op: "spec_create",
+                cli: "cf4 spec create <slug> --title \"<title>\" [--priority high|medium|low] [--objective \"<text>\"] [--body \"<markdown>\" | --body - | --file <path>] [--criterion \"<text>\" ...] [--milestone \"<id>:<title>[:<status>[:<summary>]]\" ...]",
+                what: "Create a spec when one adds value (simple tasks need none); several may be active at once.",
+            },
+            Command {
+                op: "spec_update",
+                cli: "cf4 spec update <slug> [--title ...] [--priority ...] [--objective ...] [--body ... | --file <path>] [--criterion \"[<n>:]<text>\" ...] [--milestone ...] [--recheck <n,n>]",
+                what: "Change a spec. Criteria or milestones given replace the whole list (keep a criterion by its number); a changed criterion, and any you name as affected, is flagged for recheck.",
+            },
+            Command {
+                op: "spec_pause",
+                cli: "cf4 spec pause <slug>",
+                what: "Pause a spec: its linked tasks not yet started are held; running work finishes.",
+            },
+            Command {
+                op: "spec_resume",
+                cli: "cf4 spec resume <slug>",
+                what: "Resume a spec: held linked tasks start once their needs are met; cancelled work stays cancelled.",
+            },
+            Command {
+                op: "spec_status",
+                cli: "cf4 spec status <slug> <active|paused|completed|archived>",
+                what: "Set a spec's status.",
+            },
+            Command {
+                op: "spec_accept",
+                cli: "cf4 spec accept <slug> <n> [--undo]",
+                what: "Explicitly accept a criterion, or withdraw it; finishing a task never accepts one.",
+            },
+            Command {
+                op: "spec_link_task",
+                cli: "cf4 spec link-task <slug> <T-n>",
+                what: "Link a task to a spec (a paused spec holds it).",
+            },
+            Command {
+                op: "spec_unlink_task",
+                cli: "cf4 spec unlink-task <slug> <T-n>",
+                what: "Unlink a task from a spec.",
+            },
+            Command {
+                op: "spec_link_memory",
+                cli: "cf4 spec link-memory <slug> <M-n>",
+                what: "Link a CF4 Memory decision or evidence to a spec.",
+            },
+            Command {
+                op: "spec_unlink_memory",
+                cli: "cf4 spec unlink-memory <slug> <M-n>",
+                what: "Unlink a CF4 Memory entry from a spec.",
+            },
+            Command {
+                op: "spec_export",
+                cli: "cf4 spec export [<slug>] [--out <dir>]",
+                what: "Export one spec, or all, as portable Markdown.",
+            },
+        ]);
+    }
     out
 }
 

@@ -476,8 +476,20 @@ impl Harness for Muse {
     }
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+        self.launch_with_capabilities(member, &crate::capabilities::LaunchCapabilities::default())
+    }
+
+    fn launch_with_capabilities(
+        &self,
+        member: &MemberLaunch<'_>,
+        caps: &crate::capabilities::LaunchCapabilities,
+    ) -> LaunchSpec {
         let mut args = Vec::new();
         let mut env = member.agent_env.to_vec();
+        if caps.muse.disable_experimental_cua {
+            env.retain(|(name, _)| name != "MUSE_EXPERIMENTAL_CUA");
+            env.push(("MUSE_EXPERIMENTAL_CUA".to_owned(), "0".to_owned()));
+        }
         // Muse Code names the session, and the board's `cf4` command and server are told which
         // variable holds that name. `cf4` compares it with the thread's, whichever is the root's.
         let from = ("CF4_SESSION_FROM".to_owned(), SESSION_IN_ENV.to_owned());
@@ -768,6 +780,19 @@ mod tests {
             // After -- the same word is a prompt, even if resume later drops it.
             assert_eq!(count(&["--".to_owned(), disable.to_owned()], true), 1);
         }
+    }
+
+    #[test]
+    fn capability_sets_muse_experimental_cua_zero_without_duplicating() {
+        let mut caps = crate::capabilities::LaunchCapabilities::default();
+        caps.muse.disable_experimental_cua = true;
+        let agent_env = vec![("MUSE_EXPERIMENTAL_CUA".to_owned(), "1".to_owned())];
+        let mut member = crate::tests::member_launch(&[], false);
+        member.agent_env = &agent_env;
+        let spec = Muse.launch_with_capabilities(&member, &caps);
+        let vals: Vec<&str> =
+            spec.env.iter().filter(|(k, _)| k == "MUSE_EXPERIMENTAL_CUA").map(|(_, v)| v.as_str()).collect();
+        assert_eq!(vals, ["0"]);
     }
 
     #[test]

@@ -372,7 +372,18 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["inbox_read", "role_read", "task_show", "task_finish", "ask", "say", "memory_search", "memory_save"]
+            [
+                "inbox_read",
+                "role_read",
+                "task_show",
+                "task_finish",
+                "ask",
+                "say",
+                "memory_search",
+                "memory_save",
+                "spec_list",
+                "spec_get"
+            ]
         );
         let say = &answers[1]["result"]["tools"][5]["description"];
         assert!(say.as_str().unwrap().contains(cf_engine::text::NOTES_GO), "{say}");
@@ -732,6 +743,19 @@ mod tests {
                 "say",
                 "memory_search",
                 "memory_save",
+                "spec_list",
+                "spec_get",
+                "spec_create",
+                "spec_update",
+                "spec_pause",
+                "spec_resume",
+                "spec_status",
+                "spec_accept",
+                "spec_link_task",
+                "spec_unlink_task",
+                "spec_link_memory",
+                "spec_unlink_memory",
+                "spec_export",
             ]
         );
         // The Chief holds no task: it is not offered a way to finish one.
@@ -781,6 +805,19 @@ mod tests {
                 "say",
                 "memory_search",
                 "memory_save",
+                "spec_list",
+                "spec_get",
+                "spec_create",
+                "spec_update",
+                "spec_pause",
+                "spec_resume",
+                "spec_status",
+                "spec_accept",
+                "spec_link_task",
+                "spec_unlink_task",
+                "spec_link_memory",
+                "spec_unlink_memory",
+                "spec_export",
             ]
         );
         assert_eq!(lead[1]["result"]["isError"], true);

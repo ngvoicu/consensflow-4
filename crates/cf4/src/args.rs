@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 
 use cf_proto::{
     BoardCall, BoardTaskFilter, MemberRole, MemoryAttempt, MemoryBasis, MemoryContribution, MemoryKind,
-    MemoryLimitation, MemoryTopic, MemoryVerdict, TaskOutcome, Tier,
+    MemoryLimitation, MemoryTopic, MemoryVerdict, NativeSpecStatus, TaskOutcome, Tier,
 };
+
+use crate::specs_cmd;
 
 pub const USAGE: &str = "\
 cf4: the ConsensFlow board from the command line
@@ -39,6 +41,12 @@ For an agent on the team
                                       save an explicit project-scoped CF4 Memory entry (plain-text summary
                                       at most 1024 UTF-8 bytes; keep secrets, tokens, and provider
                                       quota/diagnostics out; Counsel cannot publish)
+  cf4 spec list [--status active|paused|completed|archived]
+                                      this project's specs, with progress derived from their
+                                      criteria and linked tasks
+  cf4 spec get <slug>                 one spec: objective, milestones, criteria (accepted or to
+                                      recheck), body, linked tasks and linked memory; a blind
+                                      task sees its neutral objective and criteria alone
   cf4 ask [T-n] [\"<question>\"|-|--file <path>]
                                       ask whoever gave you your work (the Chief asks the
                                       person); a lead names the feature it is about when one
@@ -132,6 +140,36 @@ For the Chief, a lead, and for you
                                       turn or at once with --now. Only the Chief or the user
                                       switches a lead's seat. A lead may move a worker only
                                       while that worker holds a task the lead owns
+  cf4 spec create <slug> --title \"<title>\" [--priority high|medium|low] [--objective \"<text>\"]
+                  [--body \"<markdown>\"|- | --file <path>] [--criterion \"<text>\" ...]
+                  [--milestone \"<id>:<title>[:<status>[:<summary>]]\" ...]
+                                      a spec, when one adds value (simple tasks need none);
+                                      several may be active at once. Criteria are numbered
+                                      1, 2, … in order; --criterion and --milestone repeat
+  cf4 spec update <slug> [--title ...] [--priority ...] [--objective ...] [--body ...|- | --file <path>]
+                  [--criterion \"[<n>:]<text>\" ...] [--milestone ...] [--recheck <n,n>]
+                                      change a spec. Criteria or milestones given replace the
+                                      whole list: keep criterion n with \"<n>:<text>\" (one left
+                                      out is removed); a changed text is flagged for recheck,
+                                      others keep their acceptance; --recheck flags unchanged
+                                      criteria the change affects
+  cf4 spec pause <slug>               hold its linked tasks that have not started (queued
+                                      ones too); running work finishes, planning goes on
+  cf4 spec resume <slug>              its held tasks start once their needs are met and no
+                                      other linked spec is paused; cancelled work stays so
+  cf4 spec status <slug> <active|paused|completed|archived>
+  cf4 spec accept <slug> <n> [--undo|--unaccept]
+                                      accept criterion n explicitly (--undo withdraws it);
+                                      finishing a task never accepts one
+  cf4 spec link-task <slug> <T-n>     link a task (a paused spec holds it); unlink-task
+                                      takes it off
+  cf4 spec link-memory <slug> <M-n>   link a CF4 Memory decision or evidence; unlink-memory
+                                      takes it off
+  cf4 spec export [<slug>] [--out <dir>]
+                                      one spec, or all, as portable Markdown: printed, or
+                                      written under <dir> once every path in it is checked;
+                                      never over a file or through a link already there, so
+                                      export again into a fresh folder
 
 For the Chief, and for you
   cf4 task check <T-n> [--outcome success|partial|blocked]
@@ -352,6 +390,12 @@ pub enum Command {
     RemoteStart {
         machine: String,
     },
+    /// `cf4 spec export [<slug>] --out <dir>`: the portable bundle, written under `dir` (relative
+    /// to the folder `cf4` runs in) once every path in it is checked, never over what is there.
+    SpecExport {
+        slug: Option<String>,
+        dir: PathBuf,
+    },
     Call(BoardCall),
 }
 
@@ -461,11 +505,66 @@ const EVERYWHERE_SWITCHES: &[&str] = &["--json"];
 #[derive(Clone, Copy, Default)]
 struct Shape {
     values: &'static [&'static str],
+    /// Those of `values` that may be given more than once, each time adding one more.
+    repeatable: &'static [&'static str],
     switches: &'static [&'static str],
     text_from: Option<usize>,
     /// True when the word at `text_from` may be an optional task ID (`T-<n>`), so an option
     /// directly after that task ID precedes the free text rather than standing inside it.
     optional_task_before_text: bool,
+    /// Set for a command whose words may be private (`cf4 spec`): nothing written on its line
+    /// is said back in an error, and the command is named so.
+    said_as: Option<&'static str>,
+}
+
+/// Every `cf4 spec` command, as it is named back in an error.
+const SPEC_COMMANDS: &[&str] = &[
+    "spec list",
+    "spec get",
+    "spec create",
+    "spec update",
+    "spec pause",
+    "spec resume",
+    "spec status",
+    "spec accept",
+    "spec link-task",
+    "spec unlink-task",
+    "spec link-memory",
+    "spec unlink-memory",
+    "spec export",
+];
+
+/// What `cf4 spec <command>` takes. Named back as written only when it is one of
+/// [`SPEC_COMMANDS`]; as `spec` otherwise.
+fn spec_shape(verb: &[&str]) -> Shape {
+    let written = verb.join(" ");
+    let said_as = SPEC_COMMANDS.iter().copied().find(|command| *command == written).unwrap_or("spec");
+    let shape = match said_as {
+        "spec list" => Shape { values: &["--status"], ..Shape::default() },
+        "spec create" => Shape {
+            values: &["--title", "--priority", "--objective", "--body", "--file", "--criterion", "--milestone"],
+            repeatable: &["--criterion", "--milestone"],
+            ..Shape::default()
+        },
+        "spec update" => Shape {
+            values: &[
+                "--title",
+                "--priority",
+                "--objective",
+                "--body",
+                "--file",
+                "--criterion",
+                "--milestone",
+                "--recheck",
+            ],
+            repeatable: &["--criterion", "--milestone"],
+            ..Shape::default()
+        },
+        "spec accept" => Shape { switches: &["--undo", "--unaccept"], ..Shape::default() },
+        "spec export" => Shape { values: &["--out"], ..Shape::default() },
+        _ => Shape::default(),
+    };
+    Shape { said_as: Some(said_as), ..shape }
 }
 
 fn shape_of(verb: &[&str]) -> Shape {
@@ -572,6 +671,7 @@ fn shape_of(verb: &[&str]) -> Shape {
         ["specs", "set"] => {
             Shape { values: &["--folder", "--variant"], switches: &["--on", "--off"], ..Shape::default() }
         }
+        ["spec", ..] => spec_shape(verb),
         ["project", "specs"] => {
             Shape { values: &["--folder", "--variant"], switches: &["--on", "--off", "--follow"], ..Shape::default() }
         }
@@ -659,6 +759,7 @@ impl Line {
     }
 
     fn read_as(args: &[String], shape: Shape, written: &str) -> Result<Self, String> {
+        let written = shape.said_as.unwrap_or(written);
         let mut line =
             Line { options: Vec::new(), switches: Vec::new(), help: false, words: Vec::new(), after: Vec::new() };
         // One of the command's own options that stood after its free text had begun, and
@@ -704,11 +805,12 @@ impl Line {
             // A switch takes no value. One written with one is most likely the beginning of
             // a quoted text (`'--help=warnings now lists …'`): it is not run as the switch,
             // and how to write it as text is said.
-            let no_value = |switch: &str| {
-                format!(
+            let no_value = |switch: &str| match shape.said_as {
+                Some(_) => format!("{switch} takes no value: cf4 {written} takes it alone"),
+                None => format!(
                     "{switch} takes no value. If {word:?} is text, put it after --: cf4 \
                      {written} -- <text>"
-                )
+                ),
             };
             if name == "--help" {
                 if joined.is_some() {
@@ -722,7 +824,7 @@ impl Line {
                     Some(value) => value.to_owned(),
                     None => rest.next().ok_or_else(|| format!("{option} needs a value"))?.clone(),
                 };
-                if line.options.iter().any(|(given, _)| *given == option) {
+                if line.options.iter().any(|(given, _)| *given == option) && !shape.repeatable.contains(&option) {
                     return Err(format!("{option} is given twice"));
                 }
                 line.options.push((option, value));
@@ -736,6 +838,8 @@ impl Line {
                 }
                 line.switches.push(switch);
                 switch
+            } else if shape.said_as.is_some() {
+                return Err(format!("cf4 {written} has no option by that name"));
             } else {
                 return Err(format!(
                     "{name} is not an option of cf4 {written}. If it is a word of the text, \
@@ -764,6 +868,19 @@ impl Line {
         Some(self.options.remove(at).1)
     }
 
+    /// Takes every value of a repeatable option, in the order given.
+    fn every(&mut self, name: &str) -> Vec<String> {
+        let mut taken = Vec::new();
+        self.options.retain(|(given, value)| {
+            let this = *given == name;
+            if this {
+                taken.push(value.clone());
+            }
+            !this
+        });
+        taken
+    }
+
     /// Takes a switch, and says whether it was given.
     fn switch(&mut self, name: &str) -> bool {
         match self.switches.iter().position(|given| *given == name) {
@@ -784,12 +901,12 @@ impl Line {
     /// the command's name. Never run as the command with "--help" for its text.
     fn asks_for_help(&self) -> bool {
         let named = match self.words.first().map(String::as_str) {
-            Some("project" | "team" | "task" | "host" | "memory") => 2,
+            Some("project" | "team" | "task" | "host" | "memory" | "spec") => 2,
             _ => 1,
         };
         self.help
             || (self.after.is_empty()
-                && self.words.len() == named + 1
+                && (2..=named + 1).contains(&self.words.len())
                 && self.words.last().is_some_and(|word| word == "-h"))
     }
 }
@@ -821,6 +938,14 @@ fn no_more(words: &[String], most: usize, written: &str) -> Result<(), String> {
     }
 }
 
+/// As [`no_more`], for `cf4 spec`, which says back nothing written.
+fn no_more_of_a_spec(words: &[String], most: usize, written: &str) -> Result<(), String> {
+    if words.len() > most {
+        return Err(format!("cf4 {written} takes nothing more: a word would have been left unread"));
+    }
+    Ok(())
+}
+
 fn parse_text_or_source(
     before: &[String],
     after: &[String],
@@ -848,20 +973,31 @@ fn parse_text_or_source(
     }
 }
 
-fn parse_brief_or_source(brief: Option<String>, file: Option<String>) -> Result<(String, Option<TextSource>), String> {
-    if brief.is_some() && file.is_some() {
-        return Err("pass --brief or --file, not both".to_owned());
+/// A command's text given with `flag`: inline, from stdin (`flag -`), or from `--file <path>`;
+/// never two of them. Text read from stdin or a file is read before the call is sent.
+fn text_option_or_source(
+    flag: &str,
+    inline: Option<String>,
+    file: Option<String>,
+) -> Result<(Option<String>, Option<TextSource>), String> {
+    if inline.is_some() && file.is_some() {
+        return Err(format!("pass {flag} or --file, not both"));
     }
     if let Some(path) = file {
         if path.trim().is_empty() {
             return Err("--file needs a path".to_owned());
         }
-        return Ok((String::new(), Some(TextSource::File(PathBuf::from(path)))));
+        return Ok((None, Some(TextSource::File(PathBuf::from(path)))));
     }
-    if brief.as_deref() == Some("-") {
-        return Ok((String::new(), Some(TextSource::Stdin)));
+    if inline.as_deref() == Some("-") {
+        return Ok((None, Some(TextSource::Stdin)));
     }
-    Ok((brief.unwrap_or_default(), None))
+    Ok((inline, None))
+}
+
+fn parse_brief_or_source(brief: Option<String>, file: Option<String>) -> Result<(String, Option<TextSource>), String> {
+    let (brief, source) = text_option_or_source("--brief", brief, file)?;
+    Ok((brief.unwrap_or_default(), source))
 }
 
 fn parse_task_id_list(raw: Option<String>, flag: &str) -> Result<Option<Vec<String>>, String> {
@@ -922,23 +1058,23 @@ fn memory_verdict_of(word: Option<String>) -> Result<Option<MemoryVerdict>, Stri
     .transpose()
 }
 
-fn parse_summary_or_source(
-    summary: Option<String>,
-    file: Option<String>,
-) -> Result<(Option<String>, Option<TextSource>), String> {
-    if summary.is_some() && file.is_some() {
-        return Err("pass --summary or --file, not both".to_owned());
+/// What `cf4 spec` takes after its name.
+fn spec_commands() -> String {
+    let commands = SPEC_COMMANDS.iter().map(|command| command.trim_start_matches("spec "));
+    commands.collect::<Vec<_>>().join(", ")
+}
+
+/// The spec a `cf4 spec` command names after its verb.
+fn spec_slug(words: &[String]) -> Result<String, String> {
+    specs_cmd::slug_of(one(words, 2, "the spec's slug")?)
+}
+
+/// Each of a repeatable option's values read by `read`; `None` when it was not given at all.
+fn given<T>(values: Vec<String>, read: impl Fn(&str) -> Result<T, String>) -> Result<Option<Vec<T>>, String> {
+    if values.is_empty() {
+        return Ok(None);
     }
-    if let Some(path) = file {
-        if path.trim().is_empty() {
-            return Err("--file needs a path".to_owned());
-        }
-        return Ok((None, Some(TextSource::File(PathBuf::from(path)))));
-    }
-    if summary.as_deref() == Some("-") {
-        return Ok((None, Some(TextSource::Stdin)));
-    }
-    Ok((summary, None))
+    values.iter().map(|value| read(value)).collect::<Result<_, _>>().map(Some)
 }
 
 fn parse_task_memory_flags(line: &mut Line) -> Result<Option<MemoryContribution>, String> {
@@ -1727,7 +1863,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                     .option("--topic")
                     .ok_or("say the memory topic: --topic <requirement|choice|change|risk|test|gap>")?,
             )?;
-            let (summary, src) = parse_summary_or_source(line.option("--summary"), line.option("--file"))?;
+            let (summary, src) = text_option_or_source("--summary", line.option("--summary"), line.option("--file"))?;
             text_source = src;
             let basis = memory_basis_of(line.option("--basis"))?;
             let limitation = memory_limitation_of(line.option("--limitation"))?;
@@ -1747,6 +1883,124 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 supersedes,
             })
         }
+        ["spec"] => return Err(format!("cf4 spec takes one of: {}", spec_commands())),
+        ["spec", "list"] => {
+            no_more_of_a_spec(&all, 2, &written)?;
+            let status = line.option("--status").map(|word| specs_cmd::status_of(&word)).transpose()?;
+            Command::Call(BoardCall::NativeSpecList { status })
+        }
+        ["spec", "get"] => {
+            no_more_of_a_spec(&all, 3, &written)?;
+            Command::Call(BoardCall::NativeSpecGet { slug: spec_slug(&all)? })
+        }
+        ["spec", "create"] => {
+            no_more_of_a_spec(&all, 3, &written)?;
+            let slug = spec_slug(&all)?;
+            let title =
+                specs_cmd::title_of(&line.option("--title").ok_or("say the spec's title: --title \"<title>\"")?)?;
+            let priority = line.option("--priority").map(|word| specs_cmd::priority_of(&word)).transpose()?;
+            let objective = line.option("--objective").unwrap_or_default();
+            let (body_md, src) = text_option_or_source("--body", line.option("--body"), line.option("--file"))?;
+            text_source = src;
+            let criteria = given(line.every("--criterion"), specs_cmd::new_criterion)?.unwrap_or_default();
+            let milestones = given(line.every("--milestone"), specs_cmd::milestone_of)?.unwrap_or_default();
+            Command::Call(BoardCall::NativeSpecCreate {
+                slug,
+                title,
+                priority: priority.unwrap_or_default(),
+                objective,
+                body_md: body_md.unwrap_or_default(),
+                milestones,
+                criteria,
+            })
+        }
+        ["spec", "update"] => {
+            no_more_of_a_spec(&all, 3, &written)?;
+            let slug = spec_slug(&all)?;
+            let title = line.option("--title").map(|title| specs_cmd::title_of(&title)).transpose()?;
+            let priority = line.option("--priority").map(|word| specs_cmd::priority_of(&word)).transpose()?;
+            let objective = line.option("--objective");
+            let (body_md, src) = text_option_or_source("--body", line.option("--body"), line.option("--file"))?;
+            // Read from stdin or a file, the body is filled in before the call is sent.
+            let body_md = body_md.or_else(|| src.as_ref().map(|_| String::new()));
+            text_source = src;
+            let criteria = given(line.every("--criterion"), specs_cmd::criterion_of)?
+                .map(specs_cmd::distinct_criteria)
+                .transpose()?;
+            let milestones = given(line.every("--milestone"), specs_cmd::milestone_of)?;
+            let recheck_seqs = line.option("--recheck").map(|raw| specs_cmd::seqs_of(&raw)).transpose()?;
+            if title.is_none()
+                && priority.is_none()
+                && objective.is_none()
+                && body_md.is_none()
+                && criteria.is_none()
+                && milestones.is_none()
+                && recheck_seqs.is_none()
+            {
+                return Err("say what to update: --title, --priority, --objective, --body, --file, --criterion, \
+                            --milestone, or --recheck"
+                    .to_owned());
+            }
+            Command::Call(BoardCall::NativeSpecUpdate {
+                slug,
+                title,
+                priority,
+                objective,
+                body_md,
+                milestones,
+                criteria,
+                recheck_seqs: recheck_seqs.unwrap_or_default(),
+            })
+        }
+        ["spec", "pause" | "resume"] => {
+            no_more_of_a_spec(&all, 3, &written)?;
+            let status = if verb[1] == "pause" { NativeSpecStatus::Paused } else { NativeSpecStatus::Active };
+            Command::Call(BoardCall::NativeSpecSetStatus { slug: spec_slug(&all)?, status })
+        }
+        ["spec", "status"] => {
+            no_more_of_a_spec(&all, 4, &written)?;
+            let slug = spec_slug(&all)?;
+            let status = specs_cmd::status_of(one(&all, 3, "the status (active, paused, completed or archived)")?)?;
+            Command::Call(BoardCall::NativeSpecSetStatus { slug, status })
+        }
+        ["spec", "accept"] => {
+            no_more_of_a_spec(&all, 4, &written)?;
+            let undo = line.switch("--undo");
+            let unaccept = line.switch("--unaccept");
+            let slug = spec_slug(&all)?;
+            let seq = specs_cmd::seq_of(one(&all, 3, "the criterion's number")?)?;
+            Command::Call(BoardCall::NativeSpecCriterionAccept { slug, seq, accepted: !(undo || unaccept) })
+        }
+        ["spec", "link-task" | "unlink-task"] => {
+            no_more_of_a_spec(&all, 4, &written)?;
+            let slug = spec_slug(&all)?;
+            let task_id = specs_cmd::task_id_of(one(&all, 3, "which task (T-<n>)")?)?;
+            Command::Call(if verb[1] == "link-task" {
+                BoardCall::NativeSpecLinkTask { slug, task_id }
+            } else {
+                BoardCall::NativeSpecUnlinkTask { slug, task_id }
+            })
+        }
+        ["spec", "link-memory" | "unlink-memory"] => {
+            no_more_of_a_spec(&all, 4, &written)?;
+            let slug = spec_slug(&all)?;
+            let handle = specs_cmd::memory_handle_of(one(&all, 3, "which memory entry (M-<n>)")?)?;
+            Command::Call(if verb[1] == "link-memory" {
+                BoardCall::NativeSpecLinkMemory { slug, handle }
+            } else {
+                BoardCall::NativeSpecUnlinkMemory { slug, handle }
+            })
+        }
+        ["spec", "export"] => {
+            no_more_of_a_spec(&all, 3, &written)?;
+            let slug = all.get(2).map(|slug| specs_cmd::slug_of(slug)).transpose()?;
+            match line.option("--out") {
+                Some(dir) if dir.trim().is_empty() => return Err("--out needs a folder".to_owned()),
+                Some(dir) => Command::SpecExport { slug, dir: PathBuf::from(dir) },
+                None => Command::Call(BoardCall::NativeSpecExport { slug }),
+            }
+        }
+        ["spec", _] => return Err(format!("cf4 spec has no such command. It takes one of: {}", spec_commands())),
         other => return Err(format!("cf4 has no command {:?}", other.join(" "))),
     };
     // Every option a command lists is taken above. One left here is a slip in this file,
@@ -3139,5 +3393,194 @@ mod tests {
         // `memory search -h` and `memory save -h` ask for help.
         assert_eq!(parsed(&["memory", "search", "-h"]).unwrap().command, Command::Help);
         assert_eq!(parsed(&["memory", "save", "-h"]).unwrap().command, Command::Help);
+    }
+
+    /// `cf4 spec …` (`[NS-02]`, `[NS-04]`): each subcommand reads as its call; `--criterion` and
+    /// `--milestone` repeat, in order; a body comes inline, from stdin or from a file; and a word
+    /// or option left over, or a bad value, keeps the command from running.
+    #[test]
+    fn spec_commands_read_as_their_native_spec_calls() {
+        use cf_proto::{NativeSpecPriority, SpecCriterionInput, SpecMilestoneView};
+        let slug = || "native-specs".to_owned();
+        assert_eq!(call(&["spec", "list"]), BoardCall::NativeSpecList { status: None });
+        assert_eq!(
+            call(&["spec", "list", "--status", "archived"]),
+            BoardCall::NativeSpecList { status: Some(NativeSpecStatus::Archived) }
+        );
+        assert_eq!(call(&["spec", "get", "native-specs"]), BoardCall::NativeSpecGet { slug: slug() });
+        assert_eq!(
+            call(&[
+                "spec",
+                "create",
+                "native-specs",
+                "--title",
+                "Native Specs",
+                "--criterion",
+                "First: one",
+                "--milestone",
+                "m1:Schema",
+                "--criterion",
+                "2:second",
+                "--milestone",
+                "m2:CLI:done",
+            ]),
+            BoardCall::NativeSpecCreate {
+                slug: slug(),
+                title: "Native Specs".to_owned(),
+                priority: NativeSpecPriority::Medium,
+                objective: String::new(),
+                body_md: String::new(),
+                milestones: vec![
+                    SpecMilestoneView { id: "m1".into(), title: "Schema".into(), status: String::new(), summary: None },
+                    SpecMilestoneView { id: "m2".into(), title: "CLI".into(), status: "done".into(), summary: None },
+                ],
+                // On create, a criterion is its text as written, number and colon too.
+                criteria: vec![
+                    SpecCriterionInput { seq: None, text: "First: one".into() },
+                    SpecCriterionInput { seq: None, text: "2:second".into() },
+                ],
+            }
+        );
+        assert_eq!(
+            call(&["spec", "update", "native-specs", "--criterion", "3:Changed", "--criterion", "Added: new"]),
+            BoardCall::NativeSpecUpdate {
+                slug: slug(),
+                title: None,
+                priority: None,
+                objective: None,
+                body_md: None,
+                milestones: None,
+                criteria: Some(vec![
+                    SpecCriterionInput { seq: Some(3), text: "Changed".into() },
+                    SpecCriterionInput { seq: None, text: "Added: new".into() },
+                ]),
+                recheck_seqs: Vec::new(),
+            }
+        );
+        assert_eq!(
+            call(&["spec", "update", "native-specs", "--recheck", "1,4", "--objective", "Sharper"]),
+            BoardCall::NativeSpecUpdate {
+                slug: slug(),
+                title: None,
+                priority: None,
+                objective: Some("Sharper".into()),
+                body_md: None,
+                milestones: None,
+                criteria: None,
+                recheck_seqs: vec![1, 4],
+            }
+        );
+        let status = |status| BoardCall::NativeSpecSetStatus { slug: slug(), status };
+        assert_eq!(call(&["spec", "pause", "native-specs"]), status(NativeSpecStatus::Paused));
+        assert_eq!(call(&["spec", "resume", "native-specs"]), status(NativeSpecStatus::Active));
+        assert_eq!(call(&["spec", "status", "native-specs", "completed"]), status(NativeSpecStatus::Completed));
+        let accept = |accepted| BoardCall::NativeSpecCriterionAccept { slug: slug(), seq: 2, accepted };
+        assert_eq!(call(&["spec", "accept", "native-specs", "2"]), accept(true));
+        assert_eq!(call(&["spec", "accept", "native-specs", "2", "--undo"]), accept(false));
+        assert_eq!(call(&["spec", "accept", "--unaccept", "native-specs", "2"]), accept(false));
+        assert_eq!(
+            call(&["spec", "link-task", "native-specs", "t-9"]),
+            BoardCall::NativeSpecLinkTask { slug: slug(), task_id: "T-9".into() }
+        );
+        assert_eq!(
+            call(&["spec", "unlink-task", "native-specs", "T-9"]),
+            BoardCall::NativeSpecUnlinkTask { slug: slug(), task_id: "T-9".into() }
+        );
+        assert_eq!(
+            call(&["spec", "link-memory", "native-specs", "M-2"]),
+            BoardCall::NativeSpecLinkMemory { slug: slug(), handle: "M-2".into() }
+        );
+        assert_eq!(
+            call(&["spec", "unlink-memory", "native-specs", "M-2"]),
+            BoardCall::NativeSpecUnlinkMemory { slug: slug(), handle: "M-2".into() }
+        );
+        assert_eq!(call(&["spec", "export"]), BoardCall::NativeSpecExport { slug: None });
+        assert_eq!(call(&["spec", "export", "native-specs"]), BoardCall::NativeSpecExport { slug: Some(slug()) });
+        assert_eq!(
+            parsed(&["spec", "export", "native-specs", "--out", "exports", "--json"]).unwrap(),
+            Invocation {
+                socket: None,
+                project: None,
+                machine: None,
+                json: true,
+                command: Command::SpecExport { slug: Some(slug()), dir: PathBuf::from("exports") },
+                text_source: None,
+            }
+        );
+
+        // A body from stdin or a file is read before the call is sent; never both, never with one inline.
+        let piped = parsed(&["spec", "create", "native-specs", "--title", "T", "--body", "-"]).unwrap();
+        assert_eq!(piped.text_source, Some(TextSource::Stdin));
+        let filed = parsed(&["spec", "update", "native-specs", "--file", "body.md"]).unwrap();
+        assert_eq!(filed.text_source, Some(TextSource::File(PathBuf::from("body.md"))));
+        assert!(matches!(filed.command, Command::Call(BoardCall::NativeSpecUpdate { body_md: Some(_), .. })));
+        assert!(parsed(&["spec", "update", "native-specs", "--body", "x", "--file", "body.md"])
+            .unwrap_err()
+            .contains("pass --body or --file, not both"));
+
+        for (line, says) in [
+            (&["spec"][..], "cf4 spec takes one of"),
+            (&["spec", "get"], "the spec's slug is missing"),
+            (&["spec", "get", "Bad/Slug"], "path separators"),
+            (&["spec", "get", "a", "b"], "takes nothing more"),
+            (&["spec", "list", "--status", "done"], "active, paused, completed, or archived"),
+            (&["spec", "create", "native-specs"], "--title"),
+            (&["spec", "create", "native-specs", "--title", " "], "title is empty"),
+            (&["spec", "create", "native-specs", "--title", "T", "--priority", "urgent"], "high, medium, or low"),
+            (&["spec", "create", "native-specs", "--title", "T", "--milestone", "m1"], "<id>:<title>"),
+            (&["spec", "create", "native-specs", "--title", "T", "--title", "U"], "--title is given twice"),
+            (&["spec", "create", "native-specs", "--title", "T", "--recheck", "1"], "has no option by that name"),
+            (&["spec", "update", "native-specs"], "say what to update"),
+            (&["spec", "update", "native-specs", "--criterion", "2: "], "text is empty"),
+            (&["spec", "update", "native-specs", "--criterion", "1:a", "--criterion", "1:b"], "same number"),
+            (&["spec", "update", "native-specs", "--recheck", "1,x"], "positive integer"),
+            (&["spec", "accept", "native-specs"], "the criterion's number is missing"),
+            (&["spec", "accept", "native-specs", "first"], "positive integer"),
+            (&["spec", "status", "native-specs", "on-hold"], "active, paused, completed, or archived"),
+            (&["spec", "link-task", "native-specs", "M-3"], "like T-12"),
+            (&["spec", "link-memory", "native-specs", "T-3"], "like M-3"),
+            (&["spec", "export", "--out", " "], "--out needs a folder"),
+            (&["spec", "remove", "native-specs"], "cf4 spec has no such command. It takes one of: list, get,"),
+        ] {
+            let why = parsed(line).unwrap_err();
+            assert!(why.contains(says), "{line:?}: {why}");
+        }
+
+        // `[T-1568 #7]`: a spec's words may be private, and no refusal repeats one of them.
+        const CANARY: &str = "PRIVATE_CANARY";
+        for (line, says) in [
+            (&["spec", "accept", "x", "1", "--undo=PRIVATE_CANARY"][..], "--undo takes no value: cf4 spec accept"),
+            (&["spec", "create", "x", "--title", "T", "--body", "two", CANARY], "cf4 spec create takes nothing more"),
+            (&["spec", "get", "x", "--PRIVATE_CANARY"], "cf4 spec get has no option by that name"),
+            (&["spec", "get", "x", "--PRIVATE_CANARY=1"], "cf4 spec get has no option by that name"),
+            (&["spec", "export", "--json=PRIVATE_CANARY"], "--json takes no value: cf4 spec export"),
+            (&["spec", "PRIVATE_CANARY", "x"], "cf4 spec has no such command"),
+            (&["spec", "PRIVATE_CANARY", "--bogus=PRIVATE_CANARY"], "cf4 spec has no option by that name"),
+            (&["spec", "PRIVATE_CANARY", "--help=PRIVATE_CANARY"], "--help takes no value: cf4 spec takes"),
+            (&["spec", "link-task", "x", "PRIVATE_CANARY"], "like T-12"),
+            (&["spec", "link-memory", "x", "M-1", CANARY], "takes nothing more"),
+            (&["spec", "status", "x", "PRIVATE_CANARY"], "active, paused, completed, or archived"),
+            (&["spec", "list", "--status", CANARY], "active, paused, completed, or archived"),
+            (&["spec", "update", "x", "--recheck", CANARY], "positive integer"),
+            (&["spec", "update", "x", "--priority", CANARY], "high, medium, or low"),
+            (&["spec", "update", "x", "--milestone", CANARY], "<id>:<title>"),
+            (&["spec", "get", "PRIVATE_CANARY/x"], "path separators"),
+        ] {
+            let why = parsed(line).unwrap_err();
+            assert!(why.contains(says), "{line:?}: {why}");
+            assert!(!why.contains(CANARY), "{line:?} repeats what was written: {why}");
+        }
+
+        // Help is help, never the command.
+        for line in [&["spec", "-h"][..], &["spec", "create", "-h"], &["spec", "accept", "--help"], &["task", "-h"]] {
+            assert_eq!(parsed(line).unwrap().command, Command::Help, "{line:?}");
+        }
+        let usage = USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
+        for verb in crate::catalog::OPERATIONS.iter().filter(|op| op.cli_verb[0] == "spec") {
+            let written = format!("cf4 {}", verb.cli_verb.join(" "));
+            let named = usage.contains(&written)
+                || verb.cli_verb[1].starts_with("unlink-") && usage.contains(&verb.cli_verb[1].to_owned());
+            assert!(named, "USAGE lacks {written}");
+        }
     }
 }

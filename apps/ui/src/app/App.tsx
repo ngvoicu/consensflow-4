@@ -387,6 +387,10 @@ export function App({
   const saidOf = (one: ProjectView) => projectSaid(projects ?? [], one);
   const currentPeers = current ? projectsInFolder(projects ?? [], current.dir, current.slug) : [];
   const canArchive = state.kind === "connected" && state.host?.capabilities?.includes("project-archive") === true;
+  const canNativeSpecs =
+    state.kind === "connected" && state.host?.capabilities !== undefined
+      ? state.host.capabilities.includes("native-specs")
+      : undefined;
   // One act at a time on each project of this host, from its card here or from the line over its board.
   const projectActs = useProjectActs(link, sessionScope, canArchive, () => hostCanNow("project-archive"));
   const cardOf = (slug: string) => `.project[data-slug="${CSS.escape(slug)}"]`;
@@ -906,6 +910,7 @@ export function App({
           bridge={link}
           project={ofDialog}
           projects={projects ?? []}
+          canNativeSpecs={canNativeSpecs}
           onRemoved={(words) => {
             const removedSlug = ofDialog.slug;
             setShownIn((was) => {
@@ -1019,6 +1024,8 @@ export function App({
           bridge={link}
           projectSlug={board.project.slug}
           projectName={board.project.name}
+          archived={Boolean(board.project.archived)}
+          onChanged={refresh}
           onOpenProjectSettings={() => setDialog({ kind: "settings", slug: board.project.slug, fromMenu: false })}
           onClose={() => setDialog(null)}
         />
