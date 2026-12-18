@@ -21,8 +21,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cf_base::time::{Clock as _, SystemClock};
-use cf_proto::{BrowserAuthSessionView, BrowserAuthState, PersistentBrowserKind};
+use cf_proto::{
+    BrowserAuthSessionView, BrowserAuthState, BrowserLoginRequestView, BrowserLoginRequester, PersistentBrowserKind,
+};
 
 use super::process::{ensure_private_dir, write_private_file_atomic, StartGate, StartReservation, StartScope};
 use super::sanitize::verify_path_under_root;
@@ -44,9 +45,87 @@ pub const SAME_USER_NOTICE: &str = "Saved logins in the CF4 browser are shared a
 pub const MANUAL_CLOSE_DEADLINE_MS: u64 = 5_000;
 /// Bounded shutdown deadline when closing a controlled persistent browser session.
 pub const CONTROLLED_CLOSE_DEADLINE_MS: u64 = 4_000;
+/// Default TTL after which an unresolved agent-requested login handover expires automatically (`m-5611`).
+pub const DEFAULT_LOGIN_REQUEST_TTL: Duration = Duration::from_secs(15 * 60);
+/// Maximum number of distinct origins with pending agent login requests per host (`m-5611`).
+pub const MAX_PENDING_LOGIN_REQUESTS: usize = 32;
 /// Error returned when a profile directory still carries a live or unverified lock entry.
 pub const PROFILE_LOCKED_ERR: &str =
     "browser profile is still locked by a live or unverified process; close the browser cleanly before resuming or clearing";
+
+/// Outcome of resolving one or more host-scoped pending login requests (`m-5611`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoginResolution {
+    Completed,
+    Dismissed,
+    Expired,
+    Cleared,
+}
+
+/// Tracks whether an active `AwaitingLogin` manual sign-in handover was opened for a specific
+/// canonical origin or explicitly without a URL (`m-5611`), distinguishing an explicit URL-less
+/// handover from "no active manual handover" (`None`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveManualHandover {
+    SpecificOrigin(String),
+    UnspecifiedUrl,
+}
+
+/// Internal record of one distinct agent waiting on a host-scoped pending login request (`m-5611`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingLoginRequester {
+    pub project_id: i64,
+    pub project_incarnation: u64,
+    pub project_slug: String,
+    pub member_id: Option<i64>,
+    pub member_name: String,
+    pub task_id: Option<i64>,
+    pub reason: String,
+    /// Validated login URL supplied by this requester (kept host-internal so wire
+    /// `BrowserLoginRequester` stays unchanged while the surfaced request URL tracks a surviving
+    /// requester whenever another requester is removed).
+    pub url: String,
+}
+
+impl PendingLoginRequester {
+    fn dedup_key(&self) -> (u64, Option<i64>, Option<i64>) {
+        (self.project_incarnation, self.member_id, self.task_id)
+    }
+
+    fn to_view(&self) -> BrowserLoginRequester {
+        BrowserLoginRequester {
+            project_id: self.project_id,
+            project_slug: self.project_slug.clone(),
+            member: self.member_name.clone(),
+            task_id: self.task_id.map(cf_proto::board::task_label),
+            reason: self.reason.clone(),
+        }
+    }
+}
+
+/// Internal record of one host-scoped pending login request merged by canonical `origin` (`m-5611`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingLoginRequest {
+    pub id: String,
+    pub origin: String,
+    pub requesters: Vec<PendingLoginRequester>,
+    pub created_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+impl PendingLoginRequest {
+    fn to_view(&self, host_label: &str) -> BrowserLoginRequestView {
+        BrowserLoginRequestView {
+            id: self.id.clone(),
+            host_label: host_label.to_owned(),
+            origin: self.origin.clone(),
+            url: self.requesters.first().map(|r| r.url.clone()).unwrap_or_default(),
+            requesters: self.requesters.iter().map(PendingLoginRequester::to_view).collect(),
+            created_at_ms: self.created_at_ms,
+            expires_at_ms: self.expires_at_ms,
+        }
+    }
+}
 
 /// Identifies the single active run across this host holding the host-shared
 /// `ControlledPersistent` browser session, ensuring host-wide single-agent exclusivity and clean
@@ -162,13 +241,19 @@ pub struct HostAuthEntry {
     pub owner_conn_id: Option<u64>,
     /// True after an interrupted/abnormal manual browser handover until a fresh clean exit or clear.
     pub handover_interrupted: bool,
+    /// Active manual sign-in handover target, set ONLY while an `AwaitingLogin` manual session is
+    /// active and cleared on `Resume`, `Stop`, `Clear`, abort, expiry, or disconnect.
+    pub active_handover: Option<ActiveManualHandover>,
+    /// Host-scoped pending agent login requests merged by canonical origin (`m-5611`).
+    pub pending_login_requests: Vec<PendingLoginRequest>,
+    next_login_request_id: u64,
 }
 
 impl HostAuthEntry {
-    pub fn new(initial: BrowserAuthState) -> Self {
+    pub fn new(initial: BrowserAuthState, now_ms: u64) -> Self {
         Self {
             state: initial,
-            updated_at_ms: SystemClock.now_ms(),
+            updated_at_ms: now_ms,
             generation: 1,
             manual_session: None,
             controlled: ControlledSlotState::Vacant,
@@ -178,12 +263,27 @@ impl HostAuthEntry {
             awaiting_login_headless: false,
             owner_conn_id: None,
             handover_interrupted: false,
+            active_handover: None,
+            pending_login_requests: Vec::new(),
+            next_login_request_id: 1,
         }
+    }
+
+    /// Advances `updated_at_ms` strictly monotonically so rapid same-millisecond auth state or
+    /// pending-login mutations always produce a newer snapshot timestamp.
+    fn touch_updated_at(&mut self, now_ms: u64) {
+        self.updated_at_ms = now_ms.max(self.updated_at_ms.saturating_add(1));
     }
 
     fn alloc_lease_id(&mut self) -> u64 {
         let id = self.next_lease_id;
         self.next_lease_id = self.next_lease_id.saturating_add(1).max(1);
+        id
+    }
+
+    fn alloc_login_request_id(&mut self) -> u64 {
+        let id = self.next_login_request_id;
+        self.next_login_request_id = self.next_login_request_id.saturating_add(1).max(1);
         id
     }
 }
@@ -233,25 +333,34 @@ impl AuthRegistry {
     }
 
     /// Builds an owner-facing host-level [`BrowserAuthSessionView`] snapshot.
+    #[allow(clippy::too_many_arguments)]
     pub fn status_view(
         &self,
         browser_root: &Path,
+        now_ms: u64,
+        host_label: &str,
         interactive_viewer_available: bool,
         viewer_token_active: bool,
         persistent_browser_kind: Option<PersistentBrowserKind>,
         persistent_browser_label: Option<String>,
         persistent_browser_notice: Option<String>,
     ) -> BrowserAuthSessionView {
-        let (state, updated_at_ms) = {
+        let (state, updated_at_ms, pending_login_requests) = {
             let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let entry = guard.get_or_insert_with(|| {
                 let initial = match Self::host_profile_exists_on_disk(browser_root) {
                     Ok(true) => BrowserAuthState::Stopped,
                     _ => BrowserAuthState::Idle,
                 };
-                HostAuthEntry::new(initial)
+                HostAuthEntry::new(initial, now_ms)
             });
-            (entry.state, entry.updated_at_ms)
+            let pending = entry
+                .pending_login_requests
+                .iter()
+                .filter(|req| req.expires_at_ms > now_ms)
+                .map(|req| req.to_view(host_label))
+                .collect();
+            (entry.state, entry.updated_at_ms, pending)
         };
         BrowserAuthSessionView {
             state,
@@ -262,7 +371,189 @@ impl AuthRegistry {
             interactive_viewer_available,
             viewer_token_active,
             updated_at_ms,
+            pending_login_requests,
         }
+    }
+
+    /// Advances `updated_at_ms` strictly monotonically when host auth metadata changes outside
+    /// state transitions (e.g. interactive viewer start/stop).
+    pub fn touch_updated_at(&self, now_ms: u64) {
+        let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.as_mut() {
+            entry.touch_updated_at(now_ms);
+        }
+    }
+
+    /// Registers or merges a host-scoped pending login request keyed by canonical `origin`
+    /// (`m-5611`), deduplicating repeat requests from the same
+    /// `(project_incarnation, member_id, task_id)` while preserving every requester's own validated
+    /// URL so removing an earlier requester never retains its URL.
+    pub fn register_login_request(
+        &self,
+        browser_root: &Path,
+        now_ms: u64,
+        ttl: Duration,
+        origin: String,
+        requester: PendingLoginRequester,
+    ) -> Result<String, String> {
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX).max(1);
+        let expires_at_ms = now_ms.saturating_add(ttl_ms);
+
+        let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.get_or_insert_with(|| {
+            let initial = match Self::host_profile_exists_on_disk(browser_root) {
+                Ok(true) => BrowserAuthState::Stopped,
+                _ => BrowserAuthState::Idle,
+            };
+            HostAuthEntry::new(initial, now_ms)
+        });
+
+        if let Some(existing) = entry.pending_login_requests.iter_mut().find(|req| req.origin == origin) {
+            existing.expires_at_ms = expires_at_ms;
+            let key = requester.dedup_key();
+            if let Some(prior) = existing.requesters.iter_mut().find(|r| r.dedup_key() == key) {
+                prior.project_slug = requester.project_slug;
+                prior.member_name = requester.member_name;
+                prior.reason = requester.reason;
+                prior.url = requester.url;
+            } else {
+                existing.requesters.push(requester);
+            }
+            let id = existing.id.clone();
+            entry.touch_updated_at(now_ms);
+            return Ok(id);
+        }
+
+        if entry.pending_login_requests.len() >= MAX_PENDING_LOGIN_REQUESTS {
+            return Err(format!(
+                "too many pending sign-in requests on this host (maximum {MAX_PENDING_LOGIN_REQUESTS}); wait for existing sign-in requests to complete, be dismissed, or expire"
+            ));
+        }
+
+        let id = format!("login-{}", entry.alloc_login_request_id());
+        entry.pending_login_requests.push(PendingLoginRequest {
+            id: id.clone(),
+            origin,
+            requesters: vec![requester],
+            created_at_ms: now_ms,
+            expires_at_ms,
+        });
+        entry.touch_updated_at(now_ms);
+        Ok(id)
+    }
+
+    /// Removes and returns one pending login request matching `request_id`, if present.
+    pub fn dismiss_login_request(&self, request_id: &str, now_ms: u64) -> Option<PendingLoginRequest> {
+        let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.as_mut()?;
+        let pos = entry.pending_login_requests.iter().position(|req| req.id == request_id)?;
+        let removed = entry.pending_login_requests.remove(pos);
+        entry.touch_updated_at(now_ms);
+        Some(removed)
+    }
+
+    /// Drains and returns all pending login requests whose `expires_at_ms <= now_ms`.
+    pub fn take_expired_login_requests(&self, now_ms: u64) -> Vec<PendingLoginRequest> {
+        let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = guard.as_mut() else {
+            return Vec::new();
+        };
+        let mut expired = Vec::new();
+        let mut keep = Vec::with_capacity(entry.pending_login_requests.len());
+        for req in entry.pending_login_requests.drain(..) {
+            if req.expires_at_ms <= now_ms {
+                expired.push(req);
+            } else {
+                keep.push(req);
+            }
+        }
+        entry.pending_login_requests = keep;
+        if !expired.is_empty() {
+            entry.touch_updated_at(now_ms);
+        }
+        expired
+    }
+
+    /// Returns the shortest remaining wait until the next pending login request expires.
+    pub fn next_login_request_expiry(&self, now_ms: u64) -> Option<Duration> {
+        let guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.as_ref()?;
+        entry
+            .pending_login_requests
+            .iter()
+            .map(|req| Duration::from_millis(req.expires_at_ms.saturating_sub(now_ms)))
+            .min()
+    }
+
+    /// Removes matching requesters from all pending login requests, recomputes each surviving
+    /// request's active URL from its remaining requesters, and drops any request whose `requesters`
+    /// becomes empty. Returns `true` iff anything was removed.
+    pub fn remove_login_requesters_where(&self, now_ms: u64, pred: impl Fn(&PendingLoginRequester) -> bool) -> bool {
+        let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = guard.as_mut() else {
+            return false;
+        };
+        let mut changed = false;
+        for req in &mut entry.pending_login_requests {
+            let before = req.requesters.len();
+            req.requesters.retain(|r| !pred(r));
+            if req.requesters.len() != before {
+                changed = true;
+            }
+        }
+        entry.pending_login_requests.retain(|req| !req.requesters.is_empty());
+        if changed {
+            entry.touch_updated_at(now_ms);
+        }
+        changed
+    }
+
+    /// Atomically transitions the host auth state to `Authenticated`, resolves pending login
+    /// requests ONLY for an active manual handover (`SpecificOrigin` -> matching origin only;
+    /// `UnspecifiedUrl` -> all pending requests; `None` -> zero requests), and clears
+    /// `active_handover` (`m-5611`).
+    pub fn complete_handover_and_resolve(&self, now_ms: u64) -> Vec<PendingLoginRequest> {
+        let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.get_or_insert_with(|| HostAuthEntry::new(BrowserAuthState::Authenticated, now_ms));
+        entry.state = BrowserAuthState::Authenticated;
+        entry.generation = entry.generation.saturating_add(1);
+        entry.touch_updated_at(now_ms);
+        entry.awaiting_login_since = None;
+        entry.awaiting_login_headless = false;
+        entry.owner_conn_id = None;
+
+        match entry.active_handover.take() {
+            Some(ActiveManualHandover::SpecificOrigin(origin)) => {
+                let mut resolved = Vec::new();
+                let mut keep = Vec::with_capacity(entry.pending_login_requests.len());
+                for req in entry.pending_login_requests.drain(..) {
+                    if req.origin == origin {
+                        resolved.push(req);
+                    } else {
+                        keep.push(req);
+                    }
+                }
+                entry.pending_login_requests = keep;
+                resolved
+            }
+            Some(ActiveManualHandover::UnspecifiedUrl) => std::mem::take(&mut entry.pending_login_requests),
+            None => Vec::new(),
+        }
+    }
+
+    /// Atomically transitions the host auth state to `Idle`, clears `active_handover`, and drains
+    /// all pending login requests after a confirmed profile clear (`m-5611`).
+    pub fn clear_profile_and_resolve_all(&self, now_ms: u64) -> Vec<PendingLoginRequest> {
+        let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.get_or_insert_with(|| HostAuthEntry::new(BrowserAuthState::Idle, now_ms));
+        entry.state = BrowserAuthState::Idle;
+        entry.generation = entry.generation.saturating_add(1);
+        entry.touch_updated_at(now_ms);
+        entry.awaiting_login_since = None;
+        entry.awaiting_login_headless = false;
+        entry.owner_conn_id = None;
+        entry.active_handover = None;
+        std::mem::take(&mut entry.pending_login_requests)
     }
 
     /// Atomically bumps the host generation and detaches any active `ManualOnly`,
@@ -271,13 +562,15 @@ impl AuthRegistry {
     pub fn fence_and_detach_for_cleanup(
         &self,
         next_state: Option<BrowserAuthState>,
+        now_ms: u64,
     ) -> (u64, Vec<Arc<dyn OwnedBrowserSession>>) {
         let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = guard.get_or_insert_with(|| HostAuthEntry::new(BrowserAuthState::Idle));
+        let entry = guard.get_or_insert_with(|| HostAuthEntry::new(BrowserAuthState::Idle, now_ms));
         entry.generation = entry.generation.saturating_add(1);
-        entry.updated_at_ms = SystemClock.now_ms();
+        entry.touch_updated_at(now_ms);
         if let Some(st) = next_state {
             entry.state = st;
+            entry.active_handover = None;
             if st != BrowserAuthState::AwaitingLogin {
                 entry.awaiting_login_since = None;
                 entry.awaiting_login_headless = false;
@@ -293,6 +586,7 @@ impl AuthRegistry {
             }
         }
         if let Some(manual) = entry.manual_session.take() {
+            entry.active_handover = None;
             sessions.push(manual);
         }
         (entry.generation, sessions)
@@ -340,7 +634,7 @@ impl AuthRegistry {
     /// `handover_interrupted = true` BEFORE launching `ManualOnly`, failing closed (`Err`) if the
     /// marker cannot be written! Returns `Ok(was_already_interrupted)` so callers can roll back
     /// ONLY if `ManualOnly` was never launched AND the profile was not already interrupted.
-    pub fn mark_handover_pending_for_launch(&self, browser_root: &Path) -> Result<bool, String> {
+    pub fn mark_handover_pending_for_launch(&self, browser_root: &Path, now_ms: u64) -> Result<bool, String> {
         let was_already = self.is_handover_interrupted(browser_root);
         let profile_dir = Self::host_profile_dir(browser_root)?;
         match std::fs::symlink_metadata(&profile_dir) {
@@ -352,21 +646,21 @@ impl AuthRegistry {
         write_private_file_atomic(&marker, b"interrupted\n")
             .map_err(|err| format!("failed to persist browser handover marker before launch: {err}"))?;
         let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = guard.get_or_insert_with(|| HostAuthEntry::new(BrowserAuthState::Stopped));
+        let entry = guard.get_or_insert_with(|| HostAuthEntry::new(BrowserAuthState::Stopped, now_ms));
         entry.handover_interrupted = true;
-        entry.updated_at_ms = SystemClock.now_ms();
+        entry.touch_updated_at(now_ms);
         Ok(was_already)
     }
 
     /// Marks the manual handover as interrupted in memory AND persists the non-secret
     /// `.cf4-handover-interrupted` marker inside `<browser_root>/host-profile` so retries and host
     /// restarts cannot bypass positive clean-exit verification.
-    pub fn mark_handover_interrupted(&self, browser_root: &Path) {
+    pub fn mark_handover_interrupted(&self, browser_root: &Path, now_ms: u64) {
         {
             let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entry = guard.get_or_insert_with(|| HostAuthEntry::new(BrowserAuthState::Stopped));
+            let entry = guard.get_or_insert_with(|| HostAuthEntry::new(BrowserAuthState::Stopped, now_ms));
             entry.handover_interrupted = true;
-            entry.updated_at_ms = SystemClock.now_ms();
+            entry.touch_updated_at(now_ms);
         }
         if let Ok(profile_dir) = Self::host_profile_dir(browser_root) {
             if matches!(std::fs::symlink_metadata(&profile_dir), Ok(m) if !m.file_type().is_symlink() && m.is_dir()) {
@@ -493,18 +787,19 @@ impl AuthRegistry {
     /// Re-attaches sessions that failed to confirm exit (`CleanupPending` / error) so ownership is
     /// NEVER dropped and subsequent `Stop`/`Clear` calls retry closing them. Also fences the host
     /// in `BrowserAuthState::Stopped`.
-    pub fn retain_pending_cleanup(&self, unclosed: Vec<Arc<dyn OwnedBrowserSession>>) {
+    pub fn retain_pending_cleanup(&self, unclosed: Vec<Arc<dyn OwnedBrowserSession>>, now_ms: u64) {
         if unclosed.is_empty() {
             return;
         }
         let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = guard.get_or_insert_with(|| HostAuthEntry::new(BrowserAuthState::Stopped));
+        let entry = guard.get_or_insert_with(|| HostAuthEntry::new(BrowserAuthState::Stopped, now_ms));
         entry.state = BrowserAuthState::Stopped;
         entry.generation = entry.generation.saturating_add(1);
-        entry.updated_at_ms = SystemClock.now_ms();
+        entry.touch_updated_at(now_ms);
         entry.awaiting_login_since = None;
         entry.awaiting_login_headless = false;
         entry.owner_conn_id = None;
+        entry.active_handover = None;
         entry.pending_cleanup.extend(unclosed);
     }
 
@@ -516,6 +811,8 @@ impl AuthRegistry {
         session: Arc<dyn OwnedBrowserSession>,
         headless: bool,
         owner_conn_id: Option<u64>,
+        handover: ActiveManualHandover,
+        now_ms: u64,
     ) -> Result<(), Arc<dyn OwnedBrowserSession>> {
         let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(entry) = guard.as_mut() else {
@@ -528,21 +825,23 @@ impl AuthRegistry {
         entry.awaiting_login_since = Some(Instant::now());
         entry.awaiting_login_headless = headless;
         entry.owner_conn_id = owner_conn_id;
-        entry.updated_at_ms = SystemClock.now_ms();
+        entry.active_handover = Some(handover);
+        entry.touch_updated_at(now_ms);
         Ok(())
     }
 
     /// Sets the host auth state and updates `updated_at_ms`.
-    pub fn set_state(&self, state: BrowserAuthState) -> u64 {
+    pub fn set_state(&self, state: BrowserAuthState, now_ms: u64) -> u64 {
         let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = guard.get_or_insert_with(|| HostAuthEntry::new(state));
+        let entry = guard.get_or_insert_with(|| HostAuthEntry::new(state, now_ms));
         entry.state = state;
         entry.generation = entry.generation.saturating_add(1);
-        entry.updated_at_ms = SystemClock.now_ms();
+        entry.touch_updated_at(now_ms);
         if state != BrowserAuthState::AwaitingLogin {
             entry.awaiting_login_since = None;
             entry.awaiting_login_headless = false;
             entry.owner_conn_id = None;
+            entry.active_handover = None;
         }
         entry.generation
     }
@@ -580,25 +879,29 @@ impl AuthRegistry {
     pub fn mark_expired_if_current(
         &self,
         expected_generation: u64,
-    ) -> Option<(Arc<ControlledSessionSlot>, ControlledCloseGuard)> {
+        now_ms: u64,
+    ) -> (bool, Option<(Arc<ControlledSessionSlot>, ControlledCloseGuard)>) {
         let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = guard.as_mut()?;
+        let Some(entry) = guard.as_mut() else {
+            return (false, None);
+        };
         if entry.generation != expected_generation {
-            return None;
+            return (false, None);
         }
         entry.state = BrowserAuthState::Expired;
         entry.generation = entry.generation.saturating_add(1);
-        entry.updated_at_ms = SystemClock.now_ms();
+        entry.touch_updated_at(now_ms);
+        entry.active_handover = None;
         if !matches!(entry.controlled, ControlledSlotState::Active(_)) {
-            return None;
+            return (true, None);
         }
         let lease_id = entry.alloc_lease_id();
         let ControlledSlotState::Active(slot) =
             std::mem::replace(&mut entry.controlled, ControlledSlotState::Closing { lease_id })
         else {
-            return None;
+            return (true, None);
         };
-        Some((slot, ControlledCloseGuard { entry: Arc::clone(&self.entry), lease_id }))
+        (true, Some((slot, ControlledCloseGuard { entry: Arc::clone(&self.entry), lease_id })))
     }
 
     fn refuse_inactive_auth_state(state: Option<BrowserAuthState>, browser_root: &Path) -> String {
@@ -684,6 +987,7 @@ impl AuthRegistry {
         expected_generation: u64,
         mut launch_guard: ControlledLaunchGuard,
         slot: Arc<ControlledSessionSlot>,
+        now_ms: u64,
     ) -> Result<Arc<ControlledSessionSlot>, (Arc<ControlledSessionSlot>, ControlledLaunchGuard, String)> {
         let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(entry) = guard.as_mut() else {
@@ -715,9 +1019,33 @@ impl AuthRegistry {
             ));
         }
         entry.controlled = ControlledSlotState::Active(Arc::clone(&slot));
-        entry.updated_at_ms = SystemClock.now_ms();
+        entry.touch_updated_at(now_ms);
         launch_guard.disarm();
         Ok(slot)
+    }
+
+    /// Yields and transitions the host's `Active` `ControlledPersistent` session into `Closing`
+    /// ONLY if it is currently owned by `holder` (used by `BrowserAction::RequestLogin` so the
+    /// requester releases the shared profile without disturbing any other agent's controlled
+    /// session).
+    pub fn take_controlled_if_held_by(
+        &self,
+        holder: AuthenticatedHolder,
+    ) -> Option<(Arc<ControlledSessionSlot>, ControlledCloseGuard)> {
+        let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.as_mut()?;
+        let matches = matches!(&entry.controlled, ControlledSlotState::Active(slot) if slot.owned_by(holder));
+        if !matches {
+            return None;
+        }
+        let lease_id = entry.alloc_lease_id();
+        let ControlledSlotState::Active(slot) =
+            std::mem::replace(&mut entry.controlled, ControlledSlotState::Closing { lease_id })
+        else {
+            return None;
+        };
+        entry.generation = entry.generation.saturating_add(1);
+        Some((slot, ControlledCloseGuard { entry: Arc::clone(&self.entry), lease_id }))
     }
 
     /// Atomically validates host auth state & holder ownership for `CloseSession` and transitions
@@ -876,6 +1204,7 @@ impl AuthRegistry {
             entry.awaiting_login_since = None;
             entry.awaiting_login_headless = false;
             entry.owner_conn_id = None;
+            entry.active_handover = None;
             sessions.extend(std::mem::take(&mut entry.pending_cleanup));
             if let Some(manual) = entry.manual_session.take() {
                 sessions.push(manual);

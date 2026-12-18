@@ -5684,10 +5684,12 @@ export default {{ chromium }};
             svc.reserve_start(process::StartScope::Isolated, Some(project_incarnation), Some(42), Some(100));
         let svc_call = Arc::clone(&svc);
         let worker_call = worker.clone();
+        let proj_call = proj.clone();
         let alive_call = Arc::clone(&run_alive);
         let handle = std::thread::spawn(move || {
             svc_call.handle_board_call_reserved(
                 &worker_call,
+                &proj_call,
                 project_incarnation,
                 Some(1),
                 reservation,
@@ -8987,5 +8989,1801 @@ while true; do sleep 0.2; done
         assert!(!reboot_temp.exists(), "post-reboot stale temp dir must be cleaned up");
         assert_manifest_empty(&browser_root);
         drop(reboot_helper);
+    }
+}
+
+mod login_handover_tests {
+    use super::*;
+    use crate::browser::sanitize::{
+        sanitize_login_reason, validate_login_request_url, MAX_LOGIN_REASON_CHARS, MAX_LOGIN_URL_BYTES,
+    };
+
+    #[test]
+    fn login_request_url_validation_and_reason_sanitization() {
+        // Valid URLs and origin canonicalization (uppercase scheme/host, default :80/:443 dropped,
+        // non-default ports preserved, IPv4, bracketed IPv6).
+        for (raw, expected_origin) in [
+            ("HTTPS://APP.Example.COM:443/login?next=/home", "https://app.example.com"),
+            ("http://LOCALHOST:80/signin", "http://localhost"),
+            ("https://example.com:80/login", "https://example.com:80"),
+            ("http://example.com:443/login", "http://example.com:443"),
+            ("http://127.0.0.1:8080/auth", "http://127.0.0.1:8080"),
+            ("http://127.0.0.1:80/auth", "http://127.0.0.1"),
+            ("http://[::1]:3000/login", "http://[::1]:3000"),
+            ("https://[2001:DB8::1]:443/sso", "https://[2001:db8::1]"),
+            ("https://sub-1.staging.example.org/login#frag", "https://sub-1.staging.example.org"),
+        ] {
+            let (valid_url, origin) = validate_login_request_url(raw).unwrap_or_else(|e| panic!("{raw:?}: {e}"));
+            assert_eq!(valid_url, raw);
+            assert_eq!(origin, expected_origin, "origin mismatch for {raw:?}");
+        }
+
+        // Exact 2048-byte URL accepted; 2049-byte URL rejected.
+        let prefix = "https://example.com/";
+        let exact_2048 = format!("{prefix}{}", "a".repeat(MAX_LOGIN_URL_BYTES - prefix.len()));
+        assert_eq!(exact_2048.len(), MAX_LOGIN_URL_BYTES);
+        assert!(validate_login_request_url(&exact_2048).is_ok());
+        let over_2048 = format!("{exact_2048}a");
+        assert_eq!(over_2048.len(), MAX_LOGIN_URL_BYTES + 1);
+        assert!(validate_login_request_url(&over_2048).is_err());
+
+        // Strict rejections: non-http(s) schemes, userinfo, backslashes, control chars, whitespace,
+        // invalid ports, invalid/empty hosts.
+        for bad in [
+            "",
+            "   ",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "chrome://settings",
+            "ftp://example.com/login",
+            "data:text/html,hi",
+            "https://user:pass@example.com/login",
+            "https://user@example.com/login",
+            "https://@example.com/login",
+            "https://evil.com\\@example.com/login",
+            "https://evil.com\\path",
+            "https://example.com/login\n",
+            "https://example.com/lo\rgin",
+            "https://example.com/lo\0gin",
+            "https://example.com/lo\x1bgin",
+            "https://example.com/a b",
+            " https://example.com/login",
+            "https://example.com:0/login",
+            "https://example.com:65536/login",
+            "https://example.com:/login",
+            "https://example.com:abc/login",
+            "https://",
+            "https:///login",
+            "https://.example.com/login",
+            "https://example.com./login",
+            "https://example..com/login",
+            "https://-example.com/login",
+            "https://example-.com/login",
+            "https://999.999.999.999/login",
+            "https://::1/login",
+            "https://[::1/login",
+            "https://[not-ipv6]/login",
+        ] {
+            assert!(validate_login_request_url(bad).is_err(), "must reject login URL {bad:?}");
+        }
+
+        // Reason sanitization: strips control chars, collapses newlines/whitespace, rejects empty,
+        // caps at <= 200 UTF-8 characters safely.
+        assert_eq!(
+            sanitize_login_reason("  Need\tsign-in\nfor\r\nstaging\x00\x1b  app  ").unwrap(),
+            "Need sign-in for staging app"
+        );
+        for empty in ["", "   ", "\n\t\r", "\x00\x07\x1b"] {
+            assert!(sanitize_login_reason(empty).is_err(), "must reject empty reason {empty:?}");
+        }
+        let long_utf8 = "🔒 ".repeat(150);
+        let capped = sanitize_login_reason(&long_utf8).unwrap();
+        assert!(capped.chars().count() <= MAX_LOGIN_REASON_CHARS, "capped len={}", capped.chars().count());
+        assert!(capped.ends_with("..."));
+    }
+
+    #[test]
+    fn login_request_url_handles_non_ascii_without_panic_echo_or_host_canonicalization_mismatch() {
+        // Non-ASCII strings where byte offset 7 or 8 falls inside a multi-byte UTF-8 character must
+        // never panic and must never echo untrusted input in errors.
+        for bad in [
+            "abcdefé",
+            "abcdefg\u{00e9}",
+            "é",
+            "abcdefé://example.com/login",
+            "http://abcdefé/login",
+            "https://é/",
+            "canarysecret123://example.com/login",
+            "javascript:canary_js_payload",
+            "file:///canary/secret",
+        ] {
+            let err = validate_login_request_url(bad).expect_err(&format!("must reject {bad:?}"));
+            for canary in ["abcdefé", "canarysecret123", "canary_js_payload", "canary", "javascript"] {
+                assert!(!err.contains(canary), "error for {bad:?} must not echo untrusted input {canary:?}: {err}");
+            }
+        }
+
+        // Non-canonical numeric/hex/octal/shorthand/trailing-dot IPv4 forms that JS `new URL()`
+        // rewrites into IPv4 addresses must be strictly rejected with static errors.
+        for bad_ip in [
+            "https://0x7f000001/",
+            "https://0X7F000001/login",
+            "https://0x7f.0.0.1/",
+            "https://0x/",
+            "https://example.0x12/",
+            "https://0177.0.0.1/",
+            "https://127.0.0.01/",
+            "https://2130706433/",
+            "https://127.1/",
+            "https://127.0.0.1./",
+        ] {
+            let err =
+                validate_login_request_url(bad_ip).expect_err(&format!("must reject non-canonical IP {bad_ip:?}"));
+            assert!(!err.contains("0x7f"), "must not echo host in error: {err}");
+        }
+
+        // Bracketed IPv6 WHATWG RFC 5952 compressed lowercase canonicalization + valid IPv4/hostnames.
+        for (valid, expected_origin) in [
+            ("https://[0:0::1]:443/x", "https://[::1]"),
+            ("http://[0:0:0:0:0:0:0:0]:80/x", "http://[::]"),
+            ("https://[2001:0DB8:0000:0000::1]:443/x", "https://[2001:db8::1]"),
+            ("https://[::ffff:127.0.0.1]:443/x", "https://[::ffff:7f00:1]"),
+            ("https://[2001:db8:0:1:1:1:1:1]/x", "https://[2001:db8:0:1:1:1:1:1]"),
+            ("http://127.0.0.1:8080/auth", "http://127.0.0.1:8080"),
+            ("https://0.0.0.0:443/login", "https://0.0.0.0"),
+            ("https://192.168.1.25/login", "https://192.168.1.25"),
+            ("https://Sub-1.Example.COM:443/login", "https://sub-1.example.com"),
+        ] {
+            let (returned_url, origin) = validate_login_request_url(valid).unwrap_or_else(|e| panic!("{valid:?}: {e}"));
+            assert_eq!(returned_url, valid);
+            assert_eq!(origin, expected_origin, "canonical origin mismatch for {valid:?}");
+        }
+    }
+
+    #[test]
+    fn login_expiry_notifier_never_runs_while_holding_start_reservation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let browser_root = tmp.path().join("browser");
+        let clock = Arc::new(cf_base::time::ManualClock::at(10_000));
+        let (mock, _) = MockEngine::new();
+        let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref()), ("TERM_PROGRAM", "Terminal")]);
+        let svc = Arc::new(
+            BrowserService::with_engine(Arc::new(mock))
+                .with_env(env)
+                .with_browser_root(browser_root)
+                .with_clock(Arc::clone(&clock) as Arc<dyn cf_base::time::Clock>)
+                .with_login_request_ttl(Duration::from_secs(60))
+                .with_host_os("macos")
+                .with_host_label("probe-host"),
+        );
+
+        let proj = test_project(1, "demo");
+        let worker_id = 10i64;
+        let worker = test_worker(worker_id, proj.id, "w1", Some(1));
+
+        let observed_drained = Arc::new(Mutex::new(Vec::<(LoginResolution, bool)>::new()));
+        let start_gate = Arc::clone(&svc.core.start_gate);
+        let observed_probe = Arc::clone(&observed_drained);
+        svc.set_login_notifier(Arc::new(move |_reqs, resolution| {
+            let drained = start_gate.wait_member_drained(worker_id, Duration::ZERO);
+            observed_probe.lock().unwrap().push((resolution, drained));
+        }));
+
+        // 1. Seed a pending request, expire it, then trigger expiry via `handle_board_call`.
+        svc.handle_board_call(
+            &worker,
+            &proj,
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Authenticated,
+                action: BrowserAction::RequestLogin {
+                    url: "https://first.example.test/login".to_owned(),
+                    reason: "First login request".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+
+        svc.reaper.stop();
+        clock.advance(60_000);
+        svc.handle_board_call(
+            &worker,
+            &proj,
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Authenticated,
+                action: BrowserAction::RequestLogin {
+                    url: "https://second.example.test/login".to_owned(),
+                    reason: "Second login request triggers pre-reservation reap".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+
+        {
+            let log = observed_drained.lock().unwrap();
+            assert_eq!(log.len(), 1, "expiry notifier must have run once: {log:?}");
+            assert_eq!(
+                log[0],
+                (LoginResolution::Expired, true),
+                "no StartReservation may be held when login_notifier runs via handle_board_call"
+            );
+        }
+
+        // 2. Also verify the direct `handle_board_call_reserved` path when expiry occurs AFTER the
+        //    reservation was already acquired: `handle_request_login` must drop `reservation`
+        //    BEFORE invoking `login_notifier`.
+        svc.reaper.stop();
+        clock.advance(60_000);
+        let reservation = svc.reserve_start(StartScope::Isolated, Some(1), Some(worker_id), Some(1));
+        svc.handle_board_call_reserved(
+            &worker,
+            &proj,
+            1,
+            None,
+            reservation,
+            &|| true,
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Authenticated,
+                action: BrowserAction::RequestLogin {
+                    url: "https://third.example.test/login".to_owned(),
+                    reason: "Third login request expires second inside reserved path".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+
+        let log = observed_drained.lock().unwrap();
+        assert_eq!(log.len(), 2, "expiry notifier must have run again on reserved path: {log:?}");
+        assert_eq!(
+            log[1],
+            (LoginResolution::Expired, true),
+            "handle_request_login must drop StartReservation before invoking login_notifier"
+        );
+    }
+
+    #[test]
+    fn auth_snapshots_have_strictly_monotonic_updated_at_and_serialized_concurrent_open_dismiss() {
+        let tmp = tempfile::tempdir().unwrap();
+        let browser_root = tmp.path().join("browser");
+        let clock = Arc::new(cf_base::time::ManualClock::at(500_000));
+        let (mock, mock_state) = MockEngine::new();
+        let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref()), ("TERM_PROGRAM", "Terminal")]);
+        let identity = test_identity("macos");
+        let svc = Arc::new(
+            BrowserService::with_engine(Arc::new(mock))
+                .with_env(env.clone())
+                .with_browser_root(browser_root)
+                .with_clock(Arc::clone(&clock) as Arc<dyn cf_base::time::Clock>)
+                .with_login_request_ttl(Duration::from_secs(900))
+                .with_host_os("macos")
+                .with_host_label("mono-host"),
+        );
+        let proj = test_project(1, "demo");
+        let worker = test_worker(10, proj.id, "w1", Some(1));
+        let mut auth_rx = svc.subscribe_auth();
+
+        // Part A: Rapid same-millisecond mutations with ManualClock held completely constant must
+        // yield strictly increasing `updated_at_ms` across every mutation and broadcast!
+        let mut prev_ts = svc.current_auth_status().updated_at_ms;
+        for (url, reason) in [
+            ("https://alpha.example.test/a", "First"),
+            ("https://alpha.example.test/a2", "Update"),
+            ("https://beta.example.test/b", "Second"),
+        ] {
+            svc.handle_board_call(
+                &worker,
+                &proj,
+                BoardCall::BrowserRun {
+                    target: BrowserTarget::Authenticated,
+                    action: BrowserAction::RequestLogin { url: url.to_owned(), reason: reason.to_owned() },
+                },
+            )
+            .unwrap();
+            let ev = auth_rx.try_recv().expect("RequestLogin must broadcast");
+            assert!(ev.updated_at_ms > prev_ts, "expected strictly monotonic ts: {} > {}", ev.updated_at_ms, prev_ts);
+            prev_ts = ev.updated_at_ms;
+        }
+
+        let alpha_id = svc
+            .current_auth_status()
+            .pending_login_requests
+            .iter()
+            .find(|r| r.origin == "https://alpha.example.test")
+            .unwrap()
+            .id
+            .clone();
+        for req in [
+            HostRequest::BrowserLoginDismiss { request_id: alpha_id },
+            HostRequest::BrowserAuthOpen { url: Some("https://beta.example.test/b".to_owned()) },
+            HostRequest::BrowserAuthResume,
+            HostRequest::BrowserAuthStop,
+            HostRequest::BrowserAuthClear,
+        ] {
+            let resp = svc.handle_host_request(req, &identity, &env, None);
+            let HostResponse::BrowserAuth { session } = resp else {
+                panic!("expected BrowserAuth response, got {resp:?}");
+            };
+            let ev = auth_rx.try_recv().expect("auth mutation must broadcast");
+            assert_eq!(session.updated_at_ms, ev.updated_at_ms);
+            assert!(
+                ev.updated_at_ms > prev_ts,
+                "same-ms auth mutation must strictly advance updated_at_ms: {} > {}",
+                ev.updated_at_ms,
+                prev_ts
+            );
+            prev_ts = ev.updated_at_ms;
+        }
+
+        // Part B: Deterministic concurrent BrowserAuthOpen + BrowserLoginDismiss interleaving:
+        // pause Open right after `install_manual_session` drops `auth_op_lock` (before publishing),
+        // run Dismiss to empty `pending_login_requests`, then release publication and verify BOTH
+        // responses and ALL broadcasts serialize in non-decreasing `updated_at_ms` order with the
+        // fresh empty pending list (never resurrecting the dismissed request).
+        svc.handle_board_call(
+            &worker,
+            &proj,
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Authenticated,
+                action: BrowserAction::RequestLogin {
+                    url: "https://race.example.test/login".to_owned(),
+                    reason: "Race test".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+        while auth_rx.try_recv().is_ok() {}
+        let race_req_id = svc.current_auth_status().pending_login_requests[0].id.clone();
+
+        let (entered_start_tx, entered_start_rx) = std::sync::mpsc::channel::<()>();
+        let (release_start_tx, release_start_rx) = std::sync::mpsc::channel::<()>();
+        let release_start_rx = Arc::new(Mutex::new(release_start_rx));
+        *mock_state.start_hook.lock().unwrap() = Some(Arc::new(move |launch| {
+            if launch.mode == BrowserLaunchMode::ManualOnly {
+                let _ = entered_start_tx.send(());
+                let _ = release_start_rx.lock().unwrap().recv();
+            }
+        }));
+
+        let svc_open = Arc::clone(&svc);
+        let id_open = identity.clone();
+        let env_open = env.clone();
+        let open_handle = std::thread::spawn(move || {
+            svc_open.handle_host_request(
+                HostRequest::BrowserAuthOpen { url: Some("https://race.example.test/login".to_owned()) },
+                &id_open,
+                &env_open,
+                None,
+            )
+        });
+
+        entered_start_rx.recv_timeout(Duration::from_secs(5)).expect("BrowserAuthOpen must reach start_in_env");
+        *mock_state.start_hook.lock().unwrap() = None;
+
+        // Hold `auth_publish_lock` before releasing `start_in_env` so Open completes
+        // `install_manual_session`, drops `auth_op_lock`, and pauses right before publishing!
+        let publish_guard = svc.core.auth_publish_lock.lock().unwrap();
+        release_start_tx.send(()).unwrap();
+        // Acquiring & dropping `auth_op_lock` deterministically proves Open finished installing
+        // the manual session and exited `_auth_guard`.
+        drop(svc.core.auth_op_lock.lock().unwrap());
+
+        let svc_dismiss = Arc::clone(&svc);
+        let id_dismiss = identity.clone();
+        let env_dismiss = env.clone();
+        let dismiss_handle = std::thread::spawn(move || {
+            svc_dismiss.handle_host_request(
+                HostRequest::BrowserLoginDismiss { request_id: race_req_id },
+                &id_dismiss,
+                &env_dismiss,
+                None,
+            )
+        });
+
+        // Wait until Dismiss has mutated `auth.entry` (removing the pending request) and reached
+        // `publish_auth_changed`.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !svc.current_auth_status().pending_login_requests.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "Dismiss must remove pending request without blocking");
+            std::thread::yield_now();
+        }
+
+        // Release publication so both Open and Dismiss serialize fresh snapshots on `auth_events`.
+        drop(publish_guard);
+
+        let open_resp = open_handle.join().unwrap();
+        let dismiss_resp = dismiss_handle.join().unwrap();
+        let HostResponse::BrowserAuth { session: open_session } = open_resp else {
+            panic!("expected BrowserAuth from Open, got {open_resp:?}");
+        };
+        let HostResponse::BrowserAuth { session: dismiss_session } = dismiss_resp else {
+            panic!("expected BrowserAuth from Dismiss, got {dismiss_resp:?}");
+        };
+
+        assert_eq!(open_session.state, BrowserAuthState::AwaitingLogin);
+        assert!(
+            open_session.pending_login_requests.is_empty(),
+            "Open response must return fresh post-dismiss snapshot: {open_session:?}"
+        );
+        assert_eq!(dismiss_session.state, BrowserAuthState::AwaitingLogin);
+        assert!(dismiss_session.pending_login_requests.is_empty());
+
+        let mut events = Vec::new();
+        while let Ok(ev) = auth_rx.try_recv() {
+            events.push(ev);
+        }
+        assert_eq!(events.len(), 2, "both Open and Dismiss must publish serialized snapshots: {events:?}");
+        assert!(
+            events[0].updated_at_ms <= events[1].updated_at_ms,
+            "broadcast snapshots must be ordered monotonically: {} <= {}",
+            events[0].updated_at_ms,
+            events[1].updated_at_ms
+        );
+        for ev in &events {
+            assert_eq!(ev.state, BrowserAuthState::AwaitingLogin);
+            assert!(
+                ev.pending_login_requests.is_empty(),
+                "stale pre-dismiss pending request must NEVER overwrite empty list: {ev:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_session0_and_headless_macos_honestly_refuse_request_login_without_redirect() {
+        let tmp = tempfile::tempdir().unwrap();
+        let browser_root = tmp.path().join("browser");
+        let (mock, _) = MockEngine::new();
+        let proj = test_project(1, "demo");
+        let worker = test_worker(10, proj.id, "w1", Some(1));
+
+        // 1. Windows Session 0 (headless Windows service, no interactive SESSIONNAME) -> refused.
+        let win_env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref()), ("CF4_RUN_MODE", "boot")]);
+        let win_svc = BrowserService::with_engine(Arc::new(mock))
+            .with_env(win_env)
+            .with_browser_root(browser_root.clone())
+            .with_host_os("windows")
+            .with_host_label("win-svc-01");
+        let err = win_svc
+            .handle_board_call(
+                &worker,
+                &proj,
+                BoardCall::BrowserRun {
+                    target: BrowserTarget::Authenticated,
+                    action: BrowserAction::RequestLogin {
+                        url: "https://portal.example.test/login".to_owned(),
+                        reason: "Need sign-in on Windows host".to_owned(),
+                    },
+                },
+            )
+            .expect_err("Windows Session 0 must refuse RequestLogin");
+        assert!(
+            matches!(err, BoardError::Refused(ref msg) if msg.contains("Session 0") && msg.contains("never silently redirects")),
+            "unexpected Windows Session 0 error: {err:?}"
+        );
+        assert!(
+            win_svc.current_auth_status().pending_login_requests.is_empty(),
+            "refused Windows Session 0 RequestLogin must not register a pending request"
+        );
+
+        // 2. Headless macOS (boot daemon, no DISPLAY/TERM_PROGRAM) -> refused.
+        let (mock2, _) = MockEngine::new();
+        let mac_env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref()), ("CF4_RUN_MODE", "boot")]);
+        let mac_svc = BrowserService::with_engine(Arc::new(mock2))
+            .with_env(mac_env)
+            .with_browser_root(browser_root.clone())
+            .with_host_os("macos")
+            .with_host_label("mac-daemon");
+        let mac_err = mac_svc
+            .handle_board_call(
+                &worker,
+                &proj,
+                BoardCall::BrowserRun {
+                    target: BrowserTarget::Isolated,
+                    action: BrowserAction::RequestLogin {
+                        url: "https://portal.example.test/login".to_owned(),
+                        reason: "Need sign-in on headless macOS".to_owned(),
+                    },
+                },
+            )
+            .expect_err("headless macOS must refuse RequestLogin");
+        assert!(
+            matches!(mac_err, BoardError::Refused(ref msg) if msg.contains("headless macOS") && msg.contains("never silently redirects")),
+            "unexpected headless macOS error: {mac_err:?}"
+        );
+        assert!(mac_svc.current_auth_status().pending_login_requests.is_empty());
+
+        // 3. Headless Linux without Xvnc -> refuses naming Xvnc with zero silent laptop redirect!
+        let (mock3, _) = MockEngine::new();
+        let empty_bin = tmp.path().join("empty-bin");
+        std::fs::create_dir_all(&empty_bin).unwrap();
+        let linux_no_xvnc_env = Env::from_pairs([
+            ("HOME", tmp.path().to_string_lossy().as_ref()),
+            ("PATH", empty_bin.to_string_lossy().as_ref()),
+        ]);
+        let linux_svc = BrowserService::with_engine(Arc::new(mock3))
+            .with_env(linux_no_xvnc_env)
+            .with_browser_root(browser_root)
+            .with_host_os("linux")
+            .with_host_label("linux-box");
+        let linux_err = linux_svc
+            .handle_board_call(
+                &worker,
+                &proj,
+                BoardCall::BrowserRun {
+                    target: BrowserTarget::Authenticated,
+                    action: BrowserAction::RequestLogin {
+                        url: "https://portal.example.test/login".to_owned(),
+                        reason: "Need remote sign-in".to_owned(),
+                    },
+                },
+            )
+            .expect_err("headless Linux without Xvnc must refuse RequestLogin");
+        assert!(
+            matches!(linux_err, BoardError::Refused(ref msg) if msg.contains("Xvnc") && msg.contains("never silently redirects")),
+            "unexpected headless Linux error: {linux_err:?}"
+        );
+        assert!(linux_svc.current_auth_status().pending_login_requests.is_empty());
+    }
+
+    #[cfg(unix)]
+    mod board_integration {
+        use super::*;
+        use cf_base::time::ManualClock;
+        use cf_harness::{
+            DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchSpec, MemberLaunch,
+            Named, StatusSource,
+        };
+        use cf_proto::CapabilityMode;
+
+        use crate::board::{BoardConfig, BoardRuntime, Leftovers};
+        use crate::registry::PaneRegistry;
+
+        struct LoginSleepHarness;
+
+        impl Harness for LoginSleepHarness {
+            fn id(&self) -> &'static str {
+                "claude"
+            }
+            fn meta(&self) -> HarnessMeta {
+                HarnessMeta {
+                    id: "claude",
+                    display_name: "Claude Code",
+                    program: "",
+                    capabilities: HarnessCapabilities { supports_mcp: true, ..Default::default() },
+                    install: InstallPaths::default(),
+                    asks_folder_trust: false,
+                    login_args: &[],
+                }
+            }
+            fn flags(&self) -> &'static [Flag] {
+                &[]
+            }
+            fn launch(&self, _: &MemberLaunch<'_>) -> LaunchSpec {
+                LaunchSpec {
+                    program: "/bin/sh".to_owned(),
+                    args: vec!["-c".to_owned(), "exec /bin/sleep 60".to_owned()],
+                    env: Vec::new(),
+                    files: Vec::new(),
+                    door: DeliveryDoor::TypedLine { enter_after_ms: 250 },
+                    status: StatusSource { settle_ms: 400, first_turn_within_ms: 0, passive_permission_block: None },
+                    briefed: true,
+                    conversation: Named::NotKept,
+                }
+            }
+        }
+
+        struct HandoverBoardFixture {
+            _tmp: tempfile::TempDir,
+            ledger_path: PathBuf,
+            rt: Arc<BoardRuntime>,
+            browser: Arc<BrowserService>,
+            mock_state: Arc<MockEngineState>,
+            env: Env,
+            identity: HostIdentity,
+            proj_a: Project,
+            proj_b: Project,
+            w1_a: Member,
+            w2_b: Member,
+            w3_a: Member,
+            w4_iso: Member,
+            counsel_a: Member,
+            t1_a: cf_ledger::Task,
+            t2_b: cf_ledger::Task,
+            t3_a: cf_ledger::Task,
+            t4_iso: cf_ledger::Task,
+        }
+
+        impl HandoverBoardFixture {
+            fn new_with(
+                clock: Arc<dyn cf_base::time::Clock>,
+                ttl: Duration,
+                host_os: &str,
+                extra_env: Vec<(&str, String)>,
+            ) -> Self {
+                let tmp = tempfile::tempdir().unwrap();
+                let repo_a = tmp.path().join("repo-a");
+                let repo_b = tmp.path().join("repo-b");
+                std::fs::create_dir_all(&repo_a).unwrap();
+                std::fs::create_dir_all(&repo_b).unwrap();
+                let ledger_path = tmp.path().join("board.sqlite3");
+                let ledger = cf_ledger::Ledger::open(&ledger_path).unwrap();
+
+                let proj_a = ledger.project_add("proj-a", "Project A", &repo_a.to_string_lossy(), 1000).unwrap();
+                let proj_b = ledger.project_add("proj-b", "Project B", &repo_b.to_string_lossy(), 1000).unwrap();
+
+                let add_member = |project_id: i64, name: &str, role: MemberRole| {
+                    ledger
+                        .member_add(
+                            &cf_ledger::NewMember {
+                                project_id,
+                                name,
+                                role,
+                                harness: "claude",
+                                model: None,
+                                effort: None,
+                                model_name: None,
+                                args: &[],
+                                pass: &format!("legacy-{project_id}-{name}"),
+                                tier: (role == MemberRole::Worker).then_some(cf_proto::Tier::Standard),
+                                roles: &[],
+                                backup_of: None,
+                            },
+                            1000,
+                        )
+                        .unwrap()
+                };
+                let _chief_a = add_member(proj_a.id, "chief", MemberRole::Chief);
+                let _chief_b = add_member(proj_b.id, "chief", MemberRole::Chief);
+                let w1_a = add_member(proj_a.id, "w1", MemberRole::Worker);
+                let w3_a = add_member(proj_a.id, "w3", MemberRole::Worker);
+                let w4_iso = add_member(proj_a.id, "w4", MemberRole::Worker);
+                let counsel_a = add_member(proj_a.id, "counsel1", MemberRole::Counsel);
+                let w2_b = add_member(proj_b.id, "w2", MemberRole::Worker);
+
+                let add_task = |project_id: i64, title: &str, member_id: i64| {
+                    let t = ledger.task_add(project_id, title, "Do work", 1000).unwrap();
+                    ledger.task_set_assignee(t.id, Some(member_id), 1000).unwrap();
+                    ledger.task_set_state(t.id, cf_proto::TaskState::Working, 1000).unwrap();
+                    ledger.task(t.id).unwrap().unwrap()
+                };
+                let t1_a = add_task(proj_a.id, "Task 1", w1_a.id);
+                let t3_a = add_task(proj_a.id, "Task 3", w3_a.id);
+                let t4_iso = add_task(proj_a.id, "Task 4", w4_iso.id);
+                let t2_b = add_task(proj_b.id, "Task 2", w2_b.id);
+
+                let mut env_pairs: Vec<(String, String)> = vec![
+                    ("HOME".to_owned(), tmp.path().to_string_lossy().into_owned()),
+                    ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+                ];
+                for (k, v) in extra_env {
+                    env_pairs.push((k.to_owned(), v));
+                }
+                let env_refs: Vec<(&str, &str)> = env_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                let env = Env::from_pairs(env_refs);
+                let browser_root = tmp.path().join("browser");
+                let (mock, mock_state) = MockEngine::new();
+                let browser = Arc::new(
+                    BrowserService::with_engine(Arc::new(mock))
+                        .with_env(env.clone())
+                        .with_browser_root(browser_root)
+                        .with_clock(Arc::clone(&clock))
+                        .with_login_request_ttl(ttl)
+                        .with_host_os(host_os)
+                        .with_host_label("TestHost"),
+                );
+                let cfg = BoardConfig {
+                    ledger_path: ledger_path.clone(),
+                    launches_root: tmp.path().join("launches"),
+                    cf4: PathBuf::from("/usr/bin/true"),
+                    env: env.clone(),
+                    harnesses: vec![Arc::new(LoginSleepHarness)],
+                    leftovers: Leftovers::End,
+                    #[cfg(feature = "fault-inject")]
+                    crash_at: None,
+                };
+                let rt = BoardRuntime::open_with_browser(
+                    ledger,
+                    clock,
+                    cfg,
+                    &tmp.path().join("host.sock"),
+                    Arc::new(PaneRegistry::new()),
+                    Arc::clone(&browser),
+                    tokio::runtime::Handle::current(),
+                )
+                .unwrap();
+                rt.host_capabilities_set(Some(CapabilityMode::ConsensFlow), None).unwrap();
+
+                // Resume projects and start member terminals so every agent holds a real run grant
+                // with `effective_browser == ConsensFlow`.
+                rt.handle(None, Some(&proj_a.slug), None, None, BoardCall::ProjectResume).unwrap();
+                rt.handle(None, Some(&proj_b.slug), None, None, BoardCall::ProjectResume).unwrap();
+                for (slug, name) in [
+                    (&proj_a.slug, "w1"),
+                    (&proj_a.slug, "w3"),
+                    (&proj_a.slug, "w4"),
+                    (&proj_a.slug, "counsel1"),
+                    (&proj_b.slug, "w2"),
+                ] {
+                    rt.handle(None, Some(slug), None, None, BoardCall::MemberStart { name: name.to_owned() }).unwrap();
+                }
+
+                let mut identity = test_identity(host_os);
+                identity.hostname = "TestHost".to_owned();
+
+                Self {
+                    _tmp: tmp,
+                    ledger_path,
+                    rt,
+                    browser,
+                    mock_state,
+                    env,
+                    identity,
+                    proj_a,
+                    proj_b,
+                    w1_a,
+                    w2_b,
+                    w3_a,
+                    w4_iso,
+                    counsel_a,
+                    t1_a,
+                    t2_b,
+                    t3_a,
+                    t4_iso,
+                }
+            }
+
+            fn active_grant(&self, member_id: i64, task_id: Option<i64>) -> String {
+                let conn = rusqlite::Connection::open(&self.ledger_path).unwrap();
+                match task_id {
+                    Some(tid) => conn
+                        .query_row(
+                            "SELECT token FROM run_grants WHERE member_id = ?1 AND task_id = ?2 AND revoked_at_ms IS NULL ORDER BY run_gen DESC LIMIT 1",
+                            rusqlite::params![member_id, tid],
+                            |r| r.get(0),
+                        )
+                        .unwrap(),
+                    None => conn
+                        .query_row(
+                            "SELECT token FROM run_grants WHERE member_id = ?1 AND task_id IS NULL AND revoked_at_ms IS NULL ORDER BY run_gen DESC LIMIT 1",
+                            rusqlite::params![member_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap(),
+                }
+            }
+
+            fn board_notes_for(&self, project_id: i64, member_id: i64, task_id: Option<i64>) -> Vec<String> {
+                let conn = rusqlite::Connection::open(&self.ledger_path).unwrap();
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT body FROM messages WHERE project_id = ?1 AND from_board = 1 AND to_member = ?2 AND kind = 'note' AND (?3 IS NULL OR task_id = ?3) ORDER BY id ASC",
+                    )
+                    .unwrap();
+                stmt.query_map(rusqlite::params![project_id, member_id, task_id], |r| r.get(0))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect()
+            }
+        }
+
+        impl Drop for HandoverBoardFixture {
+            fn drop(&mut self) {
+                self.rt.closing();
+                self.rt.closed();
+                let _ = self.browser.stop_all_sessions();
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn login_handover_merges_cross_project_wakes_all_keeps_distinct_origins_and_isolated_moving() {
+            let clock = Arc::new(ManualClock::at(100_000));
+            let fx = HandoverBoardFixture::new_with(
+                Arc::clone(&clock) as Arc<dyn cf_base::time::Clock>,
+                Duration::from_secs(900),
+                "macos",
+                Vec::new(),
+            );
+            let mut auth_rx = fx.browser.subscribe_auth();
+
+            let g_w1 = fx.active_grant(fx.w1_a.id, Some(fx.t1_a.id));
+            let g_w2 = fx.active_grant(fx.w2_b.id, Some(fx.t2_b.id));
+            let g_w3 = fx.active_grant(fx.w3_a.id, Some(fx.t3_a.id));
+            let g_w4 = fx.active_grant(fx.w4_iso.id, Some(fx.t4_iso.id));
+
+            // 1. Seed an authenticated profile and have w1 hold ControlledPersistent while w4 holds
+            //    an independent Isolated disposable session.
+            assert!(matches!(
+                fx.browser.handle_host_request(HostRequest::BrowserAuthOpen { url: None }, &fx.identity, &fx.env, None),
+                HostResponse::BrowserAuth { session } if session.state == BrowserAuthState::AwaitingLogin
+            ));
+            assert!(matches!(
+                fx.browser.handle_host_request(HostRequest::BrowserAuthResume, &fx.identity, &fx.env, None),
+                HostResponse::BrowserAuth { session } if session.state == BrowserAuthState::Authenticated
+            ));
+            while auth_rx.try_recv().is_ok() {}
+
+            let w4_open = fx
+                .rt
+                .handle(
+                    Some(&g_w4),
+                    None,
+                    None,
+                    None,
+                    BoardCall::BrowserRun {
+                        target: BrowserTarget::Isolated,
+                        action: BrowserAction::Open {
+                            url: "http://127.0.0.1:4100/work".to_owned(),
+                            viewport: None,
+                            color_scheme: None,
+                        },
+                    },
+                )
+                .unwrap();
+            let BoardReply::BrowserAction { result: w4_res } = w4_open else { panic!("expected BrowserAction") };
+            let iso_title_before = w4_res.title.clone();
+
+            // Saved session reuse works seamlessly for w1.
+            let w1_auth = fx
+                .rt
+                .handle(
+                    Some(&g_w1),
+                    None,
+                    None,
+                    None,
+                    BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
+                )
+                .unwrap();
+            assert!(matches!(w1_auth, BoardReply::BrowserAction { result } if result.ok));
+            let closes_before = fx.mock_state.closes.load(Ordering::SeqCst);
+
+            // 2. w1 calls RequestLogin -> cleanly yields ONLY w1's ControlledPersistent session,
+            //    keeps w4's Isolated session untouched, registers pending request, broadcasts!
+            let req1 = fx
+                .rt
+                .handle(
+                    Some(&g_w1),
+                    None,
+                    None,
+                    None,
+                    BoardCall::BrowserRun {
+                        target: BrowserTarget::Authenticated,
+                        action: BrowserAction::RequestLogin {
+                            url: "HTTPS://APP.Example.COM:443/login?next=/dashboard".to_owned(),
+                            reason: "Session expired\nneed staging sign-in".to_owned(),
+                        },
+                    },
+                )
+                .unwrap();
+            let BoardReply::BrowserAction { result: req1_res } = req1 else { panic!("expected BrowserAction") };
+            assert!(req1_res.ok);
+            assert_eq!(req1_res.target, BrowserTarget::Authenticated);
+            assert_eq!(req1_res.url.as_deref(), Some("https://app.example.com"));
+            assert!(req1_res.observation.contains("https://app.example.com"));
+            assert_eq!(
+                fx.mock_state.closes.load(Ordering::SeqCst),
+                closes_before + 1,
+                "RequestLogin must cleanly yield the requester's own ControlledPersistent session"
+            );
+            // w4's Isolated session is completely untouched and reuses the exact same session!
+            let w4_still = fx
+                .rt
+                .handle(
+                    Some(&g_w4),
+                    None,
+                    None,
+                    None,
+                    BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::Inspect },
+                )
+                .unwrap();
+            let BoardReply::BrowserAction { result: w4_after } = w4_still else { panic!("expected BrowserAction") };
+            assert_eq!(w4_after.title, iso_title_before, "Isolated session must not be closed by RequestLogin");
+
+            let ev1 = auth_rx.try_recv().expect("RequestLogin must broadcast BrowserAuthChanged");
+            assert_eq!(ev1.pending_login_requests.len(), 1);
+            assert_eq!(ev1.pending_login_requests[0].host_label, "TestHost");
+            assert_eq!(ev1.pending_login_requests[0].origin, "https://app.example.com");
+            assert_eq!(ev1.pending_login_requests[0].requesters.len(), 1);
+            assert_eq!(ev1.pending_login_requests[0].requesters[0].reason, "Session expired need staging sign-in");
+            assert_eq!(
+                ev1.pending_login_requests[0].requesters[0].task_id,
+                Some(cf_proto::board::task_label(fx.t1_a.id))
+            );
+
+            // 3. Repeat from w1 (same project incarnation + member + task) dedups and updates reason/TTL.
+            clock.advance(5_000);
+            let _ = fx
+                .rt
+                .handle(
+                    Some(&g_w1),
+                    None,
+                    None,
+                    None,
+                    BoardCall::BrowserRun {
+                        target: BrowserTarget::Isolated,
+                        action: BrowserAction::RequestLogin {
+                            url: "https://app.example.com/login-v2".to_owned(),
+                            reason: "Updated staging login reason".to_owned(),
+                        },
+                    },
+                )
+                .unwrap();
+            let ev_dedup = auth_rx.try_recv().expect("repeat RequestLogin must broadcast updated snapshot");
+            assert_eq!(ev_dedup.pending_login_requests.len(), 1);
+            assert_eq!(ev_dedup.pending_login_requests[0].requesters.len(), 1);
+            assert_eq!(ev_dedup.pending_login_requests[0].requesters[0].reason, "Updated staging login reason");
+            assert_eq!(ev_dedup.pending_login_requests[0].expires_at_ms, 105_000 + 900_000);
+
+            // 4. Cross-project equivalent request from w2 (proj-b) merges into the SAME request!
+            //    First let w3 hold ControlledPersistent to ALSO prove w2's RequestLogin NEVER
+            //    closes another agent's (w3's) ControlledPersistent session!
+            let _ = fx
+                .rt
+                .handle(
+                    Some(&g_w3),
+                    None,
+                    None,
+                    None,
+                    BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
+                )
+                .unwrap();
+            let closes_while_w3_holds = fx.mock_state.closes.load(Ordering::SeqCst);
+
+            let _ = fx
+                .rt
+                .handle(
+                    Some(&g_w2),
+                    None,
+                    None,
+                    None,
+                    BoardCall::BrowserRun {
+                        target: BrowserTarget::Authenticated,
+                        action: BrowserAction::RequestLogin {
+                            url: "https://app.example.com/settings".to_owned(),
+                            reason: "Need staging login from proj-b".to_owned(),
+                        },
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                fx.mock_state.closes.load(Ordering::SeqCst),
+                closes_while_w3_holds,
+                "RequestLogin from w2 must NEVER close another agent's (w3's) ControlledPersistent session"
+            );
+            let ev_merged = auth_rx.try_recv().expect("cross-project merge must broadcast");
+            assert_eq!(ev_merged.pending_login_requests.len(), 1);
+            assert_eq!(ev_merged.pending_login_requests[0].requesters.len(), 2);
+            assert_eq!(ev_merged.pending_login_requests[0].requesters[0].project_slug, "proj-a");
+            assert_eq!(ev_merged.pending_login_requests[0].requesters[1].project_slug, "proj-b");
+
+            // 5. Distinct origin from w3 stays SEPARATE.
+            let _ = fx
+                .rt
+                .handle(
+                    Some(&g_w3),
+                    None,
+                    None,
+                    None,
+                    BoardCall::BrowserRun {
+                        target: BrowserTarget::Authenticated,
+                        action: BrowserAction::RequestLogin {
+                            url: "https://billing.example.org/signin".to_owned(),
+                            reason: "Need billing portal sign-in".to_owned(),
+                        },
+                    },
+                )
+                .unwrap();
+            let ev_two = auth_rx.try_recv().expect("distinct origin must broadcast");
+            assert_eq!(ev_two.pending_login_requests.len(), 2);
+
+            // 6. Owner opens strictly to `https://app.example.com/login` + Resumes:
+            //    clears ONLY `https://app.example.com` and wakes BOTH w1 (proj-a) and w2 (proj-b),
+            //    keeping `https://billing.example.org` pending and w4's Isolated session alive!
+            let opened = fx.browser.handle_host_request(
+                HostRequest::BrowserAuthOpen { url: Some("https://app.example.com/login".to_owned()) },
+                &fx.identity,
+                &fx.env,
+                None,
+            );
+            assert!(
+                matches!(opened, HostResponse::BrowserAuth { session } if session.state == BrowserAuthState::AwaitingLogin)
+            );
+            let resumed = fx.browser.handle_host_request(HostRequest::BrowserAuthResume, &fx.identity, &fx.env, None);
+            let HostResponse::BrowserAuth { session: after_resume } = resumed else {
+                panic!("expected BrowserAuth on resume, got {resumed:?}");
+            };
+            assert_eq!(after_resume.state, BrowserAuthState::Authenticated);
+            assert_eq!(after_resume.pending_login_requests.len(), 1, "distinct origin must stay pending");
+            assert_eq!(after_resume.pending_login_requests[0].origin, "https://billing.example.org");
+
+            let notes_w1 = fx.board_notes_for(fx.proj_a.id, fx.w1_a.id, Some(fx.t1_a.id));
+            let notes_w2 = fx.board_notes_for(fx.proj_b.id, fx.w2_b.id, Some(fx.t2_b.id));
+            let notes_w3 = fx.board_notes_for(fx.proj_a.id, fx.w3_a.id, Some(fx.t3_a.id));
+            assert_eq!(notes_w1.len(), 1, "w1 must receive wake note: {notes_w1:?}");
+            assert!(notes_w1[0].contains("https://app.example.com") && notes_w1[0].contains("Recheck access"));
+            assert_eq!(notes_w2.len(), 1, "w2 in proj-b must receive wake note: {notes_w2:?}");
+            assert!(notes_w2[0].contains("https://app.example.com") && notes_w2[0].contains("Recheck access"));
+            assert!(notes_w3.is_empty(), "w3 waiting on distinct origin must not be woken yet: {notes_w3:?}");
+
+            // w4's Isolated session STILL works throughout the entire handover!
+            let w4_final = fx
+                .rt
+                .handle(
+                    Some(&g_w4),
+                    None,
+                    None,
+                    None,
+                    BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::Inspect },
+                )
+                .unwrap();
+            assert!(matches!(w4_final, BoardReply::BrowserAction { result } if result.title == iso_title_before));
+
+            // 7. Owner opens without a URL (`url: None`) + Resumes -> clears remaining pending requests and wakes w3.
+            let _ =
+                fx.browser.handle_host_request(HostRequest::BrowserAuthOpen { url: None }, &fx.identity, &fx.env, None);
+            let resumed_all =
+                fx.browser.handle_host_request(HostRequest::BrowserAuthResume, &fx.identity, &fx.env, None);
+            assert!(
+                matches!(resumed_all, HostResponse::BrowserAuth { session } if session.pending_login_requests.is_empty()),
+                "manual open without URL + resume must resolve all remaining pending login requests"
+            );
+            let notes_w3_after = fx.board_notes_for(fx.proj_a.id, fx.w3_a.id, Some(fx.t3_a.id));
+            assert_eq!(notes_w3_after.len(), 1, "w3 must be woken on URL-less resume: {notes_w3_after:?}");
+            assert!(notes_w3_after[0].contains("https://billing.example.org"));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn login_request_expiry_reaps_automatically_and_notifies_waiting_requesters() {
+            // Part A: Deterministic ManualClock expiry.
+            let clock = Arc::new(ManualClock::at(50_000));
+            let fx = HandoverBoardFixture::new_with(
+                Arc::clone(&clock) as Arc<dyn cf_base::time::Clock>,
+                Duration::from_secs(60),
+                "macos",
+                Vec::new(),
+            );
+            let mut auth_rx = fx.browser.subscribe_auth();
+            let g_w1 = fx.active_grant(fx.w1_a.id, Some(fx.t1_a.id));
+            let g_w2 = fx.active_grant(fx.w2_b.id, Some(fx.t2_b.id));
+
+            for (grant, url) in [(&g_w1, "https://exp.example.test/a"), (&g_w2, "https://exp.example.test/b")] {
+                let _ = fx
+                    .rt
+                    .handle(
+                        Some(grant),
+                        None,
+                        None,
+                        None,
+                        BoardCall::BrowserRun {
+                            target: BrowserTarget::Authenticated,
+                            action: BrowserAction::RequestLogin {
+                                url: url.to_owned(),
+                                reason: "Need login before expiry".to_owned(),
+                            },
+                        },
+                    )
+                    .unwrap();
+            }
+            while auth_rx.try_recv().is_ok() {}
+
+            // Just before TTL: still active, zero expiry notes.
+            clock.advance(59_999);
+            assert_eq!(fx.browser.reap_expired_login_requests(), 0);
+            assert_eq!(fx.browser.current_auth_status().pending_login_requests.len(), 1);
+            assert!(fx.board_notes_for(fx.proj_a.id, fx.w1_a.id, Some(fx.t1_a.id)).is_empty());
+
+            // Crossing TTL: expires, broadcasts BrowserAuthChanged, informs EVERY waiting requester!
+            clock.advance(1);
+            assert_eq!(fx.browser.reap_expired_login_requests(), 1);
+            let ev = auth_rx.try_recv().expect("expiry must broadcast BrowserAuthChanged");
+            assert!(ev.pending_login_requests.is_empty());
+
+            let notes_w1 = fx.board_notes_for(fx.proj_a.id, fx.w1_a.id, Some(fx.t1_a.id));
+            let notes_w2 = fx.board_notes_for(fx.proj_b.id, fx.w2_b.id, Some(fx.t2_b.id));
+            assert_eq!(notes_w1.len(), 1);
+            assert!(
+                notes_w1[0].contains("expired before sign-in completed")
+                    && notes_w1[0].contains("do not assume access succeeded"),
+                "{notes_w1:?}"
+            );
+            assert_eq!(notes_w2.len(), 1);
+            assert!(notes_w2[0].contains("expired before sign-in completed"));
+            drop(fx);
+
+            // Part B: Real SystemClock + short TTL -> BackgroundReaper expires automatically!
+            let fx_bg = HandoverBoardFixture::new_with(
+                Arc::new(cf_base::time::SystemClock),
+                Duration::from_millis(60),
+                "macos",
+                Vec::new(),
+            );
+            let mut bg_rx = fx_bg.browser.subscribe_auth();
+            let g_bg = fx_bg.active_grant(fx_bg.w1_a.id, Some(fx_bg.t1_a.id));
+            let _ = fx_bg
+                .rt
+                .handle(
+                    Some(&g_bg),
+                    None,
+                    None,
+                    None,
+                    BoardCall::BrowserRun {
+                        target: BrowserTarget::Authenticated,
+                        action: BrowserAction::RequestLogin {
+                            url: "https://bg-reap.example.test/login".to_owned(),
+                            reason: "Test automatic background reaper expiry".to_owned(),
+                        },
+                    },
+                )
+                .unwrap();
+            let _ = bg_rx.recv().await.unwrap(); // registration broadcast
+
+            let cleared_ev = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let ev = bg_rx.recv().await.unwrap();
+                    if ev.pending_login_requests.is_empty() {
+                        return ev;
+                    }
+                }
+            })
+            .await
+            .expect("background reaper must automatically clear expired login request and broadcast");
+            assert!(cleared_ev.pending_login_requests.is_empty());
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let notes = fx_bg.board_notes_for(fx_bg.proj_a.id, fx_bg.w1_a.id, Some(fx_bg.t1_a.id));
+                if !notes.is_empty() {
+                    assert!(notes[0].contains("expired before sign-in completed"));
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "background reaper must deliver expiry board note");
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn login_request_dismiss_and_clear_broadcast_and_notify_requesters() {
+            let clock = Arc::new(ManualClock::at(20_000));
+            let fx = HandoverBoardFixture::new_with(
+                Arc::clone(&clock) as Arc<dyn cf_base::time::Clock>,
+                Duration::from_secs(900),
+                "macos",
+                Vec::new(),
+            );
+            let mut auth_rx = fx.browser.subscribe_auth();
+            let g_w1 = fx.active_grant(fx.w1_a.id, Some(fx.t1_a.id));
+            let g_w2 = fx.active_grant(fx.w2_b.id, Some(fx.t2_b.id));
+            let g_w3 = fx.active_grant(fx.w3_a.id, Some(fx.t3_a.id));
+
+            // Empty request_id -> invalid-request.
+            let bad = fx.browser.handle_host_request(
+                HostRequest::BrowserLoginDismiss { request_id: "   ".to_owned() },
+                &fx.identity,
+                &fx.env,
+                None,
+            );
+            assert!(matches!(bad, HostResponse::Error { ref code, .. } if code == "invalid-request"), "{bad:?}");
+
+            // Register two distinct origins (w1 + w2 share origin A; w3 holds origin B).
+            for (grant, url) in [
+                (&g_w1, "https://alpha.example.test/login"),
+                (&g_w2, "https://alpha.example.test/sso"),
+                (&g_w3, "https://beta.example.test/login"),
+            ] {
+                let _ = fx
+                    .rt
+                    .handle(
+                        Some(grant),
+                        None,
+                        None,
+                        None,
+                        BoardCall::BrowserRun {
+                            target: BrowserTarget::Authenticated,
+                            action: BrowserAction::RequestLogin {
+                                url: url.to_owned(),
+                                reason: "Need portal sign-in".to_owned(),
+                            },
+                        },
+                    )
+                    .unwrap();
+            }
+            while auth_rx.try_recv().is_ok() {}
+
+            let pending = fx.browser.current_auth_status().pending_login_requests;
+            assert_eq!(pending.len(), 2);
+            let alpha_id = pending.iter().find(|r| r.origin == "https://alpha.example.test").unwrap().id.clone();
+
+            // Dismiss origin A -> clears immediately, broadcasts, notifies BOTH w1 and w2; keeps origin B.
+            let dismissed = fx.browser.handle_host_request(
+                HostRequest::BrowserLoginDismiss { request_id: alpha_id.clone() },
+                &fx.identity,
+                &fx.env,
+                None,
+            );
+            let HostResponse::BrowserAuth { session } = dismissed else {
+                panic!("expected BrowserAuth on dismiss, got {dismissed:?}");
+            };
+            assert_eq!(session.pending_login_requests.len(), 1);
+            assert_eq!(session.pending_login_requests[0].origin, "https://beta.example.test");
+            let ev_dismiss = auth_rx.try_recv().expect("dismiss must broadcast BrowserAuthChanged");
+            assert_eq!(ev_dismiss.pending_login_requests.len(), 1);
+
+            for (proj_id, member_id, task_id) in
+                [(fx.proj_a.id, fx.w1_a.id, Some(fx.t1_a.id)), (fx.proj_b.id, fx.w2_b.id, Some(fx.t2_b.id))]
+            {
+                let notes = fx.board_notes_for(proj_id, member_id, task_id);
+                assert_eq!(notes.len(), 1);
+                assert!(
+                    notes[0].contains("https://alpha.example.test")
+                        && notes[0].contains("was dismissed")
+                        && notes[0].contains("do not assume access succeeded"),
+                    "{notes:?}"
+                );
+            }
+            assert!(fx.board_notes_for(fx.proj_a.id, fx.w3_a.id, Some(fx.t3_a.id)).is_empty());
+
+            // Repeating dismiss for same ID is idempotent (no error, no duplicate notes, no broadcast).
+            let again = fx.browser.handle_host_request(
+                HostRequest::BrowserLoginDismiss { request_id: alpha_id },
+                &fx.identity,
+                &fx.env,
+                None,
+            );
+            assert!(matches!(again, HostResponse::BrowserAuth { .. }));
+            assert!(auth_rx.try_recv().is_err(), "idempotent dismiss must not emit duplicate broadcast");
+            assert_eq!(fx.board_notes_for(fx.proj_a.id, fx.w1_a.id, Some(fx.t1_a.id)).len(), 1);
+
+            // BrowserAuthClear clears remaining origin B, broadcasts, and notifies w3.
+            let cleared = fx.browser.handle_host_request(HostRequest::BrowserAuthClear, &fx.identity, &fx.env, None);
+            assert!(
+                matches!(cleared, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Idle && session.pending_login_requests.is_empty()),
+                "{cleared:?}"
+            );
+            let ev_clear = auth_rx.try_recv().expect("BrowserAuthClear must broadcast BrowserAuthChanged");
+            assert!(ev_clear.pending_login_requests.is_empty());
+            let notes_w3 = fx.board_notes_for(fx.proj_a.id, fx.w3_a.id, Some(fx.t3_a.id));
+            assert_eq!(notes_w3.len(), 1);
+            assert!(
+                notes_w3[0].contains("https://beta.example.test")
+                    && notes_w3[0].contains("was cleared")
+                    && notes_w3[0].contains("do not assume access succeeded"),
+                "{notes_w3:?}"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn login_handover_remote_headless_linux_with_fake_xvnc_opens_url_and_wakes_requester() {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let tmp_bin = tempfile::tempdir().unwrap();
+            let fake_xvnc = tmp_bin.path().join("fake-xvnc.sh");
+            std::fs::write(
+                &fake_xvnc,
+                "#!/bin/sh\nsock=\"\"\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"-rfbunixpath\" ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nif [ -n \"$sock\" ]; then\n  python3 -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(4); time.sleep(30)' \"$sock\" &\nfi\nexec sleep 30\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_xvnc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let clock = Arc::new(ManualClock::at(30_000));
+            let fx = HandoverBoardFixture::new_with(
+                Arc::clone(&clock) as Arc<dyn cf_base::time::Clock>,
+                Duration::from_secs(900),
+                "linux",
+                vec![("CF4_XVNC_BIN", fake_xvnc.to_string_lossy().into_owned())],
+            );
+            let g_w1 = fx.active_grant(fx.w1_a.id, Some(fx.t1_a.id));
+
+            // 1. Agent calls RequestLogin on headless Linux with Xvnc installed -> succeeds!
+            let requested = fx
+                .rt
+                .handle(
+                    Some(&g_w1),
+                    None,
+                    None,
+                    None,
+                    BoardCall::BrowserRun {
+                        target: BrowserTarget::Authenticated,
+                        action: BrowserAction::RequestLogin {
+                            url: "https://remote-sso.example.test/login".to_owned(),
+                            reason: "Need headless remote SSO sign-in".to_owned(),
+                        },
+                    },
+                )
+                .unwrap();
+            assert!(matches!(requested, BoardReply::BrowserAction { result } if result.ok));
+            let status = fx.browser.current_auth_status();
+            assert!(status.interactive_viewer_available);
+            assert_eq!(status.pending_login_requests.len(), 1);
+            assert_eq!(status.pending_login_requests[0].url, "https://remote-sso.example.test/login");
+
+            // 2. Owner opens ManualOnly directly to requested URL on headless Linux Xvnc display!
+            let opened = fx.browser.handle_host_request(
+                HostRequest::BrowserAuthOpen { url: Some("https://remote-sso.example.test/login".to_owned()) },
+                &fx.identity,
+                &fx.env,
+                None,
+            );
+            assert!(
+                matches!(opened, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
+                "{opened:?}"
+            );
+            {
+                let starts = fx.mock_state.starts.lock().unwrap();
+                let manual_launch = starts.iter().find(|l| l.mode == BrowserLaunchMode::ManualOnly).unwrap();
+                assert_eq!(manual_launch.url.as_deref(), Some("https://remote-sso.example.test/login"));
+            }
+
+            // 3. Owner completes sign-in -> BrowserAuthResume clears request & wakes w1!
+            let resumed = fx.browser.handle_host_request(HostRequest::BrowserAuthResume, &fx.identity, &fx.env, None);
+            assert!(
+                matches!(resumed, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated && session.pending_login_requests.is_empty()),
+                "{resumed:?}"
+            );
+            let notes = fx.board_notes_for(fx.proj_a.id, fx.w1_a.id, Some(fx.t1_a.id));
+            assert_eq!(notes.len(), 1);
+            assert!(notes[0].contains("https://remote-sso.example.test") && notes[0].contains("Recheck access"));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn login_request_denies_blind_and_counsel_and_cleans_up_on_lifecycle_events() {
+            let clock = Arc::new(ManualClock::at(40_000));
+            let fx = HandoverBoardFixture::new_with(
+                Arc::clone(&clock) as Arc<dyn cf_base::time::Clock>,
+                Duration::from_secs(900),
+                "macos",
+                Vec::new(),
+            );
+            let mut auth_rx = fx.browser.subscribe_auth();
+
+            // 1. Counsel is strictly denied RequestLogin.
+            let g_counsel = fx.active_grant(fx.counsel_a.id, None);
+            for target in [BrowserTarget::Isolated, BrowserTarget::Authenticated] {
+                let err = fx
+                    .rt
+                    .handle(
+                        Some(&g_counsel),
+                        None,
+                        None,
+                        None,
+                        BoardCall::BrowserRun {
+                            target,
+                            action: BrowserAction::RequestLogin {
+                                url: "https://counsel-denied.example.test/login".to_owned(),
+                                reason: "Counsel must be denied".to_owned(),
+                            },
+                        },
+                    )
+                    .expect_err("Counsel must be denied RequestLogin");
+                assert!(matches!(err, BoardError::NotAllowed(_)), "{err:?}");
+            }
+
+            // 2. Blind task is strictly hard-denied RequestLogin on BOTH Isolated AND Authenticated!
+            let blind_worker = fx
+                .rt
+                .handle(
+                    None,
+                    Some(&fx.proj_a.slug),
+                    None,
+                    None,
+                    BoardCall::MemberAdd {
+                        name: "w-blind".to_owned(),
+                        role: MemberRole::Worker,
+                        tier: Some(cf_proto::Tier::Standard),
+                        harness: "claude".to_owned(),
+                        model: None,
+                        effort: None,
+                        read: None,
+                        args: Vec::new(),
+                    },
+                )
+                .unwrap();
+            let BoardReply::Member { .. } = blind_worker else { panic!("expected Member") };
+            let blind_task_reply = fx
+                .rt
+                .handle(
+                    None,
+                    Some(&fx.proj_a.slug),
+                    None,
+                    None,
+                    BoardCall::TaskNew {
+                        title: "Blind task".to_owned(),
+                        brief: "Isolated blind task".to_owned(),
+                        assignee: Some("w-blind".to_owned()),
+                        role: None,
+                        tier: None,
+                        after: None,
+                        needs: None,
+                        for_feature: None,
+                        checks: None,
+                        blind: true,
+                    },
+                )
+                .unwrap();
+            let BoardReply::Task { task: blind_task_view } = blind_task_reply else { panic!("expected Task") };
+            let blind_tid = cf_proto::board::parse_label('T', &blind_task_view.id).unwrap();
+            fx.rt
+                .handle(None, Some(&fx.proj_a.slug), None, None, BoardCall::MemberStart { name: "w-blind".to_owned() })
+                .unwrap();
+            let blind_member_id: i64 = {
+                let conn = rusqlite::Connection::open(&fx.ledger_path).unwrap();
+                conn.query_row(
+                    "SELECT id FROM members WHERE project_id = ?1 AND name = 'w-blind'",
+                    rusqlite::params![fx.proj_a.id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            };
+            let g_blind = fx.active_grant(blind_member_id, Some(blind_tid));
+
+            for target in [BrowserTarget::Isolated, BrowserTarget::Authenticated] {
+                let err = fx
+                    .rt
+                    .handle(
+                        Some(&g_blind),
+                        None,
+                        None,
+                        None,
+                        BoardCall::BrowserRun {
+                            target,
+                            action: BrowserAction::RequestLogin {
+                                url: "https://blind-denied.example.test/login".to_owned(),
+                                reason: "Blind task must be denied".to_owned(),
+                            },
+                        },
+                    )
+                    .expect_err("blind task must be denied RequestLogin on every target");
+                assert!(matches!(err, BoardError::NotAllowed(_)), "target={target:?} err={err:?}");
+            }
+            assert!(fx.browser.current_auth_status().pending_login_requests.is_empty());
+
+            // 3. Stale requester cleanup on TaskCancel (zero wake notes, broadcasts removal!).
+            let g_w1 = fx.active_grant(fx.w1_a.id, Some(fx.t1_a.id));
+            let g_w3 = fx.active_grant(fx.w3_a.id, Some(fx.t3_a.id));
+            let g_w2 = fx.active_grant(fx.w2_b.id, Some(fx.t2_b.id));
+
+            let _ = fx
+                .rt
+                .handle(
+                    Some(&g_w1),
+                    None,
+                    None,
+                    None,
+                    BoardCall::BrowserRun {
+                        target: BrowserTarget::Authenticated,
+                        action: BrowserAction::RequestLogin {
+                            url: "https://cancel.example.test/login".to_owned(),
+                            reason: "Wait for cancel cleanup".to_owned(),
+                        },
+                    },
+                )
+                .unwrap();
+            while auth_rx.try_recv().is_ok() {}
+            fx.rt
+                .handle(
+                    None,
+                    Some(&fx.proj_a.slug),
+                    None,
+                    None,
+                    BoardCall::TaskCancel {
+                        task_id: cf_proto::board::task_label(fx.t1_a.id),
+                        reason: Some("no longer needed".to_owned()),
+                    },
+                )
+                .unwrap();
+            assert!(fx.browser.current_auth_status().pending_login_requests.is_empty());
+            assert!(auth_rx.try_recv().is_ok(), "TaskCancel cleanup must broadcast BrowserAuthChanged");
+            assert!(fx.board_notes_for(fx.proj_a.id, fx.w1_a.id, Some(fx.t1_a.id)).is_empty());
+
+            // 4. Stale requester cleanup on TaskAccept (zero wake notes!).
+            let _ = fx
+                .rt
+                .handle(
+                    Some(&g_w3),
+                    None,
+                    None,
+                    None,
+                    BoardCall::BrowserRun {
+                        target: BrowserTarget::Authenticated,
+                        action: BrowserAction::RequestLogin {
+                            url: "https://accept.example.test/login".to_owned(),
+                            reason: "Wait for accept cleanup".to_owned(),
+                        },
+                    },
+                )
+                .unwrap();
+            // Finish task 3 so it can be accepted cleanly.
+            let _ = fx
+                .rt
+                .handle(
+                    Some(&g_w3),
+                    None,
+                    None,
+                    None,
+                    BoardCall::TaskFinish {
+                        task_id: Some(cf_proto::board::task_label(fx.t3_a.id)),
+                        result: "Done without login".to_owned(),
+                        outcome: None,
+                        memory: None,
+                    },
+                )
+                .unwrap();
+            while auth_rx.try_recv().is_ok() {}
+            fx.rt
+                .handle(
+                    None,
+                    Some(&fx.proj_a.slug),
+                    None,
+                    None,
+                    BoardCall::TaskAccept { task_id: cf_proto::board::task_label(fx.t3_a.id), outcome: None },
+                )
+                .unwrap();
+            assert!(fx.browser.current_auth_status().pending_login_requests.is_empty());
+            assert!(auth_rx.try_recv().is_ok(), "TaskAccept cleanup must broadcast BrowserAuthChanged");
+            assert!(fx.board_notes_for(fx.proj_a.id, fx.w3_a.id, Some(fx.t3_a.id)).is_empty());
+
+            // 4b. Stale requester cleanup on MemberStop (zero wake notes!).
+            let g_w4 = fx.active_grant(fx.w4_iso.id, Some(fx.t4_iso.id));
+            let _ = fx
+                .rt
+                .handle(
+                    Some(&g_w4),
+                    None,
+                    None,
+                    None,
+                    BoardCall::BrowserRun {
+                        target: BrowserTarget::Authenticated,
+                        action: BrowserAction::RequestLogin {
+                            url: "https://member-stop.example.test/login".to_owned(),
+                            reason: "Wait for member stop cleanup".to_owned(),
+                        },
+                    },
+                )
+                .unwrap();
+            while auth_rx.try_recv().is_ok() {}
+            fx.rt
+                .handle(None, Some(&fx.proj_a.slug), None, None, BoardCall::MemberStop { name: "w4".to_owned() })
+                .unwrap();
+            assert!(fx.browser.current_auth_status().pending_login_requests.is_empty());
+            assert!(auth_rx.try_recv().is_ok(), "MemberStop cleanup must broadcast BrowserAuthChanged");
+            assert!(fx.board_notes_for(fx.proj_a.id, fx.w4_iso.id, Some(fx.t4_iso.id)).is_empty());
+            // Restart w4 so it can request login again for the ProjectClose test below.
+            fx.rt
+                .handle(None, Some(&fx.proj_a.slug), None, None, BoardCall::MemberStart { name: "w4".to_owned() })
+                .unwrap();
+            let g_w4 = fx.active_grant(fx.w4_iso.id, Some(fx.t4_iso.id));
+
+            // 5. Stale requester cleanup on ProjectClose (preserves sibling project's requester!)
+            //    and ProjectArchive, then ProjectRemove!
+            for (grant, url) in [(&g_w4, "https://shared.example.test/a"), (&g_w2, "https://shared.example.test/b")] {
+                let _ = fx
+                    .rt
+                    .handle(
+                        Some(grant),
+                        None,
+                        None,
+                        None,
+                        BoardCall::BrowserRun {
+                            target: BrowserTarget::Authenticated,
+                            action: BrowserAction::RequestLogin {
+                                url: url.to_owned(),
+                                reason: "Wait across projects".to_owned(),
+                            },
+                        },
+                    )
+                    .unwrap();
+            }
+            assert_eq!(fx.browser.current_auth_status().pending_login_requests[0].requesters.len(), 2);
+            while auth_rx.try_recv().is_ok() {}
+
+            // Closing proj-a removes ONLY proj-a's requester, leaving proj-b's w2 pending with proj-b's URL!
+            fx.rt.handle(None, Some(&fx.proj_a.slug), None, None, BoardCall::ProjectClose).unwrap();
+            let after_close = fx.browser.current_auth_status().pending_login_requests;
+            assert_eq!(after_close.len(), 1);
+            assert_eq!(after_close[0].requesters.len(), 1);
+            assert_eq!(after_close[0].requesters[0].project_slug, "proj-b");
+            assert_eq!(
+                after_close[0].url, "https://shared.example.test/b",
+                "surviving project's URL must replace removed project's URL"
+            );
+            assert!(auth_rx.try_recv().is_ok(), "ProjectClose cleanup must broadcast BrowserAuthChanged");
+            assert!(fx.board_notes_for(fx.proj_a.id, fx.w4_iso.id, Some(fx.t4_iso.id)).is_empty());
+
+            // Archiving proj-a succeeds cleanly (and is safe/idempotent when empty).
+            fx.rt.handle(None, Some(&fx.proj_a.slug), None, None, BoardCall::ProjectArchive).unwrap();
+            assert_eq!(fx.browser.current_auth_status().pending_login_requests.len(), 1);
+
+            // Removing proj-b clears proj-b's requester and drops the now-empty request!
+            while auth_rx.try_recv().is_ok() {}
+            fx.rt.handle(None, Some(&fx.proj_b.slug), None, None, BoardCall::ProjectRemove).unwrap();
+            assert!(fx.browser.current_auth_status().pending_login_requests.is_empty());
+            assert!(auth_rx.try_recv().is_ok(), "ProjectRemove cleanup must broadcast BrowserAuthChanged");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn login_request_recomputes_url_from_surviving_requester_when_earlier_requester_removed() {
+            let clock = Arc::new(ManualClock::at(60_000));
+            let fx = HandoverBoardFixture::new_with(
+                Arc::clone(&clock) as Arc<dyn cf_base::time::Clock>,
+                Duration::from_secs(900),
+                "macos",
+                Vec::new(),
+            );
+            let g_w1 = fx.active_grant(fx.w1_a.id, Some(fx.t1_a.id));
+            let g_w2 = fx.active_grant(fx.w2_b.id, Some(fx.t2_b.id));
+
+            // 1. Project A requests `/a?tenant=a`, then Project B merges on the same origin with `/b?tenant=b`.
+            fx.rt
+                .handle(
+                    Some(&g_w1),
+                    None,
+                    None,
+                    None,
+                    BoardCall::BrowserRun {
+                        target: BrowserTarget::Authenticated,
+                        action: BrowserAction::RequestLogin {
+                            url: "https://tenant.example.test/a?tenant=a".to_owned(),
+                            reason: "Project A tenant login".to_owned(),
+                        },
+                    },
+                )
+                .unwrap();
+            fx.rt
+                .handle(
+                    Some(&g_w2),
+                    None,
+                    None,
+                    None,
+                    BoardCall::BrowserRun {
+                        target: BrowserTarget::Authenticated,
+                        action: BrowserAction::RequestLogin {
+                            url: "https://tenant.example.test/b?tenant=b".to_owned(),
+                            reason: "Project B tenant login".to_owned(),
+                        },
+                    },
+                )
+                .unwrap();
+
+            let merged = fx.browser.current_auth_status().pending_login_requests;
+            assert_eq!(merged.len(), 1);
+            assert_eq!(merged[0].requesters.len(), 2);
+            assert_eq!(merged[0].url, "https://tenant.example.test/a?tenant=a");
+
+            // Same requester (Project A) updating its own URL refreshes the active group URL
+            // without dropping Project B's stored URL.
+            fx.rt
+                .handle(
+                    Some(&g_w1),
+                    None,
+                    None,
+                    None,
+                    BoardCall::BrowserRun {
+                        target: BrowserTarget::Authenticated,
+                        action: BrowserAction::RequestLogin {
+                            url: "https://tenant.example.test/a2?tenant=a".to_owned(),
+                            reason: "Project A updated URL".to_owned(),
+                        },
+                    },
+                )
+                .unwrap();
+            let updated = fx.browser.current_auth_status().pending_login_requests;
+            assert_eq!(updated.len(), 1);
+            assert_eq!(updated[0].url, "https://tenant.example.test/a2?tenant=a");
+
+            // 2. Closing Project A MUST remove Project A and recompute the surfaced URL to
+            //    Project B's `/b?tenant=b` (NEVER retaining Project A's URL!).
+            fx.rt.handle(None, Some(&fx.proj_a.slug), None, None, BoardCall::ProjectClose).unwrap();
+            let after_close = fx.browser.current_auth_status().pending_login_requests;
+            assert_eq!(after_close.len(), 1);
+            assert_eq!(after_close[0].requesters.len(), 1);
+            assert_eq!(after_close[0].requesters[0].project_slug, "proj-b");
+            assert_eq!(
+                after_close[0].url, "https://tenant.example.test/b?tenant=b",
+                "closed project A's URL must NEVER be retained after project A closes"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn login_request_resume_resolves_only_active_manual_handover_never_second_or_saved_profile_resume() {
+            let clock = Arc::new(ManualClock::at(70_000));
+            let fx = HandoverBoardFixture::new_with(
+                Arc::clone(&clock) as Arc<dyn cf_base::time::Clock>,
+                Duration::from_secs(900),
+                "macos",
+                Vec::new(),
+            );
+            let g_w1 = fx.active_grant(fx.w1_a.id, Some(fx.t1_a.id));
+            let g_w2 = fx.active_grant(fx.w2_b.id, Some(fx.t2_b.id));
+
+            // 1. Register pending requests for origin A and origin B.
+            for (grant, url, reason) in [
+                (&g_w1, "https://app-a.example.test/login", "Need A"),
+                (&g_w2, "https://app-b.example.test/login", "Need B"),
+            ] {
+                fx.rt
+                    .handle(
+                        Some(grant),
+                        None,
+                        None,
+                        None,
+                        BoardCall::BrowserRun {
+                            target: BrowserTarget::Authenticated,
+                            action: BrowserAction::RequestLogin { url: url.to_owned(), reason: reason.to_owned() },
+                        },
+                    )
+                    .unwrap();
+            }
+
+            // 2. Open A + Resume -> resolves A, keeps B pending.
+            assert!(matches!(
+                fx.browser.handle_host_request(
+                    HostRequest::BrowserAuthOpen { url: Some("https://app-a.example.test/login".to_owned()) },
+                    &fx.identity,
+                    &fx.env,
+                    None,
+                ),
+                HostResponse::BrowserAuth { session } if session.state == BrowserAuthState::AwaitingLogin
+            ));
+            let resume1 = fx.browser.handle_host_request(HostRequest::BrowserAuthResume, &fx.identity, &fx.env, None);
+            let HostResponse::BrowserAuth { session: s1 } = resume1 else {
+                panic!("expected BrowserAuth on first resume, got {resume1:?}");
+            };
+            assert_eq!(s1.state, BrowserAuthState::Authenticated);
+            assert_eq!(s1.pending_login_requests.len(), 1);
+            assert_eq!(s1.pending_login_requests[0].origin, "https://app-b.example.test");
+            assert_eq!(fx.board_notes_for(fx.proj_a.id, fx.w1_a.id, Some(fx.t1_a.id)).len(), 1);
+            assert!(fx.board_notes_for(fx.proj_b.id, fx.w2_b.id, Some(fx.t2_b.id)).is_empty());
+
+            // 3. Second Resume WITHOUT opening manual sign-in -> MUST resolve ZERO pending requests!
+            let resume2 = fx.browser.handle_host_request(HostRequest::BrowserAuthResume, &fx.identity, &fx.env, None);
+            let HostResponse::BrowserAuth { session: s2 } = resume2 else {
+                panic!("expected BrowserAuth on second resume, got {resume2:?}");
+            };
+            assert_eq!(s2.state, BrowserAuthState::Authenticated);
+            assert_eq!(
+                s2.pending_login_requests.len(),
+                1,
+                "second Resume must NOT resolve unrelated pending request B"
+            );
+            assert_eq!(s2.pending_login_requests[0].origin, "https://app-b.example.test");
+            assert!(
+                fx.board_notes_for(fx.proj_b.id, fx.w2_b.id, Some(fx.t2_b.id)).is_empty(),
+                "w2 must NOT be woken by second Resume"
+            );
+
+            // 4. Ordinary saved-profile Stop -> Resume (no manual Open) transitions Stopped -> Authenticated
+            //    while STILL keeping pending request B unresolved!
+            assert!(matches!(
+                fx.browser.handle_host_request(HostRequest::BrowserAuthStop, &fx.identity, &fx.env, None),
+                HostResponse::BrowserAuth { session } if session.state == BrowserAuthState::Stopped
+            ));
+            let saved_resume =
+                fx.browser.handle_host_request(HostRequest::BrowserAuthResume, &fx.identity, &fx.env, None);
+            let HostResponse::BrowserAuth { session: s_saved } = saved_resume else {
+                panic!("expected BrowserAuth on saved-profile resume, got {saved_resume:?}");
+            };
+            assert_eq!(s_saved.state, BrowserAuthState::Authenticated);
+            assert_eq!(
+                s_saved.pending_login_requests.len(),
+                1,
+                "ordinary saved-profile Resume without manual Open must keep pending request B"
+            );
+            assert!(fx.board_notes_for(fx.proj_b.id, fx.w2_b.id, Some(fx.t2_b.id)).is_empty());
+
+            // 5. Explicit URL-less BrowserAuthOpen { url: None } + Resume DOES resolve B and wake w2!
+            assert!(matches!(
+                fx.browser.handle_host_request(HostRequest::BrowserAuthOpen { url: None }, &fx.identity, &fx.env, None),
+                HostResponse::BrowserAuth { session } if session.state == BrowserAuthState::AwaitingLogin
+            ));
+            let manual_urlless_resume =
+                fx.browser.handle_host_request(HostRequest::BrowserAuthResume, &fx.identity, &fx.env, None);
+            let HostResponse::BrowserAuth { session: s_final } = manual_urlless_resume else {
+                panic!("expected BrowserAuth on URL-less resume, got {manual_urlless_resume:?}");
+            };
+            assert_eq!(s_final.state, BrowserAuthState::Authenticated);
+            assert!(
+                s_final.pending_login_requests.is_empty(),
+                "explicit URL-less BrowserAuthOpen + Resume must resolve remaining pending requests"
+            );
+            let notes_w2 = fx.board_notes_for(fx.proj_b.id, fx.w2_b.id, Some(fx.t2_b.id));
+            assert_eq!(notes_w2.len(), 1);
+            assert!(notes_w2[0].contains("https://app-b.example.test"));
+        }
     }
 }

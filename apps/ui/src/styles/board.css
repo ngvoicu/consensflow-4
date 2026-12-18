@@ -813,6 +813,17 @@ button[data-retry] { max-width: 100%; white-space: normal; overflow-wrap: anywhe
 /* A member waits for the person in its terminal: the way there, in a question's amber. */
 .strip[data-kind="terminal"] { --state: var(--amber); --state-ink: var(--ink); }
 .strip[data-kind="terminal"] .strip-route { color: var(--amber); }
+/* Agents wait for the person to sign in to a site in the host's CF4 browser: the site first,
+   then who asks and why, each on a line of its own. */
+.strip[data-kind="login-request"] { --state: var(--amber); --state-ink: var(--ink); }
+.strip[data-kind="login-request"] .strip-number { padding-inline: 4px; }
+.strip[data-kind="login-request"] .strip-title { white-space: normal; }
+.strip[data-kind="login-request"] .strip-route { color: var(--amber); }
+.login-site, .login-who { display: block; }
+.login-site > strong { font-weight: 600; }
+.login-page { margin-left: 2px; font: 12px var(--mono); color: var(--muted); }
+.login-who { margin-top: 2px; font-size: 12px; color: var(--muted); }
+.login-who > b { font-weight: 600; color: var(--text); }
 /* Hides a terminal's notice from this list only: discreet beside the way to the terminal, and
    as tall as it, to be pressed as surely. */
 .strip-hide {

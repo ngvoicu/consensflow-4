@@ -18,10 +18,10 @@ pub use board::{
 };
 pub use capabilities::{
     BrowserAction, BrowserActionResult, BrowserAuthSessionView, BrowserAuthState, BrowserDiagnosticKind,
-    BrowserDiagnosticResult, BrowserFailureDiagnostics, BrowserRuntimeState, BrowserRuntimeStatusView, BrowserTarget,
-    BrowserViewerInputEvent, BrowserViewerView, CapabilityKind, CapabilityMode, HarnessCapabilityRow,
-    HarnessCapabilityState, HarnessEffectiveIntegration, HostCapabilitiesSettings, HostCapabilitiesView,
-    PersistentBrowserKind,
+    BrowserDiagnosticResult, BrowserFailureDiagnostics, BrowserLoginRequestView, BrowserLoginRequester,
+    BrowserRuntimeState, BrowserRuntimeStatusView, BrowserTarget, BrowserViewerInputEvent, BrowserViewerView,
+    CapabilityKind, CapabilityMode, HarnessCapabilityRow, HarnessCapabilityState, HarnessEffectiveIntegration,
+    HostCapabilitiesSettings, HostCapabilitiesView, PersistentBrowserKind,
 };
 pub use desktop::{
     DesktopActionDisposition, DesktopAppView, DesktopErrorCode, DesktopNodeView, DesktopOp, DesktopReadinessView,

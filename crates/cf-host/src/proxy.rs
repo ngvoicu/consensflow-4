@@ -39,6 +39,7 @@ fn refused_on_multiplexed_proxy(req: &HostRequest) -> bool {
             | HostRequest::BrowserAuthResume
             | HostRequest::BrowserAuthStop
             | HostRequest::BrowserAuthClear
+            | HostRequest::BrowserLoginDismiss { .. }
             | HostRequest::BrowserViewerStart { .. }
             | HostRequest::BrowserViewerInput { .. }
             | HostRequest::BrowserViewerStop { .. }
@@ -434,7 +435,11 @@ async fn handle_proxy_client(
                 events_task.replace(tokio::spawn(async move {
                     loop {
                         match events_rx.recv().await {
-                            Ok(ev @ (HostEvent::BoardChanged { .. } | HostEvent::DesktopLeaseChanged { .. })) => {
+                            Ok(
+                                ev @ (HostEvent::BoardChanged { .. }
+                                | HostEvent::DesktopLeaseChanged { .. }
+                                | HostEvent::BrowserAuthChanged { .. }),
+                            ) => {
                                 if events_out.send(WireFrame::Event { ev }).await.is_err() {
                                     break;
                                 }
@@ -671,8 +676,9 @@ mod tests {
                 if code == "not-allowed" && message.contains("browser runtime setup")),
             "{reply:?}"
         );
-        // Desktop control and agent desktop board calls are also refused on the multiplexed proxy.
+        // Desktop control, browser login dismiss, and agent desktop board calls are also refused on the multiplexed proxy.
         for req in [
+            HostRequest::BrowserLoginDismiss { request_id: "login-1".into() },
             HostRequest::DesktopLeaseStatus,
             HostRequest::DesktopLeaseForceStop { expected_host_id: None, expected_boot_id: None },
             HostRequest::DesktopSuperviseArm { expected_host_id: None, expected_boot_id: None, ttl_ms: Some(3_000) },
@@ -785,6 +791,19 @@ mod tests {
 
         let emit = || {
             let _ = push_tx.send(HostEvent::BoardChanged { project: "privatebeta".into(), change: 1, listed: true });
+            let _ = push_tx.send(HostEvent::BrowserAuthChanged {
+                session: cf_proto::BrowserAuthSessionView {
+                    state: cf_proto::BrowserAuthState::Idle,
+                    same_user_notice: None,
+                    persistent_browser_kind: None,
+                    persistent_browser_label: None,
+                    persistent_browser_notice: None,
+                    interactive_viewer_available: false,
+                    viewer_token_active: false,
+                    updated_at_ms: 42,
+                    pending_login_requests: Vec::new(),
+                },
+            });
         };
 
         // 1. Default `HelloOptions::local("cli")` (`subscribe_events: false`) gets ZERO global events.
@@ -843,8 +862,21 @@ mod tests {
         let (person, _) = c_task.await.unwrap().unwrap();
         let mut rx_person = person.subscribe();
         emit();
-        let ev = tokio::time::timeout(Duration::from_secs(2), rx_person.recv()).await.unwrap().unwrap();
-        assert!(matches!(ev, HostEvent::BoardChanged { project, listed: true, .. } if project == "privatebeta"));
+        let ev1 = tokio::time::timeout(Duration::from_secs(2), rx_person.recv()).await.unwrap().unwrap();
+        let ev2 = tokio::time::timeout(Duration::from_secs(2), rx_person.recv()).await.unwrap().unwrap();
+        let events = [ev1, ev2];
+        assert!(
+            events.iter().any(
+                |ev| matches!(ev, HostEvent::BoardChanged { project, listed: true, .. } if project == "privatebeta")
+            ),
+            "verified Person must receive BoardChanged: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, HostEvent::BrowserAuthChanged { session } if session.updated_at_ms == 42)),
+            "verified Person must receive BrowserAuthChanged: {events:?}"
+        );
 
         let _ = person
             .request(HostRequest::Board {

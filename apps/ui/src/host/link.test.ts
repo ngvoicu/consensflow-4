@@ -929,6 +929,7 @@ describe("a board change cut off by a dropped connection", () => {
       { op: "browserAuthResume" } as HostRequest,
       { op: "browserAuthStop" } as HostRequest,
       { op: "browserAuthClear" } as HostRequest,
+      { op: "browserLoginDismiss", request_id: "login-1" } as HostRequest,
       { op: "browserViewerStart" } as HostRequest,
       { op: "browserViewerInput", viewer_id: "v-1", event: { kind: "mouseMove", x: 1, y: 2 } } as HostRequest,
       { op: "browserViewerStop", viewer_id: "v-1" } as HostRequest,
@@ -1028,6 +1029,26 @@ describe("a board change cut off by a dropped connection", () => {
     await settle(30);
     expect(link.state()).toMatchObject({ kind: "connected", host: { hostId: "mac-a" } });
     expect(fake.sent).toEqual([provision, provision]);
+    link.dispose();
+  });
+
+  it("gates browserLoginDismiss on browser-use, and sends it as asked to a host that keeps a CF4 browser", async () => {
+    const dismiss: HostRequest = { op: "browserLoginDismiss", request_id: "login-1" };
+    // A host with capability settings and no CF4 browser has no login request to dismiss.
+    const settingsOnly = machine(["mac-a"]);
+    settingsOnly.advertise("host-capabilities");
+    const old = new ShellLink(settingsOnly.calls, 5);
+    await settle();
+    await expect(old.request(dismiss)).rejects.toThrow(/does not support CF4 browser use\. Nothing was sent/);
+    expect(settingsOnly.sent).toEqual([]);
+    old.dispose();
+
+    const fake = machine(["mac-a"]);
+    fake.advertise("browser-use");
+    const link = new ShellLink(fake.calls, 5);
+    await settle();
+    await expect(link.request(dismiss)).resolves.toEqual({ kind: "ok" });
+    expect(fake.sent).toEqual([dismiss]);
     link.dispose();
   });
 

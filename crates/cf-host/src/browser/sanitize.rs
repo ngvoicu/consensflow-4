@@ -34,6 +34,10 @@ pub const MAX_DIAG_ISSUES: usize = 24;
 pub const MAX_ERROR_BYTES: usize = 512;
 /// Maximum accepted URL length from callers.
 pub const MAX_URL_BYTES: usize = 4096;
+/// Maximum accepted URL length for agent-requested login handovers (`m-5611`).
+pub const MAX_LOGIN_URL_BYTES: usize = 2048;
+/// Maximum UTF-8 character count for sanitized login request reasons (`m-5611`).
+pub const MAX_LOGIN_REASON_CHARS: usize = 200;
 
 /// Sensitive URL query parameter keys whose values are always redacted in outputs.
 const SENSITIVE_QUERY_KEYS: &[&str] = &[
@@ -95,6 +99,219 @@ pub fn validate_http_url(raw: &str) -> Result<String, String> {
         return Err("URL must include a non-empty host".to_owned());
     }
     Ok(trimmed.to_owned())
+}
+
+/// Strictly validates a caller-supplied login handover URL and returns `(valid_url, canonical_origin)`
+/// (`m-5611`).
+///
+/// Enforces:
+/// - `http://` or `https://` scheme ONLY (case-insensitive)
+/// - Bounded `<= MAX_LOGIN_URL_BYTES` (2048 bytes)
+/// - Zero ASCII/Unicode control characters or whitespace
+/// - Zero userinfo (`@` in authority strictly refused) and zero backslashes in authority
+/// - Valid non-empty host (hostname, IPv4, or bracketed IPv6 literal)
+/// - Valid port `1..=65535` if supplied
+/// - Canonical lowercase `origin` (`scheme://host[:port]`) dropping default `:80` (`http`) and
+///   `:443` (`https`).
+pub fn validate_login_request_url(raw: &str) -> Result<(String, String), String> {
+    if raw.is_empty() {
+        return Err("login URL must not be empty".to_owned());
+    }
+    if raw.len() > MAX_LOGIN_URL_BYTES {
+        return Err(format!("login URL exceeds maximum length of {MAX_LOGIN_URL_BYTES} bytes"));
+    }
+    if raw.bytes().any(|b| b <= 0x20 || b == 0x7f) || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("login URL must not contain whitespace or control characters".to_owned());
+    }
+
+    let bytes = raw.as_bytes();
+    let (scheme, default_port, rest) = if bytes.get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"http://")) {
+        ("http", 80u16, &raw[7..])
+    } else if bytes.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(b"https://")) {
+        ("https", 443u16, &raw[8..])
+    } else {
+        return Err("unsupported login URL scheme: only http:// and https:// URLs are allowed".to_owned());
+    };
+
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("login URL must include a non-empty host".to_owned());
+    }
+    if authority.contains('@') {
+        return Err("login URL must not contain credentials or userinfo".to_owned());
+    }
+    if authority.contains('\\') {
+        return Err("login URL authority must not contain backslashes".to_owned());
+    }
+
+    let parse_port = |port_str: &str| -> Result<u16, String> {
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("login URL port must be a valid integer between 1 and 65535".to_owned());
+        }
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|_| "login URL port must be a valid integer between 1 and 65535".to_owned())?;
+        if port == 0 {
+            return Err("login URL port must be between 1 and 65535".to_owned());
+        }
+        Ok(port)
+    };
+
+    let (canon_host, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some(close_idx) = after_open.find(']') else {
+            return Err("login URL contains an unterminated IPv6 host literal".to_owned());
+        };
+        let ipv6_str = &after_open[..close_idx];
+        let ipv6: std::net::Ipv6Addr =
+            ipv6_str.parse().map_err(|_| "login URL contains an invalid IPv6 host literal".to_owned())?;
+        let tail = &after_open[close_idx + 1..];
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(port_str) = tail.strip_prefix(':') {
+            Some(parse_port(port_str)?)
+        } else {
+            return Err("login URL contains unexpected characters after IPv6 host literal".to_owned());
+        };
+        (format_whatwg_ipv6(ipv6), port)
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err("login URL host contains invalid brackets".to_owned());
+        }
+        let (host_raw, port) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(parse_port(p)?)),
+            None => (authority, None),
+        };
+        if host_raw.is_empty() || host_raw.len() > 253 {
+            return Err("login URL must include a valid non-empty host".to_owned());
+        }
+        let canon = canonicalize_non_ipv6_login_host(host_raw)?;
+        (canon, port)
+    };
+
+    let origin = match port_opt.filter(|&p| p != default_port) {
+        Some(port) => format!("{scheme}://{canon_host}:{port}"),
+        None => format!("{scheme}://{canon_host}"),
+    };
+    Ok((raw.to_owned(), origin))
+}
+
+fn format_whatwg_ipv6(ipv6: std::net::Ipv6Addr) -> String {
+    use std::fmt::Write as _;
+
+    let segs = ipv6.segments();
+    let mut best_start = 0usize;
+    let mut best_len = 0usize;
+    let mut cur_start = 0usize;
+    let mut cur_len = 0usize;
+    for (i, &seg) in segs.iter().enumerate() {
+        if seg == 0 {
+            if cur_len == 0 {
+                cur_start = i;
+            }
+            cur_len += 1;
+            if cur_len > best_len {
+                best_start = cur_start;
+                best_len = cur_len;
+            }
+        } else {
+            cur_len = 0;
+        }
+    }
+    let compress = (best_len > 1).then_some((best_start, best_start + best_len));
+
+    let mut out = String::with_capacity(41);
+    out.push('[');
+    let mut i = 0;
+    while i < 8 {
+        if let Some((start, end)) = compress {
+            if i == start {
+                out.push_str("::");
+                i = end;
+                continue;
+            }
+        }
+        if i > 0 && !out.ends_with("::") {
+            out.push(':');
+        }
+        let _ = write!(out, "{:x}", segs[i]);
+        i += 1;
+    }
+    out.push(']');
+    out
+}
+
+fn is_whatwg_numeric_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if label.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = label.strip_prefix("0x").or_else(|| label.strip_prefix("0X")) {
+        return hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
+fn canonicalize_non_ipv6_login_host(host: &str) -> Result<String, String> {
+    if host.starts_with('.') || host.ends_with('.') {
+        return Err("login URL hostname must not start or end with a dot".to_owned());
+    }
+    let mut label_count = 0usize;
+    let mut last_label = "";
+    let mut all_strict_decimal_octets = true;
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err("login URL hostname contains an empty or overlong label".to_owned());
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err("login URL hostname label must not start or end with '-'".to_owned());
+        }
+        if !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err("login URL hostname contains invalid characters".to_owned());
+        }
+        if !label.bytes().all(|b| b.is_ascii_digit()) || (label.len() > 1 && label.starts_with('0')) {
+            all_strict_decimal_octets = false;
+        }
+        label_count += 1;
+        last_label = label;
+    }
+    if is_whatwg_numeric_label(last_label) {
+        if label_count == 4 && all_strict_decimal_octets {
+            if let Ok(ipv4) = host.parse::<std::net::Ipv4Addr>() {
+                return Ok(ipv4.to_string());
+            }
+        }
+        return Err("login URL host is neither a valid IPv4 address nor a valid hostname".to_owned());
+    }
+    Ok(host.to_ascii_lowercase())
+}
+
+/// Sanitizes an agent-supplied login request reason into bounded single-line plain text
+/// (`<= MAX_LOGIN_REASON_CHARS` UTF-8 characters), stripping control characters, collapsing
+/// newlines/whitespace, and rejecting empty reasons (`m-5611`).
+pub fn sanitize_login_reason(raw: &str) -> Result<String, String> {
+    let mut cleaned = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            cleaned.push(' ');
+        } else if !ch.is_control() {
+            cleaned.push(ch);
+        }
+    }
+    let collapsed: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return Err("login request reason must not be empty".to_owned());
+    }
+    if collapsed.chars().count() <= MAX_LOGIN_REASON_CHARS {
+        return Ok(collapsed);
+    }
+    let mut capped: String = collapsed.chars().take(MAX_LOGIN_REASON_CHARS.saturating_sub(3)).collect();
+    while capped.ends_with(' ') {
+        capped.pop();
+    }
+    capped.push_str("...");
+    Ok(capped)
 }
 
 /// Truncates `text` to at most `max_bytes` on a valid UTF-8 character boundary.

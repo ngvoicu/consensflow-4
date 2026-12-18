@@ -442,6 +442,7 @@ impl HostServer {
         );
         let identity = Arc::new(HostIdentity::load(identity_dir.as_deref(), &host_env));
         self.desktop.seed_identity(&identity.host_id, &identity.boot_id, &identity.hostname);
+        self.browser.seed_host_identity(&identity.os, &identity.hostname);
         let _ = self.desktop.reconcile_on_open(&host_env);
 
         let board = if *shutdown_rx.borrow() {
@@ -608,6 +609,7 @@ pub(crate) fn persons_alone(req: &HostRequest) -> bool {
         | HostRequest::BrowserAuthResume
         | HostRequest::BrowserAuthStop
         | HostRequest::BrowserAuthClear
+        | HostRequest::BrowserLoginDismiss { .. }
         | HostRequest::BrowserViewerStart { .. }
         | HostRequest::BrowserViewerInput { .. }
         | HostRequest::BrowserViewerStop { .. }
@@ -1613,6 +1615,7 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
             | HostRequest::BrowserAuthResume
             | HostRequest::BrowserAuthStop
             | HostRequest::BrowserAuthClear
+            | HostRequest::BrowserLoginDismiss { .. }
             | HostRequest::BrowserViewerStart { .. }
             | HostRequest::BrowserViewerInput { .. }
             | HostRequest::BrowserViewerStop { .. }) => {
@@ -1675,7 +1678,7 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
             break;
         }
         if start_global_subs {
-            global_subs.start(&desktop, board.as_ref(), &ctrl_tx);
+            global_subs.start(&desktop, &browser, board.as_ref(), &ctrl_tx);
         }
     }
 
@@ -1703,11 +1706,13 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
     drop(close_signal);
 }
 
-/// Global host-wide event subscriptions (`DesktopLeaseChanged` and `BoardChanged`, including
-/// `all_changed()` lag recovery) started exclusively for verified Person connections (`T-1512`).
+/// Global host-wide event subscriptions (`DesktopLeaseChanged`, `BrowserAuthChanged`, and
+/// `BoardChanged`, including lag recovery) started exclusively for verified Person connections
+/// (`T-1512`, `m-5611`).
 #[derive(Default)]
 struct GlobalSubscriptions {
     lease: Option<tokio::task::JoinHandle<()>>,
+    browser_auth: Option<tokio::task::JoinHandle<()>>,
     board: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -1715,6 +1720,7 @@ impl GlobalSubscriptions {
     fn start(
         &mut self,
         desktop: &Arc<DesktopService>,
+        browser: &Arc<crate::browser::BrowserService>,
         board: Option<&Arc<BoardRuntime>>,
         ctrl_tx: &mpsc::Sender<WireFrame>,
     ) {
@@ -1731,6 +1737,22 @@ impl GlobalSubscriptions {
                     Err(broadcast::error::RecvError::Closed) => break,
                 };
                 if lease_out.send(WireFrame::Event { ev: HostEvent::DesktopLeaseChanged { snapshot } }).await.is_err() {
+                    break;
+                }
+            }
+        }));
+        let mut auth_rx = browser.subscribe_auth();
+        let auth_out = ctrl_tx.clone();
+        let auth_now = Arc::clone(browser);
+        self.browser_auth = Some(tokio::spawn(async move {
+            loop {
+                let session = match auth_rx.recv().await {
+                    Ok(session) => session,
+                    // A client that fell behind gets the host browser auth snapshot as it stands now.
+                    Err(broadcast::error::RecvError::Lagged(_)) => auth_now.current_auth_status(),
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                if auth_out.send(WireFrame::Event { ev: HostEvent::BrowserAuthChanged { session } }).await.is_err() {
                     break;
                 }
             }
@@ -1763,6 +1785,9 @@ impl GlobalSubscriptions {
         if let Some(task) = self.lease.take() {
             task.abort();
         }
+        if let Some(task) = self.browser_auth.take() {
+            task.abort();
+        }
         if let Some(task) = self.board.take() {
             task.abort();
         }
@@ -1790,12 +1815,15 @@ pub(crate) async fn serve_client_for_test(
     identity.host_id = host_id.to_owned();
     identity.boot_id = boot_id.to_owned();
     desktop.seed_identity(&identity.host_id, &identity.boot_id, &identity.hostname);
+    let browser =
+        board.as_ref().map_or_else(|| Arc::new(crate::browser::BrowserService::new()), |rt| Arc::clone(rt.browser()));
+    browser.seed_host_identity(&identity.os, &identity.hostname);
     let ctx = Arc::new(ClientContext {
         identity: Arc::new(identity),
         host_env,
         panes: Arc::new(PaneRegistry::new()),
         desktop,
-        browser: Arc::new(crate::browser::BrowserService::new()),
+        browser,
         board,
         shutdown_tx: watch::channel(false).0,
     });

@@ -1,4 +1,5 @@
 import { type KeyboardEvent, useEffect, useRef, useState } from "react";
+import type { BrowserAuthSessionView } from "../../bindings/BrowserAuthSessionView";
 import type { HostCapabilitiesView } from "../../bindings/HostCapabilitiesView";
 import type { Bridge } from "../../host/bridge";
 import type { HostIdentityInfo } from "../../host/link";
@@ -15,9 +16,10 @@ const SECTIONS: ReadonlyArray<{ id: SettingsSection; title: string }> = [
   { id: "capabilities", title: "Capabilities" },
 ];
 
-/** What a host says it can do when it keeps global rules, and when it keeps capability settings. */
+/** What a host says it can do when it keeps global rules, when it keeps capability settings, and when it keeps a CF4 browser. */
 const GLOBAL_RULES = "global-rules";
 const HOST_CAPABILITIES = "host-capabilities";
+const BROWSER_USE = "browser-use";
 
 /** Whether the host could do this when it was last reached: a brief drop does not make it "too old". */
 function useHostCan(host: HostIdentityInfo | undefined, connected: boolean, capability: string): boolean {
@@ -50,6 +52,9 @@ export function AppSettingsDialog({
   isRemote = false,
   connected = true,
   host,
+  browserReach,
+  browserAuth,
+  onBrowserAuth,
   initialSection = "rules",
   onOpenMachineSettings,
   onSaid,
@@ -64,6 +69,9 @@ export function AppSettingsDialog({
   connected?: boolean | undefined;
   /** The connected host, for what it can do. */
   host?: HostIdentityInfo | undefined;
+  browserReach?: number | null | undefined;
+  browserAuth?: BrowserAuthSessionView | null | undefined;
+  onBrowserAuth?: ((reach: number, session: BrowserAuthSessionView) => void) | undefined;
   initialSection?: SettingsSection | undefined;
   onOpenMachineSettings?: (() => void) | undefined;
   onSaid?: ((words: string) => void) | undefined;
@@ -74,6 +82,7 @@ export function AppSettingsDialog({
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const supported = useHostCan(host, connected, GLOBAL_RULES);
   const capabilitiesSupported = useHostCan(host, connected, HOST_CAPABILITIES);
+  const canBrowserUse = useHostCan(host, connected, BROWSER_USE);
 
   // Read when first shown, not while another section is looked at: an old read would be saved back.
   const [shown, setShown] = useState<ReadonlySet<SettingsSection>>(() => new Set([initialSection]));
@@ -268,6 +277,10 @@ export function AppSettingsDialog({
             bridge={bridge}
             supported={capabilitiesSupported}
             connected={connected}
+            canBrowserUse={canBrowserUse}
+            browserReach={browserReach}
+            browserAuth={browserAuth}
+            onBrowserAuth={onBrowserAuth}
             hostLabel={hostLabel}
             onOpenMachineSettings={openMachineSettings}
             onSaid={onSaid}

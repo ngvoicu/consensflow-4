@@ -1,5 +1,7 @@
 import { Fragment, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { BoardView } from "../bindings/BoardView";
+import type { BrowserLoginRequester } from "../bindings/BrowserLoginRequester";
+import type { BrowserLoginRequestView } from "../bindings/BrowserLoginRequestView";
 import type { KeptTask } from "../bindings/KeptTask";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageView } from "../bindings/MessageView";
@@ -7,6 +9,7 @@ import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import type { Link, LinkState } from "../host/link";
+import { displaySafePath } from "./browser";
 import { Cooldowns, LimitLines, TryAgain, Words } from "./Cooldowns";
 import { useHiddenNotices } from "./hiddenNotices";
 import { useCardsNow, useStopStart } from "./hooks";
@@ -42,6 +45,22 @@ export interface BoardActions {
   approvals?: ApprovalReviews | undefined;
   /** The acts on projects that the window runs, shared with the cards on its left. The board's own where it is drawn alone. */
   projectActs?: ProjectActs | undefined;
+  logins?: LoginRequests | undefined;
+}
+
+/**
+ * The sign-ins agents wait for in the host's CF4 browser, and what the person may do about each.
+ * They are the host's, not a project's: its one browser profile is shared by every project on it.
+ */
+export interface LoginRequests {
+  /** One for each site asked for, however many agents ask for it. */
+  pending: readonly BrowserLoginRequestView[];
+  /** The host the window is on, said where a request names none. */
+  hostLabel: string;
+  /** Opens the host's CF4 browser on the page asked for. */
+  onOpen: (request: BrowserLoginRequestView) => void;
+  /** Answers why the host did not dismiss it, or `null` when it did. */
+  onDismiss: (request: BrowserLoginRequestView) => Promise<string | null>;
 }
 
 const taskNumber = (id: string) => Number(id.replace(/^T-/i, "")) || 0;
@@ -421,13 +440,65 @@ export function PendingApprovalStrip({
   );
 }
 
+/** Who asks for a sign-in: "@w1 (T-4 · pantry)". */
+const requesterWords = ({ member, taskId, projectSlug }: BrowserLoginRequester) => `@${member} (${taskId === undefined ? projectSlug : `${taskId} · ${projectSlug}`})`;
+
+/**
+ * A sign-in agents wait for in the host's CF4 browser: the site, the host, who asks and why.
+ * Open browser opens the host's browser on the page asked for. Dismiss tells the agents there
+ * will be no sign-in. The host takes the strip away when the sign-in is resumed, dismissed or
+ * cleared, or when the request runs out.
+ */
+function LoginRequestStrip({ request, logins }: { request: BrowserLoginRequestView; logins: LoginRequests }) {
+  const [dismissing, setDismissing] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  // The page asked for, where it says more than its site, and never its query.
+  const page = displaySafePath(request.url);
+  const reasons = [...new Set(request.requesters.map((one) => one.reason.trim()).filter((reason) => reason !== ""))];
+  const dismiss = async () => {
+    setDismissing(true);
+    setProblem(null);
+    const why = await logins.onDismiss(request);
+    setDismissing(false);
+    setProblem(why);
+  };
+  return (
+    <li className="strip" data-kind="login-request" data-request={request.id}>
+      <div className="strip-line">
+        <span className="strip-number">Login</span>
+        <span className="strip-title">
+          <span className="login-site">
+            Sign in to <strong>{request.origin}</strong>
+            {page !== "" ? <span className="login-page">{page}</span> : null}
+          </span>
+          <span className="login-who">
+            Asked by <b>{request.requesters.map(requesterWords).join(", ")}</b>
+            {reasons.length > 0 ? `: ${reasons.join(" · ")}` : null}
+          </span>
+        </span>
+        <span className="strip-route">CF4 browser on {request.hostLabel || logins.hostLabel}</span>
+      </div>
+      <div className="strip-actions">
+        <button type="button" className="primary-button" disabled={dismissing} onClick={() => logins.onOpen(request)}>
+          Open browser
+        </button>
+        <button type="button" className="quiet-button" disabled={dismissing} onClick={() => void dismiss()}>
+          {dismissing ? "Dismissing…" : "Dismiss"}
+        </button>
+      </div>
+      {problem !== null ? <Problem>Not dismissed: {problem}</Problem> : null}
+    </li>
+  );
+}
+
 /** Which terminal a notice is of: its member's, and its task's where the member has one for each. */
 const terminalOf = ({ member, task }: InTerminal) => `${member.name} ${task ?? ""}`;
 
 /**
- * What waits for the person: pending Counsel drafts, what was written to them, and blocked
- * terminals. A blocked terminal's notice can be hidden here, for that wait of that terminal and in
- * this window only (`hiddenNotices`): the head counts the hidden and shows them again.
+ * What waits for the person: sign-ins agents ask for in the host's CF4 browser, pending Counsel
+ * drafts, what was written to them, and blocked terminals. A blocked terminal's notice can be
+ * hidden here, for that wait of that terminal and in this window only (`hiddenNotices`): the head
+ * counts the hidden and shows them again.
  */
 export function ForYou({
   bridge,
@@ -437,13 +508,14 @@ export function ForYou({
 }: {
   bridge?: Bridge | undefined;
   board: BoardView;
-  actions: Pick<BoardActions, "onShowTerminal" | "onInbox"> & Partial<Pick<BoardActions, "onChanged" | "onSaid" | "approvals">>;
+  actions: Pick<BoardActions, "onShowTerminal" | "onInbox"> & Partial<Pick<BoardActions, "onChanged" | "onSaid" | "approvals" | "logins">>;
   /** The host connected to; one scope where the window knows of one host only. */
   sessionScope?: string | undefined;
 }) {
   const waits = useMemo(() => waitingForYou(board), [board]);
   const notices = useHiddenNotices(sessionScope, board.project.slug, waits.inTerminal);
-  const visibleCount = waits.inboxCount + notices.visible.length;
+  const logins = actions.logins;
+  const visibleCount = (logins?.pending.length ?? 0) + waits.inboxCount + notices.visible.length;
   const hiddenCount = notices.hidden.length;
   const section = useRef<HTMLElement>(null);
   // A press that takes its own button away says where the keyboard goes next: to the button that
@@ -477,6 +549,7 @@ export function ForYou({
       </div>
       {visibleCount > 0 ? (
         <ul className="strips">
+          {logins?.pending.map((request) => <LoginRequestStrip key={request.id} request={request} logins={logins} />)}
           {waits.pendingApprovals.map((pending) => (
             <PendingApprovalStrip
               key={`${board.project.slug}:${pending.id}`}

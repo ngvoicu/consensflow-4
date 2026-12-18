@@ -4073,9 +4073,9 @@ mod tests {
             assert!(rec.agent_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
             assert!(rec.mcp_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
             assert_eq!(wait_dump(rec.env_dump).await, "consensflow");
-            assert!(rec.role_brief.contains("- `cf4 browser <open|inspect|click|fill|press|wait|select-tab|close-tab|close-session|diagnose> ...` — "));
+            assert!(rec.role_brief.contains("- `cf4 browser <open|inspect|click|fill|press|wait|select-tab|close-tab|close-session|request-login|diagnose> ...` — "));
             let live_brief = role_read_brief(&grant);
-            assert!(live_brief.contains("- `cf4 browser <open|inspect|click|fill|press|wait|select-tab|close-tab|close-session|diagnose> ...` — "));
+            assert!(live_brief.contains("- `cf4 browser <open|inspect|click|fill|press|wait|select-tab|close-tab|close-session|request-login|diagnose> ...` — "));
             assert!(!live_brief.contains(text::BRIEF_REPLACES_EARLIER));
             stop_pane(key, &pane_id);
         }

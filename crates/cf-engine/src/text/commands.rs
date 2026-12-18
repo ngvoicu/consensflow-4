@@ -325,8 +325,8 @@ pub fn commands_for_capabilities(
     if !role.is_counsel() && browser_enabled {
         out.push(Command {
             op: "browser",
-            cli: "cf4 browser <open|inspect|click|fill|press|wait|select-tab|close-tab|close-session|diagnose> ...",
-            what: "Control the host's CF4-managed browser (isolated by default, or authenticated when opened by the user) and run allowlisted diagnostics.",
+            cli: "cf4 browser <open|inspect|click|fill|press|wait|select-tab|close-tab|close-session|request-login|diagnose> ...",
+            what: "Control the host's CF4-managed browser (isolated by default, or authenticated when opened by the user) and run allowlisted diagnostics; when a site needs the user's sign-in, request login (it returns at once; a board note follows).",
         });
     }
     if !role.is_counsel() && computer_enabled {

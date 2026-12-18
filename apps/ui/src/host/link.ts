@@ -285,6 +285,7 @@ function hostNeedsOf(request: HostRequest): Need[] {
     case "browserAuthResume":
     case "browserAuthStop":
     case "browserAuthClear":
+    case "browserLoginDismiss":
     case "browserViewerStart":
     case "browserViewerInput":
     case "browserViewerStop":

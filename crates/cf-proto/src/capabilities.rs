@@ -218,6 +218,37 @@ pub enum BrowserAuthState {
     Stopped,
 }
 
+/// One live agent waiting for owner sign-in on the host-shared CF4 browser profile (`m-5611`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BrowserLoginRequester {
+    #[ts(type = "number")]
+    pub project_id: i64,
+    pub project_slug: String,
+    pub member: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub task_id: Option<String>,
+    pub reason: String,
+}
+
+/// One host-scoped pending login request merged by `(host, profile, origin)` (`m-5611`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BrowserLoginRequestView {
+    pub id: String,
+    pub host_label: String,
+    pub origin: String,
+    pub url: String,
+    pub requesters: Vec<BrowserLoginRequester>,
+    #[ts(type = "number")]
+    pub created_at_ms: u64,
+    #[ts(type = "number")]
+    pub expires_at_ms: u64,
+}
+
 /// Owner-facing status snapshot of the host-shared authenticated CF4 browser handover session.
 ///
 /// `same_user_notice` carries a plain-language boundary notice stating logins are shared across
@@ -244,6 +275,9 @@ pub struct BrowserAuthSessionView {
     pub viewer_token_active: bool,
     #[ts(type = "number")]
     pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<BrowserLoginRequestView>>", optional)]
+    pub pending_login_requests: Vec<BrowserLoginRequestView>,
 }
 
 /// Active interactive remote browser viewer session (e.g. headless Linux Xvnc-over-SSH stream).
@@ -347,6 +381,11 @@ pub enum BrowserAction {
         tab_ref: String,
     },
     CloseSession,
+    /// Requests owner sign-in on this host's shared CF4 browser profile for `url` (`m-5611`).
+    RequestLogin {
+        url: String,
+        reason: String,
+    },
 }
 
 /// Structured, compact failure diagnostics returned on browser action failure (`m-4533`).
@@ -500,5 +539,48 @@ mod tests {
         let ev_val = serde_json::to_value(&viewer_ev).unwrap();
         assert_eq!(ev_val["kind"], "wheel");
         assert_eq!(serde_json::from_value::<BrowserViewerInputEvent>(ev_val).unwrap(), viewer_ev);
+
+        let login = BrowserAction::RequestLogin {
+            url: "https://example.com/login".to_owned(),
+            reason: "Need sign-in to check staging".to_owned(),
+        };
+        let login_val = serde_json::to_value(&login).unwrap();
+        assert_eq!(login_val["action"], "requestLogin");
+        assert_eq!(serde_json::from_value::<BrowserAction>(login_val).unwrap(), login);
+
+        let pending_req = BrowserLoginRequestView {
+            id: "login-1".to_owned(),
+            host_label: "Local".to_owned(),
+            origin: "https://example.com".to_owned(),
+            url: "https://example.com/login".to_owned(),
+            requesters: vec![BrowserLoginRequester {
+                project_id: 7,
+                project_slug: "demo".to_owned(),
+                member: "w1".to_owned(),
+                task_id: Some("T-4".to_owned()),
+                reason: "Need sign-in to check staging".to_owned(),
+            }],
+            created_at_ms: 100,
+            expires_at_ms: 900_100,
+        };
+        let auth_with = BrowserAuthSessionView {
+            state: BrowserAuthState::Idle,
+            same_user_notice: None,
+            persistent_browser_kind: None,
+            persistent_browser_label: None,
+            persistent_browser_notice: None,
+            interactive_viewer_available: false,
+            viewer_token_active: false,
+            updated_at_ms: 100,
+            pending_login_requests: vec![pending_req],
+        };
+        let auth_with_val = serde_json::to_value(&auth_with).unwrap();
+        assert!(auth_with_val.get("pendingLoginRequests").is_some());
+        assert_eq!(serde_json::from_value::<BrowserAuthSessionView>(auth_with_val).unwrap(), auth_with);
+
+        let auth_empty = BrowserAuthSessionView { pending_login_requests: Vec::new(), ..auth_with };
+        let auth_empty_val = serde_json::to_value(&auth_empty).unwrap();
+        assert!(auth_empty_val.get("pendingLoginRequests").is_none());
+        assert_eq!(serde_json::from_value::<BrowserAuthSessionView>(auth_empty_val).unwrap(), auth_empty);
     }
 }

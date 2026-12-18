@@ -1,81 +1,90 @@
 import { useEffect, useId, useRef, useState } from "react";
+import type { BrowserAuthSessionView } from "../../bindings/BrowserAuthSessionView";
 import type { BrowserRuntimeState } from "../../bindings/BrowserRuntimeState";
 import type { BrowserRuntimeStatusView } from "../../bindings/BrowserRuntimeStatusView";
 import type { CapabilityKind } from "../../bindings/CapabilityKind";
 import type { CapabilityMode } from "../../bindings/CapabilityMode";
 import type { DesktopReadinessView } from "../../bindings/DesktopReadinessView";
 import type { HarnessCapabilityRow } from "../../bindings/HarnessCapabilityRow";
-import type { HarnessCapabilityState } from "../../bindings/HarnessCapabilityState";
 import type { HarnessEffectiveIntegration } from "../../bindings/HarnessEffectiveIntegration";
 import type { HostCapabilitiesView } from "../../bindings/HostCapabilitiesView";
 import type { HostRequest } from "../../bindings/HostRequest";
 import type { Bridge } from "../../host/bridge";
+import { BrowserAuthDialog } from "../browser/BrowserAuthDialog";
 import { PersistentBrowserNotice } from "../browser/BrowserAuthPanel";
 import { harnessName } from "../words";
 import type { SaveState } from "./SpecsDefaultsSection";
 import "../../styles/capabilities.css";
 
-/** The two capabilities a host is set for, and what each of the two choices means for it. */
-const CAPABILITIES: ReadonlyArray<{ kind: CapabilityKind; title: string; does: string; means: Record<CapabilityMode, string> }> = [
+/** The two capabilities a host is set for: what each is called, its column in the table, and what each of its two choices means. */
+const CAPABILITIES: ReadonlyArray<{ kind: CapabilityKind; title: string; column: string; means: Record<CapabilityMode, string> }> = [
   {
     kind: "browserUse",
     title: "Browser Use",
-    does: "Agents open and drive web pages.",
+    column: "Browser",
     means: {
-      native: "Each harness keeps its own browser tools, as you set them up.",
-      consensflow: "ConsensFlow's browser takes over wherever a harness's own can be switched off at launch.",
+      native: "Each harness keeps its own browser tools.",
+      consensflow: "ConsensFlow's browser, wherever a harness's own can be switched off.",
     },
   },
   {
     kind: "computerUse",
     title: "Computer Use",
-    does: "Agents see and control this host's desktop.",
+    column: "Computer",
     means: {
-      native: "Each harness keeps its own desktop control, as you set it up.",
-      consensflow: "ConsensFlow's desktop control takes over wherever a harness's own can be switched off at launch.",
+      native: "Each harness keeps its own desktop control.",
+      consensflow: "ConsensFlow's desktop control, wherever a harness's own can be switched off.",
     },
   },
 ];
 const MODES: readonly CapabilityMode[] = ["native", "consensflow"];
-const INTEGRATIONS: Record<HarnessEffectiveIntegration, string> = { native: "Native", consensflow: "ConsensFlow", none: "None" };
-const titleOf = (kind: CapabilityKind) => CAPABILITIES.find((one) => one.kind === kind)?.title ?? kind;
+const INTEGRATIONS: Record<HarnessEffectiveIntegration, string> = { native: "Native", consensflow: "ConsensFlow", none: "—" };
 /** A word of a newer host, which this window has no name for, is shown as the host wrote it. */
 const integrationName = (word: HarnessEffectiveIntegration) => (INTEGRATIONS as Record<string, string | undefined>)[word] ?? word;
+const otherTitle = (kind: CapabilityKind) => CAPABILITIES.find((one) => one.kind !== kind)?.title ?? "";
 
-/** The five states of a row: what each is called, what it means, and the mark that tells it from the others without colour. */
-const STATES: ReadonlyArray<{ state: HarnessCapabilityState; label: string; means: string; glyph: readonly string[] }> = [
-  { state: "enabled", label: "Enabled", means: "Set for the next terminal. Not probed yet.", glyph: ["M8 3.5a4.5 4.5 0 1 0 0 9a4.5 4.5 0 0 0 0-9Z"] },
-  { state: "working", label: "Working", means: "Verify's local probes passed.", glyph: ["M3.5 8.5l3 3l6-7"] },
-  {
-    state: "unverified",
-    label: "Unverified",
-    means: "Set, but nothing local and free can prove it works.",
-    glyph: ["M5.9 6.1a2.1 2.1 0 1 1 3.3 1.7c-.8.6-1.2 1-1.2 1.9", "M8 12.3h.01"],
-  },
-  { state: "unavailable", label: "Unavailable", means: "Cannot be used as chosen here. What already works is kept.", glyph: ["M4.5 4.5l7 7", "M11.5 4.5l-7 7"] },
-  { state: "unsupported", label: "Unsupported", means: "Not possible on this machine, or with this harness.", glyph: ["M4 8h8"] },
-];
+/**
+ * A harness that can switch its own Browser Use and Computer Use off only together keeps both
+ * until ConsensFlow's two are chosen and ready. The host says which of the two stands in the way:
+ * the choice (both replacements are ready, and only one is chosen), or a replacement.
+ */
+const COUPLED_CHOICE = "nativeCoupled";
+const COUPLED_NOT_READY = "nativeCoupledReplacementNotReady";
+/** A harness that is not on this host: named in one line under the table, with no row of its own. */
+const NOT_INSTALLED = "harnessNotInstalled";
+/** A harness with no integration of its own for a capability left at Native: nothing is wrong, and nothing is there. */
+const NO_NATIVE = "noNativeIntegration";
 
-/** The host's reason codes in plain words. A reason with no words here is shown as the host wrote it. */
-const REASONS: Record<string, string> = {
-  harnessNotInstalled: "This harness is not installed on this machine.",
-  noNativeIntegration: "This harness has no integration of its own here.",
-  noDisplay: "This machine has no display to control.",
-  session0: "The host runs outside the signed-in desktop session.",
-  osNotSupported: "The harness's own tool does not run on this operating system.",
-  nativeNotProbed: "The harness's own integration is on. Nothing local and free can prove it works.",
-  nativeCoupled: "This harness cannot switch off one of its own integrations alone, so it keeps both.",
-  personalServerNotDisableable: "A server in the harness's own settings cannot be switched off at launch.",
-  engineMissing: "ConsensFlow's engine is not installed on this machine.",
-  permissionMissing: "ConsensFlow lacks an operating-system permission it needs.",
-  browserMissing: "ConsensFlow's browser is not installed on this machine.",
-  launchConfigured: "Set for the next terminal. Not verified yet.",
-  verified: "Only ConsensFlow's integration is there, and its engine passed.",
-  surfaceNotProbed: "ConsensFlow's engine passed. This harness's tools cannot be listed without starting them.",
-  nativeDisableFailed: "The harness's own integration could not be switched off, so it is kept.",
-  notVerifiedYet: "Not verified since the host started.",
-  probePending: "The host has no local probe for this yet.",
+/**
+ * Why a harness does not get what was chosen, in a few words. A reason with no words here is
+ * shown as the host wrote it.
+ */
+const PROBLEMS: Record<string, string> = {
+  noDisplay: "No display to control",
+  session0: "Host runs outside the desktop session",
+  osNotSupported: "Not supported on this operating system",
+  configUnreadable: "Its settings could not be read",
+  hookPathUnsupported: "Its launch path is not supported",
+  personalServerNotDisableable: "A server of its own cannot be switched off",
+  memberCustomArgsConflict: "A team member's launch arguments bring in their own",
+  nativeDisableFailed: "Its own could not be switched off",
+  engineMissing: "Engine not installed",
+  permissionMissing: "Permission not granted",
+  browserMissing: "Browser runtime not installed",
 };
+const isCoupled = (row: HarnessCapabilityRow) => row.reason === COUPLED_CHOICE || row.reason === COUPLED_NOT_READY;
+const problemOf = (row: HarnessCapabilityRow) => (isCoupled(row) ? `Kept with its ${otherTitle(row.capability)}` : (PROBLEMS[row.reason] ?? row.reason));
+
+/**
+ * Reasons that are the host's and not one harness's: what to do about them is said once, beside
+ * the choice, and each row only names them.
+ */
+const HOST_REASONS: ReadonlySet<string> = new Set(["engineMissing", "permissionMissing", "browserMissing", "noDisplay", "session0"]);
+
+/** Whether a harness does not get what was chosen for it, or cannot use what it gets. */
+const needsAttention = (row: HarnessCapabilityRow) => row.state === "unavailable" || (row.chosen === "consensflow" && row.effectiveIntegration !== "consensflow");
+/** What to do about a row, where the row itself says it: not what is said once for the host, or for a bundle over the table. */
+const fixOf = (row: HarnessCapabilityRow) => (needsAttention(row) && !isCoupled(row) && !HOST_REASONS.has(row.reason) ? row.remediation : undefined);
 
 /** The states of ConsensFlow's browser runtime on a host, in a word or two each. */
 const RUNTIME_STATES: Record<BrowserRuntimeState, string> = {
@@ -88,19 +97,6 @@ const RUNTIME_STATES: Record<BrowserRuntimeState, string> = {
   missingNode: "Needs Node.js",
   missingNpm: "Needs npm",
 };
-
-/** What each state means on a host, in a plain sentence. */
-const runtimeMeans = (state: BrowserRuntimeState, hostLabel: string): string =>
-  ({
-    ready: `Installed on ${hostLabel}.`,
-    provisioning: `Being installed on ${hostLabel}.`,
-    missingRuntime: `Not installed on ${hostLabel} yet.`,
-    missingBrowser: `Its browser is not installed on ${hostLabel} yet.`,
-    revisionMismatch: `The browser installed on ${hostLabel} is not the revision this runtime is pinned to.`,
-    failed: `The last install on ${hostLabel} did not finish.`,
-    missingNode: `Node.js is missing or too old on ${hostLabel}.`,
-    missingNpm: `npm is missing on ${hostLabel}.`,
-  })[state] ?? state;
 
 /** The states the host can put right by itself, and what the button that asks it to is called. */
 const RUNTIME_ACTS: Partial<Record<BrowserRuntimeState, string>> = {
@@ -137,8 +133,11 @@ async function tell(bridge: Bridge, request: CapabilitiesRequest): Promise<{ ok:
   }
 }
 
+/** A harness and its rows, one for each capability the host told of. */
+type Harness = [id: string, rows: HarnessCapabilityRow[]];
+
 /** Each harness's rows together, the harnesses in the order the host first named them. */
-function byHarness(rows: readonly HarnessCapabilityRow[]): Array<[harness: string, rows: HarnessCapabilityRow[]]> {
+function byHarness(rows: readonly HarnessCapabilityRow[]): Harness[] {
   const groups = new Map<string, HarnessCapabilityRow[]>();
   for (const row of rows) {
     const group = groups.get(row.harness);
@@ -153,36 +152,16 @@ function byHarness(rows: readonly HarnessCapabilityRow[]): Array<[harness: strin
 
 /** "Codex", "Codex and Pi", "Codex, Pi and Devin". */
 const listed = (names: readonly string[]) => (names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`);
+const namesOf = (rows: readonly HarnessCapabilityRow[]) => [...new Set(rows.map((row) => harnessName(row.harness)))];
 
-/** How many rows are in each state, in the order the states are listed: "4 working, 2 unverified". */
-function tally(rows: readonly HarnessCapabilityRow[]): string {
-  return STATES.map(({ state, label }) => [rows.filter((row) => row.state === state).length, label.toLowerCase()] as const)
-    .filter(([count]) => count > 0)
-    .map(([count, label]) => `${count} ${label}`)
-    .join(", ");
-}
-
-function StateBadge({ state }: { state: HarnessCapabilityState }) {
-  const known = STATES.find((one) => one.state === state);
-  return (
-    <span className="capability-state" data-state={state}>
-      <svg className="capability-glyph" viewBox="0 0 16 16" aria-hidden="true">
-        {known?.glyph.map((d) => (
-          <path key={d} d={d} />
-        ))}
-      </svg>
-      {known?.label ?? state}
-    </span>
-  );
-}
-
-/** One capability's two choices, side by side. Picking one saves it. */
+/** One capability's two choices, side by side, and under them what the choice made needs on this host. Picking one saves it. */
 function CapabilityChoice({
   capability,
   value,
   saving,
   locked,
   onChoose,
+  children,
 }: {
   capability: (typeof CAPABILITIES)[number];
   value: CapabilityMode;
@@ -191,11 +170,11 @@ function CapabilityChoice({
   /** No pick is taken now. Said, not enforced by the inputs: one made unusable would drop the keyboard. */
   locked: boolean;
   onChoose: (mode: CapabilityMode) => void;
+  children?: React.ReactNode;
 }) {
   return (
     <fieldset className="capability-choice" data-capability={capability.kind} aria-busy={saving ? "true" : undefined}>
       <legend>{capability.title}</legend>
-      <p className="dialog-help">{capability.does}</p>
       <div className="capability-switch">
         {MODES.map((mode) => (
           <label key={mode} className="capability-option" data-selected={value === mode ? "true" : undefined}>
@@ -205,103 +184,61 @@ function CapabilityChoice({
         ))}
       </div>
       <p className="capability-meaning">{saving ? "Saving…" : capability.means[value]}</p>
+      {children}
     </fieldset>
   );
 }
 
-/** What the runtime is pinned to, and what is installed where that differs. */
-function pinnedTo(runtime: BrowserRuntimeStatusView): string {
-  const other = (installed: string | undefined, pinned: string) => (installed !== undefined && installed !== pinned ? ` (${installed} installed)` : "");
-  const playwright = `Playwright ${runtime.pinnedPlaywrightVersion}${other(runtime.installedPlaywrightVersion, runtime.pinnedPlaywrightVersion)}`;
-  const chromium =
-    runtime.expectedChromiumRevision === undefined ? "" : ` · Chromium ${runtime.expectedChromiumRevision}${other(runtime.installedChromiumRevision, runtime.expectedChromiumRevision)}`;
-  return `Pinned to ${playwright}${chromium}`;
-}
-
 /**
- * ConsensFlow's browser on this host, in three lines that are kept apart: the automation runtime
- * the host installs by itself, the disposable sessions Verify checks, and the browser signed-in
- * sessions run in, which Verify does not touch. Where the runtime can be put right from here, the
- * one button that asks the host to.
+ * ConsensFlow's browser on this host, while Browser Use is set to it: in a word whether its
+ * runtime is ready, and where it is not, why, and the one button that has the host put it right.
+ * What must be installed by hand first is said in the host's words. Beside it, the way to the
+ * host's CF4 browser, to sign in ahead of the agents or to clear what is saved.
  */
-function BrowserRuntimeSummary({
+function BrowserReadiness({
   runtime,
-  chosen,
   installing,
   idle,
-  hostLabel,
   onInstall,
+  openBrowser,
 }: {
-  runtime: BrowserRuntimeStatusView;
-  /** Whether Browser Use is set to ConsensFlow: only then does a runtime that is not ready stand in the way. */
-  chosen: boolean;
+  /** None on a host that tells of no runtime. */
+  runtime: BrowserRuntimeStatusView | undefined;
   /** The runtime is being installed now, for this window or another. */
   installing: boolean;
   /** Whether anything can be asked of the host now. */
   idle: boolean;
-  hostLabel: string;
   onInstall: () => void;
+  /** The button that opens the host's CF4 browser, where the host keeps one. */
+  openBrowser: React.ReactNode;
 }) {
-  const titleId = useId();
-  const state = installing ? "provisioning" : runtime.state;
-  // The window's words where it offers to put the state right itself, or has just asked the host to. The host's own
-  // where they tell what the window cannot: why an install failed, what it found of Node.js, why nothing can be done from here.
-  const offered = runtimeAct(runtime) !== undefined && runtime.state !== "failed";
-  const means = (state === runtime.state && !offered ? runtime.detail : undefined) ?? runtimeMeans(state, hostLabel);
-  const act = chosen ? runtimeAct(runtime) : undefined;
-  const tone = state === "ready" ? "ok" : state === "provisioning" ? "busy" : !chosen ? undefined : state === "failed" ? "danger" : "warn";
+  const state = runtime === undefined ? undefined : installing ? "provisioning" : runtime.state;
+  const act = runtimeAct(runtime);
+  if (runtime === undefined && !openBrowser) {
+    return null;
+  }
+  // The host's own words where they tell what the window cannot: why an install failed, what it found of Node.js.
+  const means = runtime !== undefined && state === runtime.state && state !== "ready" && (act === undefined || state === "failed") ? runtime.detail : undefined;
   return (
-    <section className="capability-runtime" aria-labelledby={titleId}>
-      <div className="capability-runtime-head">
-        <h4 id={titleId}>ConsensFlow browser</h4>
-        {act ? (
+    <div className="capability-readiness" data-capability="browserUse">
+      <div className="capability-readiness-line">
+        {state !== undefined ? (
+          <span className="capability-chip" data-state={state} data-tone={state === "ready" ? "ok" : state === "provisioning" ? "busy" : state === "failed" ? "danger" : "warn"}>
+            {RUNTIME_STATES[state] ?? state}
+          </span>
+        ) : null}
+        {/* Under way, the state says so: there is nothing to press for it. */}
+        {act !== undefined && !installing ? (
           <button type="button" className="quiet-button" disabled={!idle} onClick={onInstall}>
-            {installing ? "Installing…" : act}
+            {act}
           </button>
         ) : null}
+        {openBrowser}
       </div>
-      <dl className="capability-runtime-facts">
-        <div>
-          <dt>Automation runtime</dt>
-          <dd>
-            <p>
-              <span className="capability-runtime-state" data-state={state} data-tone={tone}>
-                {RUNTIME_STATES[state] ?? state}
-              </span>{" "}
-              <span className="capability-runtime-means">{means}</span>
-              {!chosen && !installing && runtimeAct(runtime) ? " ConsensFlow installs what is needed when you choose ConsensFlow for Browser Use." : null}
-            </p>
-            {installing ? <span className="capability-progress" aria-hidden="true" /> : null}
-            {runtime.manualPrerequisite !== undefined ? (
-              <p className="capability-prerequisite">
-                <b>What to do on {hostLabel}:</b> {runtime.manualPrerequisite}
-              </p>
-            ) : null}
-            <p className="capability-runtime-pinned">{pinnedTo(runtime)}</p>
-          </dd>
-        </div>
-        <div>
-          <dt>Disposable sessions</dt>
-          <dd>
-            <p>
-              <span className="capability-runtime-state" data-tone={runtime.disposableVerified ? "ok" : undefined}>
-                {runtime.disposableVerified ? "Verified" : "Not verified"}
-              </span>{" "}
-              Isolated browsers ConsensFlow starts and throws away. Checked by Verify.
-            </p>
-          </dd>
-        </div>
-        <div>
-          <dt>Signed-in browsing</dt>
-          <dd>
-            <PersistentBrowserNotice kind={runtime.persistentBrowserKind} label={runtime.persistentBrowserLabel} notice={runtime.persistentBrowserNotice} hostLabel={hostLabel} />
-            <p className="capability-runtime-note">
-              Not checked by Verify: signed-in browsing relies on this browser and on {hostLabel}'s OS credential storage (Keychain / secret service).
-            </p>
-          </dd>
-        </div>
-      </dl>
-    </section>
+      {installing ? <span className="capability-progress" aria-hidden="true" /> : null}
+      {means !== undefined ? <p className="capability-said">{means}</p> : null}
+      {runtime?.manualPrerequisite !== undefined ? <p className="capability-fix">{runtime.manualPrerequisite}</p> : null}
+    </div>
   );
 }
 
@@ -316,192 +253,262 @@ const SESSIONS: Record<string, { label: string; desktop: boolean }> = {
   "linux-headless": { label: "Headless Linux (no display)", desktop: false },
 };
 
-const ENGINE_STATES = { ready: "Ready", notInstalled: "Not installed", unavailable: "Unavailable" } as const;
-
 /**
- * Whether ConsensFlow's desktop engine can be used on this host. Ready only where it is there, can
- * act, the session has a desktop, and macOS has not refused it Accessibility: an engine that
- * merely answers is not one that works.
+ * What stands in the way of ConsensFlow's desktop control on this host, in a few words: `null`
+ * only where the engine is there, can act, the session has a desktop, and macOS has not refused
+ * it Accessibility. An engine that merely answers is not one that works.
  */
-function engineState(runtime: DesktopReadinessView): keyof typeof ENGINE_STATES {
+function desktopProblem(runtime: DesktopReadinessView): string | null {
+  if (SESSIONS[runtime.sessionClass]?.desktop === false) {
+    return "No desktop to control";
+  }
   if (!runtime.engineAvailable) {
     // A host with no engine names none.
-    return runtime.engineName === "" || runtime.engineName === "none" ? "notInstalled" : "unavailable";
+    return runtime.engineName === "" || runtime.engineName === "none" ? "Desktop engine not installed" : "Desktop engine unavailable";
   }
-  const canAct = (runtime.semanticSupported || runtime.inputSupported) && runtime.accessibilityGranted !== false;
-  return canAct && SESSIONS[runtime.sessionClass]?.desktop !== false ? "ready" : "unavailable";
+  if (runtime.accessibilityGranted === false) {
+    return "Accessibility not granted";
+  }
+  return runtime.semanticSupported || runtime.inputSupported ? null : "Desktop engine unavailable";
 }
 
 /**
- * ConsensFlow's desktop control on this host, as its local probe found it: the session there is
- * to control, the engine, and on macOS the two permissions, kept apart. Accessibility is what
- * semantic control needs; Screen Recording is only for reading the screen as an image, and its
- * absence takes nothing from the rest. Nothing here asks the OS for anything.
+ * ConsensFlow's desktop control on this host, while Computer Use is set to it, and only where
+ * something is to be done: what is missing, the host's reason and what to do, and a relaunch
+ * where one is needed. Nothing at all where it is ready.
  */
-function ComputerRuntimeSummary({
-  runtime,
-  chosen,
-  hostLabel,
-}: {
-  runtime: DesktopReadinessView;
-  /** Whether Computer Use is set to ConsensFlow: only then does what is missing stand in the way. */
-  chosen: boolean;
-  hostLabel: string;
-}) {
-  const titleId = useId();
-  const session = SESSIONS[runtime.sessionClass];
-  const engine = engineState(runtime);
-  const missing = chosen ? "warn" : undefined;
-  const named = runtime.engineName !== "" && runtime.engineName !== "none";
-  const supports = (
-    [
-      ["Semantic control", runtime.semanticSupported],
-      ["Input", runtime.inputSupported],
-      ["Screen images", runtime.imageSupported],
-    ] as const
-  ).map(([what, supported]) => `${what} ${supported ? "supported" : "not supported"}`);
-  const { accessibilityGranted: accessibility, screenRecordingGranted: screenRecording } = runtime;
+function DesktopReadiness({ runtime }: { runtime: DesktopReadinessView }) {
+  const problem = desktopProblem(runtime);
+  if (problem === null && !runtime.relaunchRequired) {
+    return null;
+  }
   return (
-    <section className="capability-runtime" aria-labelledby={titleId}>
-      <div className="capability-runtime-head">
-        <h4 id={titleId}>ConsensFlow desktop</h4>
+    <div className="capability-readiness" data-capability="computerUse">
+      {problem !== null ? (
+        <div className="capability-readiness-line">
+          <span className="capability-chip" data-tone="warn">
+            {problem}
+          </span>
+        </div>
+      ) : null}
+      {problem !== null && runtime.reason !== undefined ? <p className="capability-said">{runtime.reason}</p> : null}
+      {problem !== null && runtime.remediation !== undefined ? <p className="capability-fix">{runtime.remediation}</p> : null}
+      {runtime.relaunchRequired ? (
+        <p className="capability-fix">
+          <b>Relaunch needed.</b> Quit and reopen {runtime.responsibleApp ?? "ConsensFlow"} on this host for the change to take effect.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * The harnesses that keep both of their own integrations because the two come as one, said once
+ * over the table: with Switch both where choosing ConsensFlow for both is all it takes, and with
+ * no button where a replacement is not ready, which pressing would not put right.
+ */
+function CoupledNotices({ rows, idle, onSwitchBoth }: { rows: readonly HarnessCapabilityRow[]; idle: boolean; onSwitchBoth: () => void }) {
+  const choice = namesOf(rows.filter((row) => row.reason === COUPLED_CHOICE));
+  const notReady = namesOf(rows.filter((row) => row.reason === COUPLED_NOT_READY));
+  const bundle = (names: readonly string[]) => `${listed(names)} ${names.length === 1 ? "bundles" : "bundle"} Browser Use and Computer Use together and ${names.length === 1 ? "stays" : "stay"} Native until`;
+  return (
+    <>
+      {choice.length > 0 ? (
+        <p className="capability-coupled" data-reason={COUPLED_CHOICE} role="status">
+          <span>{bundle(choice)} both are set to ConsensFlow.</span>
+          <button type="button" className="quiet-button" disabled={!idle} onClick={onSwitchBoth}>
+            Switch both
+          </button>
+        </p>
+      ) : null}
+      {notReady.length > 0 ? (
+        <p className="capability-coupled" data-reason={COUPLED_NOT_READY} role="status">
+          <span>{bundle(notReady)} both ConsensFlow replacements are ready and selected.</span>
+        </p>
+      ) : null}
+    </>
+  );
+}
+
+/** What one harness gets for one capability: the integration, that it was verified, and where it is not what was chosen, why and what to do. */
+function HarnessCell({ row, column }: { row: HarnessCapabilityRow | undefined; column: string }) {
+  const attention = row !== undefined && needsAttention(row);
+  const fix = row === undefined ? undefined : fixOf(row);
+  return (
+    <div role="cell" className="capability-cell" data-capability={row?.capability} data-state={row?.state} data-attention={attention ? "true" : undefined}>
+      {/* The column's name again, for where the table is too narrow for columns. */}
+      <span className="capability-cell-label" aria-hidden="true">
+        {column}
+      </span>
+      <div className="capability-cell-body">
+        <span className="capability-integration" data-integration={row?.effectiveIntegration ?? "none"}>
+          {row ? integrationName(row.effectiveIntegration) : INTEGRATIONS.none}
+        </span>
+        {row?.state === "working" ? <span className="capability-verified">Verified</span> : null}
+        {row?.reason === NO_NATIVE ? <span className="capability-none">none of its own</span> : null}
+        {attention ? <p className="capability-problem">{problemOf(row)}</p> : null}
+        {fix !== undefined ? <p className="capability-fix">{fix}</p> : null}
       </div>
-      <dl className="capability-runtime-facts">
-        <div>
-          <dt>Session</dt>
+    </div>
+  );
+}
+
+/** A row for each harness installed on the host: what it gets for Browser Use and for Computer Use. */
+function HarnessTable({ harnesses }: { harnesses: readonly Harness[] }) {
+  return (
+    <div className="capability-table" role="table" aria-label="What each harness uses">
+      <div role="row" className="capability-row capability-head">
+        <span role="columnheader">Harness</span>
+        {CAPABILITIES.map((capability) => (
+          <span key={capability.kind} role="columnheader">
+            {capability.column}
+          </span>
+        ))}
+      </div>
+      {harnesses.map(([harness, rows]) => (
+        <div key={harness} role="row" className="capability-row" data-harness={harness}>
+          <div role="rowheader" className="capability-harness">
+            {harnessName(harness)}
+            {rows.some((row) => row.needsRelaunch) ? (
+              <span className="capability-relaunch" title="Its running terminals keep the integration they started with. Relaunch them for the change to reach them.">
+                Relaunch needed
+              </span>
+            ) : null}
+          </div>
+          {CAPABILITIES.map((capability) => (
+            <HarnessCell key={capability.kind} row={rows.find((row) => row.capability === capability.kind)} column={capability.column} />
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** What the runtime is pinned to, and what is installed where that differs. */
+function pinnedTo(runtime: BrowserRuntimeStatusView): string {
+  const other = (installed: string | undefined, pinned: string) => (installed !== undefined && installed !== pinned ? ` (${installed} installed)` : "");
+  const playwright = `Playwright ${runtime.pinnedPlaywrightVersion}${other(runtime.installedPlaywrightVersion, runtime.pinnedPlaywrightVersion)}`;
+  const chromium =
+    runtime.expectedChromiumRevision === undefined ? "" : ` · Chromium ${runtime.expectedChromiumRevision}${other(runtime.installedChromiumRevision, runtime.expectedChromiumRevision)}`;
+  return `${playwright}${chromium}`;
+}
+
+/**
+ * What the host says of a harness that the table does not show: a skipped probe, a server that
+ * still starts, servers it could not classify, what stands in a row's way. Each said once, with
+ * the harnesses it is said of.
+ */
+function notesOf(harnesses: readonly Harness[]): Array<{ words: string; of: string }> {
+  const notes = new Map<string, HarnessCapabilityRow[]>();
+  for (const row of harnesses.flatMap(([, rows]) => rows)) {
+    const conflicts = row.detectedConflicts.length > 0 ? `Native conflicts: ${row.detectedConflicts.join(", ")}.` : undefined;
+    for (const words of [fixOf(row) === undefined && !isCoupled(row) ? row.remediation : undefined, conflicts]) {
+      if (words !== undefined) {
+        notes.set(words, [...(notes.get(words) ?? []), row]);
+      }
+    }
+  }
+  return [...notes].map(([words, rows]) => ({ words, of: listed(namesOf(rows)) }));
+}
+
+/**
+ * Everything the host found that is not needed to choose: the machine, ConsensFlow's browser
+ * runtime and the browser signed-in sessions run in, its desktop control and what macOS grants
+ * it, the host's notes on each harness, and what Verify checks and when it last did. Closed
+ * until it is asked for.
+ */
+function Diagnostics({ view, harnesses, hostLabel, probesId }: { view: HostCapabilitiesView; harnesses: readonly Harness[]; hostLabel: string; probesId: string }) {
+  const { browserRuntime: browser, computerRuntime: desktop } = view;
+  const notes = notesOf(harnesses);
+  const verifiedAt = view.verifiedAtMs === undefined ? null : new Date(view.verifiedAtMs);
+  const granted = (yes: boolean, otherwise: string) => (yes ? "granted" : otherwise);
+  return (
+    <details className="capability-diagnostics">
+      <summary>Details</summary>
+      <dl>
+        <div data-diagnostic="host">
+          <dt>Host</dt>
           <dd>
             <p>
-              {session ? (
-                <span className="capability-runtime-state" data-tone={session.desktop ? "ok" : missing}>
-                  {session.desktop ? "Interactive" : "No desktop"}
-                </span>
-              ) : null}{" "}
-              {/* A session a newer host names, which this window has no words for, is shown as the host wrote it. */}
-              {session?.label ?? runtime.sessionClass}
+              {view.hostPlatform} · {view.isHeadless ? "headless, no desktop session" : "desktop session"} · settings revision {view.settings.revision}
             </p>
+            {view.authBrowserSupported ? null : <p>Signed-in browsing in a CF4 browser is not supported on this host.</p>}
           </dd>
         </div>
-        <div>
-          <dt>Desktop engine</dt>
-          <dd>
-            <p>
-              <span className="capability-runtime-state" data-state={engine} data-tone={engine === "ready" ? "ok" : missing}>
-                {ENGINE_STATES[engine]}
-              </span>{" "}
-              {named ? `${runtime.engineName}${runtime.engineVersion === undefined ? "" : ` ${runtime.engineVersion}`}` : null}
-            </p>
-            {runtime.reason !== undefined ? <p className="capability-runtime-means">{runtime.reason}</p> : null}
-            {runtime.remediation !== undefined ? (
-              <p className="capability-prerequisite">
-                <b>What to do on {hostLabel}:</b> {runtime.remediation}
-              </p>
-            ) : null}
-            {runtime.relaunchRequired ? (
-              <p className="capability-prerequisite">
-                <b>Relaunch needed.</b> Quit and reopen {runtime.responsibleApp ?? "ConsensFlow"} on {hostLabel} for the change to take effect.
-              </p>
-            ) : null}
-            <p className="capability-runtime-pinned">
-              {supports.join(" · ")} · Evidence: {runtime.evidenceLevel}
-            </p>
-          </dd>
-        </div>
-        {accessibility !== undefined || screenRecording !== undefined ? (
-          <div>
-            <dt>Permissions</dt>
+        {browser ? (
+          <div data-diagnostic="browser">
+            <dt>Browser runtime</dt>
             <dd>
-              {accessibility !== undefined ? (
-                <p>
-                  <span className="capability-runtime-state" data-permission="accessibility" data-tone={accessibility ? "ok" : missing}>
-                    {accessibility ? "Granted" : "Not granted"}
-                  </span>{" "}
-                  Accessibility: reading and pressing controls by what they are (semantic control).
-                </p>
-              ) : null}
-              {screenRecording !== undefined ? (
-                <p>
-                  {/* Optional: its absence is never a warning. */}
-                  <span className="capability-runtime-state" data-permission="screenRecording" data-tone={screenRecording ? "ok" : undefined}>
-                    {screenRecording ? "Granted" : "Not granted (optional)"}
-                  </span>{" "}
-                  Screen Recording: only for reading the screen as an image.
-                </p>
-              ) : null}
-              {accessibility === true && screenRecording === false ? (
-                <p className="capability-runtime-note">Semantic Accessibility control works without Screen Recording.</p>
-              ) : null}
-              {runtime.responsibleApp !== undefined ? (
-                <p className="capability-runtime-note">
-                  macOS grants these to <code>{runtime.responsibleApp}</code>, the app responsible for ConsensFlow's host on {hostLabel}.
+              <p>
+                {RUNTIME_STATES[browser.state] ?? browser.state} · {pinnedTo(browser)}
+              </p>
+              <p>Disposable sessions, which Verify checks: {browser.disposableVerified ? "verified" : "not verified"}.</p>
+              <PersistentBrowserNotice kind={browser.persistentBrowserKind} label={browser.persistentBrowserLabel} notice={browser.persistentBrowserNotice} hostLabel={hostLabel} />
+            </dd>
+          </div>
+        ) : null}
+        {desktop ? (
+          <div data-diagnostic="desktop">
+            <dt>Desktop control</dt>
+            <dd>
+              {/* A session a newer host names, which this window has no words for, is shown as the host wrote it. */}
+              <p>
+                {SESSIONS[desktop.sessionClass]?.label ?? desktop.sessionClass} ·{" "}
+                {desktop.engineName === "" || desktop.engineName === "none" ? "no engine" : [desktop.engineName, desktop.engineVersion].filter(Boolean).join(" ")}
+              </p>
+              <p>
+                Semantic control {desktop.semanticSupported ? "supported" : "not supported"} · Input {desktop.inputSupported ? "supported" : "not supported"} · Screen images{" "}
+                {desktop.imageSupported ? "supported" : "not supported"} · Evidence: {desktop.evidenceLevel}
+              </p>
+              {desktop.accessibilityGranted !== undefined || desktop.screenRecordingGranted !== undefined ? (
+                <p data-diagnostic="permissions">
+                  {[
+                    desktop.accessibilityGranted === undefined ? null : `Accessibility ${granted(desktop.accessibilityGranted, "not granted")}`,
+                    // Only for reading the screen as an image: its absence takes nothing from semantic control.
+                    desktop.screenRecordingGranted === undefined ? null : `Screen Recording ${granted(desktop.screenRecordingGranted, "not granted (optional)")}`,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                  {desktop.responsibleApp !== undefined ? (
+                    <>
+                      {" "}
+                      · granted to <code>{desktop.responsibleApp}</code>
+                    </>
+                  ) : null}
                 </p>
               ) : null}
             </dd>
           </div>
         ) : null}
+        {notes.length > 0 ? (
+          <div data-diagnostic="notes">
+            <dt>Notes</dt>
+            <dd>
+              {notes.map((note) => (
+                <p key={note.words}>
+                  <b>{note.of}:</b> {note.words}
+                </p>
+              ))}
+            </dd>
+          </div>
+        ) : null}
+        <div data-diagnostic="verify">
+          <dt>Verify</dt>
+          <dd>
+            <p id={probesId}>Checks disposable browser automation, desktop readiness and harness launch surfaces. Local probes only: no model calls, no tab inspection, no OS prompts.</p>
+            <p>
+              {verifiedAt ? (
+                <>
+                  Last verified <time dateTime={verifiedAt.toISOString()}>{verifiedAt.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "medium" })}</time>.
+                </>
+              ) : (
+                "Not verified since host start."
+              )}
+            </p>
+          </dd>
+        </div>
       </dl>
-    </section>
-  );
-}
-
-function StatusTable({ rows }: { rows: readonly HarnessCapabilityRow[] }) {
-  return (
-    // Reached by keyboard, to be scrolled sideways where the dialog is narrow.
-    <div className="capability-table-wrap" role="region" aria-labelledby="capability-status-title" tabIndex={0}>
-      <table className="capability-table">
-        <thead>
-          <tr>
-            <th scope="col">Harness</th>
-            <th scope="col">Capability</th>
-            <th scope="col">Integration</th>
-            <th scope="col">Machine</th>
-            <th scope="col">Status</th>
-            <th scope="col">Details</th>
-          </tr>
-        </thead>
-        {byHarness(rows).map(([harness, group]) => (
-          <tbody key={harness}>
-            {group.map((row, at) => (
-              <tr key={row.capability} data-harness={harness} data-capability={row.capability} data-state={row.state}>
-                {at === 0 ? (
-                  <th scope="rowgroup" rowSpan={group.length}>
-                    {harnessName(harness)}
-                  </th>
-                ) : null}
-                <td>{titleOf(row.capability)}</td>
-                <td>
-                  <span className="capability-integration" data-integration={row.effectiveIntegration}>
-                    {integrationName(row.effectiveIntegration)}
-                  </span>
-                  {/* Never switched silently: where a terminal gets something other than what was chosen, both are said. */}
-                  {row.effectiveIntegration !== row.chosen ? <span className="capability-instead">{integrationName(row.chosen)} chosen</span> : null}
-                </td>
-                <td className="capability-machine">{row.machineLabel}</td>
-                <td>
-                  <StateBadge state={row.state} />
-                  {row.needsRelaunch ? <span className="capability-relaunch">Relaunch needed</span> : null}
-                </td>
-                <td className="capability-details">
-                  <p title={row.reason}>{REASONS[row.reason] ?? row.reason}</p>
-                  {row.remediation ? (
-                    <p className="capability-remedy">
-                      <b>What to do:</b> {row.remediation}
-                    </p>
-                  ) : null}
-                  {row.detectedConflicts.length > 0 ? (
-                    <p className="capability-conflicts">
-                      <b>Native conflicts:</b>{" "}
-                      {row.detectedConflicts.map((conflict) => (
-                        <code key={conflict}>{conflict}</code>
-                      ))}
-                    </p>
-                  ) : null}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        ))}
-      </table>
-    </div>
+    </details>
   );
 }
 
@@ -509,19 +516,21 @@ function StatusTable({ rows }: { rows: readonly HarnessCapabilityRow[] }) {
  * Settings → Capabilities: how the agents of one host get Browser Use and Computer Use. Two
  * choices and no more, each Native or ConsensFlow, kept on the host for every project and all
  * six harnesses. Picking one saves it: the save carries that one choice, and the host answers
- * with the table as it now is, so the choice shown and the table under it never disagree.
+ * with what each harness now gets, so the choice shown and the table under it never disagree.
  *
- * Choosing ConsensFlow for Browser Use also has the host install ConsensFlow's browser runtime,
- * where it is not there and the host can install it by itself: asked for at once, said while it
- * runs, and offered again as Install or Repair where it is still not right. What must be
- * installed by hand first is said in the host's words, and nothing is started.
+ * Under a choice set to ConsensFlow, what that needs on this host, and only that. For Browser
+ * Use: whether ConsensFlow's browser runtime is ready, the host installing it where it is not
+ * (asked for at once when the choice is made, said while it runs, offered again as Install or
+ * Repair where it is still not right), and the way to the host's CF4 browser. For Computer Use:
+ * nothing, unless something is to be done before the desktop can be controlled.
  *
- * Then what the host's local probes found of ConsensFlow's own two runtimes, the browser and the
- * desktop, each in a card of its own. Neither is a third choice: there is no engine to pick.
+ * Then a row for each harness installed here: what a terminal started now gets for each of the
+ * two, that a Verify passed, a relaunch its running terminals need, and where it does not get
+ * what was chosen, why and what to do. A harness that keeps both of its own because the two
+ * come as one is said once over the table, with Switch both where that is all it takes.
  *
- * Under them, the host's own account of each harness and capability: which integration
- * a terminal started now gets, on which machine, whether it is usable and why, and what to do
- * where it is not. One Verify runs the host's local probes and brings the table up to date.
+ * Everything else the host found is under Details. One Verify runs the host's local probes and
+ * brings it all up to date.
  *
  * Read when it is first shown (the dialog draws it then, not before). A host too old for it is
  * told so and asked nothing.
@@ -530,6 +539,10 @@ export function CapabilitiesSection({
   bridge,
   supported,
   connected = true,
+  canBrowserUse = false,
+  browserReach,
+  browserAuth,
+  onBrowserAuth,
   hostLabel,
   onOpenMachineSettings,
   onSaid,
@@ -541,6 +554,11 @@ export function CapabilitiesSection({
   supported: boolean;
   /** Whether the host is reached right now. */
   connected?: boolean | undefined;
+  /** Whether the host keeps a CF4 browser to open. */
+  canBrowserUse?: boolean | undefined;
+  browserReach?: number | null | undefined;
+  browserAuth?: BrowserAuthSessionView | null | undefined;
+  onBrowserAuth?: ((reach: number, session: BrowserAuthSessionView) => void) | undefined;
   hostLabel: string;
   onOpenMachineSettings?: (() => void) | undefined;
   onSaid?: ((words: string) => void) | undefined;
@@ -554,9 +572,11 @@ export function CapabilitiesSection({
   const [problem, setProblem] = useState<string | null>(null);
   const [asked, setAsked] = useState(0);
   /** What is sent and not answered. One at a time, so the host's answers are shown in the order it gave them. */
-  const [busy, setBusy] = useState<{ act: "save"; capability: CapabilityKind; mode: CapabilityMode } | { act: "verify" } | { act: "install" } | null>(null);
+  const [busy, setBusy] = useState<{ act: "save"; change: Partial<Record<CapabilityKind, CapabilityMode>> } | { act: "verify" } | { act: "install" } | null>(null);
   /** What the last save, install or Verify came to. */
   const [outcome, setOutcome] = useState<{ ok: boolean; words: string } | null>(null);
+  const [browserOpen, setBrowserOpen] = useState(false);
+  const browserButton = useRef<HTMLButtonElement>(null);
   const probesId = useId();
   /** Shows what the host answered, and tells whoever else goes by it. */
   const took = (answered: HostCapabilitiesView) => {
@@ -602,6 +622,15 @@ export function CapabilitiesSection({
     const timer = setInterval(() => setAsked((n) => n + 1), INSTALL_REREAD_MS);
     return () => clearInterval(timer);
   }, [hostInstalling, resting, connected]);
+
+  // The keyboard goes back to what opened the CF4 browser, once its dialog is gone.
+  const browserWasOpen = useRef(false);
+  useEffect(() => {
+    if (browserWasOpen.current && !browserOpen) {
+      browserButton.current?.focus();
+    }
+    browserWasOpen.current = browserOpen;
+  }, [browserOpen]);
 
   if (!supported) {
     return (
@@ -673,15 +702,21 @@ export function CapabilitiesSection({
     }
   };
 
-  const choose = async (capability: CapabilityKind, mode: CapabilityMode) => {
-    if (busy !== null || !connected || view.settings[capability] === mode) {
+  /** Saves the choices named: the one that was picked, or both for a harness that keeps the two together. */
+  const save = async (change: Partial<Record<CapabilityKind, CapabilityMode>>) => {
+    const changed = CAPABILITIES.filter(({ kind }) => change[kind] !== undefined && change[kind] !== view.settings[kind]);
+    if (busy !== null || !connected || changed.length === 0) {
       return;
     }
-    setBusy({ act: "save", capability, mode });
+    setBusy({ act: "save", change });
     setOutcome(null);
     onSaveState?.("saving");
-    // The one choice that changed: the other stays as the host holds it, whoever set it last.
-    const answer = await tell(bridge, capability === "browserUse" ? { op: "hostCapabilitiesSet", browser_use: mode } : { op: "hostCapabilitiesSet", computer_use: mode });
+    // Only what is named: a choice left out stays as the host holds it, whoever set it last.
+    const answer = await tell(bridge, {
+      op: "hostCapabilitiesSet",
+      ...(change.browserUse === undefined ? {} : { browser_use: change.browserUse }),
+      ...(change.computerUse === undefined ? {} : { computer_use: change.computerUse }),
+    });
     if (!here.current) {
       return;
     }
@@ -693,11 +728,11 @@ export function CapabilitiesSection({
     }
     took(answer.view);
     onSaveState?.("idle");
-    const words = `${titleOf(capability)} on ${hostLabel} is now ${INTEGRATIONS[answer.view.settings[capability]]}.`;
+    const words = changed.map(({ kind, title }) => `${title} on ${hostLabel} is now ${INTEGRATIONS[answer.view.settings[kind]]}.`).join(" ");
     setOutcome({ ok: true, words: `Saved. ${words}` });
     onSaid?.(words);
     // The choice is saved, and Settings may be closed: the runtime it needs is installed by the host meanwhile.
-    if (capability === "browserUse" && answer.view.settings.browserUse === "consensflow" && runtimeAct(answer.view.browserRuntime)) {
+    if (change.browserUse === "consensflow" && answer.view.settings.browserUse === "consensflow" && runtimeAct(answer.view.browserRuntime)) {
       await install();
     }
   };
@@ -718,14 +753,15 @@ export function CapabilitiesSection({
       return;
     }
     took(answer.view);
-    const counted = tally(answer.view.rows);
-    setOutcome({ ok: true, words: counted === "" ? "Verified." : `Verified: ${counted}.` });
+    const attention = answer.view.rows.filter((row) => row.reason !== NOT_INSTALLED && needsAttention(row)).length;
+    setOutcome({ ok: true, words: attention === 0 ? "Verified. Nothing needs attention." : `Verified. ${attention} ${attention === 1 ? "needs" : "need"} attention.` });
   };
 
   const idle = busy === null && connected;
   const installing = busy?.act === "install" || hostInstalling;
-  const relaunching = [...new Set(view.rows.filter((row) => row.needsRelaunch).map((row) => harnessName(row.harness)))];
-  const verifiedAt = view.verifiedAtMs === undefined ? null : new Date(view.verifiedAtMs);
+  const harnesses = byHarness(view.rows);
+  const installed = harnesses.filter(([, rows]) => rows.some((row) => row.reason !== NOT_INSTALLED));
+  const absent = harnesses.filter((harness) => !installed.includes(harness)).map(([harness]) => harnessName(harness));
 
   return (
     <div className="settings-panel">
@@ -733,28 +769,13 @@ export function CapabilitiesSection({
         <div className="capabilities">
           <div className="dialog-header">
             <h3 className="settings-panel-title">Capabilities</h3>
-            <p className="dialog-help">
-              How agents on {hostLabel} get Browser Use and Computer Use. Each choice is saved on this host the moment you pick it, for every project
-              and all six harnesses. Both start as Native.
-            </p>
+            <p className="dialog-help">How agents on this host get Browser Use and Computer Use. A choice is saved the moment you pick it, for every project.</p>
           </div>
-
-          <ul className="capability-facts" aria-label="This host">
-            <li>
-              <span>Platform</span> {view.hostPlatform}
-            </li>
-            <li data-tone={view.isHeadless ? "warn" : undefined}>{view.isHeadless ? "Headless: no desktop session" : "Desktop session"}</li>
-            <li data-tone={view.authBrowserSupported ? undefined : "warn"}>
-              {view.authBrowserSupported ? "Signed-in CF4 browser supported" : "Signed-in CF4 browser not supported"}
-            </li>
-            <li>
-              <span>Revision</span> {view.settings.revision}
-            </li>
-          </ul>
 
           <div className="capability-choices">
             {CAPABILITIES.map((capability) => {
-              const saving = busy?.act === "save" && busy.capability === capability.kind ? busy.mode : null;
+              const saving = busy?.act === "save" ? (busy.change[capability.kind] ?? null) : null;
+              const chosen = view.settings[capability.kind] === "consensflow";
               return (
                 <CapabilityChoice
                   key={capability.kind}
@@ -762,51 +783,36 @@ export function CapabilitiesSection({
                   value={saving ?? view.settings[capability.kind]}
                   saving={saving !== null}
                   locked={!idle}
-                  onChoose={(mode) => void choose(capability.kind, mode)}
-                />
+                  onChoose={(mode) => void save({ [capability.kind]: mode })}
+                >
+                  {!chosen ? null : capability.kind === "browserUse" ? (
+                    <BrowserReadiness
+                      runtime={view.browserRuntime}
+                      installing={installing}
+                      idle={idle}
+                      onInstall={() => void install()}
+                      openBrowser={
+                        canBrowserUse && view.authBrowserSupported ? (
+                          <button ref={browserButton} type="button" className="link-button" onClick={() => setBrowserOpen(true)}>
+                            Open CF4 browser
+                          </button>
+                        ) : null
+                      }
+                    />
+                  ) : view.computerRuntime ? (
+                    <DesktopReadiness runtime={view.computerRuntime} />
+                  ) : null}
+                </CapabilityChoice>
               );
             })}
           </div>
 
-          {view.browserRuntime ? (
-            <BrowserRuntimeSummary
-              runtime={view.browserRuntime}
-              chosen={view.settings.browserUse === "consensflow"}
-              installing={installing}
-              idle={idle}
-              hostLabel={hostLabel}
-              onInstall={() => void install()}
-            />
-          ) : null}
+          <CoupledNotices rows={view.rows} idle={idle} onSwitchBoth={() => void save({ browserUse: "consensflow", computerUse: "consensflow" })} />
 
-          {view.computerRuntime ? (
-            <ComputerRuntimeSummary runtime={view.computerRuntime} chosen={view.settings.computerUse === "consensflow"} hostLabel={hostLabel} />
-          ) : null}
+          {installed.length > 0 ? <HarnessTable harnesses={installed} /> : <p className="dialog-note">{view.rows.length > 0 ? "No harness is installed on this host." : "The host reported no harnesses."}</p>}
+          {absent.length > 0 ? <p className="capability-absent">Not installed: {absent.join(", ")}</p> : null}
 
-          {relaunching.length > 0 ? (
-            <p className="capability-relaunch-note" role="status">
-              <strong>Relaunch needed.</strong> Running terminals keep the integration they started with. Relaunch the {listed(relaunching)} terminals
-              for the change to reach them.
-            </p>
-          ) : null}
-
-          <section className="capability-status" aria-labelledby="capability-status-title">
-            <div className="dialog-header">
-              <h4 id="capability-status-title">Status by harness</h4>
-              <p className="dialog-help">What a terminal started now gets, on which machine, and whether it is usable.</p>
-            </div>
-            {view.rows.length > 0 ? <StatusTable rows={view.rows} /> : <p className="dialog-note">The host reported no harnesses.</p>}
-            <dl className="capability-legend">
-              {STATES.map((one) => (
-                <div key={one.state}>
-                  <dt>
-                    <StateBadge state={one.state} />
-                  </dt>
-                  <dd>{one.means}</dd>
-                </div>
-              ))}
-            </dl>
-          </section>
+          <Diagnostics view={view} harnesses={installed} hostLabel={hostLabel} probesId={probesId} />
         </div>
       </div>
 
@@ -822,19 +828,6 @@ export function CapabilitiesSection({
             {installing ? installingSaid(hostLabel) : outcome?.ok ? outcome.words : null}
           </p>
           {!connected ? <p className="dialog-note">Not connected to the host. Nothing can be saved or verified until it is back.</p> : null}
-          <p className="dialog-note capability-verified">
-            <span id={probesId}>
-              Verify checks disposable browser automation, desktop readiness and harness launch surfaces. Local probes only — no model calls, no tab
-              inspection, no OS prompts.
-            </span>{" "}
-            {verifiedAt ? (
-              <span>
-                Last verified <time dateTime={verifiedAt.toISOString()}>{verifiedAt.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "medium" })}</time>.
-              </span>
-            ) : (
-              <span>Not verified since host start.</span>
-            )}
-          </p>
         </div>
         <div className="settings-foot-actions">
           <button type="button" className="primary-button" aria-describedby={probesId} disabled={!idle || installing} onClick={() => void verify()}>
@@ -842,6 +835,20 @@ export function CapabilitiesSection({
           </button>
         </div>
       </footer>
+
+      {browserOpen ? (
+        <BrowserAuthDialog
+          bridge={bridge}
+          hostLabel={hostLabel}
+          supported={canBrowserUse}
+          isHeadless={view.isHeadless}
+          reach={browserReach}
+          session={browserAuth}
+          onSession={onBrowserAuth}
+          onSaid={onSaid}
+          onClose={() => setBrowserOpen(false)}
+        />
+      ) : null}
     </div>
   );
 }

@@ -2205,13 +2205,65 @@ esac
             #[cfg(feature = "fault-inject")]
             crash_at: None,
         };
-        let board = BoardRuntime::open_with_browser(
+        struct ReadyMockDesktop;
+
+        impl crate::desktop::Desktop for ReadyMockDesktop {
+            fn probe(
+                &self,
+                _cx: crate::desktop::ProbeContext,
+            ) -> crate::desktop::BoxFuture<'_, Result<cf_proto::DesktopReadinessView, crate::desktop::DesktopEngineError>>
+            {
+                Box::pin(async {
+                    Ok(cf_proto::DesktopReadinessView {
+                        session_class: "macos-aqua".to_owned(),
+                        engine_available: true,
+                        engine_name: "agent-desktop".to_owned(),
+                        engine_version: Some("1.0.0".to_owned()),
+                        semantic_supported: true,
+                        image_supported: false,
+                        input_supported: true,
+                        accessibility_granted: Some(true),
+                        screen_recording_granted: Some(false),
+                        responsible_app: Some("ConsensFlow".to_owned()),
+                        evidence_level: "os-preflight".to_owned(),
+                        relaunch_required: false,
+                        reason: None,
+                        remediation: None,
+                    })
+                })
+            }
+
+            fn self_test(
+                &self,
+                cx: crate::desktop::ProbeContext,
+            ) -> crate::desktop::BoxFuture<'_, Result<cf_proto::DesktopReadinessView, crate::desktop::DesktopEngineError>>
+            {
+                Box::pin(async move {
+                    let mut view = self.probe(cx).await?;
+                    view.evidence_level = "self-tested".to_owned();
+                    Ok(view)
+                })
+            }
+
+            fn execute(
+                &self,
+                _cx: crate::desktop::ActionContext,
+                _op: cf_proto::DesktopOp,
+            ) -> crate::desktop::BoxFuture<'_, Result<cf_proto::DesktopReply, crate::desktop::DesktopEngineError>>
+            {
+                Box::pin(async { Err(crate::desktop::DesktopEngineError::unsupported("unused in probe test")) })
+            }
+        }
+
+        let desktop = Arc::new(crate::desktop::DesktopService::with_adapter(Arc::new(ReadyMockDesktop)));
+        let board = BoardRuntime::open_with_services(
             ledger,
             Arc::new(SystemClock),
             cfg,
             &tmp.path().join("host.sock"),
             Arc::new(crate::PaneRegistry::new()),
             Arc::new(BrowserService::with_engine(Arc::new(ReadyMockBrowserEngine))),
+            desktop,
             tokio::runtime::Handle::current(),
         )
         .unwrap();
@@ -2256,6 +2308,7 @@ esac
             HostRequest::BrowserAuthResume,
             HostRequest::BrowserAuthStop,
             HostRequest::BrowserAuthClear,
+            HostRequest::BrowserLoginDismiss { request_id: "login-1".into() },
             HostRequest::BrowserViewerStart { cols: None, rows: None },
             HostRequest::BrowserViewerInput {
                 viewer_id: "v-1".into(),

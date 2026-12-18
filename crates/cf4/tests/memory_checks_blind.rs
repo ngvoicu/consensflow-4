@@ -1049,10 +1049,11 @@ async fn oe07_mcp_counsel_and_blind_isolation_across_cli_mcp_remote_proxy_and_ra
     host.stop().await;
 }
 
-/// Regression for T-1512 Finding 2: global `BoardChanged` (including `all_changed()` lag recovery)
-/// and `DesktopLeaseChanged` pushes MUST be restricted to verified Person connections and MUST
-/// NEVER leak to blind/member CLI sessions — reproducing `@r1`'s exact same-folder `"privatebeta"`
-/// creation scenario plus broadcast lag and member `cf4 board --watch` refusal.
+/// Regression for T-1512 Finding 2: global `BoardChanged` (including `all_changed()` lag recovery),
+/// `DesktopLeaseChanged`, and `BrowserAuthChanged` (`m-5611`) pushes MUST be restricted to verified
+/// Person connections and MUST NEVER leak to blind/member or Counsel CLI sessions — reproducing
+/// `@r1`'s exact same-folder `"privatebeta"` creation scenario plus broadcast lag and member
+/// `cf4 board --watch` refusal.
 #[tokio::test]
 async fn global_host_events_never_leak_to_blind_cli_or_member_sessions_including_under_lag() {
     let host = MiniHost::start().await;
@@ -1066,7 +1067,11 @@ async fn global_host_events_never_leak_to_blind_cli_or_member_sessions_including
         &person,
         &host.project_dir,
         "review",
-        &[chief, ("r1", MemberRole::Reviewer, Some(Tier::Standard), "cli-idle")],
+        &[
+            chief,
+            ("r1", MemberRole::Reviewer, Some(Tier::Standard), "cli-idle"),
+            ("counsel", MemberRole::Counsel, None, "cli-idle"),
+        ],
     )
     .await;
     let created = board_call(
@@ -1133,7 +1138,24 @@ async fn global_host_events_never_leak_to_blind_cli_or_member_sessions_including
         })
         .await
         .unwrap();
+    // 2b. The same for a Counsel connection: opted into events, then Counsel-scoped.
+    let counsel_grant = host.live_grant(&a, "counsel", None).await;
+    let (counsel, _) =
+        HostSession::connect_local(&host.socket, HelloOptions::local("counsel-optin").with_events(true)).await.unwrap();
+    let mut counsel_sub = counsel.subscribe();
+    let counsel_show = counsel
+        .request(HostRequest::Board {
+            member: Some(counsel_grant),
+            project: Some(a.clone()),
+            call: BoardCall::Show { tasks: None },
+            session: None,
+            op_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(counsel_show, HostResponse::Board { .. }), "{counsel_show:?}");
     while optin_sub.try_recv().is_ok() {}
+    while counsel_sub.try_recv().is_ok() {}
     while person_sub.try_recv().is_ok() {}
 
     // 3. Create another same-folder project `"privatebeta"`, churn desktop lease, and burst >80
@@ -1183,11 +1205,18 @@ async fn global_host_events_never_leak_to_blind_cli_or_member_sessions_including
         .await;
     }
 
-    // Verified Person receives BOTH `"privatebeta"` `BoardChanged` and `DesktopLeaseChanged`.
+    // The owner stops the host's CF4 browser: a host-wide `BrowserAuthChanged` (after the burst, so
+    // no lag can drop it). Nothing runs, so no browser is touched; its root is under this test's home.
+    let stopped = person.request(HostRequest::BrowserAuthStop).await.unwrap();
+    assert!(matches!(stopped, HostResponse::BrowserAuth { .. }), "{stopped:?}");
+
+    // Verified Person receives `"privatebeta"` `BoardChanged`, `DesktopLeaseChanged`, and
+    // `BrowserAuthChanged`.
     let mut saw_privatebeta = false;
     let mut saw_lease = false;
+    let mut saw_auth = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < deadline && !(saw_privatebeta && saw_lease) {
+    while tokio::time::Instant::now() < deadline && !(saw_privatebeta && saw_lease && saw_auth) {
         match tokio::time::timeout_at(deadline, person_sub.recv()).await {
             Ok(Ok(cf_proto::HostEvent::BoardChanged { project, listed, .. })) if project == b && listed => {
                 saw_privatebeta = true;
@@ -1195,20 +1224,29 @@ async fn global_host_events_never_leak_to_blind_cli_or_member_sessions_including
             Ok(Ok(cf_proto::HostEvent::DesktopLeaseChanged { .. })) => {
                 saw_lease = true;
             }
+            Ok(Ok(cf_proto::HostEvent::BrowserAuthChanged { .. })) => {
+                saw_auth = true;
+            }
             Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
             _ => break,
         }
     }
     assert!(saw_privatebeta, "verified Person must receive BoardChanged for privatebeta");
     assert!(saw_lease, "verified Person must receive DesktopLeaseChanged");
+    assert!(saw_auth, "verified Person must receive BrowserAuthChanged");
 
-    // Neither member CLI connection receives ANY `BoardChanged` or `DesktopLeaseChanged` frame!
-    for (name, sub) in [("cli", &mut cli_sub), ("cli_optin", &mut optin_sub)] {
+    // No member or Counsel CLI connection receives ANY `BoardChanged`, `DesktopLeaseChanged`, or
+    // `BrowserAuthChanged` frame!
+    for (name, sub) in [("cli", &mut cli_sub), ("cli_optin", &mut optin_sub), ("counsel_optin", &mut counsel_sub)] {
         let mut leaked = Vec::new();
         let until = tokio::time::Instant::now() + Duration::from_millis(400);
         while let Ok(Ok(ev)) = tokio::time::timeout_at(until, sub.recv()).await {
-            if matches!(ev, cf_proto::HostEvent::BoardChanged { .. } | cf_proto::HostEvent::DesktopLeaseChanged { .. })
-            {
+            if matches!(
+                ev,
+                cf_proto::HostEvent::BoardChanged { .. }
+                    | cf_proto::HostEvent::DesktopLeaseChanged { .. }
+                    | cf_proto::HostEvent::BrowserAuthChanged { .. }
+            ) {
                 leaked.push(ev);
             }
         }
@@ -1223,6 +1261,7 @@ async fn global_host_events_never_leak_to_blind_cli_or_member_sessions_including
 
     cli.close();
     cli_optin.close();
+    counsel.close();
     host.stop().await;
 }
 

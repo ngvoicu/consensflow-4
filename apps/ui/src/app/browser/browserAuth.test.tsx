@@ -3,9 +3,10 @@
 // for sign-in, hands it back to agents, stops it and clears its host profile, and the remote view
 // of it on a host with no screen, whose frames are drawn and whose pointer and keys are sent back.
 // The panel also says which browser signed-in sessions run in (m-5361, G1): the vendor's own
-// plainly, Chrome for Testing as a warning.
+// plainly, Chrome for Testing as a warning. Opened for a sign-in an agent waits for, it starts
+// on the page asked for and opens the browser there by itself, once.
 
-import { act } from "react";
+import { StrictMode, act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BrowserAuthSessionView } from "../../bindings/BrowserAuthSessionView";
@@ -14,7 +15,7 @@ import type { HostEvent } from "../../bindings/HostEvent";
 import type { HostRequest } from "../../bindings/HostRequest";
 import type { HostResponse } from "../../bindings/HostResponse";
 import type { Bridge } from "../../host/bridge";
-import { BrowserAuthPanel, BrowserViewerModal, VIEWER_BUTTONS, VIEWER_MODIFIERS } from ".";
+import { BrowserAuthDialog, BrowserAuthPanel, BrowserViewerModal, displaySafePath, displaySafeUrl, newerBrowserAuth, VIEWER_BUTTONS, VIEWER_MODIFIERS } from ".";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
@@ -102,7 +103,8 @@ const NO_XVNC = "The remote viewer needs TigerVNC on this host, and Xvnc was not
  * A host that keeps one host-shared CF4 browser as the real one does: opened, it waits for the
  * owner's sign-in; resumed, it is the agents'; stopped, it keeps its profile; cleared, it has
  * none. It starts one viewer at a time and names each anew. It says frames when told to
- * (`frame`), can be slow to answer (`hold`), and can refuse (`refuseNext`).
+ * (`frame`), can be slow to answer (`hold`), can refuse (`refuseNext`), and can answer with, or
+ * say, a snapshot it no longer holds (`answerOnce`, `late`).
  */
 function browserHost(start: Partial<BrowserAuthSessionView> = {}) {
   const sent: BrowserRequest[] = [];
@@ -117,6 +119,7 @@ function browserHost(start: Partial<BrowserAuthSessionView> = {}) {
   let viewers = 0;
   const held = new Map<BrowserRequest["op"], Promise<void>>();
   const refusals = new Map<BrowserRequest["op"], string>();
+  const scripted = new Map<BrowserRequest["op"], BrowserAuthSessionView>();
   const to = (state: BrowserAuthSessionView["state"]) => (session = { ...session, state, updatedAtMs: session.updatedAtMs + 1 });
   const request = async (req: HostRequest): Promise<HostResponse> => {
     if (!req.op.startsWith("browserAuth") && !req.op.startsWith("browserViewer")) {
@@ -124,12 +127,18 @@ function browserHost(start: Partial<BrowserAuthSessionView> = {}) {
     }
     const asked = req as BrowserRequest;
     sent.push(asked);
+    // Taken when asked, however late the answer lands.
+    const snapshot = scripted.get(asked.op);
+    scripted.delete(asked.op);
     const gate = held.get(asked.op);
     if (gate) await gate;
     const why = refusals.get(asked.op);
     if (why !== undefined) {
       refusals.delete(asked.op);
       return { kind: "error", code: "browser-unavailable", message: why };
+    }
+    if (snapshot !== undefined) {
+      return { kind: "browserAuth", session: snapshot };
     }
     switch (asked.op) {
       case "browserAuthOpen":
@@ -176,6 +185,15 @@ function browserHost(start: Partial<BrowserAuthSessionView> = {}) {
     listening: () => listeners.size,
     /** The host changes the session by itself, as when a site ends a sign-in. */
     become: (change: Partial<BrowserAuthSessionView>) => (session = { ...session, ...change }),
+    /** It changes it, and says so to whoever listens, as when it is resumed or cleared from elsewhere. */
+    tell: async (change: Partial<BrowserAuthSessionView>) => {
+      session = { ...session, ...change, updatedAtMs: session.updatedAtMs + 1 };
+      await act(async () => {
+        for (const listener of listeners) {
+          listener({ event: "browserAuthChanged", session });
+        }
+      });
+    },
     /** The host says one frame of a viewer's screen. */
     frame: async (viewerId: string, seq: number, data: string, width = 1280, height = 800) => {
       await act(async () => {
@@ -198,6 +216,16 @@ function browserHost(start: Partial<BrowserAuthSessionView> = {}) {
       return () => letGo();
     },
     refuseNext: (op: BrowserRequest["op"], why: string) => void refusals.set(op, why),
+    /** The next request of this kind is answered with `snapshot`, as one taken when it was asked, before the host changed: nothing of the host changes. */
+    answerOnce: (op: BrowserRequest["op"], snapshot: BrowserAuthSessionView) => void scripted.set(op, snapshot),
+    /** A word of the host's that lands late: said to whoever listens as it is, whatever the host holds now. */
+    late: async (snapshot: BrowserAuthSessionView) => {
+      await act(async () => {
+        for (const listener of listeners) {
+          listener({ event: "browserAuthChanged", session: snapshot });
+        }
+      });
+    },
   };
 }
 
@@ -599,6 +627,305 @@ describe("BrowserAuthPanel", () => {
     host.become({ state: "stopped" });
     await press(button(viewerOf(page) as HTMLElement, "Stop viewer"));
     expect(stateOf(page)?.textContent).toBe("Stopped");
+  });
+
+  it("shows what the host tells of its browser by itself, with nothing read again", async () => {
+    const host = browserHost({ state: "awaitingLogin" });
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Local" />);
+    expect(stateOf(page)?.textContent).toBe("Awaiting sign-in");
+    // Resumed from another window, then cleared: each is shown as it is told.
+    await host.tell({ state: "authenticated" });
+    expect(stateOf(page)?.textContent).toBe("Authenticated");
+    expect(button(page, "Resume agent")).toBeUndefined();
+    await host.tell({ state: "idle" });
+    expect(stateOf(page)?.textContent).toBe("Idle");
+    expect(host.sent).toEqual([{ op: "browserAuthStatus" }]);
+    // Gone with the panel: nothing listens after it.
+    act(() => root?.unmount());
+    expect(host.listening()).toBe(0);
+  });
+
+  it("never goes back to a snapshot older than the one it shows, answered late or told late", async () => {
+    const before: BrowserAuthSessionView = { state: "awaitingLogin", interactiveViewerAvailable: false, viewerTokenActive: false, updatedAtMs: 1 };
+    const host = browserHost(before);
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Local" />);
+    expect(stateOf(page)?.textContent).toBe("Awaiting sign-in");
+    // A read is under way when the sign-in is resumed elsewhere: its answer was taken before that, and lands after.
+    host.answerOnce("browserAuthStatus", before);
+    const letGo = host.hold("browserAuthStatus");
+    await press(button(page, "Refresh"));
+    await host.tell({ state: "authenticated" });
+    expect(stateOf(page)?.textContent).toBe("Authenticated");
+    letGo();
+    await settle();
+    expect(stateOf(page)?.textContent).toBe("Authenticated");
+    expect(button(page, "Resume agent")).toBeUndefined();
+    // The same of an event that lands late.
+    await host.late(before);
+    expect(stateOf(page)?.textContent).toBe("Authenticated");
+    // What is newer is taken as before.
+    await host.tell({ state: "expired" });
+    expect(stateOf(page)?.textContent).toBe("Expired");
+  });
+});
+
+describe("what is taken and shown of the CF4 browser", () => {
+  const at = (updatedAtMs: number): BrowserAuthSessionView => ({ state: "idle", interactiveViewerAvailable: false, viewerTokenActive: false, updatedAtMs });
+
+  it("takes a snapshot the host stamped no earlier than the one held, and keeps the one held against an older", () => {
+    expect(newerBrowserAuth(null, at(5))).toEqual(at(5));
+    expect(newerBrowserAuth(at(5), at(6))).toEqual(at(6));
+    // The same stamp is the same word told again: taken, as an answer to a read is.
+    const again = { ...at(5), viewerTokenActive: true };
+    expect(newerBrowserAuth(at(5), again)).toBe(again);
+    const held = at(5);
+    expect(newerBrowserAuth(held, at(4))).toBe(held);
+  });
+
+  it("shows a page's site and path, and never its query or fragment", () => {
+    expect(displaySafeUrl("https://accounts.example.com/signin?continue=billing&token=s3cret#step-2")).toBe("https://accounts.example.com/signin");
+    expect(displaySafeUrl("https://user:pw@Accounts.Example.com:443/a/b?x=1")).toBe("https://accounts.example.com/a/b");
+    expect(displaySafeUrl("http://localhost:8080/?token=s3cret")).toBe("http://localhost:8080");
+    expect(displaySafeUrl("https://accounts.example.com#token=s3cret")).toBe("https://accounts.example.com");
+    expect(displaySafePath("https://accounts.example.com/signin?token=s3cret")).toBe("/signin");
+    expect(displaySafePath("https://accounts.example.com/?token=s3cret")).toBe("");
+  });
+
+  it("shows nothing of what is no web address", () => {
+    for (const raw of ["", "accounts.example.com/signin?token=s3cret", "data:text/html,token=s3cret", "javascript:alert('s3cret')"]) {
+      expect(displaySafeUrl(raw)).toBe("");
+      expect(displaySafePath(raw)).toBe("");
+    }
+  });
+});
+
+const SIGN_IN = "https://accounts.example.com/signin?continue=billing&token=s3cret#step-2";
+/** As much of it as is shown. */
+const SIGN_IN_SHOWN = "https://accounts.example.com/signin";
+/** What is said under the start page while the page asked for is the one that will be opened. */
+const hintOf = (page: ParentNode) => page.querySelector(".browser-auth-open .dialog-help");
+
+describe("BrowserAuthPanel, opened for a sign-in an agent waits for", () => {
+  it("starts on the page asked for, and only reads the host until it is told to open", async () => {
+    const host = browserHost();
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Local" initialUrl={SIGN_IN} />);
+    expect(urlOf(page)?.value).toBe(SIGN_IN_SHOWN);
+    expect(host.sent).toEqual([{ op: "browserAuthStatus" }]);
+    expect(stateOf(page)?.textContent).toBe("Idle");
+    await press(button(page, "Open CF4 browser"));
+    expect(host.of("browserAuthOpen")).toEqual([{ op: "browserAuthOpen", url: SIGN_IN }]);
+  });
+
+  it("shows the page's site and path only, and opens the whole page all the same, by its button or by Enter", async () => {
+    const host = browserHost();
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Local" initialUrl={SIGN_IN} />);
+    const nothingMoreShown = () => {
+      expect(urlOf(page)?.value).toBe(SIGN_IN_SHOWN);
+      // Not in what is read, and not in any attribute either.
+      expect(page.innerHTML).not.toMatch(/continue=|token|s3cret|step-2/);
+    };
+    nothingMoreShown();
+    // Said under the field, and to whoever is read the field: more is opened than is shown.
+    expect(hintOf(page)?.textContent).toBe("Opens the page the agent asked for. What follows “?” or “#” in its address is not shown. Type another page to open that instead.");
+    expect(urlOf(page)?.getAttribute("aria-describedby")).toBe(hintOf(page)?.id);
+    await press(button(page, "Open CF4 browser"));
+    await fire(urlOf(page), key("keydown", "Enter"));
+    await settle();
+    expect(host.of("browserAuthOpen")).toEqual([
+      { op: "browserAuthOpen", url: SIGN_IN },
+      { op: "browserAuthOpen", url: SIGN_IN },
+    ]);
+    nothingMoreShown();
+  });
+
+  it("opens what is typed once the start page is typed over, and no more of the page asked for", async () => {
+    const host = browserHost();
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Local" initialUrl={SIGN_IN} />);
+    await fill(urlOf(page), "https://accounts.example.com/login");
+    expect(hintOf(page)).toBeNull();
+    expect(urlOf(page)?.hasAttribute("aria-describedby")).toBe(false);
+    await press(button(page, "Open CF4 browser"));
+    // Typed back to what was shown, it is what is shown that is opened: the rest was let go of.
+    await fill(urlOf(page), SIGN_IN_SHOWN);
+    await press(button(page, "Open CF4 browser"));
+    // Emptied, the browser is opened on no page at all.
+    await fill(urlOf(page), "  ");
+    await press(button(page, "Open CF4 browser"));
+    expect(host.of("browserAuthOpen")).toEqual([
+      { op: "browserAuthOpen", url: "https://accounts.example.com/login" },
+      { op: "browserAuthOpen", url: SIGN_IN_SHOWN },
+      { op: "browserAuthOpen" },
+    ]);
+  });
+
+  it("opens the browser on that page by itself, once, and says so: the answer is the state, so nothing is read", async () => {
+    const host = browserHost();
+    const said: string[] = [];
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Local" initialUrl={`  ${SIGN_IN} `} autoOpen onSaid={(words) => said.push(words)} />);
+    expect(host.sent).toEqual([{ op: "browserAuthOpen", url: SIGN_IN }]);
+    expect(stateOf(page)?.textContent).toBe("Awaiting sign-in");
+    expect(said).toEqual(["CF4 browser opened on Local. Sign in, then resume the agent."]);
+    // Shown again with the same wish, it is not opened a second time.
+    await show(<BrowserAuthPanel bridge={host.bridge} hostLabel="Local" initialUrl={SIGN_IN} autoOpen onSaid={(words) => said.push(words)} />);
+    expect(host.sent).toHaveLength(1);
+  });
+
+  it("opens it once where React runs every effect twice", async () => {
+    const host = browserHost({ interactiveViewerAvailable: true });
+    const page = await mount(
+      <StrictMode>
+        <BrowserAuthPanel bridge={host.bridge} hostLabel="Linux Box" isHeadless initialUrl={SIGN_IN} autoOpen />
+      </StrictMode>,
+    );
+    expect(host.of("browserAuthOpen")).toEqual([{ op: "browserAuthOpen", url: SIGN_IN }]);
+    expect(stateOf(page)?.textContent).toBe("Awaiting sign-in");
+    expect(viewerOf(page)).not.toBeNull();
+    // The viewer too: one is started, and none had to be stopped for having been started twice.
+    expect(host.of("browserViewerStart")).toEqual([{ op: "browserViewerStart" }]);
+    expect(host.of("browserViewerStop")).toEqual([]);
+    expect(viewerOf(page)?.dataset.phase).toBe("waiting");
+  });
+
+  it("opens the remote viewer with it on a host with no screen, and only then: a browser opened by its button waits for the viewer's own", async () => {
+    const host = browserHost({ interactiveViewerAvailable: true });
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Linux Box" isHeadless initialUrl={SIGN_IN} autoOpen />);
+    expect(host.of("browserViewerStart")).toEqual([{ op: "browserViewerStart" }]);
+    expect(viewerOf(page)?.closest("dialog")?.open).toBe(true);
+
+    // Stopped, and the browser opened again by hand: the viewer is offered, not opened.
+    await press(button(viewerOf(page) as HTMLElement, "Stop viewer"));
+    await press(button(page, "Open CF4 browser"));
+    expect(host.of("browserAuthOpen")).toHaveLength(2);
+    expect(viewerOf(page)).toBeNull();
+    expect(button(page, "Open remote viewer")?.disabled).toBe(false);
+    expect(host.of("browserViewerStart")).toHaveLength(1);
+  });
+
+  it("opens no viewer where the host offers none: the browser is on the host's own screen", async () => {
+    const host = browserHost();
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Local" initialUrl={SIGN_IN} autoOpen />);
+    expect(stateOf(page)?.textContent).toBe("Awaiting sign-in");
+    expect(viewerOf(page)).toBeNull();
+    expect(host.of("browserViewerStart")).toEqual([]);
+  });
+
+  it("says the host's words where it refuses to open, shows the state it is in, and leaves the page to open by hand", async () => {
+    const host = browserHost();
+    host.refuseNext("browserAuthOpen", "No browser for signed-in sessions was found on this host.");
+    const said: string[] = [];
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Local" initialUrl={SIGN_IN} autoOpen onSaid={(words) => said.push(words)} />);
+    expect(page.querySelector('[role="alert"]')?.textContent).toContain("No browser for signed-in sessions was found on this host.");
+    expect(host.sent.map((one) => one.op)).toEqual(["browserAuthOpen", "browserAuthStatus"]);
+    expect(stateOf(page)?.textContent).toBe("Idle");
+    expect(said).toEqual([]);
+    expect(viewerOf(page)).toBeNull();
+    await press(button(page, "Open CF4 browser"));
+    expect(host.of("browserAuthOpen").at(-1)).toEqual({ op: "browserAuthOpen", url: SIGN_IN });
+    expect(stateOf(page)?.textContent).toBe("Awaiting sign-in");
+  });
+
+  it("opens nothing on a host too old for the CF4 browser", async () => {
+    const host = browserHost();
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Old Box" supported={false} initialUrl={SIGN_IN} autoOpen />);
+    expect(host.sent).toEqual([]);
+    expect(page.textContent).toContain("too old for the CF4 browser");
+  });
+
+  it("drops a stale auto-open reply superseded by a newer event: no stale announcement and no remote viewer start", async () => {
+    const host = browserHost({ state: "idle", interactiveViewerAvailable: true, updatedAtMs: 1 });
+    const staleOpened: BrowserAuthSessionView = {
+      state: "awaitingLogin",
+      interactiveViewerAvailable: true,
+      viewerTokenActive: false,
+      updatedAtMs: 2,
+    };
+    host.answerOnce("browserAuthOpen", staleOpened);
+    const releaseOpen = host.hold("browserAuthOpen");
+    const said: string[] = [];
+
+    const page = await mount(
+      <BrowserAuthPanel bridge={host.bridge} hostLabel="Linux Box" isHeadless initialUrl={SIGN_IN} autoOpen onSaid={(words) => said.push(words)} />,
+    );
+    expect(host.of("browserAuthOpen")).toEqual([{ op: "browserAuthOpen", url: SIGN_IN }]);
+
+    // While browserAuthOpen is still in flight, the host transitions to Stopped at a newer timestamp.
+    await host.late({
+      state: "stopped",
+      interactiveViewerAvailable: false,
+      viewerTokenActive: false,
+      updatedAtMs: 3,
+    });
+    expect(stateOf(page)?.textContent).toBe("Stopped");
+
+    // Now the stale Open reply resolves: it must NOT overwrite state, announce opened, or start a viewer.
+    releaseOpen();
+    await settle();
+    expect(stateOf(page)?.textContent).toBe("Stopped");
+    expect(said).toEqual([]);
+    expect(viewerOf(page)).toBeNull();
+    expect(host.of("browserViewerStart")).toEqual([]);
+  });
+
+  it("unmounts an open remote viewer immediately when a host event ends sign-in elsewhere", async () => {
+    const host = browserHost({ state: "idle", interactiveViewerAvailable: true, updatedAtMs: 1 });
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Linux Box" isHeadless initialUrl={SIGN_IN} autoOpen />);
+    expect(viewerOf(page)).not.toBeNull();
+    expect(host.of("browserViewerStart")).toHaveLength(1);
+
+    await host.tell({ state: "stopped", interactiveViewerAvailable: false });
+    expect(stateOf(page)?.textContent).toBe("Stopped");
+    expect(viewerOf(page)).toBeNull();
+  });
+});
+
+describe("BrowserAuthDialog", () => {
+  /** A host that says what it is when asked, and counts how often it was. */
+  const screenHost = (isHeadless: boolean) => {
+    const host = browserHost();
+    let asked = 0;
+    const bridge: Bridge = {
+      onEvent: host.bridge.onEvent,
+      request: async (req) => {
+        if (req.op !== "hostCapabilitiesGet") {
+          return host.bridge.request(req);
+        }
+        asked += 1;
+        return { kind: "hostCapabilities", view: { settings: { browserUse: "consensflow", computerUse: "native", revision: 0 }, rows: [], hostPlatform: "linux/x86_64", isHeadless, authBrowserSupported: true } };
+      },
+    };
+    return { ...host, bridge, asked: () => asked };
+  };
+  const hostSaid = (page: ParentNode) => page.querySelector(".browser-auth .browser-host")?.textContent;
+
+  it("asks the host whether it has a screen, where it can say and whoever drew it was not told", async () => {
+    const host = screenHost(true);
+    const page = await mount(<BrowserAuthDialog bridge={host.bridge} hostLabel="Linux Box" supported canCapabilities onClose={() => undefined} />);
+    expect(page.querySelector("dialog h2")?.textContent).toBe("CF4 browser");
+    expect(host.asked()).toBe(1);
+    expect(hostSaid(page)).toBe("Host: Linux Box (no screen)");
+  });
+
+  it("does not ask where it was told, or where the host cannot say: a screen is then taken for granted", async () => {
+    const told = screenHost(false);
+    const page = await mount(<BrowserAuthDialog bridge={told.bridge} hostLabel="Linux Box" supported canCapabilities isHeadless onClose={() => undefined} />);
+    expect(told.asked()).toBe(0);
+    expect(hostSaid(page)).toBe("Host: Linux Box (no screen)");
+    act(() => root?.unmount());
+    document.body.replaceChildren();
+    const mute = screenHost(true);
+    const other = await mount(<BrowserAuthDialog bridge={mute.bridge} hostLabel="Linux Box" supported onClose={() => undefined} />);
+    expect(mute.asked()).toBe(0);
+    expect(hostSaid(other)).toBe("Host: Linux Box");
+  });
+
+  it("hands the page asked for, and the wish to open it at once, on to its panel", async () => {
+    const host = screenHost(false);
+    let closed = 0;
+    const page = await mount(<BrowserAuthDialog bridge={host.bridge} hostLabel="Local" supported isHeadless={false} initialUrl={SIGN_IN} autoOpen onClose={() => (closed += 1)} />);
+    expect(host.sent).toEqual([{ op: "browserAuthOpen", url: SIGN_IN }]);
+    expect(urlOf(page)?.value).toBe(SIGN_IN_SHOWN);
+    await press(button(page.querySelector(".browser-dialog-head") as HTMLElement, "Close"));
+    expect(closed).toBe(1);
   });
 });
 
@@ -1002,6 +1329,34 @@ describe("BrowserViewerModal", () => {
     expect(host.of("browserViewerStop")).toHaveLength(1);
     expect(host.inputs()).toEqual([]);
     expect(closes).toEqual({ closed: 1, stopped: 1 });
+  });
+
+  it("starts one viewer where React runs every effect twice, and stops that one when it goes", async () => {
+    const host = browserHost();
+    const page = await mount(
+      <StrictMode>
+        <BrowserViewerModal bridge={host.bridge} hostLabel="Linux Box" onClose={() => undefined} />
+      </StrictMode>,
+    );
+    expect(host.sent).toEqual([{ op: "browserViewerStart" }]);
+    expect(viewerOf(page)?.dataset.phase).toBe("waiting");
+    await host.frame("v-1", 1, "AAAA");
+    expect(frameOf(page)?.getAttribute("src")).toBe("data:image/png;base64,AAAA");
+    await show(null);
+    expect(host.of("browserViewerStop")).toEqual([{ op: "browserViewerStop", viewer_id: "v-1" }]);
+  });
+
+  it("starts no viewer for a modal that is gone before it could ask", async () => {
+    const host = browserHost();
+    const page = document.createElement("div");
+    document.body.append(page);
+    root = createRoot(page);
+    // Shown and taken away in one turn: its effect has run, and what it would ask has not gone out yet.
+    act(() => root?.render(<BrowserViewerModal bridge={host.bridge} hostLabel="Linux Box" onClose={() => undefined} />));
+    expect(viewerOf(page)).not.toBeNull();
+    act(() => root?.render(null));
+    await settle();
+    expect(host.sent).toEqual([]);
   });
 
   it("stops a viewer that goes with its page, without being asked to close", async () => {

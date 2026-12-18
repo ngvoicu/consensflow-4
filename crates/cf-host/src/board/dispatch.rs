@@ -419,6 +419,8 @@ impl BoardRuntime {
         let own_task_ok =
             |task_id: &Option<String>| task_id.as_deref().is_none_or(|raw| parse_label('T', raw) == Some(own_blind.id));
         match call {
+            // Hard-deny RequestLogin for blind tasks regardless of target (Isolated OR Authenticated) (`m-5611`).
+            BoardCall::BrowserRun { action: cf_proto::BrowserAction::RequestLogin { .. }, .. } => deny(),
             BoardCall::Inbox
             | BoardCall::Started
             | BoardCall::RoleBrief
@@ -2024,6 +2026,7 @@ impl BoardRuntime {
                 if let Some(incarnation) = self.retire_project_incarnation(project.id) {
                     self.browser.invalidate_project_incarnation(incarnation);
                 }
+                self.browser.remove_login_requesters_for_project(project.id);
                 self.set_paused(project.id, false);
                 // Clean up only the host's per-project launch directory — never `project.dir`.
                 let project_launches = self.cfg.launches_root.join(&project.slug);
@@ -2705,6 +2708,7 @@ impl BoardRuntime {
                         runs: recheck_runs,
                     });
                 }
+                self.browser.remove_login_requesters_for_project(project.id);
                 Ok(BoardReply::ProjectClosed { project: self.project_shown(project, caller), ended, all_ended })
             }
             // Only a closed project is archived: one whose terminals all ended. Archived, it stays
@@ -2736,6 +2740,7 @@ impl BoardRuntime {
                 for pane_id in ended {
                     self.drop_ended_pane(Some(pane_id));
                 }
+                self.browser.remove_login_requesters_for_project(project.id);
                 Ok(BoardReply::ProjectArchived { project: self.project_shown(&archived, caller) })
             }
             BoardCall::ProjectRestore => Ok(BoardReply::ProjectRestored {
@@ -3119,6 +3124,7 @@ impl BoardRuntime {
                 }
                 let (cancelled, cascaded) = board.task_cancel(caller, project, id, reason.as_deref())?;
                 for one in (!already_cancelled).then_some(&cancelled).into_iter().chain(&cascaded) {
+                    self.browser.remove_login_requesters_for_task(project.id, one.id);
                     if let Some(rev) = self.cancelled_terminal_ended(project, one, pre_convs.remove(&one.id))? {
                         changes.desktop_revocations.push(rev);
                     }
@@ -3135,6 +3141,7 @@ impl BoardRuntime {
             BoardCall::TaskDelete { task_id } => {
                 let id = Self::task_id(&task_id)?;
                 let deleted_label = board.task_delete(caller, project, id)?;
+                self.browser.remove_login_requesters_for_task(project.id, id);
                 let stale_keys: Vec<PaneKey> = self
                     .slots()
                     .iter()
@@ -3148,6 +3155,9 @@ impl BoardRuntime {
             }
             BoardCall::TasksDeleteFinished => {
                 let (deleted_ids, kept) = board.tasks_delete_finished(caller, project)?;
+                for tid in &deleted_ids {
+                    self.browser.remove_login_requesters_for_task(project.id, *tid);
+                }
                 if !deleted_ids.is_empty() {
                     let id_set: HashSet<i64> = deleted_ids.iter().copied().collect();
                     let stale_keys: Vec<PaneKey> = self
@@ -3731,6 +3741,7 @@ impl BoardRuntime {
         // Capture the active worker task conversation before `accepted()` archives it (`A2-16`, `#9`).
         let pre_conv = key.filter(|k| k.task.is_some()).and_then(|k| self.active_copy(k));
         let finished = self.board.accepted_with_outcome(task.id, outcome)?;
+        self.browser.remove_login_requesters_for_task(project.id, finished.id);
         // A task's terminal was started for it and ends with it. A lead's is its own across
         // its features, as the Chief's is, and goes on.
         if let Some(key) = key.filter(|key| key.task.is_some()) {

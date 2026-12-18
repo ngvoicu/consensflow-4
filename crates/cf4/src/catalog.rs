@@ -2075,6 +2075,30 @@ mod tests {
             ),
             (
                 "browser",
+                MemberRole::Worker,
+                vec![
+                    "browser",
+                    "request-login",
+                    "--url",
+                    "https://staging.example.com/login",
+                    "--reason",
+                    "Check staging",
+                ],
+                json!({ "action": "requestLogin", "url": "https://staging.example.com/login", "reason": "Check staging" }),
+            ),
+            (
+                "browser",
+                MemberRole::Tester,
+                vec!["browser", "request-login", "--reason", "Check staging", "--url", "http://127.0.0.1:3000/"],
+                json!({
+                    "action": "requestLogin",
+                    "target": "authenticated",
+                    "url": "http://127.0.0.1:3000/",
+                    "reason": "Check staging"
+                }),
+            ),
+            (
+                "browser",
                 MemberRole::Reviewer,
                 vec!["browser", "diagnose", "lighthouse", "--url", "https://example.com"],
                 json!({ "action": "diagnose", "diagnosticKind": "lighthousePerformanceSeo", "url": "https://example.com" }),

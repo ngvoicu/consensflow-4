@@ -53,6 +53,8 @@ impl Scene {
         let identity = Arc::new(HostIdentity::load(None, &host_env));
         let desktop = Arc::clone(team.rt.desktop());
         desktop.seed_identity(&identity.host_id, &identity.boot_id, &identity.hostname);
+        let browser = Arc::clone(team.rt.browser());
+        browser.seed_host_identity(&identity.os, &identity.hostname);
         let lock_env = cf_base::env::Env::from_pairs([(
             crate::desktop::session_lock::DESKTOP_LOCK_PATH_ENV,
             dir.join("desktop.lock").to_string_lossy().as_ref(),
@@ -63,7 +65,7 @@ impl Scene {
             host_env,
             panes: Arc::new(PaneRegistry::new()),
             desktop,
-            browser: Arc::clone(team.rt.browser()),
+            browser,
             board: Some(team.rt.clone()),
             shutdown_tx: watch::channel(false).0,
         });
@@ -697,6 +699,9 @@ async fn global_events_restricted_to_verified_person_sessions() {
 
     let trigger_events = |ctx: &Arc<ClientContext>, desktop: &Arc<DesktopService>, label: &str| {
         let desktop = Arc::clone(desktop);
+        let browser = Arc::clone(&ctx.browser);
+        let identity = Arc::clone(&ctx.identity);
+        let host_env = Arc::clone(&ctx.host_env);
         let board = ctx.board.clone().unwrap();
         let host_id = ctx.identity.host_id.clone();
         let boot_id = ctx.identity.boot_id.clone();
@@ -704,6 +709,7 @@ async fn global_events_restricted_to_verified_person_sessions() {
         async move {
             let _ = desktop.controller().supervise_arm(999, Some(&host_id), Some(&boot_id), Some(5_000)).unwrap();
             let _ = desktop.controller().force_stop(Some(&host_id), Some(&boot_id)).unwrap();
+            let _ = browser.handle_host_request(HostRequest::BrowserAuthStop, &identity, &host_env, None);
             board
                 .handle(
                     None,
@@ -738,6 +744,7 @@ async fn global_events_restricted_to_verified_person_sessions() {
                         match ev {
                             HostEvent::BoardChanged { .. } => kinds.push("board"),
                             HostEvent::DesktopLeaseChanged { .. } => kinds.push("lease"),
+                            HostEvent::BrowserAuthChanged { .. } => kinds.push("browser_auth"),
                             _ => {}
                         }
                     }
@@ -803,8 +810,8 @@ async fn global_events_restricted_to_verified_person_sessions() {
     trigger_events(&scene.ctx, &scene.ctx.desktop, "person-ok").await;
     let seen = read_event_kinds(&mut person.stream).await;
     assert!(
-        seen.contains(&"board") && seen.contains(&"lease"),
-        "verified Person must receive board & lease events: {seen:?}"
+        seen.contains(&"board") && seen.contains(&"lease") && seen.contains(&"browser_auth"),
+        "verified Person must receive board, lease, and browser_auth events: {seen:?}"
     );
 
     // Transitioning to a member-scoped request immediately aborts global subscriptions permanently.
@@ -818,5 +825,59 @@ async fn global_events_restricted_to_verified_person_sessions() {
         read_event_kinds(&mut person.stream).await.is_empty(),
         "connection that issued member-scoped Board call must receive zero global events thereafter"
     );
+    person.close().await;
+}
+
+#[tokio::test]
+async fn browser_login_dismiss_and_auth_events_refuse_member_and_counsel_sockets() {
+    let mut scene = Scene::new();
+    let worker_pane = scene.team.spawn("worker", MemberRole::Worker);
+    let counsel_pane = scene.team.spawn("counsel", MemberRole::Counsel);
+
+    let hello_sub = HostRequest::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        client_name: "in-pane-cli".into(),
+        min_protocol: None,
+        max_protocol: None,
+        client_version: None,
+        session_mode: Some(SessionMode::Local),
+        subscribe_events: Some(true),
+    };
+
+    // Member and Counsel sockets inside PTY panes MUST be refused `BrowserLoginDismiss` and
+    // NEVER receive `BrowserAuthChanged`.
+    for pane in [&worker_pane, &counsel_pane] {
+        pane.handle.write_input(b"child\n").unwrap();
+        let (control, _) = timeout(LIMIT, scene.control.accept()).await.unwrap().unwrap();
+        let mut in_pane = scene.accept(control).await;
+        assert!(matches!(in_pane.request(hello_sub.clone()).await, HostResponse::Hello { .. }));
+        let resp = in_pane.request(HostRequest::BrowserLoginDismiss { request_id: "login-1".into() }).await;
+        assert!(
+            matches!(resp, HostResponse::Error { ref code, .. } if code == "not-allowed"),
+            "in-pane socket must be refused BrowserLoginDismiss: {resp:?}"
+        );
+        // Trigger a browser auth broadcast; member/Counsel socket must receive ZERO events.
+        let _ = scene.ctx.browser.handle_host_request(
+            HostRequest::BrowserAuthStop,
+            &scene.ctx.identity,
+            &scene.ctx.host_env,
+            None,
+        );
+        let mut line = String::new();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), in_pane.stream.read_line(&mut line)).await.is_err(),
+            "in-pane member/Counsel socket must never receive BrowserAuthChanged: {line:?}"
+        );
+        in_pane.close().await;
+    }
+
+    // Verified Person socket outside any member pane CAN call `BrowserLoginDismiss` (idempotent
+    // when absent, invalid-request when empty).
+    let mut person = scene.external().await;
+    assert!(matches!(person.request(hello_sub).await, HostResponse::Hello { .. }));
+    let empty_err = person.request(HostRequest::BrowserLoginDismiss { request_id: "  ".into() }).await;
+    assert!(matches!(empty_err, HostResponse::Error { ref code, .. } if code == "invalid-request"), "{empty_err:?}");
+    let ok = person.request(HostRequest::BrowserLoginDismiss { request_id: "login-missing".into() }).await;
+    assert!(matches!(ok, HostResponse::BrowserAuth { .. }), "{ok:?}");
     person.close().await;
 }

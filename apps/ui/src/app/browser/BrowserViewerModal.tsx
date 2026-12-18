@@ -155,27 +155,37 @@ export function BrowserViewerModal({
     };
     const room = stage.current;
     const size = room && room.clientWidth > 0 && room.clientHeight > 0 ? { cols: within(room.clientWidth, SCREEN.width), rows: within(room.clientHeight, SCREEN.height) } : {};
-    void bridge.request({ op: "browserViewerStart", ...size }).then((answer) => {
-      if (answer.kind !== "browserViewer") {
-        failed(answer.kind === "error" ? answer.message : `the host answered ${answer.kind}`);
-        return;
-      }
-      const { viewerId, width, height } = answer.session;
-      if (!alive) {
-        // Started for a modal that has gone meanwhile.
-        stop(viewerId);
-        return;
-      }
-      named = true;
-      viewer.current = viewerId;
-      setScreen({ width, height });
-      setPhase("live");
-      if (early?.viewer_id === viewerId) {
-        seq = early.seq;
-        setFrame(early);
-      }
-      early = null;
-    }, (error) => failed(wordsOf(error)));
+    // Asked for one turn later, and only by a modal still there: where React runs an effect twice
+    // to try it (StrictMode), the first run is over by then, and no second viewer is started.
+    void Promise.resolve()
+      .then(() => (alive ? bridge.request({ op: "browserViewerStart", ...size }) : null))
+      .then(
+        (answer) => {
+          if (answer === null) {
+            return;
+          }
+          if (answer.kind !== "browserViewer") {
+            failed(answer.kind === "error" ? answer.message : `the host answered ${answer.kind}`);
+            return;
+          }
+          const { viewerId, width, height } = answer.session;
+          if (!alive) {
+            // Started for a modal that has gone meanwhile.
+            stop(viewerId);
+            return;
+          }
+          named = true;
+          viewer.current = viewerId;
+          setScreen({ width, height });
+          setPhase("live");
+          if (early?.viewer_id === viewerId) {
+            seq = early.seq;
+            setFrame(early);
+          }
+          early = null;
+        },
+        (error) => failed(wordsOf(error)),
+      );
     const waiting = held.current;
     return () => {
       alive = false;

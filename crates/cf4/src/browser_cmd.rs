@@ -7,6 +7,7 @@
 
 use std::fmt::Write as _;
 
+use cf_host::browser::sanitize::{validate_login_request_url, MAX_LOGIN_REASON_CHARS, MAX_LOGIN_URL_BYTES};
 use cf_proto::{
     BoardCall, BrowserAction, BrowserActionResult, BrowserDiagnosticKind, BrowserDiagnosticResult, BrowserTarget,
 };
@@ -38,12 +39,24 @@ pub(crate) const BROWSER_COMMANDS: &[&str] = &[
     "browser select-tab",
     "browser close-tab",
     "browser close-session",
+    "browser request-login",
     "browser diagnose",
 ];
 
-/// Every MCP `browser` action enum word (matching Protocol 24 camelCase).
-const MCP_ACTIONS: &[&str] =
-    &["open", "inspect", "click", "fill", "press", "wait", "selectTab", "closeTab", "closeSession", "diagnose"];
+/// Every MCP `browser` action enum word (matching Protocol 25 camelCase).
+const MCP_ACTIONS: &[&str] = &[
+    "open",
+    "inspect",
+    "click",
+    "fill",
+    "press",
+    "wait",
+    "selectTab",
+    "closeTab",
+    "closeSession",
+    "requestLogin",
+    "diagnose",
+];
 
 /// Every top-level field accepted by the MCP `browser` tool schema.
 const MCP_FIELDS: &[&str] = &[
@@ -59,6 +72,7 @@ const MCP_FIELDS: &[&str] = &[
     "selector",
     "timeoutMs",
     "tabRef",
+    "reason",
     "diagnosticKind",
 ];
 
@@ -85,18 +99,54 @@ pub(crate) fn url_of(raw: &str) -> Result<String, String> {
     if trimmed.bytes().any(|b| b < 0x21 || b == 0x7f) {
         return Err("URL must not contain whitespace or control characters".to_owned());
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let rest = if let Some(after) = lower.strip_prefix("http://") {
-        after
-    } else if let Some(after) = lower.strip_prefix("https://") {
-        after
-    } else {
-        return Err("only http:// and https:// URLs are allowed".to_owned());
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = http_authority_of(trimmed).ok_or("only http:// and https:// URLs are allowed")?;
     let host_part = authority.rsplit('@').next().unwrap_or("");
     if host_part.is_empty() || host_part == ":" || host_part.starts_with(':') {
         return Err("URL must include a non-empty host".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// The authority (`[user@]host[:port]`) of an `http://` or `https://` URL; `None` for any other.
+fn http_authority_of(url: &str) -> Option<&str> {
+    let scheme_len = ["http://", "https://"]
+        .into_iter()
+        .find(|scheme| url.get(..scheme.len()).is_some_and(|head| head.eq_ignore_ascii_case(scheme)))?
+        .len();
+    url[scheme_len..].split(['/', '?', '#']).next()
+}
+
+/// The page an owner signs in on for `request-login`: exactly what the host takes for a sign-in
+/// handover (`validate_login_request_url`), refused here in fixed words so nothing given is said
+/// back.
+pub(crate) fn login_url_of(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("a sign-in URL must not be empty".to_owned());
+    }
+    if trimmed.len() > MAX_LOGIN_URL_BYTES {
+        return Err(format!("a sign-in URL exceeds maximum length of {MAX_LOGIN_URL_BYTES} bytes"));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("a sign-in URL must not contain whitespace or control characters".to_owned());
+    }
+    let authority = http_authority_of(trimmed).ok_or("only http:// and https:// URLs are allowed")?;
+    if authority.contains('@') {
+        return Err("a sign-in URL must not carry credentials (no user@ before the host)".to_owned());
+    }
+    validate_login_request_url(trimmed)
+        .map(|(url, _origin)| url)
+        .map_err(|_| "a sign-in URL needs a valid host, and a port from 1 to 65535 if it names one".to_owned())
+}
+
+/// Why the owner's sign-in is needed, as `request-login` sends it: plain text on one line.
+pub(crate) fn login_reason_of(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err("a sign-in reason must be non-empty plain text on one line, without control characters".to_owned());
+    }
+    if trimmed.chars().count() > MAX_LOGIN_REASON_CHARS {
+        return Err(format!("a sign-in reason must be at most {MAX_LOGIN_REASON_CHARS} characters"));
     }
     Ok(trimmed.to_owned())
 }
@@ -198,7 +248,7 @@ fn mcp_diagnostic_kind_of(raw: &str) -> Result<BrowserDiagnosticKind, String> {
 pub(crate) fn tool_schema() -> Value {
     json!({
         "name": "browser",
-        "description": "Control the host-managed ConsensFlow browser or run allowlisted browser diagnostics. Uses an isolated browser by default (`target: \"isolated\"`); pass `target: \"authenticated\"` only for owner-signed-in persistent sessions (actions only; diagnostics always use `isolated`). Never runs arbitrary scripts.",
+        "description": "Control the host-managed ConsensFlow browser or run allowlisted browser diagnostics. Uses an isolated browser by default (`target: \"isolated\"`); pass `target: \"authenticated\"` only for owner-signed-in persistent sessions (actions only; diagnostics always use `isolated`). When an authenticated site needs the owner to sign in, call `requestLogin` with `url` and `reason`: it returns at once, and a board note follows when sign-in completes, is dismissed, or expires. Never runs arbitrary scripts.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -206,16 +256,16 @@ pub(crate) fn tool_schema() -> Value {
                 "action": {
                     "type": "string",
                     "enum": MCP_ACTIONS,
-                    "description": "Browser operation to run: open, inspect, click, fill, press, wait, selectTab, closeTab, closeSession, or diagnose"
+                    "description": "Browser operation to run: open, inspect, click, fill, press, wait, selectTab, closeTab, closeSession, requestLogin, or diagnose"
                 },
                 "target": {
                     "type": "string",
                     "enum": ["isolated", "authenticated"],
-                    "description": "Browser session target (default \"isolated\"). \"authenticated\" reuses the host's owner-signed-in CF4 browser session (not allowed for diagnose)"
+                    "description": "Browser session target (default \"isolated\"). \"authenticated\" reuses the host's owner-signed-in CF4 browser session (not allowed for diagnose; requestLogin always uses it)"
                 },
                 "url": {
                     "type": "string",
-                    "description": "http:// or https:// URL (required for open; optional for diagnose, defaulting to the active isolated tab URL)"
+                    "description": "http:// or https:// URL (required for open and requestLogin; optional for diagnose, defaulting to the active isolated tab URL). For requestLogin: the page to sign in on, without credentials, at most 2048 bytes"
                 },
                 "viewport": {
                     "type": "string",
@@ -254,6 +304,10 @@ pub(crate) fn tool_schema() -> Value {
                 "tabRef": {
                     "type": "string",
                     "description": "Tab reference returned by open or inspect (required for selectTab and closeTab)"
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Why the owner's sign-in is needed: plain text on one line, at most 200 characters (required for requestLogin)"
                 },
                 "diagnosticKind": {
                     "type": "string",
@@ -381,7 +435,7 @@ pub(crate) fn call_for(given: &Value) -> Result<BoardCall, CatalogError> {
     if !MCP_ACTIONS.contains(&action_word) {
         return Err(args.invalid(
             "action",
-            "must be one of open, inspect, click, fill, press, wait, selectTab, closeTab, closeSession, or diagnose",
+            "must be one of open, inspect, click, fill, press, wait, selectTab, closeTab, closeSession, requestLogin, or diagnose",
         ));
     }
 
@@ -393,12 +447,14 @@ pub(crate) fn call_for(given: &Value) -> Result<BoardCall, CatalogError> {
         "press" => &["key"],
         "wait" => &["text", "selector", "timeoutMs"],
         "selectTab" | "closeTab" => &["tabRef"],
+        "requestLogin" => &["url", "reason"],
         "diagnose" => &["diagnosticKind", "url"],
         _ => unreachable!("checked against MCP_ACTIONS"),
     };
     args.require_only(action_word, allowed)?;
 
-    let target = args.opt_parsed("target", target_of)?.unwrap_or(BrowserTarget::Isolated);
+    let given_target = args.opt_parsed("target", target_of)?;
+    let target = given_target.unwrap_or(BrowserTarget::Isolated);
 
     match action_word {
         "open" => Ok(BoardCall::BrowserRun {
@@ -441,6 +497,18 @@ pub(crate) fn call_for(given: &Value) -> Result<BoardCall, CatalogError> {
             action: BrowserAction::CloseTab { tab_ref: args.req_parsed("tabRef", tab_ref_of)? },
         }),
         "closeSession" => Ok(BoardCall::BrowserRun { target, action: BrowserAction::CloseSession }),
+        "requestLogin" => {
+            if given_target == Some(BrowserTarget::Isolated) {
+                return Err(args.invalid("target", "requestLogin only applies to authenticated sessions"));
+            }
+            Ok(BoardCall::BrowserRun {
+                target: BrowserTarget::Authenticated,
+                action: BrowserAction::RequestLogin {
+                    url: args.req_parsed("url", login_url_of)?,
+                    reason: args.req_parsed("reason", login_reason_of)?,
+                },
+            })
+        }
         "diagnose" => Ok(BoardCall::BrowserDiagnose {
             target,
             kind: args.req_parsed("diagnosticKind", mcp_diagnostic_kind_of)?,
@@ -656,6 +724,29 @@ mod tests {
             call_for(&json!({ "action": "closeSession" })).unwrap(),
             BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::CloseSession }
         );
+        // `requestLogin` always runs on the authenticated browser, whether `target` is left out or named.
+        let request_login = BoardCall::BrowserRun {
+            target: BrowserTarget::Authenticated,
+            action: BrowserAction::RequestLogin {
+                url: "https://staging.example.com/login?next=%2Fhome".to_owned(),
+                reason: "Need staging sign-in".to_owned(),
+            },
+        };
+        for args in [
+            json!({
+                "action": "requestLogin",
+                "url": "https://staging.example.com/login?next=%2Fhome",
+                "reason": "  Need staging sign-in "
+            }),
+            json!({
+                "action": "requestLogin",
+                "target": "authenticated",
+                "url": "https://staging.example.com/login?next=%2Fhome",
+                "reason": "Need staging sign-in"
+            }),
+        ] {
+            assert_eq!(call_for(&args).unwrap(), request_login, "{args}");
+        }
         assert_eq!(
             call_for(&json!({
                 "action": "diagnose",
@@ -701,6 +792,9 @@ mod tests {
             json!({ "action": "selectTab" }),
             json!({ "action": "closeTab" }),
             json!({ "action": "diagnose" }),
+            json!({ "action": "requestLogin" }),
+            json!({ "action": "requestLogin", "reason": CANARY }),
+            json!({ "action": "requestLogin", "url": "https://example.com/login" }),
         ] {
             assert_err(args, CatalogError::MISSING_ARGUMENT);
         }
@@ -748,8 +842,100 @@ mod tests {
             json!({ "action": "closeTab", "tabRef": "tab-1", "key": "Escape" }),
             json!({ "action": "closeSession", "tabRef": "tab-1" }),
             json!({ "action": "diagnose", "diagnosticKind": "internalTraceMetrics", "elementRef": "el-1" }),
+            json!({ "action": "requestLogin", "url": "https://example.com", "reason": "x", "elementRef": "el-1" }),
+            json!({ "action": "requestLogin", "url": "https://example.com", "reason": "x", "PRIVATE_KEY": CANARY }),
+            json!({ "action": "open", "url": "http://127.0.0.1:3000", "reason": CANARY }),
+            // requestLogin's own values:
+            json!({ "action": "requestLogin", "url": null, "reason": "x" }),
+            json!({ "action": "requestLogin", "url": "https://example.com", "reason": null }),
+            json!({ "action": "requestLogin", "url": "https://example.com", "reason": [CANARY] }),
+            json!({ "action": "requestLogin", "url": format!("javascript:{CANARY}"), "reason": "x" }),
+            json!({ "action": "requestLogin", "url": format!("file:///{CANARY}"), "reason": "x" }),
+            json!({ "action": "requestLogin", "url": format!("https://user:{CANARY}@example.com/"), "reason": "x" }),
+            json!({ "action": "requestLogin", "url": format!("https://example.com/{CANARY}\u{7}"), "reason": "x" }),
+            json!({ "action": "requestLogin", "url": format!("https://example.com/{}", "a".repeat(2048)), "reason": "x" }),
+            json!({ "action": "requestLogin", "url": "https://example.com", "reason": format!("{CANARY}\nmore") }),
+            json!({ "action": "requestLogin", "url": "https://example.com", "reason": format!("{CANARY}{}", "r".repeat(200)) }),
+            json!({ "action": "requestLogin", "url": "https://example.com", "reason": "   " }),
         ] {
             assert_err(args, CatalogError::INVALID_ARGUMENT);
+        }
+
+        // `target: "isolated"` on requestLogin is refused in the brief's fixed words.
+        let isolated = call_for(&json!({
+            "action": "requestLogin",
+            "target": "isolated",
+            "url": "https://example.com/login",
+            "reason": CANARY
+        }))
+        .unwrap_err();
+        assert_eq!(isolated.code, CatalogError::INVALID_ARGUMENT);
+        assert_eq!(
+            isolated.message,
+            "browser's target: requestLogin only applies to authenticated sessions. Nothing was done."
+        );
+    }
+
+    #[test]
+    fn login_url_and_reason_take_what_the_host_takes_and_never_echo() {
+        for (raw, taken) in [
+            ("https://example.com", "https://example.com"),
+            (" HTTP://Example.COM:8443/login?next=/a#top ", "HTTP://Example.COM:8443/login?next=/a#top"),
+            ("http://127.0.0.1:3000/", "http://127.0.0.1:3000/"),
+            ("http://[::1]:8080/login", "http://[::1]:8080/login"),
+            ("https://sso.staging.example.co.uk/auth", "https://sso.staging.example.co.uk/auth"),
+        ] {
+            assert_eq!(login_url_of(raw).as_deref(), Ok(taken), "{raw}");
+        }
+        let at_limit =
+            format!("https://example.com/{}", "a".repeat(MAX_LOGIN_URL_BYTES - "https://example.com/".len()));
+        assert_eq!(login_url_of(&at_limit), Ok(at_limit.clone()));
+
+        const CANARY: &str = "LOGIN_CANARY_77";
+        for raw in [
+            String::new(),
+            "   ".to_owned(),
+            format!("{at_limit}a"),
+            format!("javascript:{CANARY}"),
+            format!("file:///{CANARY}"),
+            format!("ftp://{CANARY}.example.com/"),
+            format!("{CANARY}.example.com/login"),
+            format!("https://user:{CANARY}@example.com/"),
+            format!("https://{CANARY}@example.com/"),
+            format!("https://example.com/{CANARY} more"),
+            format!("https://example.com/{CANARY}\u{0}"),
+            format!("https://example.com/{CANARY}\u{a0}page"),
+            format!("https://{CANARY}\\evil.com/"),
+            format!("https:///{CANARY}"),
+            format!("https://:443/{CANARY}"),
+            format!("https://-{CANARY}.com/"),
+            format!("https://{CANARY}_x.com/"),
+            format!("https://{CANARY}.com:0/"),
+            format!("https://{CANARY}.com:65536/"),
+            format!("https://{CANARY}.com:port/"),
+            format!("https://[{CANARY}]/"),
+            format!("https://{CANARY}.com./"),
+            format!("https://{CANARY}.123/"),
+        ] {
+            let why = login_url_of(&raw).unwrap_err();
+            assert!(!why.contains(CANARY), "{raw:?} echoed: {why}");
+            // Whatever `cf4` takes, the host takes too; what `cf4` refuses never reaches the host.
+            assert!(why.starts_with("a sign-in URL") || why.starts_with("only http"), "{raw:?}: {why}");
+        }
+
+        let max_reason = "é".repeat(MAX_LOGIN_REASON_CHARS);
+        assert_eq!(login_reason_of(&max_reason), Ok(max_reason.clone()));
+        assert_eq!(login_reason_of("  Check the billing page  ").as_deref(), Ok("Check the billing page"));
+        for raw in [
+            String::new(),
+            " \t ".to_owned(),
+            format!("{max_reason}é"),
+            format!("{CANARY}\nsecond line"),
+            format!("{CANARY}\tcolumn"),
+            format!("{CANARY}\u{1b}[31m"),
+        ] {
+            let why = login_reason_of(&raw).unwrap_err();
+            assert!(!why.contains(CANARY) && !why.contains('é'), "{raw:?} echoed: {why}");
         }
     }
 

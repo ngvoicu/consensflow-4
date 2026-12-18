@@ -1324,8 +1324,140 @@ struct VerifiedCapabilities {
     cache: Option<crate::capabilities::VerifiedCapabilitiesCache>,
 }
 
+/// Non-owning callback handle registered with [`crate::browser::BrowserService`] to deliver
+/// `Party::Board` notes when pending login requests resolve, expire, or are dismissed/cleared
+/// (`m-5611`). Holds `Weak<Board>` (never `Weak<BoardRuntime>`) so neither a reference cycle nor
+/// a non-zero `Arc::weak_count` on `BoardRuntime` is created.
+struct BoardLoginNotifier {
+    board: std::sync::Weak<Board>,
+    turn: Arc<Mutex<()>>,
+    paused: Arc<Mutex<HashSet<i64>>>,
+    project_incarnations: Arc<Mutex<HashMap<i64, (u64, u64)>>>,
+    closing: Arc<std::sync::atomic::AtomicBool>,
+    wake: Arc<Notify>,
+    changed: broadcast::Sender<(String, u64, bool)>,
+    changes: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl BoardLoginNotifier {
+    fn notify(
+        &self,
+        resolved: Vec<crate::browser::auth::PendingLoginRequest>,
+        resolution: crate::browser::auth::LoginResolution,
+    ) {
+        use crate::browser::auth::LoginResolution;
+        if resolved.is_empty() || self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let Some(board) = self.board.upgrade() else {
+            return;
+        };
+        let mut touched_projects: HashMap<i64, Project> = HashMap::new();
+        let mut delivered_any = false;
+        {
+            let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = board.now();
+            let ledger = board.ledger();
+            for req in &resolved {
+                let body = match resolution {
+                    LoginResolution::Completed => format!(
+                        "Owner completed sign-in on the host CF4 browser for {}. Recheck access on {} using the authenticated browser target.",
+                        req.origin, req.origin
+                    ),
+                    LoginResolution::Dismissed => format!(
+                        "Sign-in request for {} was dismissed; do not assume access succeeded — report the blocker or continue unrelated work.",
+                        req.origin
+                    ),
+                    LoginResolution::Expired => format!(
+                        "Sign-in request for {} expired before sign-in completed; do not assume access succeeded — report the blocker or continue unrelated work.",
+                        req.origin
+                    ),
+                    LoginResolution::Cleared => format!(
+                        "Sign-in request for {} was cleared; do not assume access succeeded — report the blocker or continue unrelated work.",
+                        req.origin
+                    ),
+                };
+                for requester in &req.requesters {
+                    let Some(member_id) = requester.member_id else {
+                        continue;
+                    };
+                    let inc_live = self
+                        .project_incarnations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&requester.project_id)
+                        .is_some_and(|(_, inc)| *inc == requester.project_incarnation);
+                    if !inc_live {
+                        continue;
+                    }
+                    let Ok(Some(project)) = ledger.project(requester.project_id) else {
+                        continue;
+                    };
+                    let is_paused =
+                        self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&project.id);
+                    if project.archived || is_paused {
+                        continue;
+                    }
+                    let Ok(Some(member)) = ledger.member(member_id) else {
+                        continue;
+                    };
+                    if member.project_id != project.id || member.left || member.stopped {
+                        continue;
+                    }
+                    if let Some(tid) = requester.task_id {
+                        let Ok(Some(task)) = ledger.task(tid) else {
+                            continue;
+                        };
+                        if task.project_id != project.id
+                            || task.assignee != Some(member_id)
+                            || matches!(
+                                task.state,
+                                cf_proto::TaskState::Cancelled
+                                    | cf_proto::TaskState::Finished
+                                    | cf_proto::TaskState::Checked
+                            )
+                        {
+                            continue;
+                        }
+                    }
+                    let note = cf_ledger::NewMessage {
+                        project_id: project.id,
+                        to: Party::Member(member_id),
+                        from: Party::Board,
+                        task_id: requester.task_id,
+                        kind: cf_proto::MessageKind::Note,
+                        body: &body,
+                        reply_to: None,
+                        subject_member_id: Some(member_id),
+                    };
+                    if let Err(err) = ledger.message_add(&note, now) {
+                        tracing::warn!(
+                            op = "browser_login_notify",
+                            project_id = project.id,
+                            member_id,
+                            task_id = ?requester.task_id,
+                            error = %err,
+                            "failed to write browser login handover board note"
+                        );
+                        continue;
+                    }
+                    delivered_any = true;
+                    touched_projects.entry(project.id).or_insert(project);
+                }
+            }
+        }
+        if delivered_any {
+            for project in touched_projects.values() {
+                let number = self.changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let _ = self.changed.send((project.slug.clone(), number, false));
+            }
+            self.wake.notify_one();
+        }
+    }
+}
+
 pub struct BoardRuntime {
-    board: Board,
+    board: Arc<Board>,
     cfg: BoardConfig,
     socket_path: PathBuf,
     panes: Arc<PaneRegistry>,
@@ -1352,7 +1484,7 @@ pub struct BoardRuntime {
     /// Held by the one call that is changing the board. A change checks, then acts, with the
     /// system in between: two at once would both pass the check. Starting a member's terminal
     /// is such a change too: it is never under way while a task is being accepted.
-    turn: Mutex<()>,
+    turn: Arc<Mutex<()>>,
     /// Each `op_id` a call is being carried out under now, by its caller's scope, with its
     /// request's digest: claimed under the turn when the call finds no receipt, and given up,
     /// under the turn again, once its receipt is saved or the call fails (`ARCH-08`, T-943). Only
@@ -1365,8 +1497,8 @@ pub struct BoardRuntime {
     /// board when this host opened it, until the person resumes it; and one the person
     /// closed. Kept for this run of the host and nowhere else: a host that is started
     /// again opens every project paused. A project added in this run is not in it.
-    paused: Mutex<HashSet<i64>>,
-    wake: Notify,
+    paused: Arc<Mutex<HashSet<i64>>>,
+    wake: Arc<Notify>,
     /// Set whenever a delivery pass deferred a `try_lock()` on `self.turn` so `run()` schedules a
     /// short retry instead of sleeping indefinitely with pending starts/switches.
     turn_contended: std::sync::atomic::AtomicBool,
@@ -1378,7 +1510,7 @@ pub struct BoardRuntime {
     began: Instant,
     /// The host is ending, and its terminals with it: a terminal that ends now did not end
     /// by itself, and nobody is told of it.
-    closing: std::sync::atomic::AtomicBool,
+    closing: Arc<std::sync::atomic::AtomicBool>,
     /// The ends the tests have reported as not confirmed, once each, after they were
     /// (`tests/teardown.rs`, Unix alone).
     #[cfg(all(test, unix))]
@@ -1387,7 +1519,7 @@ pub struct BoardRuntime {
     /// with it.
     changed: broadcast::Sender<(String, u64, bool)>,
     /// How many changes of any board have been announced since the host began.
-    changes: std::sync::atomic::AtomicU64,
+    changes: Arc<std::sync::atomic::AtomicU64>,
     rt: tokio::runtime::Handle,
     /// Each harness's model lists, as read when asked.
     models: crate::models::ModelReads,
@@ -1421,7 +1553,7 @@ pub struct BoardRuntime {
     /// for browser session boundaries and revocation (`m-5229`).
     next_project_incarnation: std::sync::atomic::AtomicU64,
     /// Maps live SQLite `project.id -> (project.created_at_ms, project_incarnation_token)`.
-    project_incarnations: Mutex<HashMap<i64, (u64, u64)>>,
+    project_incarnations: Arc<Mutex<HashMap<i64, (u64, u64)>>>,
 }
 
 /// A member's model as its launch passes it, its effort, and the model as its harness's list
@@ -1639,6 +1771,28 @@ impl BoardRuntime {
                 board.ledger().member_processes_forget_other_runs(&identities.boot),
             );
         }
+        let board = Arc::new(board);
+        let turn = Arc::new(Mutex::new(()));
+        let paused = Arc::new(Mutex::new(paused));
+        let wake = Arc::new(Notify::new());
+        let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let changes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let project_incarnations = Arc::new(Mutex::new(initial_incarnations));
+
+        let login_notifier = BoardLoginNotifier {
+            board: Arc::downgrade(&board),
+            turn: Arc::clone(&turn),
+            paused: Arc::clone(&paused),
+            project_incarnations: Arc::clone(&project_incarnations),
+            closing: Arc::clone(&closing),
+            wake: Arc::clone(&wake),
+            changed: changed.clone(),
+            changes: Arc::clone(&changes),
+        };
+        browser.set_login_notifier(Arc::new(move |requests, resolution| {
+            login_notifier.notify(requests, resolution);
+        }));
+
         let runtime = Self {
             board,
             cfg,
@@ -1656,11 +1810,11 @@ impl BoardRuntime {
             written_down: Mutex::new(Instant::now()),
             recording: Mutex::new(()),
             lived_at_closing: Mutex::new(Vec::new()),
-            turn: Mutex::new(()),
+            turn,
             op_claims: Mutex::new(HashMap::new()),
             held_joins: Mutex::new(HashMap::new()),
-            paused: Mutex::new(paused),
-            wake: Notify::new(),
+            paused,
+            wake,
             turn_contended: std::sync::atomic::AtomicBool::new(false),
             rest_ends_at: Mutex::new(Some(EpochMs::from_raw(0))),
             began: Instant::now(),
@@ -1672,12 +1826,12 @@ impl BoardRuntime {
             launched_capabilities: Mutex::new(HashMap::new()),
             verified_capabilities: Mutex::new(VerifiedCapabilities::default()),
             next_project_incarnation: std::sync::atomic::AtomicU64::new(next_incarnation),
-            project_incarnations: Mutex::new(initial_incarnations),
-            closing: std::sync::atomic::AtomicBool::new(false),
+            project_incarnations,
+            closing,
             #[cfg(all(test, unix))]
             unconfirmed_ends: Mutex::new(Vec::new()),
             changed,
-            changes: std::sync::atomic::AtomicU64::new(0),
+            changes,
             rt,
         };
         let runtime = Arc::new(runtime);

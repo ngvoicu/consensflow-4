@@ -1,5 +1,7 @@
 import { type CSSProperties, Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
+import type { BrowserAuthSessionView } from "../bindings/BrowserAuthSessionView";
+import type { BrowserLoginRequestView } from "../bindings/BrowserLoginRequestView";
 import type { CapabilityMode } from "../bindings/CapabilityMode";
 import type { DesktopLeaseSnapshot } from "../bindings/DesktopLeaseSnapshot";
 import type { MemberView } from "../bindings/MemberView";
@@ -18,6 +20,7 @@ import {
 } from "../host/updates";
 import { InboxRead, type InboxShown } from "../state/inboxRead";
 import { BoardPage, BoardRailAttention, BoardRailLinks, useApprovalReviews } from "./Board";
+import { newerBrowserAuth } from "./browser";
 import { ChiefColumn } from "./ChiefColumn";
 import { BoardRailReports } from "./Cooldowns";
 import {
@@ -58,7 +61,12 @@ type WindowDialog =
   | { kind: "stack"; title: string; tasks: string[] }
   | { kind: "newProject" }
   | { kind: "specs" }
-  | { kind: "browser" }
+  /**
+   * The host's CF4 browser, opened for an agent's sign-in request: on the page it asked for
+   * (`initialUrl`), and opened there by itself on the connection the request was pressed on
+   * (`autoOpenOn`) and no other, so a later connection to the host opens nothing a second time.
+   */
+  | { kind: "browser"; initialUrl: string; autoOpenOn: string }
   | { kind: "appSettings"; section: SettingsSection }
   | { kind: "addMachine" }
   | { kind: "machineSettings" }
@@ -122,13 +130,14 @@ const MACHINES_NOT_TOLD: MachinesState = {
 };
 
 /**
- * The host as desktop control reaches it: a count that is one more each time the host is reached
- * anew (a machine or a connection come to, events missed, a heartbeat back after it was lost),
- * and `null` while it is not reached. What the host told on an earlier reach is unconfirmed, and
- * an answer asked for on one is not taken on the next.
+ * The host as it is reached for what must be sure (desktop control, a sign-in waited for): a
+ * count that is one more each time the host is reached anew (a machine or a connection come to,
+ * events missed, a heartbeat back after it was lost), and `null` while it is not reached, or is
+ * not to be counted as reached (`live`). What the host told on an earlier reach is unconfirmed,
+ * and an answer asked for on one is not taken on the next.
  */
-function useDesktopReach(state: LinkState, connection: string): number | null {
-  const of = state.kind === "connected" && desktopReached(state) ? `${connection}:${state.since}` : null;
+function useHostReach(state: LinkState, connection: string, live = true): number | null {
+  const of = live && state.kind === "connected" && desktopReached(state) ? `${connection}:${state.since}` : null;
   const [kept, setKept] = useState({ of, reach: 0 });
   let next = kept;
   if (kept.of !== of) {
@@ -180,7 +189,7 @@ export function App({
   const canHostCapabilities = useHostCould(state, connection, "host-capabilities");
   const since = state.kind === "connected" ? state.since : null;
   // The host's Desktop Lease, and the reach it was told on: one from before a drop or a lost heartbeat is unconfirmed.
-  const desktopReach = useDesktopReach(state, connection);
+  const desktopReach = useHostReach(state, connection);
   // Desktop control goes out pinned to the shell's connection it was pressed on, as to its host
   // and boot. Where a shell is there (`machines`), none goes out before it has told which
   // connection that is; a browser's preview has no shell, and no connection to name.
@@ -256,6 +265,61 @@ export function App({
       live = false;
     };
   }, [link, sessionScope, since, canComputerUse, canHostCapabilities]);
+  // The host's CF4 browser, for who waits for a sign-in in it: every project on the host shares it.
+  // Known only on the reach it was told on. A host that is gone, not answering or being left
+  // has nothing waiting that could be opened or dismissed.
+  const browserReach = useHostReach(state, connection, canBrowserUse && !leavingMachine);
+  const browserReachNow = useRef(browserReach);
+  browserReachNow.current = browserReach;
+  const [browserAuthTold, setBrowserAuthTold] = useState<{ session: BrowserAuthSessionView; reach: number } | null>(null);
+  const browserAuth = browserAuthTold?.reach === browserReach ? browserAuthTold.session : null;
+  /**
+   * Takes what the host told of its browser on the reach it was asked for, or listened for, on:
+   * never what lands on a later reach or while the host is not reached, and never a snapshot
+   * older than the one held.
+   */
+  const tellBrowserAuth = useCallback((reach: number, next: BrowserAuthSessionView) => {
+    if (reach === browserReachNow.current) {
+      setBrowserAuthTold((was) => ({ session: newerBrowserAuth(was?.reach === reach ? was.session : null, next), reach }));
+    }
+  }, []);
+  // Told by the host as it changes, and read on each reach of it: what changed while it was gone was not told.
+  useEffect(() => {
+    if (browserReach === null) {
+      return;
+    }
+    const off = link.onEvent((event) => {
+      if (event.event === "browserAuthChanged") {
+        tellBrowserAuth(browserReach, event.session);
+      }
+    });
+    void link
+      .request({ op: "browserAuthStatus" })
+      .then((answer) => {
+        if (answer.kind === "browserAuth") {
+          tellBrowserAuth(browserReach, answer.session);
+        }
+      })
+      .catch(() => undefined);
+    return off;
+  }, [link, browserReach, tellBrowserAuth]);
+  /** Dismisses an agent's request for a sign-in. Answers why the host did not, or `null` when it did. */
+  const dismissLoginRequest = async (request: BrowserLoginRequestView): Promise<string | null> => {
+    const reach = browserReachNow.current;
+    if (reach === null) {
+      return `${activeMachineLabel} is not reached`;
+    }
+    try {
+      const answer = await link.request({ op: "browserLoginDismiss", request_id: request.id });
+      if (answer.kind !== "browserAuth") {
+        return answer.kind === "error" ? answer.message : `the host answered ${answer.kind}`;
+      }
+      tellBrowserAuth(reach, answer.session);
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  };
   // Machines left with desktop control live on them. Kept on the machine come to, until dismissed.
   const [priorTargets, setPriorTargets] = useState<PriorTargetWarning[]>([]);
   const priorTargetIds = useRef(0);
@@ -791,18 +855,6 @@ export function App({
         <button type="button" className="quiet-button" disabled={!board} onClick={() => setDialog({ kind: "specs" })}>
           Specs
         </button>
-        {/* Only on a host that keeps a CF4 browser: an older one has nothing to open here. */}
-        {canBrowserUse ? (
-          <button
-            type="button"
-            className="quiet-button"
-            title="Host CF4 browser: sign in once, and saved logins are shared across projects on this host"
-            disabled={state.kind !== "connected"}
-            onClick={() => setDialog({ kind: "browser" })}
-          >
-            Browser
-          </button>
-        ) : null}
         <button type="button" className="quiet-button" disabled={!board || !project} onClick={() => project && setDialog({ kind: "settings", slug: project, fromMenu: false })}>
           Project settings
         </button>
@@ -1045,6 +1097,12 @@ export function App({
                           onSaid: setSaid,
                           approvals,
                           projectActs,
+                          logins: {
+                            pending: browserAuth?.pendingLoginRequests ?? [],
+                            hostLabel: activeMachineLabel,
+                            onOpen: (request) => setDialog({ kind: "browser", initialUrl: request.url, autoOpenOn: connection }),
+                            onDismiss: dismissLoginRequest,
+                          },
                         }}
                       />
                     ) : (
@@ -1257,6 +1315,11 @@ export function App({
           hostLabel={activeMachineLabel}
           supported={canBrowserUse}
           canCapabilities={canHostCapabilities}
+          reach={browserReach}
+          session={browserAuth}
+          onSession={tellBrowserAuth}
+          initialUrl={dialog.initialUrl}
+          autoOpen={dialog.autoOpenOn === connection}
           onSaid={setSaid}
           onClose={closeDialog}
         />
@@ -1270,6 +1333,9 @@ export function App({
           isRemote={isRemote}
           connected={state.kind === "connected"}
           host={connectedHost}
+          browserReach={browserReach}
+          browserAuth={browserAuth}
+          onBrowserAuth={tellBrowserAuth}
           initialSection={dialog.section}
           onOpenMachineSettings={machines ? () => setDialog({ kind: "machineSettings" }) : undefined}
           onSaid={setSaid}

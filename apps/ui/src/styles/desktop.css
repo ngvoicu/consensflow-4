@@ -48,7 +48,7 @@
 .desktop-state[data-state="running"] > .capability-glyph { animation: desktop-running 1.6s ease-in-out infinite; }
 @keyframes desktop-running { 50% { opacity: .35; } }
 
-/* Who holds the desktop: each fact under its own small name, as Settings names a runtime's. */
+/* Who holds the desktop: each fact under its own small name, as Details in Settings names what the host found. */
 .desktop-bar-facts { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px; min-width: 0; margin: 0; }
 .desktop-bar-facts > div { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; }
 .desktop-bar-facts dt { font: 700 10px/1.5 var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); white-space: nowrap; }

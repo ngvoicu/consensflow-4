@@ -76,10 +76,14 @@ For an agent on the team
   cf4 browser select-tab <tab-ref> [--target isolated|authenticated]
   cf4 browser close-tab <tab-ref> [--target isolated|authenticated]
   cf4 browser close-session [--target isolated|authenticated]
+  cf4 browser request-login --url <url> --reason \"<text>\"
   cf4 browser diagnose <lighthouse|trace-metrics> [--url <url>] [--target isolated|authenticated]
                                       control the host-managed ConsensFlow browser or run allowlisted
                                       diagnostics (when Browser Use is set to ConsensFlow; not Counsel;
-                                      default target is isolated)
+                                      default target is isolated). request-login asks the host's owner
+                                      to sign in on the authenticated browser and returns at once; a
+                                      board note follows when sign-in completes, is dismissed, or
+                                      expires (not on blind tasks)
   cf4 desktop list-apps
   cf4 desktop list-windows [--app <name>]
   cf4 desktop inspect-window|inspect <window-handle> [--max-depth <n>] [--max-nodes <n>]
@@ -656,6 +660,7 @@ fn browser_shape(verb: &[&str]) -> Shape {
         "browser fill" => Shape { values: &["--target", "--value"], ..Shape::default() },
         "browser wait" => Shape { values: &["--target", "--text", "--selector", "--timeout-ms"], ..Shape::default() },
         "browser diagnose" => Shape { values: &["--target", "--url"], ..Shape::default() },
+        "browser request-login" => Shape { values: &["--url", "--reason"], ..Shape::default() },
         "browser inspect"
         | "browser click"
         | "browser press"
@@ -2262,6 +2267,16 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             let target =
                 line.option("--target").map(|word| browser_cmd::target_of(&word)).transpose()?.unwrap_or_default();
             Command::Call(BoardCall::BrowserRun { target, action: BrowserAction::CloseSession })
+        }
+        ["browser", "request-login"] => {
+            no_more_of_a_spec(&all, 2, &written)?;
+            let url = browser_cmd::login_url_of(&line.option("--url").ok_or("--url <url> is missing")?)?;
+            let reason =
+                browser_cmd::login_reason_of(&line.option("--reason").ok_or("--reason \"<text>\" is missing")?)?;
+            Command::Call(BoardCall::BrowserRun {
+                target: BrowserTarget::Authenticated,
+                action: BrowserAction::RequestLogin { url, reason },
+            })
         }
         ["browser", "diagnose"] => {
             no_more_of_a_spec(&all, 3, &written)?;
@@ -4188,11 +4203,45 @@ mod tests {
                 url: None,
             }
         );
+        let request_login = BoardCall::BrowserRun {
+            target: BrowserTarget::Authenticated,
+            action: BrowserAction::RequestLogin {
+                url: "https://staging.example.com/login".to_owned(),
+                reason: "Check the billing page".to_owned(),
+            },
+        };
+        for line in [
+            &[
+                "browser",
+                "request-login",
+                "--url",
+                "https://staging.example.com/login",
+                "--reason",
+                "Check the billing page",
+            ][..],
+            &["browser", "request-login", "--reason=Check the billing page", "--url=https://staging.example.com/login"],
+            &[
+                "browser",
+                "request-login",
+                "--url",
+                " https://staging.example.com/login ",
+                "--reason",
+                " Check the billing page ",
+            ],
+        ] {
+            assert_eq!(call(line), request_login, "{line:?}");
+        }
 
         // Help forms return Command::Help.
-        for line in
-            [&["browser", "-h"][..], &["browser", "--help"], &["browser", "open", "-h"], &["browser", "fill", "--help"]]
-        {
+        for line in [
+            &["browser", "-h"][..],
+            &["browser", "--help"],
+            &["browser", "open", "-h"],
+            &["browser", "fill", "--help"],
+            &["browser", "request-login", "-h"],
+            &["browser", "request-login", "--help"],
+            &["browser", "request-login", "--url", "https://example.com", "--help"],
+        ] {
             assert_eq!(parsed(line).unwrap().command, Command::Help, "{line:?}");
         }
 
@@ -4220,10 +4269,56 @@ mod tests {
             &["browser", "diagnose"],
             &["browser", "diagnose", CANARY],
             &["browser", "diagnose", "lighthouse", "--url", "file:///SECRET_FILL_CANARY"],
+            &["browser", "request-login"],
+            &["browser", "request-login", "--reason", CANARY],
+            &["browser", "request-login", "--url", "https://example.com"],
+            &["browser", "request-login", "--url", "javascript:SECRET_FILL_CANARY", "--reason", "x"],
+            &["browser", "request-login", "--url", "file:///SECRET_FILL_CANARY", "--reason", "x"],
+            &["browser", "request-login", "--url", "https://user:SECRET_FILL_CANARY@example.com", "--reason", "x"],
+            &["browser", "request-login", "--url", "https://example.com/SECRET_FILL_CANARY\u{7}", "--reason", "x"],
+            &["browser", "request-login", "--url", "https://example.com", "--reason", "SECRET_FILL_CANARY\nmore"],
+            &["browser", "request-login", "--url", "https://example.com", "--reason", "SECRET_FILL_CANARY", CANARY],
+            &["browser", "request-login", "--url", "https://example.com", "--reason", "x", "--target", "authenticated"],
+            &["browser", "request-login", "--url", "https://example.com", "--reason", "x", "--target", CANARY],
+            &["browser", "request-login", "--url", "https://example.com", "--reason", "x", "--SECRET_FILL_CANARY=1"],
+            &[
+                "browser",
+                "request-login",
+                "--url",
+                "https://example.com",
+                "--url",
+                "https://example.com",
+                "--reason",
+                "x",
+            ],
         ] {
             let why = parsed(line).unwrap_err();
             assert!(!why.contains(CANARY), "{line:?} echoed canary: {why}");
         }
+
+        // A URL or reason over its limit is refused, in words that never repeat it.
+        let long_url = format!("https://example.com/{}{CANARY}", "a".repeat(2048));
+        let long_reason = format!("{CANARY}{}", "r".repeat(200));
+        for line in [
+            ["browser", "request-login", "--url", long_url.as_str(), "--reason", "x"],
+            ["browser", "request-login", "--url", "https://example.com", "--reason", long_reason.as_str()],
+        ] {
+            let why = parsed(&line).unwrap_err();
+            assert!(!why.contains(CANARY) && why.len() < 200, "{why}");
+        }
+        // `request-login` names no target: it always signs in on the authenticated browser.
+        let why = parsed(&[
+            "browser",
+            "request-login",
+            "--url",
+            "https://example.com",
+            "--reason",
+            "x",
+            "--target",
+            "isolated",
+        ])
+        .unwrap_err();
+        assert_eq!(why, "cf4 browser request-login has no option by that name");
 
         // Every `cf4 browser` subcommand is documented in USAGE.
         let usage = USAGE.split_whitespace().collect::<Vec<_>>().join(" ");

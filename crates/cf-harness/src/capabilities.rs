@@ -1798,17 +1798,7 @@ fn non_disableable_servers(harness_id: &str, capability: CapabilityKind, scan: &
     blocked
 }
 
-fn is_coupled_mixed_choice(harness_id: &str, settings: HostCapabilitiesSettings, scan: &HarnessConfigScan) -> bool {
-    if settings.browser_use == settings.computer_use {
-        return false;
-    }
-    match harness_id {
-        "codex" => scan.is_codex_coupled(),
-        "muse" => scan.is_muse_coupled(),
-        _ => false,
-    }
-}
-
+/// Whether this harness can switch its own Browser Use and Computer Use off only together.
 fn is_coupled_harness(harness_id: &str, scan: &HarnessConfigScan) -> bool {
     match harness_id {
         "codex" => scan.is_codex_coupled(),
@@ -1846,27 +1836,49 @@ fn join_notes(parts: impl IntoIterator<Item = Option<String>>) -> Option<String>
     (!collected.is_empty()).then(|| collected.join(" "))
 }
 
-/// Evaluates one capability row under `eval-bcu-06.md` §3.4 priority rules 1–9.
+/// Native paths a row staying on the harness's own integration flags: only when several compete.
+fn duplicate_native_paths(native_paths: Vec<String>) -> Vec<String> {
+    if native_paths.len() > 1 {
+        native_paths
+    } else {
+        Vec::new()
+    }
+}
+
+/// What a capability falls back to when it does not follow `ConsensFlow`.
+fn fallback_integration(
+    harness_id: &str,
+    capability: CapabilityKind,
+    scan: &HarnessConfigScan,
+) -> HarnessEffectiveIntegration {
+    if has_native_integration(harness_id, capability, scan) {
+        HarnessEffectiveIntegration::Native
+    } else {
+        HarnessEffectiveIntegration::None
+    }
+}
+
+fn follows_consensflow(row: &HarnessCapabilityRow) -> bool {
+    row.effective_integration == HarnessEffectiveIntegration::ConsensFlow
+}
+
+/// Evaluates one capability row on its own under `eval-bcu-06.md` §3.4 priority rules 1–9.
+/// Rule 6 (coupled harnesses) spans both rows and is applied by [`plan_harness_capabilities`].
 fn evaluate_row(
     harness_id: &str,
     capability: CapabilityKind,
-    settings: HostCapabilitiesSettings,
+    chosen: CapabilityMode,
     scan: &HarnessConfigScan,
     machine: &MachineFacts,
     engine_probe: &EngineReadiness,
     surface_probe: Option<&SurfaceProbeOutcome>,
 ) -> HarnessCapabilityRow {
     let display_name = harness_display_name(harness_id);
-    let chosen = match capability {
-        CapabilityKind::BrowserUse => settings.browser_use,
-        CapabilityKind::ComputerUse => settings.computer_use,
-    };
     let verified = surface_probe.is_some_and(|p| p.verified);
     let has_native = has_native_integration(harness_id, capability, scan);
     let native_paths = active_native_paths(harness_id, capability, scan);
-    let native_conflicts = if native_paths.len() > 1 { native_paths.clone() } else { Vec::new() };
-    let fallback_effective =
-        if has_native { HarnessEffectiveIntegration::Native } else { HarnessEffectiveIntegration::None };
+    let native_conflicts = duplicate_native_paths(native_paths.clone());
+    let fallback_effective = fallback_integration(harness_id, capability, scan);
 
     let make_row = |effective_integration: HarnessEffectiveIntegration,
                     state: HarnessCapabilityState,
@@ -2025,19 +2037,6 @@ fn evaluate_row(
                     .to_owned(),
             ),
             Vec::new(),
-        );
-    }
-
-    // Rule 6: coupled native integration on mixed choice (`BrowserUse != ComputerUse`).
-    if is_coupled_mixed_choice(harness_id, settings, scan) {
-        return make_row(
-            HarnessEffectiveIntegration::Native,
-            HarnessCapabilityState::Unavailable,
-            "nativeCoupled",
-            Some(format!(
-                "Set both Browser Use and Computer Use to ConsensFlow, or both to Native, for {display_name} to follow."
-            )),
-            native_conflicts,
         );
     }
 
@@ -2210,44 +2209,46 @@ pub fn plan_harness_capabilities(
     engine_probe: &EngineReadiness,
     surface_probe: Option<&SurfaceProbeOutcome>,
 ) -> HarnessCapabilityPlan {
-    let mut browser_row =
-        evaluate_row(harness_id, CapabilityKind::BrowserUse, settings, scan, machine, engine_probe, surface_probe);
-    let mut computer_row =
-        evaluate_row(harness_id, CapabilityKind::ComputerUse, settings, scan, machine, engine_probe, surface_probe);
+    let evaluate = |capability: CapabilityKind, chosen: CapabilityMode| {
+        evaluate_row(harness_id, capability, chosen, scan, machine, engine_probe, surface_probe)
+    };
+    let mut browser_row = evaluate(CapabilityKind::BrowserUse, settings.browser_use);
+    let mut computer_row = evaluate(CapabilityKind::ComputerUse, settings.computer_use);
 
-    // Coupled host consistency: if both settings are `ConsensFlow` on a coupled harness (Codex or
-    // Muse) and one capability successfully follows `ConsensFlow` while the other is `Unavailable`
-    // (e.g. `engineMissing` in `alpha.35`), the launch turns off the coupled native integration —
-    // so the unavailable sibling row must honestly report `effective_integration = None`, not
-    // `Native`. Conversely, if either capability hit `nativeDisableFailed` (vendor drift row 9c)
-    // on a coupled harness, stay `Native` for BOTH to preserve the single-integration invariant.
-    if is_coupled_harness(harness_id, scan)
-        && settings.browser_use == CapabilityMode::ConsensFlow
-        && settings.computer_use == CapabilityMode::ConsensFlow
-    {
-        if browser_row.reason == "nativeDisableFailed" || computer_row.reason == "nativeDisableFailed" {
-            if browser_row.effective_integration == HarnessEffectiveIntegration::ConsensFlow {
-                browser_row.effective_integration = HarnessEffectiveIntegration::Native;
-                browser_row.state = HarnessCapabilityState::Unavailable;
-                browser_row.reason = "nativeDisableFailed".to_owned();
-                browser_row.remediation = computer_row.remediation.clone();
-            }
-            if computer_row.effective_integration == HarnessEffectiveIntegration::ConsensFlow {
-                computer_row.effective_integration = HarnessEffectiveIntegration::Native;
-                computer_row.state = HarnessCapabilityState::Unavailable;
-                computer_row.reason = "nativeDisableFailed".to_owned();
-                computer_row.remediation = browser_row.remediation.clone();
-            }
+    // Rule 6: a coupled harness (Codex with a bundled ChatGPT plugin, Muse with its CUA gate) can
+    // switch its own Browser Use and Computer Use off only together, so it follows ConsensFlow
+    // only when BOTH are selected and BOTH replacements are ready. Otherwise the one row that would
+    // have followed stays on the harness's own integration and says why; a row that failed on its
+    // own keeps its reason. A replacement is ready when its row would follow ConsensFlow if chosen.
+    if is_coupled_harness(harness_id, scan) && follows_consensflow(&browser_row) != follows_consensflow(&computer_row) {
+        let (held, other) = if follows_consensflow(&browser_row) {
+            (&mut browser_row, &computer_row)
         } else {
-            let browser_cf = browser_row.effective_integration == HarnessEffectiveIntegration::ConsensFlow;
-            let computer_cf = computer_row.effective_integration == HarnessEffectiveIntegration::ConsensFlow;
-            if browser_cf && !computer_cf && computer_row.effective_integration == HarnessEffectiveIntegration::Native {
-                computer_row.effective_integration = HarnessEffectiveIntegration::None;
-            }
-            if computer_cf && !browser_cf && browser_row.effective_integration == HarnessEffectiveIntegration::Native {
-                browser_row.effective_integration = HarnessEffectiveIntegration::None;
-            }
-        }
+            (&mut computer_row, &browser_row)
+        };
+        let display_name = harness_display_name(harness_id);
+        let (reason, remediation) = if other.reason == "nativeDisableFailed" {
+            ("nativeDisableFailed", other.remediation.clone())
+        } else if follows_consensflow(&evaluate(other.capability, CapabilityMode::ConsensFlow)) {
+            (
+                "nativeCoupled",
+                Some(format!(
+                    "Set both Browser Use and Computer Use to ConsensFlow, or both to Native, for {display_name} to follow."
+                )),
+            )
+        } else {
+            (
+                "nativeCoupledReplacementNotReady",
+                Some(format!(
+                    "{display_name} bundles Browser Use and Computer Use together and stays Native until both ConsensFlow replacements are ready and selected."
+                )),
+            )
+        };
+        held.effective_integration = fallback_integration(harness_id, held.capability, scan);
+        held.state = HarnessCapabilityState::Unavailable;
+        held.reason = reason.to_owned();
+        held.remediation = remediation;
+        held.detected_conflicts = duplicate_native_paths(active_native_paths(harness_id, held.capability, scan));
     }
 
     let launch = build_launch_capabilities(
@@ -3359,6 +3360,367 @@ NODE_REPL_TRUSTED_SERVICES = "{}"
             "generic node_repl must stay untouched: {:?}",
             plan.launch.codex.config_overrides
         );
+    }
+
+    /// Coupled Codex host: the bundled ChatGPT plugin plus `node_repl` serving browser + sky.
+    const CODEX_COUPLED_CONFIG: &str = r#"
+[plugins."unified-computer-use@openai-bundled"]
+enabled = true
+
+[mcp_servers.node_repl]
+command = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"
+[mcp_servers.node_repl.env]
+NODE_REPL_TRUSTED_SERVICES = '{"browser":{"pipe":"/tmp/p"},"sky":{"pipe":"/tmp/s"}}'
+"#;
+
+    const CODEX_PERSONAL_BROWSER: &str =
+        "\n[mcp_servers.\"my.pw\"]\ncommand = \"npx\"\nargs = [\"-y\", \"@playwright/mcp\"]\n";
+    const CODEX_PERSONAL_DESKTOP: &str = "\n[mcp_servers.\"my.desk\"]\ncommand = \"agent-desktop\"\n";
+
+    const CODEX_NOT_READY_NOTE: &str = "Codex bundles Browser Use and Computer Use together and stays Native until both ConsensFlow replacements are ready and selected.";
+    const CODEX_SWITCH_BOTH_NOTE: &str =
+        "Set both Browser Use and Computer Use to ConsensFlow, or both to Native, for Codex to follow.";
+
+    fn scan_codex_config(config: &str) -> HarnessConfigScan {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".codex")).unwrap();
+        std::fs::write(tmp.path().join(".codex/config.toml"), config).unwrap();
+        scan_harness_config("codex", &HostEnv::empty(tmp.path()).with_windows(false), None)
+    }
+
+    fn engines(browser: CapabilityEngineState, computer: CapabilityEngineState) -> EngineReadiness {
+        EngineReadiness { browser, computer, browser_self_test_passed: false, computer_self_test_passed: false }
+    }
+
+    fn engine_missing() -> CapabilityEngineState {
+        CapabilityEngineState::EngineMissing { detail: "agent-desktop is not installed on this host.".to_owned() }
+    }
+
+    fn permission_missing() -> CapabilityEngineState {
+        CapabilityEngineState::PermissionMissing {
+            detail: "Accessibility permission is missing.".to_owned(),
+            remediation: Some("Allow ConsensFlow in Accessibility settings.".to_owned()),
+        }
+    }
+
+    fn browser_missing() -> CapabilityEngineState {
+        CapabilityEngineState::BrowserMissing {
+            detail: "Chromium is not installed.".to_owned(),
+            install_hint: Some("Install the CF4 browser.".to_owned()),
+        }
+    }
+
+    fn drift_probe(capability: CapabilityKind) -> SurfaceProbeOutcome {
+        let drift = |kind| {
+            if kind == capability {
+                Some(Err("Codex kept its own server on.".to_owned()))
+            } else {
+                Some(Ok(()))
+            }
+        };
+        SurfaceProbeOutcome {
+            verified: true,
+            browser_surface_clean: drift(CapabilityKind::BrowserUse),
+            computer_surface_clean: drift(CapabilityKind::ComputerUse),
+            codex_node_repl_strip_failed: false,
+            not_probed_note: None,
+        }
+    }
+
+    fn rows_by_capability(
+        plan: &HarnessCapabilityPlan,
+        capability: CapabilityKind,
+    ) -> (&HarnessCapabilityRow, &HarnessCapabilityRow) {
+        match capability {
+            CapabilityKind::BrowserUse => (&plan.browser_row, &plan.computer_row),
+            CapabilityKind::ComputerUse => (&plan.computer_row, &plan.browser_row),
+        }
+    }
+
+    /// A coupled Codex plan that does not follow ConsensFlow keeps both rows and the launch on
+    /// Codex's own integration, with zero `-c` overrides touching the bundle or `node_repl`.
+    fn assert_codex_stays_native(plan: &HarnessCapabilityPlan, label: &str) {
+        assert_eq!(plan.browser_row.effective_integration, HarnessEffectiveIntegration::Native, "{label}");
+        assert_eq!(plan.computer_row.effective_integration, HarnessEffectiveIntegration::Native, "{label}");
+        assert_eq!(plan.launch.browser_effective, HarnessEffectiveIntegration::Native, "{label}");
+        assert_eq!(plan.launch.computer_effective, HarnessEffectiveIntegration::Native, "{label}");
+        assert_eq!(plan.launch.codex, CodexLaunchCapabilities::default(), "{label}");
+    }
+
+    #[test]
+    fn coupled_codex_with_both_selected_stays_native_until_both_replacements_are_ready() {
+        use CapabilityKind::{BrowserUse, ComputerUse};
+        use HarnessCapabilityState::{Unavailable, Unsupported};
+
+        let coupled = scan_codex_config(CODEX_COUPLED_CONFIG);
+        assert!(coupled.is_codex_coupled());
+        let personal_browser = scan_codex_config(&format!("{CODEX_COUPLED_CONFIG}{CODEX_PERSONAL_BROWSER}"));
+        assert_eq!(non_disableable_servers("codex", BrowserUse, &personal_browser), ["my.pw"]);
+        let personal_desktop = scan_codex_config(&format!("{CODEX_COUPLED_CONFIG}{CODEX_PERSONAL_DESKTOP}"));
+        assert_eq!(non_disableable_servers("codex", ComputerUse, &personal_desktop), ["my.desk"]);
+
+        let both_selected = |scan: &HarnessConfigScan,
+                             machine: &MachineFacts,
+                             engine: &EngineReadiness,
+                             probe: Option<&SurfaceProbeOutcome>| {
+            let choice = settings(CapabilityMode::ConsensFlow, CapabilityMode::ConsensFlow);
+            plan_harness_capabilities("codex", choice, scan, machine, engine, probe)
+        };
+        let mac = mac_machine(true);
+        let ready = EngineReadiness::all_ready();
+
+        // Baseline: both ready and selected -> Codex follows ConsensFlow and switches its bundle off.
+        let follows = both_selected(&coupled, &mac, &ready, None);
+        assert_eq!(follows.browser_row.effective_integration, HarnessEffectiveIntegration::ConsensFlow);
+        assert_eq!(follows.computer_row.effective_integration, HarnessEffectiveIntegration::ConsensFlow);
+        assert!(follows
+            .launch
+            .codex
+            .config_overrides
+            .contains(&"plugins.unified-computer-use@openai-bundled.enabled=false".to_owned()));
+
+        let no_desktop = engines(CapabilityEngineState::Ready, engine_missing());
+        let no_permission = engines(CapabilityEngineState::Ready, permission_missing());
+        let no_browser = engines(browser_missing(), CapabilityEngineState::Ready);
+        let unsupported = engines(
+            CapabilityEngineState::Ready,
+            CapabilityEngineState::UnsupportedMachine {
+                reason: "osNotSupported",
+                detail: "Computer Use is not supported on this machine.".to_owned(),
+            },
+        );
+        let (browser_drift, computer_drift) = (drift_probe(BrowserUse), drift_probe(ComputerUse));
+        // (plan, failing capability, its own reason, its own state)
+        let cases = [
+            (both_selected(&coupled, &mac, &no_desktop, None), ComputerUse, "engineMissing", Unavailable),
+            (both_selected(&coupled, &mac, &no_permission, None), ComputerUse, "permissionMissing", Unavailable),
+            (both_selected(&coupled, &win_session0_machine(), &ready, None), ComputerUse, "session0", Unsupported),
+            (both_selected(&coupled, &linux_headless_machine(), &ready, None), ComputerUse, "noDisplay", Unsupported),
+            (both_selected(&coupled, &mac, &unsupported, None), ComputerUse, "osNotSupported", Unsupported),
+            (
+                both_selected(&personal_desktop, &mac, &ready, None),
+                ComputerUse,
+                "personalServerNotDisableable",
+                Unavailable,
+            ),
+            (
+                both_selected(&coupled, &mac, &ready, Some(&computer_drift)),
+                ComputerUse,
+                "nativeDisableFailed",
+                Unavailable,
+            ),
+            (both_selected(&coupled, &mac, &no_browser, None), BrowserUse, "browserMissing", Unavailable),
+            (
+                both_selected(&personal_browser, &mac, &ready, None),
+                BrowserUse,
+                "personalServerNotDisableable",
+                Unavailable,
+            ),
+            (
+                both_selected(&coupled, &mac, &ready, Some(&browser_drift)),
+                BrowserUse,
+                "nativeDisableFailed",
+                Unavailable,
+            ),
+        ];
+
+        for (plan, failing_capability, failing_reason, failing_state) in cases {
+            let label = format!("{failing_capability:?} {failing_reason}");
+            assert_codex_stays_native(&plan, &label);
+            let (failing, held) = rows_by_capability(&plan, failing_capability);
+            assert_eq!(failing.reason, failing_reason, "{label}: the failing row keeps its own reason");
+            assert_eq!(failing.state, failing_state, "{label}");
+            assert!(failing.remediation.is_some(), "{label}: the failing row keeps its own fix");
+            assert_eq!(held.state, Unavailable, "{label}");
+            if failing_reason == "nativeDisableFailed" {
+                assert_eq!(held.reason, "nativeDisableFailed", "{label}");
+                assert_eq!(held.remediation, failing.remediation, "{label}");
+            } else {
+                assert_eq!(held.reason, "nativeCoupledReplacementNotReady", "{label}");
+                assert_eq!(held.remediation.as_deref(), Some(CODEX_NOT_READY_NOTE), "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn coupled_codex_mixed_choice_offers_switch_both_only_when_both_replacements_are_ready() {
+        use CapabilityKind::{BrowserUse, ComputerUse};
+        use HarnessCapabilityState::{Unavailable, Unsupported};
+
+        let coupled = scan_codex_config(CODEX_COUPLED_CONFIG);
+        let personal_browser = scan_codex_config(&format!("{CODEX_COUPLED_CONFIG}{CODEX_PERSONAL_BROWSER}"));
+        let personal_desktop = scan_codex_config(&format!("{CODEX_COUPLED_CONFIG}{CODEX_PERSONAL_DESKTOP}"));
+        let one_selected =
+            |chosen: CapabilityKind, scan: &HarnessConfigScan, machine: &MachineFacts, engine: &EngineReadiness| {
+                let choice = match chosen {
+                    BrowserUse => settings(CapabilityMode::ConsensFlow, CapabilityMode::Native),
+                    ComputerUse => settings(CapabilityMode::Native, CapabilityMode::ConsensFlow),
+                };
+                plan_harness_capabilities("codex", choice, scan, machine, engine, None)
+            };
+        let (mac, headless, session0) = (mac_machine(true), linux_headless_machine(), win_session0_machine());
+        let ready = EngineReadiness::all_ready();
+        let no_desktop = engines(CapabilityEngineState::Ready, engine_missing());
+        let no_permission = engines(CapabilityEngineState::Ready, permission_missing());
+        let no_browser = engines(browser_missing(), CapabilityEngineState::Ready);
+        let not_ready = "nativeCoupledReplacementNotReady";
+
+        // (ConsensFlow-chosen capability, scan, machine, engines, that row's reason and state)
+        let cases = [
+            // Both replacements ready -> `nativeCoupled` (the UI offers `Switch both`).
+            (BrowserUse, &coupled, &mac, &ready, "nativeCoupled", Unavailable),
+            (ComputerUse, &coupled, &mac, &ready, "nativeCoupled", Unavailable),
+            // The unselected replacement is not ready -> scope note, never a dead-end `Switch both`.
+            (BrowserUse, &coupled, &mac, &no_desktop, not_ready, Unavailable),
+            (BrowserUse, &coupled, &mac, &no_permission, not_ready, Unavailable),
+            (BrowserUse, &coupled, &session0, &ready, not_ready, Unavailable),
+            (BrowserUse, &coupled, &headless, &ready, not_ready, Unavailable),
+            (BrowserUse, &personal_desktop, &mac, &ready, not_ready, Unavailable),
+            (ComputerUse, &coupled, &mac, &no_browser, not_ready, Unavailable),
+            (ComputerUse, &personal_browser, &mac, &ready, not_ready, Unavailable),
+            // The chosen replacement fails on its own -> its own reason and fix, not a coupling note.
+            (BrowserUse, &coupled, &mac, &no_browser, "browserMissing", Unavailable),
+            (ComputerUse, &coupled, &mac, &no_desktop, "engineMissing", Unavailable),
+            (ComputerUse, &coupled, &headless, &ready, "noDisplay", Unsupported),
+        ];
+
+        for (index, (chosen_capability, scan, machine, engine, chosen_reason, chosen_state)) in
+            cases.into_iter().enumerate()
+        {
+            let label = format!("case {index}: {chosen_capability:?} chosen, {chosen_reason}");
+            let plan = one_selected(chosen_capability, scan, machine, engine);
+            assert_codex_stays_native(&plan, &label);
+            let (chosen, native) = rows_by_capability(&plan, chosen_capability);
+            assert_eq!(chosen.chosen, CapabilityMode::ConsensFlow, "{label}");
+            assert_eq!(chosen.reason, chosen_reason, "{label}");
+            assert_eq!(chosen.state, chosen_state, "{label}");
+            match chosen_reason {
+                "nativeCoupled" => assert_eq!(chosen.remediation.as_deref(), Some(CODEX_SWITCH_BOTH_NOTE), "{label}"),
+                "nativeCoupledReplacementNotReady" => {
+                    assert_eq!(chosen.remediation.as_deref(), Some(CODEX_NOT_READY_NOTE), "{label}")
+                }
+                _ => assert!(chosen.remediation.is_some(), "{label}: the chosen row keeps its own fix"),
+            }
+            // The Native-chosen row reports Codex's own integration exactly as chosen.
+            assert_eq!(native.chosen, CapabilityMode::Native, "{label}");
+            assert!(!native.reason.starts_with("nativeCoupled"), "{label}");
+        }
+    }
+
+    #[test]
+    fn coupled_codex_held_row_without_its_own_integration_reports_none() {
+        // A lone `chrome` plugin couples Codex but gives it no Computer Use of its own: the held
+        // Computer row falls back like any other row instead of claiming a Native integration.
+        let scan = scan_codex_config("[plugins.chrome]\nenabled = true\n");
+        assert!(scan.is_codex_coupled());
+        assert!(scan.native_computer_paths.is_empty());
+
+        let plan = plan_harness_capabilities(
+            "codex",
+            settings(CapabilityMode::Native, CapabilityMode::ConsensFlow),
+            &scan,
+            &mac_machine(true),
+            &EngineReadiness::all_ready(),
+            None,
+        );
+        assert_eq!(plan.browser_row.effective_integration, HarnessEffectiveIntegration::Native);
+        assert_eq!(plan.computer_row.effective_integration, HarnessEffectiveIntegration::None);
+        assert_eq!(plan.computer_row.reason, "nativeCoupled");
+        assert_eq!(plan.launch.codex, CodexLaunchCapabilities::default());
+    }
+
+    #[test]
+    fn coupled_muse_stays_native_until_both_replacements_are_ready() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lookup = |name: &str| (name == "MUSE_EXPERIMENTAL_CUA").then(|| PathBuf::from("1"));
+        let scan = scan_harness_config("muse", &HostEnv::new(tmp.path(), &lookup).with_windows(false), None);
+        assert!(scan.is_muse_coupled());
+        let no_desktop_engine = engines(CapabilityEngineState::Ready, engine_missing());
+        let not_ready_note = "Muse Code bundles Browser Use and Computer Use together and stays Native until both ConsensFlow replacements are ready and selected.";
+
+        for choice in [
+            settings(CapabilityMode::ConsensFlow, CapabilityMode::ConsensFlow),
+            settings(CapabilityMode::ConsensFlow, CapabilityMode::Native),
+        ] {
+            let plan = plan_harness_capabilities("muse", choice, &scan, &mac_machine(true), &no_desktop_engine, None);
+            assert_eq!(plan.browser_row.effective_integration, HarnessEffectiveIntegration::Native, "{choice:?}");
+            assert_eq!(plan.computer_row.effective_integration, HarnessEffectiveIntegration::Native, "{choice:?}");
+            assert_eq!(plan.browser_row.reason, "nativeCoupledReplacementNotReady", "{choice:?}");
+            assert_eq!(plan.browser_row.remediation.as_deref(), Some(not_ready_note), "{choice:?}");
+            assert!(!plan.launch.muse.disable_experimental_cua, "{choice:?}: Muse's own CUA must stay on");
+        }
+    }
+
+    #[test]
+    fn uncoupled_harnesses_keep_independent_choices_when_one_replacement_is_not_ready() {
+        let mac = mac_machine(true);
+        let no_desktop_engine = engines(CapabilityEngineState::Ready, engine_missing());
+        let no_browser_engine = engines(browser_missing(), CapabilityEngineState::Ready);
+        let uncoupled_codex =
+            scan_codex_config("[mcp_servers.my-pw]\ncommand = \"npx\"\nargs = [\"@playwright/mcp\"]\n");
+        assert!(!uncoupled_codex.is_codex_coupled());
+
+        let mut scans: Vec<HarnessConfigScan> =
+            ["claude", "codex", "pi", "agy", "devin", "muse"].into_iter().map(HarnessConfigScan::empty).collect();
+        scans.push(uncoupled_codex);
+
+        for scan in &scans {
+            let id = scan.harness_id.as_str();
+            for browser_choice in [
+                settings(CapabilityMode::ConsensFlow, CapabilityMode::ConsensFlow),
+                settings(CapabilityMode::ConsensFlow, CapabilityMode::Native),
+            ] {
+                let plan = plan_harness_capabilities(id, browser_choice, scan, &mac, &no_desktop_engine, None);
+                assert_eq!(
+                    plan.launch.browser_effective,
+                    HarnessEffectiveIntegration::ConsensFlow,
+                    "{id} {browser_choice:?}"
+                );
+                assert_ne!(
+                    plan.launch.computer_effective,
+                    HarnessEffectiveIntegration::ConsensFlow,
+                    "{id} {browser_choice:?}"
+                );
+                assert!(!plan.computer_row.reason.starts_with("nativeCoupled"), "{id} {browser_choice:?}");
+                match id {
+                    "claude" => assert!(plan.launch.claude.no_chrome, "{id}"),
+                    "codex" => assert!(
+                        plan.launch.codex.config_overrides.contains(&"plugins.chrome.enabled=false".to_owned()),
+                        "{id}"
+                    ),
+                    "agy" => assert!(plan.launch.agy.deny_browser_subagent, "{id}"),
+                    "muse" => assert!(plan.launch.muse.disable_experimental_cua, "{id}"),
+                    _ => {}
+                }
+            }
+            for computer_choice in [
+                settings(CapabilityMode::ConsensFlow, CapabilityMode::ConsensFlow),
+                settings(CapabilityMode::Native, CapabilityMode::ConsensFlow),
+            ] {
+                let plan = plan_harness_capabilities(id, computer_choice, scan, &mac, &no_browser_engine, None);
+                assert_eq!(
+                    plan.launch.computer_effective,
+                    HarnessEffectiveIntegration::ConsensFlow,
+                    "{id} {computer_choice:?}"
+                );
+                assert_ne!(
+                    plan.launch.browser_effective,
+                    HarnessEffectiveIntegration::ConsensFlow,
+                    "{id} {computer_choice:?}"
+                );
+                assert!(!plan.browser_row.reason.starts_with("nativeCoupled"), "{id} {computer_choice:?}");
+                match id {
+                    "claude" => {
+                        assert!(plan.launch.claude.denied_mcp_servers.contains(&"computer-use".to_owned()), "{id}")
+                    }
+                    "codex" => assert!(
+                        plan.launch.codex.config_overrides.contains(&"plugins.computer-use.enabled=false".to_owned()),
+                        "{id}"
+                    ),
+                    _ => {}
+                }
+            }
+        }
     }
 
     #[test]

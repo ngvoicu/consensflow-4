@@ -294,8 +294,9 @@ pub enum HostRequest {
         #[serde(default)]
         #[ts(optional)]
         session_mode: Option<SessionMode>,
-        /// Requests global host-wide event pushes (`BoardChanged`, `DesktopLeaseChanged`).
-        /// Honored only for verified Person sessions outside team member terminals.
+        /// Requests global host-wide event pushes (`BoardChanged`, `DesktopLeaseChanged`,
+        /// `BrowserAuthChanged`). Honored only for verified Person sessions outside team member
+        /// terminals.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         subscribe_events: Option<bool>,
@@ -474,6 +475,11 @@ pub enum HostRequest {
     /// Stops active sessions and wipes the host-shared local persistent browser profile (`BCU-08`).
     /// Person-only, additive on Protocol 24 (`"browser-use"`).
     BrowserAuthClear,
+    /// Dismisses a pending agent-requested sign-in handover on this host (`m-5611`), returning
+    /// `HostResponse::BrowserAuth { session }`. Person-only and refused on `LocalCliProxy`.
+    BrowserLoginDismiss {
+        request_id: String,
+    },
     /// Starts an authenticated interactive viewer of a headless host's CF4 browser (`BCU-08`).
     /// Person-only, additive on Protocol 24 (`"browser-use"`).
     BrowserViewerStart {
@@ -686,6 +692,11 @@ pub enum HostEvent {
         /// A client that shows the list asks for it again.
         #[serde(default)]
         listed: bool,
+    },
+    /// Host-wide authenticated CF4 browser handover state or pending login request update
+    /// (`m-5611`). Broadcast strictly to verified Person connections (never Counsel or members).
+    BrowserAuthChanged {
+        session: BrowserAuthSessionView,
     },
     /// One rendered frame from an authenticated interactive remote browser viewer (`BCU-08`).
     BrowserViewerFrame {
@@ -997,6 +1008,7 @@ mod tests {
                     interactive_viewer_available: false,
                     viewer_token_active: false,
                     updated_at_ms: 42,
+                    pending_login_requests: Vec::new(),
                 },
             },
             HostResponse::BrowserViewer {
@@ -1021,5 +1033,28 @@ mod tests {
         let frame_val = serde_json::to_value(&frame).unwrap();
         assert_eq!(frame_val["event"], "browserViewerFrame");
         assert_eq!(serde_json::from_value::<HostEvent>(frame_val).unwrap(), frame);
+
+        let dismiss = HostRequest::BrowserLoginDismiss { request_id: "login-1".into() };
+        let dismiss_val = serde_json::to_value(&dismiss).unwrap();
+        assert_eq!(dismiss_val["op"], "browserLoginDismiss");
+        assert_eq!(dismiss_val["request_id"], "login-1");
+        assert_eq!(serde_json::from_value::<HostRequest>(dismiss_val).unwrap(), dismiss);
+
+        let auth_ev = HostEvent::BrowserAuthChanged {
+            session: BrowserAuthSessionView {
+                state: BrowserAuthState::Idle,
+                same_user_notice: None,
+                persistent_browser_kind: None,
+                persistent_browser_label: None,
+                persistent_browser_notice: None,
+                interactive_viewer_available: false,
+                viewer_token_active: false,
+                updated_at_ms: 99,
+                pending_login_requests: Vec::new(),
+            },
+        };
+        let auth_ev_val = serde_json::to_value(&auth_ev).unwrap();
+        assert_eq!(auth_ev_val["event"], "browserAuthChanged");
+        assert_eq!(serde_json::from_value::<HostEvent>(auth_ev_val).unwrap(), auth_ev);
     }
 }

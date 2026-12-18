@@ -5,6 +5,7 @@ import type { HostRequest } from "../../bindings/HostRequest";
 import type { PersistentBrowserKind } from "../../bindings/PersistentBrowserKind";
 import type { Bridge } from "../../host/bridge";
 import { Icon, ICONS } from "../parts";
+import { displaySafeUrl, newerBrowserAuth } from "./browserAuth";
 import { BrowserViewerModal } from "./BrowserViewerModal";
 import "../../styles/capabilities.css";
 
@@ -101,14 +102,24 @@ async function tell(bridge: Bridge, request: AuthRequest): Promise<{ ok: true; s
  * run in, it says that too: Chrome for Testing as a warning. On a host with no screen the sign-in
  * happens in a remote viewer opened from here.
  *
- * It stands alone: it reads the host browser's state itself, and needs only the bridge and the
- * host's name.
+ * Shown for an agent's sign-in request, it starts on the page the agent asked for (`initialUrl`)
+ * and opens the browser there by itself, once (`autoOpen`): the remote viewer too, where the host
+ * has no screen. Of that page it shows the site and the path only. Its query and fragment may
+ * carry what is not to be shown, and are kept to open it with until another page is typed.
+ *
+ * It stands alone: it reads the host browser's state itself and takes what the host tells of it
+ * after, never a snapshot older than the one it shows, and needs only the bridge and the host's name.
  */
 export function BrowserAuthPanel({
   bridge,
   hostLabel,
   isHeadless = false,
   supported = true,
+  reach,
+  session: hostSession,
+  onSession,
+  initialUrl = "",
+  autoOpen = false,
   onSaid,
 }: {
   bridge: Bridge;
@@ -118,32 +129,84 @@ export function BrowserAuthPanel({
   isHeadless?: boolean | undefined;
   /** Whether the host knows the CF4 browser. One that does not is asked nothing. */
   supported?: boolean | undefined;
+  /** The host reach this panel belongs to (`null` while disconnected); omitted when mounted standalone. */
+  reach?: number | null | undefined;
+  /** Latest host-level session snapshot for `reach`, when managed by the window. */
+  session?: BrowserAuthSessionView | null | undefined;
+  /** Reports accepted session snapshots back to the window for `reach`. */
+  onSession?: ((reach: number, session: BrowserAuthSessionView) => void) | undefined;
+  /** The start page it is opened on, shown without its query and fragment. */
+  initialUrl?: string | undefined;
+  /** Opens the browser on the start page when first shown, without being pressed. */
+  autoOpen?: boolean | undefined;
   onSaid?: ((words: string) => void) | undefined;
 }) {
   const titleId = useId();
   const urlId = useId();
-  const [session, setSession] = useState<BrowserAuthSessionView | null>(null);
+  const launchHintId = useId();
+  const managed = reach !== undefined;
+  const liveReach: number | null = reach === undefined ? 1 : reach;
+  const [localSession, setLocalSession] = useState<BrowserAuthSessionView | null>(() => (liveReach === null ? null : (hostSession ?? null)));
   const [busy, setBusy] = useState<Act | null>(null);
   /** Why the last request came to nothing, in the host's words. */
   const [problem, setProblem] = useState<string | null>(null);
-  const [url, setUrl] = useState("");
+  /** The whole page asked for, its query with it: opened, and never shown. Let go of once another page is typed. */
+  const [launchUrl, setLaunchUrl] = useState(() => initialUrl.trim());
+  const [url, setUrl] = useState(() => displaySafeUrl(launchUrl));
   const [confirming, setConfirming] = useState(false);
   const [viewing, setViewing] = useState(false);
   const clearButton = useRef<HTMLButtonElement>(null);
   const viewerButton = useRef<HTMLButtonElement>(null);
-  /** The bridge this panel shows now: an answer from a prior bridge, or to a panel that has gone, is dropped. */
-  const activeBridge = useRef<Bridge | null>(null);
+  /** Current live `(bridge, reach)` pair; answers/events for any prior pair are dropped immediately. */
+  const activeContext = useRef<{ bridge: Bridge | null; reach: number | null }>({ bridge: null, reach: null });
+  /** Synchronously tracks the newest accepted snapshot on the current reach so stale in-flight replies never drive side effects. */
+  const latestSession = useRef<BrowserAuthSessionView | null>(liveReach === null ? null : (hostSession ?? null));
+  const onSessionNow = useRef(onSession);
+  onSessionNow.current = onSession;
   /** How many times the host was asked to do something: `refresh` yields to whatever was asked after it. */
   const asked = useRef(0);
+  /** The browser was opened by itself already: only once, however often the panel's effects run. */
+  const autoOpened = useRef(false);
 
-  const run = async (act: Act, request: AuthRequest, done?: string) => {
+  // Keep synchronous snapshot aligned when the window feeds a newer snapshot for the live reach.
+  const syncedReach = useRef<number | null>(liveReach);
+  if (syncedReach.current !== liveReach) {
+    syncedReach.current = liveReach;
+    latestSession.current = liveReach === null ? null : (hostSession ?? null);
+  } else if (liveReach !== null && hostSession !== null && hostSession !== undefined) {
+    latestSession.current = newerBrowserAuth(latestSession.current, hostSession);
+  }
+
+  /** Takes what the host answers or tells on `expectedReach`, returning `true` iff accepted as current. */
+  const take = (next: BrowserAuthSessionView, expectedReach: number | null): boolean => {
+    if (expectedReach === null || activeContext.current.bridge !== bridge || activeContext.current.reach !== expectedReach) {
+      return false;
+    }
+    const current = latestSession.current;
+    if (current !== null && next.updatedAtMs < current.updatedAtMs) {
+      return false;
+    }
+    latestSession.current = next;
+    setLocalSession(next);
+    if (managed) {
+      onSessionNow.current?.(expectedReach, next);
+    }
+    return true;
+  };
+
+  /** Asks the host for one thing, returning the accepted session or `null` if refused, disconnected, or superseded by a newer snapshot. */
+  const run = async (act: Act, request: AuthRequest, done?: string): Promise<BrowserAuthSessionView | null> => {
+    const reqReach = activeContext.current.reach;
+    if (reqReach === null) {
+      return null;
+    }
     asked.current += 1;
     setBusy(act);
     setProblem(null);
     setConfirming(false);
     const answer = await tell(bridge, request);
-    if (activeBridge.current !== bridge) {
-      return;
+    if (activeContext.current.bridge !== bridge || activeContext.current.reach !== reqReach) {
+      return null;
     }
     setBusy(null);
     if (!answer.ok) {
@@ -151,35 +214,107 @@ export function BrowserAuthPanel({
       if (act !== "read") {
         void refresh();
       }
-      return;
+      return null;
     }
-    setSession(answer.session);
+    if (!take(answer.session, reqReach)) {
+      return null;
+    }
     if (done !== undefined) {
       onSaid?.(done);
     }
+    return answer.session;
   };
   const read = () => run("read", { op: "browserAuthStatus" });
+  /** Opens the browser, on the page asked for or the one typed since. `thenView` goes on to the remote viewer where the host has no screen. */
+  const open = async (thenView = false) => {
+    const reqReach = activeContext.current.reach;
+    if (reqReach === null) {
+      return;
+    }
+    const page = launchUrl || url.trim();
+    const opened = await run("open", { op: "browserAuthOpen", ...(page === "" ? {} : { url: page }) }, `CF4 browser opened on ${hostLabel}. Sign in, then resume the agent.`);
+    if (
+      thenView &&
+      opened !== null &&
+      activeContext.current.bridge === bridge &&
+      activeContext.current.reach === reqReach &&
+      latestSession.current?.state === "awaitingLogin" &&
+      opened.interactiveViewerAvailable
+    ) {
+      setViewing(true);
+    }
+  };
   /** Reads the state again without holding the panel, as after the viewer stopped: nothing waits for it. */
   const refresh = async () => {
+    const reqReach = activeContext.current.reach;
+    if (reqReach === null) {
+      return;
+    }
     const turn = asked.current;
     const answer = await tell(bridge, { op: "browserAuthStatus" });
-    if (answer.ok && activeBridge.current === bridge && asked.current === turn) {
-      setSession(answer.session);
+    if (answer.ok && activeContext.current.bridge === bridge && activeContext.current.reach === reqReach && asked.current === turn) {
+      take(answer.session, reqReach);
     }
   };
 
   useEffect(() => {
-    activeBridge.current = bridge;
-    setSession(null);
+    activeContext.current = { bridge, reach: liveReach };
+    asked.current += 1;
+    setBusy(null);
+    setConfirming(false);
+    setProblem(null);
     setViewing(false);
-    if (supported) {
-      void read();
+    if (liveReach === null) {
+      latestSession.current = null;
+      setLocalSession(null);
+    } else {
+      const seeded = hostSession ?? null;
+      latestSession.current = seeded;
+      setLocalSession(seeded);
+      if (supported && autoOpen && !autoOpened.current) {
+        autoOpened.current = true;
+        void open(true);
+      } else if (supported && !managed) {
+        void read();
+      }
     }
     return () => {
-      activeBridge.current = null;
+      activeContext.current = { bridge: null, reach: null };
     };
-    // `read` asks through the same `bridge` this runs for.
-  }, [bridge, supported]);
+    // Reach transitions reset stale session/viewer while preserving typed URL and never re-auto-opening.
+  }, [bridge, supported, liveReach, managed]);
+
+  // Reflect fresh host-level snapshots fed from the window on the active reach.
+  useEffect(() => {
+    if (liveReach === null || hostSession === null || hostSession === undefined) {
+      return;
+    }
+    setLocalSession((was) => newerBrowserAuth(was, hostSession));
+  }, [liveReach, hostSession]);
+
+  // What the host tells of its browser by itself: a sign-in resumed or cleared elsewhere, a request gone.
+  useEffect(
+    () =>
+      bridge.onEvent((event) => {
+        if (event.event === "browserAuthChanged") {
+          take(event.session, activeContext.current.reach);
+        }
+      }),
+    [bridge],
+  );
+
+  const session = liveReach === null ? null : hostSession !== undefined && hostSession !== null ? (localSession === null ? hostSession : newerBrowserAuth(localSession, hostSession)) : localSession;
+  const state = session?.state ?? null;
+  const idle = liveReach !== null && busy === null && session !== null;
+  const awaiting = state === "awaitingLogin";
+  const running = awaiting || state === "authenticated" || state === "expired" || session?.viewerTokenActive === true;
+
+  // Unmount the remote viewer immediately whenever sign-in ends or the host disconnects.
+  useEffect(() => {
+    if (viewing && (liveReach === null || !awaiting)) {
+      setViewing(false);
+    }
+  }, [viewing, liveReach, awaiting]);
 
   // The keyboard goes back to what opened the viewer, once the viewer is gone from the page.
   const viewed = useRef(false);
@@ -204,18 +339,6 @@ export function BrowserAuthPanel({
     );
   }
 
-  const state = session?.state ?? null;
-  const idle = busy === null && session !== null;
-  const awaiting = state === "awaitingLogin";
-  const running = awaiting || state === "authenticated" || state === "expired" || session?.viewerTokenActive === true;
-  const start = url.trim();
-  const open = () =>
-    void run(
-      "open",
-      { op: "browserAuthOpen", ...(start === "" ? {} : { url: start }) },
-      `CF4 browser opened on ${hostLabel}. Sign in, then resume the agent.`,
-    );
-
   return (
     <section className="browser-auth" aria-labelledby={titleId} aria-busy={busy !== null ? "true" : undefined}>
       <header className="browser-auth-head">
@@ -229,7 +352,7 @@ export function BrowserAuthPanel({
           Host: {hostLabel}
           {isHeadless ? " (no screen)" : ""}
         </span>
-        <button type="button" className="link-button" disabled={busy !== null} onClick={() => void read()}>
+        <button type="button" className="link-button" disabled={liveReach === null || busy !== null} onClick={() => void read()}>
           {busy === "read" ? "Reading…" : "Refresh"}
         </button>
       </header>
@@ -290,6 +413,10 @@ export function BrowserAuthPanel({
         <p className="browser-auth-line">Not running. The saved profile is kept on {hostLabel}.</p>
       ) : state === "idle" ? (
         <p className="browser-auth-line">Not opened yet on {hostLabel}.</p>
+      ) : liveReach === null ? (
+        <p className="browser-auth-line" role="status">
+          Not connected to {hostLabel}. Waiting to reconnect…
+        </p>
       ) : problem === null ? (
         <p className="browser-auth-line" role="status">
           Reading the CF4 browser's state on {hostLabel}…
@@ -313,20 +440,30 @@ export function BrowserAuthPanel({
           autoComplete="off"
           spellCheck={false}
           disabled={busy !== null}
-          onChange={(event) => setUrl(event.target.value)}
+          aria-describedby={launchUrl !== "" ? launchHintId : undefined}
+          onChange={(event) => {
+            // Another page than the one asked for: what is typed is all that is opened.
+            setLaunchUrl("");
+            setUrl(event.target.value);
+          }}
           onKeyDown={(event) => {
             // No form of its own: it may stand inside another's.
             if (event.key === "Enter") {
               event.preventDefault();
               if (idle) {
-                open();
+                void open();
               }
             }
           }}
         />
-        <button type="button" className={awaiting ? "quiet-button" : "primary-button"} disabled={!idle} onClick={open}>
+        <button type="button" className={awaiting ? "quiet-button" : "primary-button"} disabled={!idle} onClick={() => void open()}>
           {busy === "open" ? "Opening…" : "Open CF4 browser"}
         </button>
+        {launchUrl !== "" ? (
+          <p id={launchHintId} className="dialog-help">
+            Opens the page the agent asked for. What follows “?” or “#” in its address is not shown. Type another page to open that instead.
+          </p>
+        ) : null}
       </div>
 
       <div className="browser-auth-actions">
@@ -381,13 +518,17 @@ export function BrowserAuthPanel({
         </div>
       ) : null}
 
-      {viewing ? (
+      {viewing && liveReach !== null && awaiting ? (
         <BrowserViewerModal
           bridge={bridge}
           hostLabel={hostLabel}
           onClose={() => setViewing(false)}
-          // The viewer's stop may have changed what the host holds.
-          onStopped={() => void refresh()}
+          // The viewer's stop may have changed what the host holds; ignore stops from a prior reach.
+          onStopped={() => {
+            if (activeContext.current.reach === liveReach) {
+              void refresh();
+            }
+          }}
         />
       ) : null}
     </section>

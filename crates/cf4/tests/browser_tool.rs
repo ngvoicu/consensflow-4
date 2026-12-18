@@ -17,6 +17,11 @@
 //!    fields, and invalid `fill` / error paths NEVER echo canary secrets and NEVER reach the engine.
 //! 5. Capability gate: older host without `"browser-use"` capability is refused locally with
 //!    `HOST_UNSUPPORTED` before sending any board frame over CLI, `cf4 mcp`, or `cf4 mcp member`.
+//! 6. `requestLogin` (`m-5611`): answered at once over `cf4 mcp`, in-pane `cf4 mcp member`, and
+//!    CLI, merged into one pending request the owner sees, cleared by the owner's
+//!    `BrowserAuthOpen` + `BrowserAuthResume`, after which the requester gets a board note; a
+//!    blind task is `not-allowed` (and, in 1 and 2, a non-ConsensFlow session `refused`, Counsel
+//!    `not-allowed`), never reaching the engine.
 
 use std::future::{poll_fn, Future as _};
 use std::io::{BufRead as _, BufReader, Cursor, Write as _};
@@ -41,8 +46,9 @@ use cf_host::{BoardConfig, HostClient, HostServer, Leftovers};
 use cf_proto::board::MemberSpec;
 use cf_proto::host::MEMBER_MCP_CAPABILITY;
 use cf_proto::{
-    BoardCall, BoardReply, BrowserAction, BrowserActionResult, BrowserDiagnosticKind, BrowserDiagnosticResult,
-    BrowserFailureDiagnostics, BrowserTarget, CapabilityMode, HostRequest, HostResponse, MemberRole, Tier,
+    BoardCall, BoardReply, BrowserAction, BrowserActionResult, BrowserAuthSessionView, BrowserAuthState,
+    BrowserDiagnosticKind, BrowserDiagnosticResult, BrowserFailureDiagnostics, BrowserTarget, CapabilityMode,
+    HostEvent, HostRequest, HostResponse, MemberRole, Tier,
 };
 use serde_json::{json, Value};
 use tokio::sync::watch;
@@ -201,6 +207,10 @@ impl OwnedBrowserSession for RecordingSession {
                 observation: "Browser session closed.".to_owned(),
                 failure: None,
             }),
+            // The host answers a sign-in request itself; one reaching the engine is recorded and failed.
+            BrowserAction::RequestLogin { .. } => {
+                Err(BrowserEngineError::Unavailable("requestLogin must never reach the engine".to_owned()))
+            }
         }
     }
 
@@ -378,6 +388,11 @@ struct BrowserHost {
 
 impl BrowserHost {
     async fn start(browser_mode: CapabilityMode) -> Self {
+        Self::start_with_env(browser_mode, &[]).await
+    }
+
+    /// Starts the host with `extra_env` added to its own environment.
+    async fn start_with_env(browser_mode: CapabilityMode, extra_env: &[(&str, &str)]) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         let project_dir = tmp.path().join("proj");
@@ -388,11 +403,11 @@ impl BrowserHost {
         let engine = RecordingEngine::new();
         let service = Arc::new(BrowserService::with_engine(Arc::clone(&engine) as Arc<dyn BrowserEngine>));
 
-        let env = Env::from_pairs([
-            ("HOME", home.to_string_lossy().as_ref()),
-            ("CONSENSFLOW4_HOME", home.to_string_lossy().as_ref()),
-            ("PATH", "/usr/bin:/bin"),
-        ]);
+        let home_text = home.to_string_lossy().into_owned();
+        let mut env_pairs = vec![("HOME", home_text.as_str()), ("CONSENSFLOW4_HOME", home_text.as_str())];
+        env_pairs.push(("PATH", "/usr/bin:/bin"));
+        env_pairs.extend_from_slice(extra_env);
+        let env = Env::from_pairs(env_pairs);
         let server = HostServer::new(&socket).with_browser(service).with_board(BoardConfig {
             ledger_path,
             launches_root: home.join("launches"),
@@ -667,9 +682,15 @@ async fn native_session_hides_browser_tool_and_host_refuses_spoofed_env() {
                         "url": "http://127.0.0.1:3000"
                     }),
                 ),
+                tool_call(
+                    3,
+                    "browser",
+                    json!({ "action": "requestLogin", "url": "http://127.0.0.1:3000/login", "reason": "Sign in" }),
+                ),
             ],
         )
         .await;
+    assert_eq!(spoofed_mcp.len(), 3);
     for answer in &spoofed_mcp {
         assert_eq!(answer["result"]["isError"], true, "{answer}");
         assert_eq!(answer["result"]["_meta"]["errorCode"], "BOARD_REFUSED", "{answer}");
@@ -681,6 +702,7 @@ async fn native_session_hides_browser_tool_and_host_refuses_spoofed_env() {
     for args in [
         &["browser", "open", "http://127.0.0.1:3000", "--json"][..],
         &["browser", "diagnose", "lighthouse", "--url", "http://127.0.0.1:3000", "--json"],
+        &["browser", "request-login", "--url", "http://127.0.0.1:3000/login", "--reason", "Sign in", "--json"],
     ] {
         let (code, out, err) = host.run_cf4(&slug, &spoofed_env, args, "").await;
         assert_eq!(code, 1, "{args:?}: out={out} err={err}");
@@ -745,6 +767,13 @@ async fn counsel_never_sees_browser_tool_and_direct_host_calls_return_not_allowe
             kind: BrowserDiagnosticKind::LighthousePerformanceSeo,
             url: Some("http://127.0.0.1:3000".to_owned()),
         },
+        BoardCall::BrowserRun {
+            target: BrowserTarget::Authenticated,
+            action: BrowserAction::RequestLogin {
+                url: "http://127.0.0.1:3000/login".to_owned(),
+                reason: "Sign in".to_owned(),
+            },
+        },
     ] {
         let resp = client
             .request(HostRequest::Board {
@@ -764,11 +793,16 @@ async fn counsel_never_sees_browser_tool_and_direct_host_calls_return_not_allowe
 
     // 2d. CLI `cf4 browser` as Counsel returns exit 1 with `hostCode: "not-allowed"`.
     let counsel_env = [("CF4_MEMBER", counsel.as_str()), ("CF4_ROLE", "counsel"), ("CF4_BROWSER_USE", "consensflow")];
-    let (code, _, err) = host.run_cf4(&slug, &counsel_env, &["browser", "inspect", "--json"], "").await;
-    assert_eq!(code, 1, "{err}");
-    let parsed: Value = serde_json::from_str(&err).unwrap();
-    assert_eq!(parsed["error"]["code"], "BOARD_REFUSED");
-    assert_eq!(parsed["error"]["hostCode"], "not-allowed");
+    for args in [
+        &["browser", "inspect", "--json"][..],
+        &["browser", "request-login", "--url", "http://127.0.0.1:3000/login", "--reason", "Sign in", "--json"],
+    ] {
+        let (code, _, err) = host.run_cf4(&slug, &counsel_env, args, "").await;
+        assert_eq!(code, 1, "{args:?}: {err}");
+        let parsed: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(parsed["error"]["code"], "BOARD_REFUSED", "{args:?}: {parsed}");
+        assert_eq!(parsed["error"]["hostCode"], "not-allowed", "{args:?}: {parsed}");
+    }
 
     assert!(host.engine.snapshot().is_empty(), "Counsel must never reach BrowserEngine");
     host.stop().await;
@@ -1268,4 +1302,230 @@ fn older_host_without_browser_use_capability_is_refused_locally_before_sending()
         !heard.iter().any(|req| matches!(req, HostRequest::Board { .. })),
         "older host received unexpected Board frame: {heard:?}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// 6. requestLogin: an immediate answer, one pending request the owner sees and resolves by
+//    signing in, and a board note to the requester; a blind task is refused by the host.
+// ---------------------------------------------------------------------------------------------
+
+fn auth_view(resp: HostResponse) -> BrowserAuthSessionView {
+    match resp {
+        HostResponse::BrowserAuth { session } => session,
+        other => panic!("expected BrowserAuth, got {other:?}"),
+    }
+}
+
+/// The next `BrowserAuthChanged` pushed to `events` for which `wanted` holds.
+async fn auth_change(
+    events: &mut tokio::sync::broadcast::Receiver<HostEvent>,
+    wanted: impl Fn(&BrowserAuthSessionView) -> bool,
+) -> BrowserAuthSessionView {
+    let deadline = tokio::time::Instant::now() + UP_WITHIN;
+    loop {
+        match tokio::time::timeout_at(deadline, events.recv()).await {
+            Ok(Ok(HostEvent::BrowserAuthChanged { session })) if wanted(&session) => return session,
+            Ok(Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+            other => panic!("no wanted BrowserAuthChanged before the deadline: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn request_login_returns_at_once_and_owner_sign_in_wakes_the_requester() {
+    // An interactive display, so a Linux host takes the sign-in handover too (macOS needs none).
+    let host = BrowserHost::start_with_env(CapabilityMode::ConsensFlow, &[("DISPLAY", ":0")]).await;
+    let slug = host
+        .start_project(
+            "login-proj",
+            &[
+                ("chief", MemberRole::Chief, None),
+                ("w1", MemberRole::Worker, Some(Tier::Standard)),
+                ("r1", MemberRole::Reviewer, Some(Tier::Standard)),
+            ],
+        )
+        .await;
+    let chief = host.wait_pane_ready(&slug, "chief", None).await;
+    let chief_env = [("CF4_MEMBER", chief.as_str()), ("CF4_ROLE", "chief")];
+    for args in [
+        &["task", "new", "Check staging", "--brief", "Check the account page", "--to", "w1"][..],
+        &["task", "new", "Review staging", "--brief", "Neutral review", "--to", "r1", "--blind"],
+    ] {
+        let (code, _, err) = host.run_cf4(&slug, &chief_env, args, "").await;
+        assert_eq!(code, 0, "{args:?}: {err}");
+    }
+    let worker = host.wait_pane_ready(&slug, "w1", Some(1)).await;
+    let blind = host.wait_pane_ready(&slug, "r1", Some(2)).await;
+
+    let (owner, _) = HostClient::connect(&host.socket, "owner").await.unwrap();
+    let mut owner_events = owner.subscribe();
+    let idle = auth_view(owner.request(HostRequest::BrowserAuthStatus).await.unwrap());
+    assert!(idle.pending_login_requests.is_empty(), "{idle:?}");
+    host.engine.clear();
+
+    // 6a. MCP: the request is answered at once; `target: "isolated"` is refused before the host.
+    let answers = host
+        .run_mcp(
+            &slug,
+            &worker,
+            "worker",
+            Some("consensflow"),
+            &[
+                tool_call(
+                    1,
+                    "browser",
+                    json!({ "action": "requestLogin", "url": "http://127.0.0.1:3000/login", "reason": "Need staging sign-in" }),
+                ),
+                tool_call(
+                    2,
+                    "browser",
+                    json!({
+                        "action": "requestLogin",
+                        "target": "isolated",
+                        "url": "http://127.0.0.1:3000/login",
+                        "reason": "Need staging sign-in"
+                    }),
+                ),
+            ],
+        )
+        .await;
+    assert_eq!(answers[0]["result"]["isError"], false, "{}", answers[0]);
+    let requested = tool_text(&answers[0]);
+    for snippet in
+        ["Browser [ok · authenticated]", "URL: http://127.0.0.1:3000\n", "Sign-in requested for http://127.0.0.1:3000"]
+    {
+        assert!(requested.contains(snippet), "missing {snippet:?} in:\n{requested}");
+    }
+    assert_eq!(answers[1]["result"]["isError"], true, "{}", answers[1]);
+    assert_eq!(answers[1]["result"]["_meta"]["errorCode"], "INVALID_ARGUMENT", "{}", answers[1]);
+    let pushed = auth_change(&mut owner_events, |session| !session.pending_login_requests.is_empty()).await;
+    assert_eq!(pushed.pending_login_requests[0].origin, "http://127.0.0.1:3000");
+
+    // Real `cf4 mcp member` in w1's own terminal (peer-PID bound): answered at once, same request.
+    let member_answers = host
+        .run_member_mcp_in_pane(
+            &slug,
+            "w1",
+            Some(1),
+            "consensflow",
+            &[
+                initialize(1),
+                initialized(),
+                tool_call(
+                    2,
+                    "browser",
+                    json!({ "action": "requestLogin", "url": "http://127.0.0.1:3000/", "reason": "Recheck staging" }),
+                ),
+            ],
+        )
+        .await;
+    let member_requested = member_answers.iter().find(|answer| answer["id"] == 2).unwrap();
+    assert_eq!(member_requested["result"]["isError"], false, "{member_requested}");
+    assert!(tool_text(member_requested).contains("Sign-in requested for http://127.0.0.1:3000"), "{member_requested}");
+
+    // 6b. CLI, same origin and requester: merged into that one request with its latest page and reason.
+    let worker_env = [("CF4_MEMBER", worker.as_str()), ("CF4_ROLE", "worker"), ("CF4_BROWSER_USE", "consensflow")];
+    let (code, out, err) = host
+        .run_cf4(
+            &slug,
+            &worker_env,
+            &[
+                "browser",
+                "request-login",
+                "--url",
+                "http://127.0.0.1:3000/account",
+                "--reason",
+                "Check the account page",
+                "--json",
+            ],
+            "",
+        )
+        .await;
+    assert_eq!(code, 0, "out={out} err={err}");
+    let reply: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(reply["reply"], "browserAction", "{reply}");
+    assert_eq!(reply["result"]["ok"], true, "{reply}");
+    assert_eq!(reply["result"]["target"], "authenticated", "{reply}");
+    assert_eq!(reply["result"]["url"], "http://127.0.0.1:3000", "{reply}");
+
+    // 6c. A blind task is refused by the host, over MCP and the command line alike.
+    let blind_answers = host
+        .run_mcp(
+            &slug,
+            &blind,
+            "reviewer",
+            Some("consensflow"),
+            &[tool_call(
+                1,
+                "browser",
+                json!({ "action": "requestLogin", "url": "http://127.0.0.1:3000/login", "reason": "Blind sign-in" }),
+            )],
+        )
+        .await;
+    assert_eq!(blind_answers[0]["result"]["isError"], true, "{}", blind_answers[0]);
+    assert_eq!(blind_answers[0]["result"]["_meta"]["hostCode"], "not-allowed", "{}", blind_answers[0]);
+    let blind_env = [("CF4_MEMBER", blind.as_str()), ("CF4_ROLE", "reviewer"), ("CF4_BROWSER_USE", "consensflow")];
+    let (code, _, err) = host
+        .run_cf4(
+            &slug,
+            &blind_env,
+            &["browser", "request-login", "--url", "http://127.0.0.1:3000/", "--reason", "Blind sign-in", "--json"],
+            "",
+        )
+        .await;
+    assert_eq!(code, 1, "{err}");
+    let refused: Value = serde_json::from_str(&err).unwrap();
+    assert_eq!(refused["error"]["code"], "BOARD_REFUSED", "{refused}");
+    assert_eq!(refused["error"]["hostCode"], "not-allowed", "{refused}");
+
+    // The owner sees one pending request: one requester, its latest page and reason.
+    let pending = auth_view(owner.request(HostRequest::BrowserAuthStatus).await.unwrap()).pending_login_requests;
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    let request = &pending[0];
+    assert_eq!(request.origin, "http://127.0.0.1:3000");
+    assert_eq!(request.url, "http://127.0.0.1:3000/account");
+    assert_eq!(request.requesters.len(), 1, "{request:?}");
+    let requester = &request.requesters[0];
+    assert_eq!(
+        (requester.project_slug.as_str(), requester.member.as_str(), requester.task_id.as_deref()),
+        (slug.as_str(), "w1", Some("T-1"))
+    );
+    assert_eq!(requester.reason, "Check the account page");
+    assert!(host.engine.snapshot().is_empty(), "a sign-in request never reaches the engine");
+
+    // 6d. The owner signs in on that page and resumes: the request clears and its requester is woken.
+    let opened =
+        auth_view(owner.request(HostRequest::BrowserAuthOpen { url: Some(request.url.clone()) }).await.unwrap());
+    assert_eq!(opened.state, BrowserAuthState::AwaitingLogin, "{opened:?}");
+    let resumed = auth_view(owner.request(HostRequest::BrowserAuthResume).await.unwrap());
+    assert_eq!(resumed.state, BrowserAuthState::Authenticated, "{resumed:?}");
+    assert!(resumed.pending_login_requests.is_empty(), "{resumed:?}");
+    auth_change(&mut owner_events, |session| {
+        session.state == BrowserAuthState::Authenticated && session.pending_login_requests.is_empty()
+    })
+    .await;
+    assert!(
+        !host
+            .engine
+            .snapshot()
+            .iter()
+            .any(|call| matches!(call, RecordedCall::Action(BrowserAction::RequestLogin { .. }))),
+        "a sign-in request never reaches the engine"
+    );
+
+    const WOKEN: &str = "Owner completed sign-in on the host CF4 browser for http://127.0.0.1:3000.";
+    let until = tokio::time::Instant::now() + UP_WITHIN;
+    loop {
+        // Read as the owner, who may read every message of the project.
+        let (code, out, err) = host.run_cf4(&slug, &[], &["messages", "--all", "--task", "T-1"], "").await;
+        assert_eq!(code, 0, "{err}");
+        if out.split("\n---").any(|message| message.contains("note from board to w1 · T-1") && message.contains(WOKEN))
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < until, "w1 was never told sign-in completed:\n{out}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    host.stop().await;
 }

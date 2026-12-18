@@ -3,10 +3,14 @@
 // harness wrote in one recorded task. The window says so in its top bar.
 
 import type { BoardView } from "../bindings/BoardView";
+import type { BrowserAuthSessionView } from "../bindings/BrowserAuthSessionView";
+import type { BrowserLoginRequestView } from "../bindings/BrowserLoginRequestView";
 import type { BrowserRuntimeStatusView } from "../bindings/BrowserRuntimeStatusView";
+import type { CapabilityKind } from "../bindings/CapabilityKind";
 import type { DesktopLeaseSnapshot } from "../bindings/DesktopLeaseSnapshot";
 import type { DesktopReadinessView } from "../bindings/DesktopReadinessView";
 import type { GlobalRulesView } from "../bindings/GlobalRulesView";
+import type { HarnessCapabilityRow } from "../bindings/HarnessCapabilityRow";
 import type { HostCapabilitiesView } from "../bindings/HostCapabilitiesView";
 import type { HostEvent } from "../bindings/HostEvent";
 import type { HostRequest } from "../bindings/HostRequest";
@@ -176,6 +180,53 @@ const COMPUTER_RUNTIME: DesktopReadinessView = {
   evidenceLevel: "probe-only",
   relaunchRequired: false,
 };
+/** The same Mac with no desktop engine on it, in the host's words for that. */
+const NO_DESKTOP_ENGINE: DesktopReadinessView = {
+  sessionClass: "macos-aqua",
+  engineAvailable: false,
+  engineName: "none",
+  semanticSupported: false,
+  imageSupported: false,
+  inputSupported: false,
+  accessibilityGranted: true,
+  screenRecordingGranted: false,
+  responsibleApp: "ConsensFlow.app",
+  evidenceLevel: "probe-only",
+  relaunchRequired: false,
+  reason: "Reviewed ConsensFlow Computer Use engine (agent-desktop) is not installed or failed manifest verification.",
+  remediation: "Install the CF4-reviewed agent-desktop runtime and matching manifest, then Verify.",
+};
+
+/**
+ * The six harnesses as the made-up host finds them: four installed, and which of the two
+ * capabilities each has an integration of its own for. Codex's own two come as one plugin.
+ */
+const HARNESSES: ReadonlyArray<{ id: string; name: string; installed: boolean; native: readonly CapabilityKind[]; coupled?: true }> = [
+  { id: "claude", name: "Claude Code", installed: true, native: ["browserUse", "computerUse"] },
+  { id: "codex", name: "Codex", installed: true, native: ["browserUse", "computerUse"], coupled: true },
+  { id: "pi", name: "Pi", installed: true, native: [] },
+  { id: "devin", name: "Devin", installed: true, native: ["browserUse"] },
+  { id: "muse", name: "Muse Code", installed: false, native: [] },
+  { id: "agy", name: "Antigravity", installed: false, native: [] },
+];
+const CAPABILITY_KINDS: readonly CapabilityKind[] = ["browserUse", "computerUse"];
+const MACHINE_LABEL = "demo (macos/aarch64)";
+/** What the host notes of every harness's own integration. */
+const NATIVE_NOTE = "Stop ends the terminal; it does not coordinate a harness's own tool.";
+
+/** Two agents of two projects waiting for the same sign-in, merged into one request as the host merges them. */
+const LOGIN_REQUEST: BrowserLoginRequestView = {
+  id: "login-1",
+  hostLabel: "demo",
+  origin: "https://accounts.example.com",
+  url: "https://accounts.example.com/signin?continue=billing",
+  requesters: [
+    { projectId: 1, projectSlug: "pantry", member: "w1", taskId: "T-4", reason: "Needs the supplier portal to read this week's price list." },
+    { projectId: 2, projectSlug: "ledger", member: "w2", taskId: "T-9", reason: "Needs the billing dashboard to export invoices." },
+  ],
+  createdAtMs: Date.now(),
+  expiresAtMs: Date.now() + 15 * 60_000,
+};
 
 /** The made-up host's identity: what it says in its Hello, and what every desktop control is pinned to. */
 const HOST_ID = "made-up";
@@ -187,6 +238,31 @@ const leaseRefused = (message: string): HostResponse => ({ kind: "error", code: 
 export interface FixtureSeed {
   /** What its Desktop Lease says from the start: another host on its desktop, say. */
   desktopLease?: Partial<DesktopLeaseSnapshot>;
+  /** Its two choices, where they are not both Native. */
+  capabilities?: Partial<Pick<HostCapabilitiesView["settings"], "browserUse" | "computerUse">>;
+  /** ConsensFlow's browser runtime is on it from the start, and a Verify has passed. */
+  ready?: boolean;
+  /** No desktop engine is on it. */
+  noDesktopEngine?: boolean;
+  /** Agents waiting for the owner to sign in. */
+  loginRequests?: BrowserLoginRequestView[];
+}
+
+/**
+ * The made-up hosts a preview can be opened on, by `?preview=<name>`: the states worth looking
+ * at that the plain one is some presses away from, or cannot come to.
+ */
+const PREVIEWS: Record<string, FixtureSeed> = {
+  "capabilities-ready": { capabilities: { browserUse: "consensflow", computerUse: "consensflow" }, ready: true },
+  "capabilities-codex-missing": { capabilities: { browserUse: "consensflow", computerUse: "consensflow" }, ready: true, noDesktopEngine: true },
+  "capabilities-codex-mixed": { capabilities: { browserUse: "consensflow" }, ready: true },
+  "login-request": { loginRequests: [LOGIN_REQUEST] },
+};
+
+/** The preview the page was opened on. None where there is no page, as in a test. */
+function previewSeed(): FixtureSeed {
+  const name = typeof location === "undefined" ? null : new URLSearchParams(location.search).get("preview");
+  return (name !== null && PREVIEWS[name]) || {};
 }
 
 class FixtureLink implements Link {
@@ -218,13 +294,28 @@ class FixtureLink implements Link {
   private projects = PROJECTS.map((one) => ({ ...one }));
   private change = BOARD.change;
   /** The made-up host's two choices, kept as the host keeps them: a save changes the one it names. */
-  private capabilities: HostCapabilitiesView["settings"] = { browserUse: "native", computerUse: "native", revision: 0 };
+  private capabilities: HostCapabilitiesView["settings"];
   /** ConsensFlow's browser runtime is not on the made-up host until it is asked for. */
-  private runtimeInstalled = false;
+  private runtimeInstalled: boolean;
   private verifiedAtMs: number | undefined;
+  private readonly computerRuntime: DesktopReadinessView;
   private desktopLease: DesktopLeaseSnapshot;
+  /** The host's one CF4 browser, and who waits for a sign-in in it. */
+  private browserAuth: BrowserAuthSessionView;
 
   constructor(seed: FixtureSeed = {}) {
+    this.capabilities = { browserUse: "native", computerUse: "native", revision: 0, ...seed.capabilities };
+    this.runtimeInstalled = seed.ready === true;
+    this.verifiedAtMs = seed.ready ? Date.now() : undefined;
+    this.computerRuntime = seed.noDesktopEngine ? NO_DESKTOP_ENGINE : COMPUTER_RUNTIME;
+    this.browserAuth = {
+      state: "idle",
+      ...PERSISTENT_BROWSER,
+      interactiveViewerAvailable: false,
+      viewerTokenActive: false,
+      updatedAtMs: Date.now(),
+      ...(seed.loginRequests?.length ? { pendingLoginRequests: seed.loginRequests } : {}),
+    };
     this.desktopLease = {
       hostId: HOST_ID,
       bootId: BOOT_ID,
@@ -256,14 +347,83 @@ class FixtureLink implements Link {
     };
     return {
       settings: this.capabilities,
-      rows: [],
+      rows: this.capabilityRows(),
       ...(this.verifiedAtMs === undefined ? {} : { verifiedAtMs: this.verifiedAtMs }),
       hostPlatform: "macos/aarch64",
       isHeadless: false,
       authBrowserSupported: true,
       browserRuntime,
-      computerRuntime: COMPUTER_RUNTIME,
+      computerRuntime: this.computerRuntime,
     };
+  }
+
+  /**
+   * What each harness gets for the host's two choices, as the host plans it: nothing where it is
+   * not installed, its own integration where Native is chosen and it has one, ConsensFlow's where
+   * that is chosen and ready. Codex switches its own two off only together: where only one of its
+   * rows would follow ConsensFlow, that one is kept Native too, and says which stands in the way,
+   * the other choice or the other replacement.
+   */
+  private capabilityRows(): HarnessCapabilityRow[] {
+    const verified = this.verifiedAtMs !== undefined;
+    const ready: Record<CapabilityKind, boolean> = { browserUse: this.runtimeInstalled, computerUse: this.computerRuntime.engineAvailable };
+    const follows = (row: HarnessCapabilityRow) => row.effectiveIntegration === "consensflow";
+    return HARNESSES.flatMap((harness) => {
+      const rows = CAPABILITY_KINDS.map((capability): HarnessCapabilityRow => {
+        const chosen = this.capabilities[capability];
+        const fallback = harness.native.includes(capability) ? "native" : "none";
+        const row = (over: Pick<HarnessCapabilityRow, "effectiveIntegration" | "state" | "reason"> & { remediation?: string }): HarnessCapabilityRow => ({
+          harness: harness.id,
+          capability,
+          chosen,
+          machineLabel: MACHINE_LABEL,
+          needsRelaunch: false,
+          detectedConflicts: [],
+          ...over,
+        });
+        if (!harness.installed) {
+          return row({ effectiveIntegration: "none", state: "unsupported", reason: "harnessNotInstalled", remediation: `Install ${harness.name} on this host to enable this harness.` });
+        }
+        if (chosen === "native") {
+          return fallback === "native"
+            ? row({ effectiveIntegration: "native", state: verified ? "unverified" : "enabled", reason: "nativeNotProbed", remediation: NATIVE_NOTE })
+            : row({ effectiveIntegration: "none", state: "unsupported", reason: "noNativeIntegration" });
+        }
+        if (!ready[capability]) {
+          return capability === "browserUse"
+            ? row({ effectiveIntegration: fallback, state: "unavailable", reason: "browserMissing", remediation: "ConsensFlow's host-private browser runtime is not installed yet." })
+            : row({ effectiveIntegration: fallback, state: "unavailable", reason: "engineMissing", remediation: "Reviewed ConsensFlow Computer Use engine (agent-desktop) is not installed on this host." });
+        }
+        return row({ effectiveIntegration: "consensflow", ...(verified ? { state: "working", reason: "verified" } : { state: "enabled", reason: "launchConfigured" }) });
+      });
+      const held = harness.coupled && rows.filter(follows).length === 1 ? rows.find(follows) : undefined;
+      if (held) {
+        const other = rows.find((row) => row !== held);
+        Object.assign(
+          held,
+          { effectiveIntegration: "native", state: "unavailable" },
+          other && ready[other.capability]
+            ? { reason: "nativeCoupled", remediation: `Set both Browser Use and Computer Use to ConsensFlow, or both to Native, for ${harness.name} to follow.` }
+            : {
+                reason: "nativeCoupledReplacementNotReady",
+                remediation: `${harness.name} bundles Browser Use and Computer Use together and stays Native until both ConsensFlow replacements are ready and selected.`,
+              },
+        );
+      }
+      return rows;
+    });
+  }
+
+  /** The CF4 browser as it becomes, said to every listener as the host says it. */
+  private browserBecomes(change: Partial<BrowserAuthSessionView>): HostResponse {
+    const { pendingLoginRequests: waiting, ...session } = { ...this.browserAuth, ...change, updatedAtMs: Date.now() };
+    // As the host tells it: no list at all where no one waits.
+    this.browserAuth = waiting?.length ? { ...session, pendingLoginRequests: waiting } : session;
+    const event: HostEvent = { event: "browserAuthChanged", session: this.browserAuth };
+    queueMicrotask(() => {
+      for (const listener of this.listeners) listener(event);
+    });
+    return { kind: "browserAuth", session: this.browserAuth };
   }
 
   /**
@@ -476,20 +636,18 @@ class FixtureLink implements Link {
       case "hostCapabilitiesGet":
         return { kind: "hostCapabilities", view: this.capabilitiesView() };
       case "browserAuthStatus":
+        return { kind: "browserAuth", session: this.browserAuth };
       case "browserAuthOpen":
+        return this.browserBecomes({ state: "awaitingLogin" });
+      // Resume hands the browser back and tells whoever waited for the sign-in: no one waits after it.
       case "browserAuthResume":
+        return this.browserBecomes({ state: "authenticated", pendingLoginRequests: [] });
       case "browserAuthStop":
+        return this.browserBecomes({ state: "stopped" });
       case "browserAuthClear":
-        return {
-          kind: "browserAuth",
-          session: {
-            state: "idle",
-            ...PERSISTENT_BROWSER,
-            interactiveViewerAvailable: false,
-            viewerTokenActive: false,
-            updatedAtMs: Date.now(),
-          },
-        };
+        return this.browserBecomes({ state: "idle", pendingLoginRequests: [] });
+      case "browserLoginDismiss":
+        return this.browserBecomes({ pendingLoginRequests: (this.browserAuth.pendingLoginRequests ?? []).filter((one) => one.id !== request.request_id) });
       case "browserViewerStart":
         return { kind: "error", code: "browser-unavailable", message: "preview mode has no live browser viewer" };
       case "browserViewerInput":
@@ -531,6 +689,7 @@ class FixtureLink implements Link {
   }
 }
 
-export function fixtureLink(seed?: FixtureSeed): Link {
+/** The made-up host: as `seed` says or, where none is given, as the preview the page was opened on. */
+export function fixtureLink(seed: FixtureSeed = previewSeed()): Link {
   return new FixtureLink(seed);
 }
