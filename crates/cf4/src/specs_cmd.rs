@@ -1923,7 +1923,9 @@ mod tests {
     const NUL_MD: &str = "Markdown file contains binary NUL bytes";
     const NAMED_TWICE: &str = "the archive names this file more than once";
     const TOO_MUCH: &str = "the import source given to --from holds more than 16 MiB of files: nothing was imported";
+    #[cfg(unix)]
     const LINKED: &str = "the import source given to --from is a symbolic link: nothing was imported";
+    #[cfg(unix)]
     const INSIDE_LINK: &str = "the import source given to --from is inside a symbolic link: nothing was imported";
     const ONE_OS_FILE: &str = "1 operating-system file(s) (.DS_Store, Thumbs.db) in the source are not imported";
 

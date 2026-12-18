@@ -2794,6 +2794,7 @@ mod unix_sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::desktop::session_lock::DESKTOP_LOCK_PATH_ENV;
 
     #[cfg(unix)]
@@ -2914,10 +2915,11 @@ exit 0
             "liveness-probe.sh",
             r#"#!/bin/sh
 # Block reading from the inherited parent-liveness pipe FD; exit 0 as soon as EOF arrives!
+# Use /dev/fd/$FD rather than <&"$FD" because dash (/bin/sh on Linux) only allows FDs 0..=9 in <&N.
 if [ -z "$CF4_DESKTOP_PARENT_FD" ]; then
   exit 11
 fi
-cat <&"$CF4_DESKTOP_PARENT_FD" >/dev/null
+cat "/dev/fd/$CF4_DESKTOP_PARENT_FD" >/dev/null || exit 12
 exit 0
 "#,
         );
