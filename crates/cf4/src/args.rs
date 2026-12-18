@@ -70,6 +70,11 @@ For an agent on the team
   cf4 browser inspect [--target isolated|authenticated]
   cf4 browser click <element-ref> [--target isolated|authenticated]
   cf4 browser fill <element-ref> (<value>|--value <text>|-) [--target isolated|authenticated]
+  cf4 browser fill-fields (--fields '<json>'|--fields -|--file <path>) [--target isolated]
+                                      batch-fill 1..16 unique main-frame fields on an isolated session
+                                      from JSON array of {\"elementRef\",\"value\"} objects (element_ref
+                                      alias accepted; total value bytes <= 16384; pre-validated before
+                                      mutating any field)
   cf4 browser press <key> [--element-ref <element-ref>] [--target isolated|authenticated]
                                       navigation and page-level keys (Escape, Tab, Arrow*, Home, End,
                                       PageUp, PageDown) need no target. An activating key (Enter,
@@ -648,6 +653,7 @@ fn browser_shape(verb: &[&str]) -> Shape {
     let shape = match said_as {
         "browser open" => Shape { values: &["--target", "--viewport", "--color-scheme"], ..Shape::default() },
         "browser fill" => Shape { values: &["--target", "--value"], ..Shape::default() },
+        "browser fill-fields" => Shape { values: &["--target", "--fields", "--file"], ..Shape::default() },
         "browser press" => Shape { values: &["--target", "--element-ref"], ..Shape::default() },
         "browser wait" => Shape { values: &["--target", "--text", "--selector", "--timeout-ms"], ..Shape::default() },
         "browser diagnose" => Shape { values: &["--target", "--url"], ..Shape::default() },
@@ -2199,6 +2205,28 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 }
             };
             Command::Call(BoardCall::BrowserRun { target, action: BrowserAction::Fill { element_ref, value } })
+        }
+        ["browser", "fill-fields"] => {
+            no_more_of_a_spec(&all, 2, &written)?;
+            let target =
+                line.option("--target").map(|word| browser_cmd::target_of(&word)).transpose()?.unwrap_or_default();
+            if target == BrowserTarget::Authenticated {
+                return Err(
+                    "fill-fields is only supported on isolated browser sessions; use single-field browser fill on \
+                     authenticated sessions"
+                        .to_owned(),
+                );
+            }
+            let (inline, source) = text_option_or_source("--fields", line.option("--fields"), line.option("--file"))?;
+            let fields = if let Some(src) = source {
+                text_source = Some(src);
+                Vec::new()
+            } else if let Some(raw_json) = inline {
+                browser_cmd::cli_fill_fields_of(&raw_json)?
+            } else {
+                return Err("pass --fields '<json>', --fields -, or --file <path>".to_owned());
+            };
+            Command::Call(BoardCall::BrowserRun { target, action: BrowserAction::FillFields { fields } })
         }
         ["browser", "press"] => {
             no_more_of_a_spec(&all, 3, &written)?;
@@ -4084,6 +4112,48 @@ mod tests {
                 action: BrowserAction::Fill { element_ref: "el-2".to_owned(), value: "secret-val".to_owned() },
             }
         );
+        assert_eq!(
+            call(&[
+                "browser",
+                "fill-fields",
+                "--fields",
+                r#"[{"elementRef":"el-1-1","value":"Alice"},{"element_ref":"el-1-2","value":"Bob"}]"#,
+            ]),
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Isolated,
+                action: BrowserAction::FillFields {
+                    fields: vec![
+                        cf_proto::BrowserFillField { element_ref: "el-1-1".to_owned(), value: "Alice".to_owned() },
+                        cf_proto::BrowserFillField { element_ref: "el-1-2".to_owned(), value: "Bob".to_owned() },
+                    ],
+                },
+            }
+        );
+        let ff_stdin = parsed(&["browser", "fill-fields", "--fields", "-"]).unwrap();
+        assert_eq!(ff_stdin.text_source, Some(TextSource::Stdin));
+        assert_eq!(
+            ff_stdin.command,
+            Command::Call(BoardCall::BrowserRun {
+                target: BrowserTarget::Isolated,
+                action: BrowserAction::FillFields { fields: Vec::new() },
+            })
+        );
+        let ff_file = parsed(&["browser", "fill-fields", "--file", "form.json"]).unwrap();
+        assert_eq!(ff_file.text_source, Some(TextSource::File(PathBuf::from("form.json"))));
+        assert!(parsed(&[
+            "browser",
+            "fill-fields",
+            "--target",
+            "authenticated",
+            "--fields",
+            r#"[{"elementRef":"el-1-1","value":"x"}]"#,
+        ])
+        .unwrap_err()
+        .contains("isolated"));
+        assert!(parsed(&["browser", "fill-fields", "--fields", "[]", "--file", "f.json"])
+            .unwrap_err()
+            .contains("not both"));
+        assert!(parsed(&["browser", "fill-fields"]).unwrap_err().contains("--fields"));
         assert_eq!(
             call(&["browser", "fill", "el-2", "--", "-"]),
             BoardCall::BrowserRun {

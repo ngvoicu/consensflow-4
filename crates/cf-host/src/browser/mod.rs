@@ -2358,6 +2358,16 @@ impl BrowserService {
                     BrowserAction::Press { key, element_ref } => {
                         validate_press_action(key, element_ref.as_deref()).map_err(BoardError::Refused)?;
                     }
+                    BrowserAction::FillFields { fields } => {
+                        if target == BrowserTarget::Authenticated {
+                            return Err(BoardError::Refused(
+                                "fillFields is only supported on isolated browser sessions; use single-field fill on \
+                                 authenticated sessions"
+                                    .to_owned(),
+                            ));
+                        }
+                        cf_proto::capabilities::validate_browser_fill_fields(fields).map_err(BoardError::Refused)?;
+                    }
                     _ => {}
                 }
                 match target {
@@ -2521,6 +2531,10 @@ impl BrowserService {
                     "Sign-in requested for {origin}. The host owner has been notified; you will receive a board note when sign-in completes, is dismissed, or expires. You may continue unrelated work in the meantime."
                 ),
                 failure: None,
+                completed_count: None,
+                failed_index: None,
+                failed_ref: None,
+                field_results: None,
             },
         })
     }
@@ -2571,6 +2585,10 @@ impl BrowserService {
                     title: None,
                     observation: "Isolated browser session closed.".to_owned(),
                     failure: None,
+                    completed_count: None,
+                    failed_index: None,
+                    failed_ref: None,
+                    field_results: None,
                 },
             });
         }
@@ -2578,6 +2596,7 @@ impl BrowserService {
         let slot = self.get_or_start_disposable(&key, reservation, live_check, env)?;
         let redacted_inputs: Vec<&str> = match &action {
             BrowserAction::Fill { value, .. } => vec![value.as_str()],
+            BrowserAction::FillFields { fields } => fields.iter().map(|f| f.value.as_str()).collect(),
             _ => Vec::new(),
         };
 
@@ -2766,6 +2785,10 @@ impl BrowserService {
                     title: None,
                     observation: "Authenticated browser session closed (saved login preserved).".to_owned(),
                     failure: None,
+                    completed_count: None,
+                    failed_index: None,
+                    failed_ref: None,
+                    field_results: None,
                 },
             });
         }
@@ -2910,6 +2933,7 @@ impl BrowserService {
 
         let redacted_inputs: Vec<&str> = match &action {
             BrowserAction::Fill { value, .. } => vec![value.as_str()],
+            BrowserAction::FillFields { fields } => fields.iter().map(|f| f.value.as_str()).collect(),
             _ => Vec::new(),
         };
 

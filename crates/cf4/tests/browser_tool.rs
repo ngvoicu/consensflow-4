@@ -47,8 +47,9 @@ use cf_proto::board::MemberSpec;
 use cf_proto::host::MEMBER_MCP_CAPABILITY;
 use cf_proto::{
     BoardCall, BoardReply, BrowserAction, BrowserActionResult, BrowserAuthSessionView, BrowserAuthState,
-    BrowserDiagnosticKind, BrowserDiagnosticResult, BrowserFailureDiagnostics, BrowserTarget, CapabilityMode,
-    HostEvent, HostRequest, HostResponse, MemberRole, Tier,
+    BrowserDiagnosticKind, BrowserDiagnosticResult, BrowserFailureDiagnostics, BrowserFillField,
+    BrowserFillFieldResult, BrowserFillFieldStatus, BrowserTarget, CapabilityMode, HostEvent, HostRequest,
+    HostResponse, MemberRole, Tier,
 };
 use serde_json::{json, Value};
 use tokio::sync::watch;
@@ -109,6 +110,10 @@ impl OwnedBrowserSession for RecordingSession {
                     failed_requests: vec!["500 POST http://127.0.0.1:3000/api/pay".to_owned()],
                     dom_changes: vec!["added .error-toast".to_owned()],
                 }),
+                completed_count: None,
+                failed_index: None,
+                failed_ref: None,
+                field_results: None,
             }),
             BrowserAction::Open { url, viewport, color_scheme } => Ok(BrowserActionResult {
                 ok: true,
@@ -123,6 +128,10 @@ impl OwnedBrowserSession for RecordingSession {
                     color_scheme.as_deref().unwrap_or("default"),
                 ),
                 failure: None,
+                completed_count: None,
+                failed_index: None,
+                failed_ref: None,
+                field_results: None,
             }),
             BrowserAction::Inspect => Ok(BrowserActionResult {
                 ok: true,
@@ -133,6 +142,10 @@ impl OwnedBrowserSession for RecordingSession {
                 title: Some("Demo App".to_owned()),
                 observation: "[el-1] button \"Sign in\"\n[el-2] input \"Email\"".to_owned(),
                 failure: None,
+                completed_count: None,
+                failed_index: None,
+                failed_ref: None,
+                field_results: None,
             }),
             BrowserAction::Click { element_ref } => Ok(BrowserActionResult {
                 ok: true,
@@ -143,6 +156,10 @@ impl OwnedBrowserSession for RecordingSession {
                 title: Some("Clicked".to_owned()),
                 observation: format!("Clicked {element_ref}."),
                 failure: None,
+                completed_count: None,
+                failed_index: None,
+                failed_ref: None,
+                field_results: None,
             }),
             BrowserAction::Fill { element_ref, .. } => Ok(BrowserActionResult {
                 ok: true,
@@ -153,7 +170,79 @@ impl OwnedBrowserSession for RecordingSession {
                 title: Some("Demo App".to_owned()),
                 observation: format!("Filled {element_ref}."),
                 failure: None,
+                completed_count: None,
+                failed_index: None,
+                failed_ref: None,
+                field_results: None,
             }),
+            BrowserAction::FillFields { fields } => {
+                if let Some((fail_idx, fail_field)) =
+                    fields.iter().enumerate().find(|(_, f)| f.element_ref == "el-fail")
+                {
+                    let results = fields
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| {
+                            let (status, reason) = if i < fail_idx {
+                                (BrowserFillFieldStatus::Filled, None)
+                            } else if i == fail_idx {
+                                (BrowserFillFieldStatus::Failed, Some("element_disabled".to_owned()))
+                            } else {
+                                (BrowserFillFieldStatus::Skipped, None)
+                            };
+                            BrowserFillFieldResult {
+                                index: i as u32,
+                                element_ref: f.element_ref.clone(),
+                                status,
+                                reason,
+                            }
+                        })
+                        .collect();
+                    return Ok(BrowserActionResult {
+                        ok: false,
+                        target: BrowserTarget::Isolated,
+                        tab_ref: Some("tab-1".to_owned()),
+                        open_tabs: vec!["tab-1".to_owned()],
+                        url: Some("http://127.0.0.1:3000/".to_owned()),
+                        title: Some("Demo App".to_owned()),
+                        observation: format!("fillFields stopped at field[{fail_idx}] ({}).", fail_field.element_ref),
+                        failure: Some(BrowserFailureDiagnostics {
+                            failing_step: format!("fillFields[{fail_idx}]: element_disabled"),
+                            console_errors: Vec::new(),
+                            failed_requests: Vec::new(),
+                            dom_changes: Vec::new(),
+                        }),
+                        completed_count: Some(fail_idx as u32),
+                        failed_index: Some(fail_idx as u32),
+                        failed_ref: Some(fail_field.element_ref.clone()),
+                        field_results: Some(results),
+                    });
+                }
+                let results = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| BrowserFillFieldResult {
+                        index: i as u32,
+                        element_ref: f.element_ref.clone(),
+                        status: BrowserFillFieldStatus::Filled,
+                        reason: None,
+                    })
+                    .collect();
+                Ok(BrowserActionResult {
+                    ok: true,
+                    target: BrowserTarget::Isolated,
+                    tab_ref: Some("tab-1".to_owned()),
+                    open_tabs: vec!["tab-1".to_owned()],
+                    url: Some("http://127.0.0.1:3000/".to_owned()),
+                    title: Some("Demo App".to_owned()),
+                    observation: format!("Filled {} field(s).", fields.len()),
+                    failure: None,
+                    completed_count: Some(fields.len() as u32),
+                    failed_index: None,
+                    failed_ref: None,
+                    field_results: Some(results),
+                })
+            }
             BrowserAction::Press { key, element_ref } => Ok(BrowserActionResult {
                 ok: true,
                 target: BrowserTarget::Isolated,
@@ -166,6 +255,10 @@ impl OwnedBrowserSession for RecordingSession {
                     None => format!("Pressed {key:?}."),
                 },
                 failure: None,
+                completed_count: None,
+                failed_index: None,
+                failed_ref: None,
+                field_results: None,
             }),
             BrowserAction::Wait { text, selector, timeout_ms } => Ok(BrowserActionResult {
                 ok: true,
@@ -179,6 +272,10 @@ impl OwnedBrowserSession for RecordingSession {
                     text, selector, timeout_ms
                 ),
                 failure: None,
+                completed_count: None,
+                failed_index: None,
+                failed_ref: None,
+                field_results: None,
             }),
             BrowserAction::SelectTab { tab_ref } => Ok(BrowserActionResult {
                 ok: true,
@@ -189,6 +286,10 @@ impl OwnedBrowserSession for RecordingSession {
                 title: Some("Second Tab".to_owned()),
                 observation: format!("Selected {tab_ref}."),
                 failure: None,
+                completed_count: None,
+                failed_index: None,
+                failed_ref: None,
+                field_results: None,
             }),
             BrowserAction::CloseTab { tab_ref } => Ok(BrowserActionResult {
                 ok: true,
@@ -199,6 +300,10 @@ impl OwnedBrowserSession for RecordingSession {
                 title: None,
                 observation: format!("Closed {tab_ref}."),
                 failure: None,
+                completed_count: None,
+                failed_index: None,
+                failed_ref: None,
+                field_results: None,
             }),
             BrowserAction::CloseSession => Ok(BrowserActionResult {
                 ok: true,
@@ -209,6 +314,10 @@ impl OwnedBrowserSession for RecordingSession {
                 title: None,
                 observation: "Browser session closed.".to_owned(),
                 failure: None,
+                completed_count: None,
+                failed_index: None,
+                failed_ref: None,
+                field_results: None,
             }),
             // The host answers a sign-in request itself; one reaching the engine is recorded and failed.
             BrowserAction::RequestLogin { .. } => {
@@ -1003,6 +1112,29 @@ async fn consensflow_non_counsel_runs_actions_and_diagnostics_end_to_end_via_mcp
                         "url": "http://127.0.0.1:3000/diag-fail"
                     }),
                 ),
+                tool_call(
+                    7,
+                    "browser",
+                    json!({
+                        "action": "fillFields",
+                        "fields": [
+                            { "elementRef": "el-2", "value": "alice@example.test" },
+                            { "elementRef": "el-3", "value": "Alice" }
+                        ]
+                    }),
+                ),
+                tool_call(
+                    8,
+                    "browser",
+                    json!({
+                        "action": "fillFields",
+                        "fields": [
+                            { "elementRef": "el-2", "value": "alice@example.test" },
+                            { "elementRef": "el-fail", "value": "bad" },
+                            { "elementRef": "el-4", "value": "skipped" }
+                        ]
+                    }),
+                ),
             ],
         )
         .await;
@@ -1023,6 +1155,18 @@ async fn consensflow_non_counsel_runs_actions_and_diagnostics_end_to_end_via_mcp
     assert_eq!(member_diag_fail["result"]["isError"], true, "{member_diag_fail}");
     assert_eq!(member_diag_fail["result"]["_meta"]["errorCode"], "BOARD_REFUSED", "{member_diag_fail}");
     assert!(tool_text(member_diag_fail).contains("Main document returned HTTP 500."), "{member_diag_fail}");
+    let member_ff_ok = member_answers.iter().find(|a| a["id"] == 7).unwrap();
+    assert_eq!(member_ff_ok["result"]["isError"], false, "{member_ff_ok}");
+    assert!(tool_text(member_ff_ok).contains("Filled: 2 field(s)"), "{member_ff_ok}");
+    let member_ff_fail = member_answers.iter().find(|a| a["id"] == 8).unwrap();
+    assert_eq!(member_ff_fail["result"]["isError"], true, "{member_ff_fail}");
+    assert!(
+        tool_text(member_ff_fail).contains("Batch: filled 1/3, failed at field[1] (el-fail)")
+            && tool_text(member_ff_fail).contains("- [0] el-2: filled")
+            && tool_text(member_ff_fail).contains("- [1] el-fail: failed (element_disabled)")
+            && tool_text(member_ff_fail).contains("- [2] el-4: skipped"),
+        "{member_ff_fail}"
+    );
 
     // 3c. Real `cf4 browser ...` CLI as `w1` (plain text and `--json`, plus stdin `--value -`).
     host.engine.clear();
@@ -1053,6 +1197,52 @@ async fn consensflow_non_counsel_runs_actions_and_diagnostics_end_to_end_via_mcp
         host.run_cf4(&slug, &worker_env, &["browser", "fill", "el-2", "--value", "-"], "piped-secret-99\n").await;
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("Filled el-2.") && !out.contains("piped-secret-99"), "{out}");
+
+    // CLI `browser fill-fields`: inline JSON, stdin `--fields -`, and `--file <path>` (with `element_ref` alias).
+    let (code, out, err) = host
+        .run_cf4(
+            &slug,
+            &worker_env,
+            &[
+                "browser",
+                "fill-fields",
+                "--fields",
+                r#"[{"elementRef":"el-2","value":"batch-secret-1"},{"element_ref":"el-3","value":"batch-secret-2"}]"#,
+            ],
+            "",
+        )
+        .await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Filled: 2 field(s)") && !out.contains("batch-secret-1"), "{out}");
+
+    let (code, out, err) = host
+        .run_cf4(
+            &slug,
+            &worker_env,
+            &["browser", "fill-fields", "--fields", "-"],
+            r#"[{"elementRef":"el-2","value":"stdin-batch-val"}]"#,
+        )
+        .await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Filled: 1 field(s)") && !out.contains("stdin-batch-val"), "{out}");
+
+    let fields_file = host._tmp.path().join("fill-fields.json");
+    std::fs::write(
+        &fields_file,
+        r#"[{"elementRef":"el-2","value":"file-batch-1"},{"elementRef":"el-fail","value":"file-batch-2"}]"#,
+    )
+    .unwrap();
+    let fields_file_str = fields_file.to_string_lossy().into_owned();
+    let (code, out, err) =
+        host.run_cf4(&slug, &worker_env, &["browser", "fill-fields", "--file", &fields_file_str, "--json"], "").await;
+    assert_eq!(code, 1, "failed fill-fields --json must exit 1: out={out} err={err}");
+    assert!(out.is_empty(), "{out}");
+    let ff_fail_json: Value = serde_json::from_str(&err).unwrap();
+    assert_eq!(ff_fail_json["result"]["ok"], false);
+    assert_eq!(ff_fail_json["result"]["completedCount"], 1);
+    assert_eq!(ff_fail_json["result"]["failedIndex"], 1);
+    assert_eq!(ff_fail_json["result"]["failedRef"], "el-fail");
+    assert!(!err.contains("file-batch-1") && !err.contains("file-batch-2"), "{err}");
 
     for (args, pressed) in [
         (&["browser", "press", "Enter"][..], "Pressed \"Enter\"."),
@@ -1177,6 +1367,15 @@ async fn consensflow_non_counsel_runs_actions_and_diagnostics_end_to_end_via_mcp
         element_ref: "el-2".to_owned(),
         value: "piped-secret-99".to_owned(),
     })));
+    assert!(recorded.contains(&RecordedCall::Action(BrowserAction::FillFields {
+        fields: vec![
+            BrowserFillField { element_ref: "el-2".to_owned(), value: "batch-secret-1".to_owned() },
+            BrowserFillField { element_ref: "el-3".to_owned(), value: "batch-secret-2".to_owned() },
+        ],
+    })));
+    assert!(recorded.contains(&RecordedCall::Action(BrowserAction::FillFields {
+        fields: vec![BrowserFillField { element_ref: "el-2".to_owned(), value: "stdin-batch-val".to_owned() }],
+    })));
     assert!(recorded.contains(&RecordedCall::Diagnose {
         kind: BrowserDiagnosticKind::LighthousePerformanceSeo,
         url: Some("http://127.0.0.1:3000/app".to_owned()),
@@ -1241,6 +1440,28 @@ async fn schema_validation_and_no_echo_security_hold_over_real_mcp_and_cli() {
         tool_call(28, "browser", json!({ "action": "press", "key": format!("{CANARY}+Enter") })),
         tool_call(29, "browser", json!({ "action": "press", "key": format!("Shift+{CANARY}+Tab") })),
         tool_call(30, "browser", json!({ "action": "press", "key": format!("Enter {CANARY}") })),
+        // fillFields: authenticated target, duplicates, >16, >16 KiB, invalid/snake item keys never echo
+        tool_call(
+            31,
+            "browser",
+            json!({ "action": "fillFields", "target": "authenticated", "fields": [{ "elementRef": "el-1", "value": CANARY }] }),
+        ),
+        tool_call(
+            32,
+            "browser",
+            json!({ "action": "fillFields", "fields": [{ "elementRef": "el-1", "value": CANARY }, { "elementRef": "el-1", "value": "two" }] }),
+        ),
+        tool_call(
+            33,
+            "browser",
+            json!({ "action": "fillFields", "fields": [{ "element_ref": "el-1", "value": CANARY }] }),
+        ),
+        tool_call(
+            34,
+            "browser",
+            json!({ "action": "fillFields", "fields": [{ "elementRef": "el-1", "value": CANARY, "UNKNOWN_KEY_CANARY": 1 }] }),
+        ),
+        tool_call(35, "browser", json!({ "action": "fillFields", "fields": [] })),
     ];
     let answers = host.run_mcp(&slug, &chief, "chief", Some("consensflow"), &bad_mcp_calls).await;
     assert_eq!(answers.len(), bad_mcp_calls.len());

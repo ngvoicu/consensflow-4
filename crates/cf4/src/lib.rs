@@ -101,6 +101,9 @@ fn apply_text_source(invocation: &mut Invocation, cwd: &Path, input: &mut dyn Bu
             BoardCall::BrowserRun { action: cf_proto::BrowserAction::Fill { value, .. }, .. } => {
                 *value = trimmed;
             }
+            BoardCall::BrowserRun { action: cf_proto::BrowserAction::FillFields { fields }, .. } => {
+                *fields = browser_cmd::cli_fill_fields_of(&text)?;
+            }
             BoardCall::DesktopRun { op: cf_proto::DesktopOp::SetText { text, .. } } => {
                 *text = desktop_cmd::text_of(&trimmed)?;
             }

@@ -171,7 +171,13 @@ const STALE_REASON_MESSAGES = Object.freeze({
   element_disabled: "Target element is disabled; run inspect to refresh.",
   element_not_editable: "Target element is not editable; run inspect to refresh.",
   element_readonly: "Target element is read-only; run inspect to refresh.",
+  file_input_not_allowed: "Target element is a file input; fillFields only supports ordinary fillable controls.",
+  iframe_not_allowed: "Target element is inside an iframe; fillFields only supports main-frame controls.",
+  maxlength_exceeded: "Provided value exceeds the target input's maxlength constraint.",
+  not_unique_target: "Target element reference did not match a unique live control; run inspect to refresh.",
+  overlay_occluded: "Target element is obscured or covered by an overlay; run inspect to refresh.",
   invalid_fill_value: "Target input does not accept the provided value; existing value was not changed.",
+  fill_not_applied: "Target control did not retain the provided value after fill; run inspect to verify its current state.",
   ambiguous_focus: "Target control uses a closed shadow root whose internal focus cannot be verified; run inspect to refresh.",
   focus_drifted: "Focused control drifted since last observation; run inspect or pass element_ref.",
   no_focused_control: "No verified focused control for activating key; run inspect or pass element_ref.",
@@ -629,6 +635,8 @@ function isValidHtmlDate(s) {
   const month = Number(m[2]);
   const day = Number(m[3]);
   if (!Number.isFinite(year) || year < 1 || month < 1 || month > 12 || day < 1) return false;
+  // Blink/HTML date inputs cannot represent dates past ECMAScript max date 275760-09-13.
+  if (year > 275760 || (year === 275760 && (month > 9 || (month === 9 && day > 13)))) return false;
   const maxDays = [31, isLeapYear(year) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
   return day <= maxDays;
 }
@@ -640,7 +648,7 @@ function isoWeeksInYear(year) {
 
 /**
  * Validates HTML5 constrained `<input>` syntax BEFORE calling `focus()` or `loc.fill()` so invalid
- * values leave existing data untouched with zero events (`m-5792`, `m-5820`).
+ * values leave existing data untouched with zero events (`m-5792`, `m-5820`, `m-5903`).
  */
 function isValidHtmlConstrainedInputValue(inputType, raw) {
   const s = String(raw ?? "");
@@ -657,7 +665,10 @@ function isValidHtmlConstrainedInputValue(inputType, raw) {
   if (inputType === "month") {
     if (s === "") return true;
     const m = HTML_MONTH_RE.exec(s);
-    return Boolean(m && Number(m[1]) >= 1);
+    if (!m) return false;
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    return Number.isFinite(year) && year >= 1 && (year < 275760 || (year === 275760 && month <= 9));
   }
   if (inputType === "week") {
     if (s === "") return true;
@@ -665,7 +676,9 @@ function isValidHtmlConstrainedInputValue(inputType, raw) {
     if (!m) return false;
     const year = Number(m[1]);
     const week = Number(m[2]);
-    return year >= 1 && week >= 1 && week <= isoWeeksInYear(year);
+    if (!Number.isFinite(year) || year < 1 || year > 275760) return false;
+    if (year === 275760 && week > 37) return false;
+    return week >= 1 && week <= isoWeeksInYear(year);
   }
   if (inputType === "time") {
     return s === "" || HTML_TIME_RE.test(s);
@@ -680,6 +693,101 @@ function isValidHtmlConstrainedInputValue(inputType, raw) {
     return HTML_COLOR_RE.test(s);
   }
   return true;
+}
+
+/**
+ * Returns protected structural spans (`el-N-N`, `tab-N`, `[gen N]`, URL `scheme://host:port`,
+ * `input[type]`/`button[type]`) that 3-char token scrubbing must never corrupt while still
+ * scrubbing arbitrary hyphenated/underscored page text such as `"Code-762"` (`m-5920`).
+ */
+function findProtectedStructuralSpans(text) {
+  const spans = [];
+  const re =
+    /(?<![A-Za-z0-9])el-\d+-\d+(?![A-Za-z0-9])|(?<![A-Za-z0-9])tab-\d+(?![A-Za-z0-9])|\[gen \d+\]|https?:\/\/[^/\s)"']+:\d+|(?<![A-Za-z0-9])(?:input|button)\[[a-z-]+\]/g;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    spans.push([m.index, m.index + m[0].length]);
+  }
+  return spans;
+}
+
+/**
+ * Scrubs submitted batch field values BEFORE/AFTER any adapter text clipping (`m-5903`, `m-5920`):
+ * - Sorted longest-first so overlapping values (`"first"` vs `"firstCANARYsuffix"`) never leak suffixes.
+ * - Replaces exact matches (`len >= 4`), `>= 12`-char prefixes (with or without ellipsis for non-URL
+ *   secrets, and ellipsis-clipped prefixes for all `len >= 16` secrets), and 3-char tokens bounded by
+ *   non-alphanumerics outside protected CF4 refs/ports (`"Code-762"` scrubbed; `el-1-762`/ports kept).
+ */
+function scrubInputValuesForNoEcho(rawText, values) {
+  if (typeof rawText !== "string" || !rawText || !Array.isArray(values) || values.length === 0) {
+    return typeof rawText === "string" ? rawText : "";
+  }
+  const uniq = new Set();
+  for (const raw of values) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    uniq.add(trimmed);
+    if (raw !== trimmed && raw.length >= 4) uniq.add(raw);
+    const collapsed = trimmed.replace(/\s+/g, " ");
+    if (collapsed !== trimmed && collapsed.length >= 3) uniq.add(collapsed);
+  }
+  if (uniq.size === 0) return rawText;
+  const sorted = [...uniq].sort((a, b) => b.length - a.length);
+  const isAlnum = (ch) => Boolean(ch && /[A-Za-z0-9]/.test(ch));
+  let out = rawText;
+  for (const secret of sorted) {
+    if (secret.length >= 4) {
+      if (out.includes(secret)) {
+        out = out.split(secret).join("[redacted]");
+      }
+      const allowBarePrefix = !secret.startsWith("http://") && !secret.startsWith("https://");
+      if (secret.length >= 16 && (allowBarePrefix || out.includes("...") || out.includes("\u2026"))) {
+        const anchor = secret.slice(0, 12);
+        let searchFrom = 0;
+        while (searchFrom < out.length) {
+          const idx = out.indexOf(anchor, searchFrom);
+          if (idx < 0) break;
+          let matched = anchor.length;
+          while (matched < secret.length && idx + matched < out.length && out[idx + matched] === secret[matched]) {
+            matched += 1;
+          }
+          const ellLen = out.startsWith("...", idx + matched) ? 3 : out[idx + matched] === "\u2026" ? 1 : 0;
+          if (ellLen > 0 || allowBarePrefix) {
+            out = out.slice(0, idx) + "[redacted]" + out.slice(idx + matched + ellLen);
+            searchFrom = idx + "[redacted]".length;
+          } else {
+            searchFrom = idx + 1;
+          }
+        }
+      }
+    } else if (secret.length === 3 && out.includes(secret)) {
+      const spans = findProtectedStructuralSpans(out);
+      const insideProtected = (s, e) => spans.some(([ps, pe]) => s >= ps && e <= pe);
+      let nextOut = "";
+      let cursor = 0;
+      let changed = false;
+      while (cursor < out.length) {
+        const idx = out.indexOf(secret, cursor);
+        if (idx < 0) break;
+        const end = idx + 3;
+        const prevCh = idx > 0 ? out[idx - 1] : "";
+        const nextCh = end < out.length ? out[end] : "";
+        if (!isAlnum(prevCh) && !isAlnum(nextCh) && !insideProtected(idx, end)) {
+          nextOut += out.slice(cursor, idx) + "[redacted]";
+          cursor = end;
+          changed = true;
+        } else {
+          nextOut += out.slice(cursor, idx + 1);
+          cursor = idx + 1;
+        }
+      }
+      if (changed) {
+        out = nextOut + out.slice(cursor);
+      }
+    }
+  }
+  return out;
 }
 
 function launchChromiumOptions(extra = {}, launchMode = mode) {
@@ -1140,9 +1248,72 @@ function buildAncestorRecords(ancestors, targetRef) {
  * Indexes a `page.ariaSnapshotJSON({ mode: "ai" })` tree in pure JS.
  * Returns `{ byRef: Map<pwRef, IndexedNode>, ordered: IndexedNode[], activeNodes: IndexedNode[] }`.
  */
+const MAX_FILL_FIELDS = 16;
+const MAX_FILL_FIELDS_TOTAL_BYTES = 16 * 1024;
+
+function validateFillFieldsBatchParam(rawFields) {
+  if (!Array.isArray(rawFields) || rawFields.length === 0) {
+    return { ok: false, failedIndex: null, failedRef: null, error: "fillFields requires at least 1 field" };
+  }
+  if (rawFields.length > MAX_FILL_FIELDS) {
+    return {
+      ok: false,
+      failedIndex: null,
+      failedRef: null,
+      error: `fillFields accepts at most ${MAX_FILL_FIELDS} fields per call`,
+    };
+  }
+  const fields = [];
+  const seen = new Set();
+  let totalBytes = 0;
+  for (let i = 0; i < rawFields.length; i += 1) {
+    const item = rawFields[i];
+    if (!item || typeof item !== "object") {
+      return { ok: false, failedIndex: i, failedRef: null, error: `field[${i}]: must be an object` };
+    }
+    const rawRef = item.elementRef ?? item.element_ref;
+    if (typeof rawRef !== "string") {
+      return {
+        ok: false,
+        failedIndex: i,
+        failedRef: null,
+        error: `field[${i}]: an element reference must be non-empty without spaces or control characters`,
+      };
+    }
+    const refErr = validateElementRefParam(rawRef);
+    if (refErr) {
+      return { ok: false, failedIndex: i, failedRef: null, error: `field[${i}]: ${refErr}` };
+    }
+    if (seen.has(rawRef)) {
+      return {
+        ok: false,
+        failedIndex: i,
+        failedRef: rawRef,
+        error: `field[${i}]: duplicate element reference in fillFields batch`,
+      };
+    }
+    if (typeof item.value !== "string") {
+      return { ok: false, failedIndex: i, failedRef: rawRef, error: `field[${i}]: value must be a string` };
+    }
+    totalBytes += Buffer.byteLength(item.value, "utf8");
+    if (totalBytes > MAX_FILL_FIELDS_TOTAL_BYTES) {
+      return {
+        ok: false,
+        failedIndex: i,
+        failedRef: rawRef,
+        error: `fillFields total value size exceeds maximum of ${MAX_FILL_FIELDS_TOTAL_BYTES} bytes`,
+      };
+    }
+    seen.add(rawRef);
+    fields.push({ elementRef: rawRef, value: item.value });
+  }
+  return { ok: true, fields };
+}
+
 function indexAriaTree(rawTree) {
   const roots = Array.isArray(rawTree) ? rawTree : rawTree && typeof rawTree === "object" ? [rawTree] : [];
   const byRef = new Map();
+  const duplicateRefs = new Set();
   const ordered = [];
   const activeNodes = [];
 
@@ -1153,6 +1324,9 @@ function indexAriaTree(rawTree) {
     const isInteractive = Boolean(ref && INTERACTIVE_ARIA_ROLES.has(role));
 
     if (isInteractive) {
+      if (byRef.has(ref)) {
+        duplicateRefs.add(ref);
+      }
       const descSig = collectControlDescendantSig(node);
       const record = {
         pwRef: ref,
@@ -1188,7 +1362,7 @@ function indexAriaTree(rawTree) {
   for (const r of roots) {
     visit(r, null, []);
   }
-  return { byRef, ordered, activeNodes };
+  return { byRef, duplicateRefs, ordered, activeNodes };
 }
 
 // =============================================================================
@@ -1429,6 +1603,26 @@ function readMinimalControlMeta(el, arg) {
   const readOnly = Boolean(el.readOnly === true || hasA(el, "readonly") || String(attr(el, "aria-readonly") || "").trim().toLowerCase() === "true");
   const disabled = Boolean(el.disabled === true || hasA(el, "disabled") || String(attr(el, "aria-disabled") || "").trim().toLowerCase() === "true");
   const editable = tag === "textarea" || (tag === "input" && !NON_FILLABLE_INPUT_TYPES.has(inputType)) || isCe(el);
+  const MAXLEN_INPUT_TYPES = new Set(["text", "search", "url", "tel", "email", "password"]);
+  let maxLength = -1;
+  if (tag === "textarea" || (tag === "input" && MAXLEN_INPUT_TYPES.has(inputType))) {
+    if (typeof el.maxLength === "number" && el.maxLength >= 0) {
+      maxLength = el.maxLength;
+    } else {
+      const rawMl = attr(el, "maxlength");
+      if (rawMl !== null && /^\d+$/.test(String(rawMl).trim())) {
+        maxLength = Number.parseInt(String(rawMl).trim(), 10);
+      }
+    }
+  }
+  let inMainFrame = true;
+  try {
+    if (win && ((win.parent && win.parent !== win) || (win.top && win.top !== win))) {
+      inMainFrame = false;
+    }
+  } catch {
+    inMainFrame = false;
+  }
   let inert = false;
   for (let c = el, d = 0; c && d < 48; d += 1) {
     if (c.inert === true || hasA(c, "inert")) {
@@ -1456,6 +1650,7 @@ function readMinimalControlMeta(el, arg) {
   // (including `<input type="image">` and honoring authoritative `.form === null`).
   const owningForm = formOwnerOf(el);
   const formParts = [];
+  const formDestParts = [];
   if (
     owningForm ||
     hasA(el, "formaction") ||
@@ -1477,7 +1672,7 @@ function readMinimalControlMeta(el, arg) {
       attr(el, "formenctype") || (owningForm ? attr(owningForm, "enctype") : "") || "",
     ).toLowerCase();
     const resolvedFormNoValidate = hasA(el, "formnovalidate") || (owningForm && hasA(owningForm, "novalidate")) ? "1" : "0";
-    formParts.push(
+    const baseFormParts = [
       `f:${owningForm ? "1" : "0"}`,
       `fobj:${owningForm ? liveObjId(owningForm) : "0"}`,
       `fid:${owningForm ? norm(owningForm.id || attr(owningForm, "id") || "") : ""}`,
@@ -1487,7 +1682,9 @@ function readMinimalControlMeta(el, arg) {
       `ft:${resolvedFormTarget}`,
       `fe:${resolvedFormEnctype}`,
       `fnv:${resolvedFormNoValidate}`,
-    );
+    ];
+    formParts.push(...baseFormParts);
+    formDestParts.push(...baseFormParts);
     if (owningForm) {
       const formTreeRoot = typeof owningForm.getRootNode === "function" ? owningForm.getRootNode() : doc;
       let candidates = [];
@@ -1528,16 +1725,19 @@ function readMinimalControlMeta(el, arg) {
         const sNoVal = hasA(submitter, "formnovalidate") || hasA(owningForm, "novalidate") ? "1" : "0";
         const sVal = attr(submitter, "value") ?? "";
         const sAlt = attr(submitter, "alt") ?? "";
-        formParts.push(
-          `sub:${liveObjId(submitter)}|${st}|${stype}|${norm(attr(submitter, "role") || "").toLowerCase()}|${norm(submitter.id || "")}|${norm(attr(submitter, "name") || "")}|${sVal}|${sAlt}|${submitter.disabled ? "1" : "0"}|${sLabel}|${sAction}|${sMethod}|${sTarget}|${sEnctype}|${sNoVal}`,
-        );
+        const sPrefix = `sub:${liveObjId(submitter)}|${st}|${stype}|${norm(attr(submitter, "role") || "").toLowerCase()}|${norm(submitter.id || "")}|${norm(attr(submitter, "name") || "")}|${sVal}|${sAlt}`;
+        const sSuffix = `${sLabel}|${sAction}|${sMethod}|${sTarget}|${sEnctype}|${sNoVal}`;
+        formParts.push(`${sPrefix}|${submitter.disabled ? "1" : "0"}|${sSuffix}`);
+        formDestParts.push(`${sPrefix}|*|${sSuffix}`);
       } else {
         formParts.push("sub:none");
+        formDestParts.push("sub:none");
       }
     }
   }
 
   const formSigRaw = formParts.join("\u001f");
+  const formDestSigRaw = formDestParts.join("\u001f");
   let hasDomActive = false;
   let isFocused = false;
   if (doc && "activeElement" in doc && doc.activeElement !== undefined) {
@@ -1763,6 +1963,100 @@ function readMinimalControlMeta(el, arg) {
     }
   }
 
+  // Optional off-DOM representability probe for constrained HTML5 `<input>` controls (`m-5903` P1):
+  // creates a detached `<input>` (never appended, zero events, zero live DOM mutations, zero value
+  // echo) so range min/max/step clamping (`"7"`/`"12"` on `min=0 max=10 step=2`) and Blink max-date
+  // truncation (`"999999-01-01"`) are caught in preflight BEFORE any field is mutated.
+  let probeFillAccepted = true;
+  if (typeof arg?.probeFillValue === "string" && tag === "input") {
+    const PROBE_TYPES = new Set(["number", "range", "date", "month", "week", "time", "datetime-local", "color"]);
+    if (PROBE_TYPES.has(inputType)) {
+      const rawVal = arg.probeFillValue;
+      const normTime = (t) => {
+        const m = /^(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(String(t || ""));
+        if (!m) return String(t || "");
+        const hh = m[1];
+        const mm = m[2];
+        const ss = m[3] || "00";
+        const frac = (m[4] || "").replace(/0+$/, "");
+        if (frac) return `${hh}:${mm}:${ss}.${frac}`;
+        return ss === "00" ? `${hh}:${mm}` : `${hh}:${mm}:${ss}`;
+      };
+      const matchesExpected = (type, actual, expected) => {
+        if (type === "number") {
+          if (expected === "") return actual === "";
+          return actual !== "" && Number.isFinite(Number(actual)) && Number(actual) === Number(expected);
+        }
+        if (type === "range") {
+          return actual !== "" && Number.isFinite(Number(actual)) && Number(actual) === Number(expected);
+        }
+        if (type === "color") {
+          return actual.toLowerCase() === expected.toLowerCase();
+        }
+        if (type === "date" || type === "month" || type === "week") {
+          return actual === expected;
+        }
+        if (type === "time") {
+          if (expected === "") return actual === "";
+          return actual !== "" && normTime(actual) === normTime(expected);
+        }
+        if (type === "datetime-local") {
+          if (expected === "") return actual === "";
+          const eIdx = expected.indexOf("T") >= 0 ? expected.indexOf("T") : expected.indexOf(" ");
+          const aIdx = actual.indexOf("T") >= 0 ? actual.indexOf("T") : actual.indexOf(" ");
+          if (eIdx < 0 || aIdx < 0) return false;
+          return actual.slice(0, aIdx) === expected.slice(0, eIdx) && normTime(actual.slice(aIdx + 1)) === normTime(expected.slice(eIdx + 1));
+        }
+        return actual === expected;
+      };
+      if (doc && typeof doc.createElement === "function") {
+        try {
+          const probe = doc.createElement("input");
+          probe.type = inputType;
+          const minA = attr(el, "min");
+          const maxA = attr(el, "max");
+          const stepA = attr(el, "step");
+          if (minA !== null) probe.setAttribute("min", minA);
+          if (maxA !== null) probe.setAttribute("max", maxA);
+          if (stepA !== null) probe.setAttribute("step", stepA);
+          // HTML5 §4.10.5.1.13: when `min` is omitted on `<input type="range">`, the `value`
+          // content attribute (defaultValue, never live `.value`) defines the step base (`m-5920`).
+          if (inputType === "range") {
+            const valA = attr(el, "value");
+            if (valA !== null) probe.setAttribute("value", valA);
+          }
+          probe.value = rawVal;
+          probeFillAccepted = matchesExpected(inputType, String(probe.value ?? ""), rawVal);
+        } catch {
+          probeFillAccepted = false;
+        }
+      } else if (inputType === "range") {
+        // Pure-JS HTML5 range clamping fallback for unit-test mock DOMs without `doc.createElement`.
+        const minRaw = attr(el, "min");
+        const maxRaw = attr(el, "max");
+        const stepRaw = attr(el, "step");
+        const valRaw = attr(el, "value");
+        const parsedMin = minRaw !== null ? parseFloat(minRaw) : Number.NaN;
+        const parsedValAttr = valRaw !== null ? parseFloat(valRaw) : Number.NaN;
+        const minN = Number.isFinite(parsedMin) ? parsedMin : 0;
+        const stepBase = Number.isFinite(parsedMin) ? parsedMin : Number.isFinite(parsedValAttr) ? parsedValAttr : 0;
+        let maxN = maxRaw !== null && Number.isFinite(parseFloat(maxRaw)) ? parseFloat(maxRaw) : 100;
+        if (maxN < minN) maxN = minN;
+        const valN = Number(rawVal);
+        if (!Number.isFinite(valN) || valN < minN || valN > maxN) {
+          probeFillAccepted = false;
+        } else if (String(stepRaw || "").trim().toLowerCase() !== "any") {
+          const parsedStep = stepRaw !== null ? parseFloat(stepRaw) : 1;
+          const stepN = Number.isFinite(parsedStep) && parsedStep > 0 ? parsedStep : 1;
+          const steps = (valN - stepBase) / stepN;
+          if (Math.abs(steps - Math.round(steps)) > 1e-9) {
+            probeFillAccepted = false;
+          }
+        }
+      }
+    }
+  }
+
   return {
     connected: true,
     tag,
@@ -1773,6 +2067,9 @@ function readMinimalControlMeta(el, arg) {
     disabled,
     readOnly,
     editable,
+    maxLength,
+    probeFillAccepted,
+    inMainFrame,
     inert,
     hasClosedShadow: false,
     hasDomActive,
@@ -1783,6 +2080,7 @@ function readMinimalControlMeta(el, arg) {
     // Only send raw strings back to Node for immediate SHA-256 hashing; never emitted to callers.
     targetMetaRaw,
     formSigRaw,
+    formDestSigRaw,
     // Unclipped candidate for `sanitizeAuthenticatedControlLabel` in Node (never emitted unredacted).
     authLabelCandidate: arg?.authMode && !sensitive ? authLabelCandidate : "",
     formLabel: owningForm ? norm(attr(owningForm, "aria-label") || attr(owningForm, "name") || "") : "",
@@ -1800,6 +2098,7 @@ async function fetchControlMeta(page, pwRef, options = {}) {
         checkOcclusion: Boolean(options.checkOcclusion),
         expectedHitPoint: options.expectedHitPoint || null,
         expectedTopPoint: options.expectedTopPoint || null,
+        probeFillValue: typeof options.probeFillValue === "string" ? options.probeFillValue : undefined,
       },
       { timeout: options.timeout ?? 1500 },
     );
@@ -1813,6 +2112,9 @@ async function fetchControlMeta(page, pwRef, options = {}) {
       disabled: Boolean(meta.disabled),
       readOnly: Boolean(meta.readOnly),
       editable: Boolean(meta.editable),
+      maxLength: typeof meta.maxLength === "number" ? meta.maxLength : -1,
+      probeFillAccepted: meta.probeFillAccepted !== false,
+      inMainFrame: meta.inMainFrame !== false,
       inert: Boolean(meta.inert),
       hasClosedShadow: Boolean(meta.hasClosedShadow),
       hasDomActive: Boolean(meta.hasDomActive),
@@ -1822,6 +2124,7 @@ async function fetchControlMeta(page, pwRef, options = {}) {
       topPoint: meta.topPoint || null,
       targetMetaDigest: sha256(meta.targetMetaRaw || ""),
       formDigest: sha256(meta.formSigRaw || ""),
+      formDestDigest: sha256(meta.formDestSigRaw ?? meta.formSigRaw ?? ""),
       authLabelCandidate: meta.authLabelCandidate || "",
       formLabel: meta.formLabel || "",
     };
@@ -1911,7 +2214,14 @@ function compareEntries(expected, actualNode, actualMeta, opts = {}) {
   }
   if (actualNode.urlDigest !== expected.aria.urlDigest) return { ok: false, reason: "href_changed" };
   if (actualMeta.targetMetaDigest !== expected.meta.targetMetaDigest) return { ok: false, reason: "identity_changed" };
-  if (actualMeta.formDigest !== expected.meta.formDigest) return { ok: false, reason: "form_changed" };
+  const formChanged = opts.allowSubmitterDisabledChange
+    ? actualMeta.formDestDigest !== expected.meta.formDestDigest
+    : actualMeta.formDigest !== expected.meta.formDigest;
+  if (formChanged) return { ok: false, reason: "form_changed" };
+  if (opts.requireMainFrame && !actualMeta.inMainFrame) return { ok: false, reason: "iframe_not_allowed" };
+  if (opts.rejectFileInput && actualMeta.tag === "input" && actualMeta.inputType === "file") {
+    return { ok: false, reason: "file_input_not_allowed" };
+  }
 
   if (actualMeta.inert) return { ok: false, reason: "element_inert" };
   const isDisabledNow = Boolean(actualNode.disabled || actualMeta.disabled);
@@ -1948,6 +2258,8 @@ function compareEntries(expected, actualNode, actualMeta, opts = {}) {
     occluded: Boolean(actualMeta.occluded),
     hitPoint: actualMeta.hitPoint || null,
     topPoint: actualMeta.topPoint || null,
+    maxLength: typeof actualMeta.maxLength === "number" ? actualMeta.maxLength : -1,
+    probeFillAccepted: actualMeta.probeFillAccepted !== false,
   };
 }
 
@@ -1974,15 +2286,27 @@ async function verifyTargetFresh(page, obs, expected, opts = {}) {
     return { ok: false, reason: "document_changed" };
   }
   const indexed = indexAriaTree(freshTree);
+  if (indexed.duplicateRefs.has(expected.pwRef)) {
+    return { ok: false, reason: "not_unique_target" };
+  }
   const actualNode = indexed.byRef.get(expected.pwRef) || null;
   if (!actualNode) {
     return { ok: false, reason: "element_detached" };
+  }
+  if (opts.requireUniqueLocator) {
+    const loc = page.getByRef(expected.pwRef);
+    if (loc && typeof loc.count === "function") {
+      const cnt = await loc.count().catch(() => -1);
+      if (cnt === 0) return { ok: false, reason: "element_detached" };
+      if (cnt !== 1) return { ok: false, reason: "not_unique_target" };
+    }
   }
   const actualMeta = await fetchControlMeta(page, expected.pwRef, {
     authMode: mode === "controlledPersistent",
     checkOcclusion: Boolean(opts.checkOcclusion),
     expectedHitPoint: opts.expectedHitPoint || null,
     expectedTopPoint: opts.expectedTopPoint || null,
+    probeFillValue: typeof opts.probeFillValue === "string" ? opts.probeFillValue : undefined,
   });
   if (tabSt && obs.docLoadSeq !== tabSt.docLoadSeq) {
     return { ok: false, reason: "document_changed" };
@@ -2066,11 +2390,20 @@ async function buildObservation(tabRef, page, options = {}) {
   const currentGen = generation;
 
   const isAuth = mode === "controlledPersistent";
-  const safeUrl = isAuth ? strictAuthOriginPath(page.url()) : sanitizeUrl(page.url(), false);
+  const redactInputValues = Array.isArray(options.redactInputValues) ? options.redactInputValues : [];
+  const suppressValueRefs = options.suppressValueSnippetsForRefs instanceof Set ? options.suppressValueSnippetsForRefs : null;
+  const rawSafeUrl = isAuth ? strictAuthOriginPath(page.url()) : sanitizeUrl(page.url(), false);
+  const safeUrl =
+    !isAuth && redactInputValues.length > 0 ? scrubInputValuesForNoEcho(rawSafeUrl, redactInputValues) : rawSafeUrl;
+  const sanitizeNoEcho = (raw, limit) => {
+    const pre = redactInputValues.length > 0 ? scrubInputValuesForNoEcho(raw, redactInputValues) : raw;
+    const cleaned = sanitizeText(pre, limit);
+    return redactInputValues.length > 0 ? scrubInputValuesForNoEcho(cleaned, redactInputValues) : cleaned;
+  };
   let title = "";
   try {
     const rawTitle = await page.title();
-    title = isAuth ? sanitizeAuthenticatedTitle(rawTitle) : sanitizeText(rawTitle, 256);
+    title = isAuth ? sanitizeAuthenticatedTitle(rawTitle) : sanitizeNoEcho(rawTitle, 256);
   } catch {
     title = "";
   }
@@ -2101,7 +2434,14 @@ async function buildObservation(tabRef, page, options = {}) {
   let textPreview = "";
   if (!isAuth) {
     try {
-      textPreview = await page.evaluate(() => (document.body?.innerText || "").replace(/\s+/g, " ").trim().slice(0, 1200));
+      const previewCaptureLimit = redactInputValues.length > 0 ? 8192 : 1200;
+      textPreview = await page.evaluate(
+        (lim) => (document.body?.innerText || "").replace(/\s+/g, " ").trim().slice(0, lim),
+        previewCaptureLimit,
+      );
+      if (redactInputValues.length > 0) {
+        textPreview = scrubInputValuesForNoEcho(textPreview, redactInputValues);
+      }
     } catch {
       textPreview = "";
     }
@@ -2165,11 +2505,19 @@ async function buildObservation(tabRef, page, options = {}) {
     }
   }
 
+  const forceFocusDrifted = Boolean(options.forceFocusDrifted);
   const expectedTarget = options.expectedTarget || null;
   const hasPreserve = Object.prototype.hasOwnProperty.call(options, "preserveFocusFrom");
   const preserveTarget = hasPreserve ? options.preserveFocusFrom : null;
 
-  if (expectedTarget) {
+  if (forceFocusDrifted) {
+    // Failure snapshots (e.g. `fillFields` stopping on `focus_drifted` or mid-batch failure)
+    // must NEVER silently authorize whatever control currently holds DOM focus for bare
+    // activating `press Enter`/`Space` — require explicit `inspect` or `elementRef` (`m-5903`).
+    focusedTarget = null;
+    verifiedFocusedRef = null;
+    focusDrifted = true;
+  } else if (expectedTarget) {
     // After `click`, `fill`, or activating `press`: authorize focus ONLY if focus remained on the
     // EXACT same live control AND its original pre-action identity/context/form did not change!
     if (activeCandidate && activeCandidate.pwRef === expectedTarget.pwRef) {
@@ -2257,18 +2605,20 @@ async function buildObservation(tabRef, page, options = {}) {
         renderedRows.push(`[${ref}] ${kind}${rolePart}${statePart}`);
       }
     } else {
-      const label = sanitizeText(aria.name || aria.fallbackLabel || meta.tag, 80);
+      const label = sanitizeNoEcho(aria.name || aria.fallbackLabel || meta.tag, 80);
       let valueSnippet = "";
       if (!meta.sensitive && (meta.tag === "input" || meta.tag === "textarea" || meta.tag === "select")) {
-        const val = aria.text.trim();
-        if (val) valueSnippet = ` value="${sanitizeText(val, 40)}"`;
+        if (!suppressValueRefs || !suppressValueRefs.has(entry.pwRef)) {
+          const val = sanitizeNoEcho(aria.text.trim(), 40);
+          if (val) valueSnippet = ` value="${val}"`;
+        }
       } else if (meta.sensitive) {
         valueSnippet = " [sensitive-redacted]";
       }
       const ctx = pickDisposableContext(entry);
       let contextPart = "";
       if (ctx) {
-        const cleanCtx = sanitizeText(ctx.label, 48).replace(/["`]+/g, "'");
+        const cleanCtx = sanitizeNoEcho(ctx.label, 48).replace(/["`]+/g, "'");
         if (cleanCtx) contextPart = ` (in ${sanitizeText(ctx.kind, 16)} "${cleanCtx}")`;
       }
       renderedRows.push(`[${ref}] ${kind} "${label}"${valueSnippet}${contextPart}${statePart}`);
@@ -2278,7 +2628,7 @@ async function buildObservation(tabRef, page, options = {}) {
   lines.push(...renderedRows);
   if (!isAuth && textPreview) {
     lines.push("---");
-    lines.push(sanitizeText(textPreview, 1200));
+    lines.push(sanitizeNoEcho(textPreview, 1200));
   }
 
   return {
@@ -2290,7 +2640,7 @@ async function buildObservation(tabRef, page, options = {}) {
   };
 }
 
-function makeFailure(step, st, extraDom = []) {
+function makeFailure(step, st, extraDom = [], redactValues = []) {
   if (mode === "controlledPersistent") {
     const count = (st?.structuralChangeCount ?? 0) + extraDom.length;
     return {
@@ -2300,12 +2650,13 @@ function makeFailure(step, st, extraDom = []) {
       domChanges: count > 0 ? [`${count} structural change(s)`] : [],
     };
   }
+  const scrub = (s) => (redactValues.length > 0 ? scrubInputValuesForNoEcho(s, redactValues) : s);
   const domChanges = [...(st?.domChanges ?? []), ...extraDom].slice(-MAX_ITEMS);
   return {
-    failingStep: sanitizeText(step, MAX_ITEM_CHARS),
-    consoleErrors: [...(st?.consoleErrors ?? [])].slice(-MAX_ITEMS),
-    failedRequests: [...(st?.failedRequests ?? [])].slice(-MAX_ITEMS),
-    domChanges: domChanges.map((d) => sanitizeText(d, MAX_ITEM_CHARS)),
+    failingStep: sanitizeText(scrub(step), MAX_ITEM_CHARS),
+    consoleErrors: [...(st?.consoleErrors ?? [])].slice(-MAX_ITEMS).map((e) => sanitizeText(scrub(e), MAX_ITEM_CHARS)),
+    failedRequests: [...(st?.failedRequests ?? [])].slice(-MAX_ITEMS).map((r) => sanitizeText(scrub(r), MAX_ITEM_CHARS)),
+    domChanges: domChanges.map((d) => sanitizeText(scrub(d), MAX_ITEM_CHARS)),
   };
 }
 
@@ -2541,6 +2892,257 @@ async function waitUnoccludedAndVerified(page, obs, entry, timeoutMs = 2000) {
     }
     await new Promise((r) => setTimeout(r, 25));
   }
+}
+
+async function executeNativeVerifiedFill(page, obs, entry, val, opts, setDispatched) {
+  const verifyOptsBase = {
+    requireEditable: true,
+    requireActionable: true,
+    requireMainFrame: Boolean(opts.requireMainFrame),
+    rejectFileInput: Boolean(opts.rejectFileInput),
+    requireUniqueLocator: Boolean(opts.requireUniqueLocator),
+    allowSubmitterDisabledChange: Boolean(opts.allowSubmitterDisabledChange),
+  };
+  const loc = page.getByRef(entry.pwRef);
+  if (opts.scrollBeforeVerify && typeof loc.scrollIntoViewIfNeeded === "function") {
+    try {
+      await loc.scrollIntoViewIfNeeded({ timeout: 2000 });
+    } catch {
+      const vErr = await verifyTargetFresh(page, obs, entry, { ...verifyOptsBase, requireFocused: false });
+      return { ok: false, reason: !vErr.ok ? vErr.reason : "pre_dispatch_failed" };
+    }
+  }
+  const v1 = await verifyTargetFresh(page, obs, entry, {
+    ...verifyOptsBase,
+    requireFocused: false,
+    checkOcclusion: Boolean(opts.checkOcclusion),
+    probeFillValue: opts.probeFillValue,
+  });
+  if (!v1.ok) {
+    return { ok: false, reason: v1.reason };
+  }
+  if (opts.checkOcclusion && v1.occluded) {
+    return { ok: false, reason: "overlay_occluded" };
+  }
+  // Pre-validate HTML5 constrained `<input>` syntax & detached representability BEFORE focusing
+  // or mutating so invalid values leave existing data untouched with zero events (`m-5792`, `m-5903`).
+  if (entry.meta.tag === "input" && !isValidHtmlConstrainedInputValue(entry.meta.inputType, val)) {
+    return { ok: false, reason: "invalid_fill_value" };
+  }
+  if (opts.probeFillValue !== undefined && v1.probeFillAccepted === false) {
+    return { ok: false, reason: "invalid_fill_value" };
+  }
+  if (opts.enforceMaxLength && v1.maxLength >= 0 && val.length > v1.maxLength) {
+    return { ok: false, reason: "maxlength_exceeded" };
+  }
+  try {
+    if (!opts.scrollBeforeVerify && typeof loc.scrollIntoViewIfNeeded === "function") {
+      await loc.scrollIntoViewIfNeeded({ timeout: 2000 });
+    }
+    await loc.focus({ timeout: 2000 });
+  } catch {
+    const vErr = await verifyTargetFresh(page, obs, entry, { ...verifyOptsBase, requireFocused: false });
+    return { ok: false, reason: !vErr.ok ? vErr.reason : "pre_dispatch_failed" };
+  }
+  // Re-verify AFTER `focus()` so `onfocus` focus-stealing, overlay-injection, or constraint-change
+  // handlers are caught BEFORE native `locator.fill()` ever runs (`T-1824` Blocker #1, `m-5903` P1).
+  const vAfterFocus = await verifyTargetFresh(page, obs, entry, {
+    ...verifyOptsBase,
+    requireFocused: true,
+    checkOcclusion: Boolean(opts.checkOcclusion),
+    probeFillValue: opts.probeFillValue,
+  });
+  if (!vAfterFocus.ok) {
+    return { ok: false, reason: vAfterFocus.reason };
+  }
+  if (opts.checkOcclusion && vAfterFocus.occluded) {
+    return { ok: false, reason: "overlay_occluded" };
+  }
+  if (opts.probeFillValue !== undefined && vAfterFocus.probeFillAccepted === false) {
+    return { ok: false, reason: "invalid_fill_value" };
+  }
+  if (opts.enforceMaxLength && vAfterFocus.maxLength >= 0 && val.length > vAfterFocus.maxLength) {
+    return { ok: false, reason: "maxlength_exceeded" };
+  }
+  // Arm the pre-registered capture-phase fill guard (`m-5820` Finding #2, `m-5824` Findings #3/#4):
+  // runs BEFORE any page `window`-capture `beforeinput` listener, uses `composedPath()[0]` for
+  // open shadow inputs, disarms via `page.frames()` even if `entry` detaches on `input`, fails
+  // closed if arming fails on real Chromium, and reports `dispatch_uncertain` if guard state is
+  // missing after dispatch.
+  const fillGuardToken = crypto.randomBytes(12).toString("hex");
+  let armStatus = { armed: false, mockNoDom: false };
+  try {
+    armStatus = await loc.evaluate(
+      (el, arg) => {
+        const doc = el?.ownerDocument || (typeof document !== "undefined" ? document : null);
+        const win = doc?.defaultView || (typeof window !== "undefined" ? window : null);
+        if (!win || typeof win.addEventListener !== "function") {
+          return { armed: false, mockNoDom: true };
+        }
+        const ctrl = win[Symbol.for(arg.symKey)];
+        if (!ctrl || typeof ctrl.arm !== "function") {
+          return { armed: false, mockNoDom: false };
+        }
+        return { armed: Boolean(ctrl.arm(el, arg.tok)), mockNoDom: false };
+      },
+      { symKey: fillGuardSymbolKey, tok: fillGuardToken },
+      { timeout: 1000 },
+    );
+  } catch {
+    armStatus = { armed: false, mockNoDom: false };
+  }
+  if (!armStatus?.mockNoDom && !armStatus?.armed) {
+    return { ok: false, reason: "pre_dispatch_failed" };
+  }
+
+  let guardResult = null;
+  let fillErrCaught = null;
+  setDispatched(true);
+  try {
+    await loc.fill(val, { timeout: 2000 });
+  } catch (fillErr) {
+    fillErrCaught = fillErr;
+  } finally {
+    if (armStatus?.armed) {
+      guardResult = await disarmFillGuardAcrossFrames(page, fillGuardToken);
+    }
+    setDispatched(false);
+  }
+  if (fillErrCaught) {
+    const msg = String(fillErrCaught?.message || "").toLowerCase();
+    if (
+      msg.includes("cannot type text into input") ||
+      msg.includes("malformed value") ||
+      msg.includes("cannot be filled") ||
+      msg.includes("not an <input>")
+    ) {
+      return { ok: false, reason: "invalid_fill_value" };
+    }
+    return { ok: false, reason: "dispatch_uncertain", uncertain: true };
+  }
+  if (armStatus?.armed && (!guardResult || guardResult.foreignInput)) {
+    return { ok: false, reason: "dispatch_uncertain", uncertain: true };
+  }
+  if (guardResult?.stolen && !guardResult?.inputOnTarget) {
+    return { ok: false, reason: "focus_drifted" };
+  }
+  // Post-fill in-page outcome verification (`m-5903` P1): catches `beforeinput` `preventDefault()`,
+  // dynamic `maxLength` truncation, or silent clamping WITHOUT echoing `el.value` over RPC.
+  if (opts.verifyEditOutcome) {
+    const tabSt = tabState.get(obs.tabRef);
+    if (tabSt && obs.docLoadSeq !== tabSt.docLoadSeq) {
+      return { ok: false, reason: "document_changed" };
+    }
+    let editCheck = null;
+    try {
+      editCheck = await loc.evaluate(
+        (el, arg) => {
+          if (!el || el.nodeType !== 1 || !el.isConnected) {
+            return { ok: false, reason: "element_detached" };
+          }
+          const tag = (el.tagName || "").toLowerCase();
+          const expected = String(arg.expected ?? "");
+          const normTime = (t) => {
+            const m = /^(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(String(t || ""));
+            if (!m) return String(t || "");
+            const hh = m[1];
+            const mm = m[2];
+            const ss = m[3] || "00";
+            const frac = (m[4] || "").replace(/0+$/, "");
+            if (frac) return `${hh}:${mm}:${ss}.${frac}`;
+            return ss === "00" ? `${hh}:${mm}` : `${hh}:${mm}:${ss}`;
+          };
+          const computeObservedSlice = (expStr, actStr) => {
+            if (typeof actStr !== "string" || actStr.length < 3 || typeof expStr !== "string") return null;
+            if (expStr.startsWith(actStr)) return { start: 0, len: actStr.length };
+            if (actStr.length >= 4) {
+              const idx = expStr.indexOf(actStr);
+              if (idx >= 0) return { start: idx, len: actStr.length };
+            }
+            return null;
+          };
+          if (tag === "textarea") {
+            const actual = typeof el.value === "string" ? el.value : "";
+            const expNorm = expected.replace(/\r\n?/g, "\n");
+            const matched = actual === expNorm;
+            return {
+              ok: matched,
+              reason: "fill_not_applied",
+              observedSlice: matched ? null : computeObservedSlice(expNorm, actual),
+            };
+          }
+          if (tag === "input") {
+            const actual = typeof el.value === "string" ? el.value : "";
+            const type = String(arg.inputType || "text");
+            let matched = false;
+            if (type === "number") {
+              matched =
+                expected === ""
+                  ? actual === ""
+                  : actual !== "" && Number.isFinite(Number(actual)) && Number(actual) === Number(expected);
+            } else if (type === "range") {
+              matched = actual !== "" && Number.isFinite(Number(actual)) && Number(actual) === Number(expected);
+            } else if (type === "color") {
+              matched = actual.toLowerCase() === expected.toLowerCase();
+            } else if (type === "date" || type === "month" || type === "week") {
+              matched = actual === expected;
+            } else if (type === "time") {
+              matched = expected === "" ? actual === "" : actual !== "" && normTime(actual) === normTime(expected);
+            } else if (type === "datetime-local") {
+              if (expected === "") {
+                matched = actual === "";
+              } else {
+                const eIdx = expected.indexOf("T") >= 0 ? expected.indexOf("T") : expected.indexOf(" ");
+                const aIdx = actual.indexOf("T") >= 0 ? actual.indexOf("T") : actual.indexOf(" ");
+                matched =
+                  eIdx >= 0 &&
+                  aIdx >= 0 &&
+                  actual.slice(0, aIdx) === expected.slice(0, eIdx) &&
+                  normTime(actual.slice(aIdx + 1)) === normTime(expected.slice(eIdx + 1));
+              }
+            } else if (type === "email" || type === "url") {
+              matched = actual === expected || actual === expected.trim();
+            } else {
+              matched = actual === expected;
+            }
+            return {
+              ok: matched,
+              reason: "fill_not_applied",
+              observedSlice: matched ? null : computeObservedSlice(expected, actual),
+            };
+          }
+          const normCe = (s) => String(s ?? "").replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ");
+          const expCe = normCe(expected);
+          const tc = normCe(el.textContent ?? "");
+          const it = typeof el.innerText === "string" ? normCe(el.innerText) : tc;
+          const matched =
+            expCe === ""
+              ? tc === "" || it.replace(/\n/g, "") === ""
+              : tc === expCe || it === expCe;
+          return {
+            ok: matched,
+            reason: "fill_not_applied",
+            observedSlice: matched ? null : computeObservedSlice(expCe, tc) || computeObservedSlice(expCe, it),
+          };
+        },
+        { expected: val, inputType: entry.meta.inputType },
+        { timeout: 1000 },
+      );
+    } catch {
+      if (tabSt && obs.docLoadSeq !== tabSt.docLoadSeq) {
+        return { ok: false, reason: "document_changed" };
+      }
+      return { ok: false, reason: "fill_not_applied" };
+    }
+    if (!editCheck?.ok) {
+      return {
+        ok: false,
+        reason: editCheck?.reason || "fill_not_applied",
+        observedSlice: editCheck?.observedSlice || null,
+      };
+    }
+  }
+  return { ok: true };
 }
 
 /**
@@ -2853,120 +3455,525 @@ async function handlePerform(params) {
       }
       const { obs, entry } = resolved;
       const val = String(action.value ?? "");
-      const v1 = await verifyTargetFresh(page, obs, entry, {
-        requireEditable: true,
-        requireFocused: false,
-        requireActionable: true,
-      });
-      if (!v1.ok) {
-        if (v1.reason === "document_changed") clearActiveObservation();
-        return makeStaleTargetResult("fill", v1.reason, tabRef, page, st);
-      }
-      // Pre-validate HTML5 constrained `<input>` syntax BEFORE focusing or mutating so invalid
-      // values (`number` "1."/"1,5"/"oops", `date`/`month`/`week`/`time`/`datetime-local`/`color`)
-      // leave existing data untouched with zero events anywhere on the page (`m-5792`, `m-5820`).
-      if (entry.meta.tag === "input" && !isValidHtmlConstrainedInputValue(entry.meta.inputType, val)) {
-        return makeStaleTargetResult("fill", "invalid_fill_value", tabRef, page, st);
-      }
-      const loc = page.getByRef(entry.pwRef);
-      try {
-        if (typeof loc.scrollIntoViewIfNeeded === "function") {
-          await loc.scrollIntoViewIfNeeded({ timeout: 2000 });
+      const fillRes = await executeNativeVerifiedFill(
+        page,
+        obs,
+        entry,
+        val,
+        {
+          requireMainFrame: false,
+          rejectFileInput: false,
+          requireUniqueLocator: false,
+          allowSubmitterDisabledChange: false,
+          checkOcclusion: false,
+          enforceMaxLength: false,
+          scrollBeforeVerify: false,
+        },
+        (v) => {
+          dispatched = v;
+        },
+      );
+      if (!fillRes.ok) {
+        if (fillRes.uncertain) {
+          clearActiveObservation();
+          return {
+            ok: false,
+            tabRef,
+            openTabs: [...tabs.keys()],
+            url: (isAuth ? strictAuthOriginPath(page.url()) : sanitizeUrl(page.url(), false)) || null,
+            title: null,
+            observation: isAuth
+              ? "Authenticated browser action dispatch was attempted and its outcome is uncertain; run inspect before retrying."
+              : "Action dispatch was attempted and its outcome is uncertain; run inspect before retrying.",
+            failure: makeFailure("fill: dispatch_uncertain", st),
+            authExpired: false,
+          };
         }
-        await loc.focus({ timeout: 2000 });
-      } catch {
-        const vErr = await verifyTargetFresh(page, obs, entry, { requireEditable: true, requireActionable: true });
-        if (!vErr.ok) {
-          if (vErr.reason === "document_changed") clearActiveObservation();
-          return makeStaleTargetResult("fill", vErr.reason, tabRef, page, st);
-        }
-        return makeStaleTargetResult("fill", "pre_dispatch_failed", tabRef, page, st);
-      }
-      // Re-verify AFTER `focus()` so `onfocus` focus-stealing handlers (Input A -> Input B) are
-      // caught BEFORE native `locator.fill()` ever runs (`T-1824` Blocker #1).
-      const vAfterFocus = await verifyTargetFresh(page, obs, entry, {
-        requireEditable: true,
-        requireFocused: true,
-        requireActionable: true,
-      });
-      if (!vAfterFocus.ok) {
-        if (vAfterFocus.reason === "document_changed") clearActiveObservation();
-        return makeStaleTargetResult("fill", vAfterFocus.reason, tabRef, page, st);
-      }
-      // Arm the pre-registered capture-phase fill guard (`m-5820` Finding #2, `m-5824` Findings #3/#4):
-      // runs BEFORE any page `window`-capture `beforeinput` listener, uses `composedPath()[0]` for
-      // open shadow inputs, disarms via `page.frames()` even if `entry` detaches on `input`, fails
-      // closed if arming fails on real Chromium, and reports `dispatch_uncertain` if guard state is
-      // missing after dispatch.
-      const fillGuardToken = crypto.randomBytes(12).toString("hex");
-      let armStatus = { armed: false, mockNoDom: false };
-      try {
-        armStatus = await loc.evaluate(
-          (el, arg) => {
-            const doc = el?.ownerDocument || (typeof document !== "undefined" ? document : null);
-            const win = doc?.defaultView || (typeof window !== "undefined" ? window : null);
-            if (!win || typeof win.addEventListener !== "function") {
-              return { armed: false, mockNoDom: true };
-            }
-            const ctrl = win[Symbol.for(arg.symKey)];
-            if (!ctrl || typeof ctrl.arm !== "function") {
-              return { armed: false, mockNoDom: false };
-            }
-            return { armed: Boolean(ctrl.arm(el, arg.tok)), mockNoDom: false };
-          },
-          { symKey: fillGuardSymbolKey, tok: fillGuardToken },
-          { timeout: 1000 },
-        );
-      } catch {
-        armStatus = { armed: false, mockNoDom: false };
-      }
-      if (!armStatus?.mockNoDom && !armStatus?.armed) {
-        return makeStaleTargetResult("fill", "pre_dispatch_failed", tabRef, page, st);
-      }
-
-      let guardResult = null;
-      dispatched = true;
-      try {
-        await loc.fill(val, { timeout: 2000 });
-      } catch (fillErr) {
-        const msg = String(fillErr?.message || "").toLowerCase();
-        if (
-          msg.includes("cannot type text into input") ||
-          msg.includes("malformed value") ||
-          msg.includes("cannot be filled") ||
-          msg.includes("not an <input>")
-        ) {
-          dispatched = false;
-          return makeStaleTargetResult("fill", "invalid_fill_value", tabRef, page, st);
-        }
-        throw fillErr;
-      } finally {
-        if (armStatus?.armed) {
-          guardResult = await disarmFillGuardAcrossFrames(page, fillGuardToken);
-        }
-      }
-      dispatched = false;
-      if (armStatus?.armed && (!guardResult || guardResult.foreignInput)) {
-        clearActiveObservation();
-        return {
-          ok: false,
-          tabRef,
-          openTabs: [...tabs.keys()],
-          url: (isAuth ? strictAuthOriginPath(page.url()) : sanitizeUrl(page.url(), false)) || null,
-          title: null,
-          observation: isAuth
-            ? "Authenticated browser action dispatch was attempted and its outcome is uncertain; run inspect before retrying."
-            : "Action dispatch was attempted and its outcome is uncertain; run inspect before retrying.",
-          failure: makeFailure("fill: dispatch_uncertain", st),
-          authExpired: false,
-        };
-      }
-      if (guardResult?.stolen && !guardResult?.inputOnTarget) {
-        return makeStaleTargetResult("fill", "focus_drifted", tabRef, page, st);
+        if (fillRes.reason === "document_changed") clearActiveObservation();
+        return makeStaleTargetResult("fill", fillRes.reason, tabRef, page, st);
       }
       st.structuralChangeCount += 1;
       if (!isAuth) pushBounded(st.domChanges, `filled ${elRef}`);
       observeOptions = { expectedTarget: entry };
+    } else if (kind === "fillFields") {
+      if (isAuth) {
+        return {
+          ok: false,
+          tabRef,
+          openTabs: [...tabs.keys()],
+          url: strictAuthOriginPath(page.url()) || null,
+          title: null,
+          observation:
+            "fillFields is only supported on isolated browser sessions; use single-field fill on authenticated sessions.",
+          failure: makeFailure("fillFields: authenticated_not_supported", st),
+          authExpired: false,
+        };
+      }
+      const parsedBatch = validateFillFieldsBatchParam(action.fields);
+      if (!parsedBatch.ok) {
+        return {
+          ok: false,
+          tabRef,
+          openTabs: [...tabs.keys()],
+          url: sanitizeUrl(page.url(), false) || null,
+          title: null,
+          observation: parsedBatch.error,
+          failure: makeFailure("fillFields: invalid_args", st),
+          completedCount: 0,
+          failedIndex: parsedBatch.failedIndex,
+          failedRef: parsedBatch.failedRef,
+          fieldResults: [],
+          authExpired: false,
+        };
+      }
+      const batchFields = parsedBatch.fields;
+      const batchValues = batchFields.map((item) => item.value);
+      const batchPwRefs = new Set();
+      const fieldResults = batchFields.map((item, idx) => ({
+        index: idx,
+        elementRef: item.elementRef,
+        status: "skipped",
+      }));
+      const failBatch = async ({ completedCount, failedIndex, failedRef, reason, preValidation, captureSnapshot }) => {
+        const safeReason =
+          reason === "dispatch_uncertain" || Object.prototype.hasOwnProperty.call(STALE_REASON_MESSAGES, reason)
+            ? reason
+            : "verify_failed";
+        fieldResults[failedIndex] = {
+          index: failedIndex,
+          elementRef: failedRef,
+          status: "failed",
+          reason: safeReason,
+        };
+        if (safeReason === "document_changed" || safeReason === "dispatch_uncertain") {
+          clearActiveObservation();
+        }
+        const detail =
+          safeReason === "dispatch_uncertain"
+            ? "Action dispatch was attempted and its outcome is uncertain; run inspect before retrying."
+            : STALE_REASON_MESSAGES[safeReason];
+        const prefix = preValidation
+          ? `fillFields pre-validation failed at field[${failedIndex}] (${failedRef}): ${detail} No fields were modified.`
+          : `fillFields stopped at field[${failedIndex}] (${failedRef}) after ${completedCount} of ${batchFields.length} field(s): ${detail}`;
+        let url = scrubInputValuesForNoEcho(sanitizeUrl(page.url(), false), batchValues) || null;
+        let title = null;
+        let observation = prefix;
+        if (captureSnapshot && !page.isClosed?.()) {
+          try {
+            const snap = await buildObservation(tabRef, page, {
+              forceFocusDrifted: true,
+              suppressValueSnippetsForRefs: batchPwRefs,
+              redactInputValues: batchValues,
+            });
+            url = snap.url ?? url;
+            title = snap.title ?? null;
+            observation = snap.observation ? `${prefix}\n${snap.observation}` : prefix;
+          } catch {
+            // Do not leave stale focus authorization active if failure snapshot could not be captured.
+            clearActiveObservation();
+          }
+        }
+        return {
+          ok: false,
+          tabRef,
+          openTabs: [...tabs.keys()],
+          url,
+          title,
+          observation,
+          failure: makeFailure(`fillFields[${failedIndex}]: ${safeReason}`, st, [], batchValues),
+          completedCount,
+          failedIndex,
+          failedRef,
+          fieldResults,
+          authExpired: false,
+        };
+      };
+
+      // Phase 1A: Fast static / cached observation pre-validation across EVERY field (zero DOM side-effects).
+      const resolvedItems = [];
+      for (let i = 0; i < batchFields.length; i += 1) {
+        const { elementRef: elRef, value: val } = batchFields[i];
+        const resolved = resolveEntry(tabRef, elRef, st);
+        if (!resolved.ok) {
+          return failBatch({
+            completedCount: 0,
+            failedIndex: i,
+            failedRef: elRef,
+            reason: resolved.reason,
+            preValidation: true,
+            captureSnapshot: false,
+          });
+        }
+        const { obs, entry } = resolved;
+        if (!entry.meta.inMainFrame) {
+          return failBatch({
+            completedCount: 0,
+            failedIndex: i,
+            failedRef: elRef,
+            reason: "iframe_not_allowed",
+            preValidation: true,
+            captureSnapshot: false,
+          });
+        }
+        if (entry.meta.tag === "input" && entry.meta.inputType === "file") {
+          return failBatch({
+            completedCount: 0,
+            failedIndex: i,
+            failedRef: elRef,
+            reason: "file_input_not_allowed",
+            preValidation: true,
+            captureSnapshot: false,
+          });
+        }
+        if (entry.meta.inert) {
+          return failBatch({
+            completedCount: 0,
+            failedIndex: i,
+            failedRef: elRef,
+            reason: "element_inert",
+            preValidation: true,
+            captureSnapshot: false,
+          });
+        }
+        if (entry.meta.disabled || entry.aria.disabled) {
+          return failBatch({
+            completedCount: 0,
+            failedIndex: i,
+            failedRef: elRef,
+            reason: "element_disabled",
+            preValidation: true,
+            captureSnapshot: false,
+          });
+        }
+        if (!entry.meta.editable) {
+          return failBatch({
+            completedCount: 0,
+            failedIndex: i,
+            failedRef: elRef,
+            reason: "element_not_editable",
+            preValidation: true,
+            captureSnapshot: false,
+          });
+        }
+        if (entry.meta.readOnly) {
+          return failBatch({
+            completedCount: 0,
+            failedIndex: i,
+            failedRef: elRef,
+            reason: "element_readonly",
+            preValidation: true,
+            captureSnapshot: false,
+          });
+        }
+        if (entry.meta.tag === "input" && !isValidHtmlConstrainedInputValue(entry.meta.inputType, val)) {
+          return failBatch({
+            completedCount: 0,
+            failedIndex: i,
+            failedRef: elRef,
+            reason: "invalid_fill_value",
+            preValidation: true,
+            captureSnapshot: false,
+          });
+        }
+        if (entry.meta.maxLength >= 0 && val.length > entry.meta.maxLength) {
+          return failBatch({
+            completedCount: 0,
+            failedIndex: i,
+            failedRef: elRef,
+            reason: "maxlength_exceeded",
+            preValidation: true,
+            captureSnapshot: false,
+          });
+        }
+        batchPwRefs.add(entry.pwRef);
+        resolvedItems.push({ elRef, val, obs, entry });
+      }
+
+      // Phase 1B: Live DOM, uniqueness, main-frame, enclosing-record, constrained-value, occlusion
+      // & hover-overlay pre-validation across EVERY entry BEFORE mutating field 0 (`T-1869`, `m-5903`).
+      const hasExplicitMouse = Boolean(
+        page.mouse &&
+          typeof page.mouse.move === "function" &&
+          typeof page.mouse.down === "function" &&
+          typeof page.mouse.up === "function",
+      );
+      const batchVerifyOpts = {
+        requireEditable: true,
+        requireFocused: false,
+        requireActionable: true,
+        requireMainFrame: true,
+        rejectFileInput: true,
+        requireUniqueLocator: true,
+        allowSubmitterDisabledChange: true,
+      };
+      // Phase 1B-1: Read-only live DOM, uniqueness, main-frame, enclosing-record, constrained-value,
+      // and static occlusion sweep across EVERY entry BEFORE moving the pointer (`T-1869`, `m-5903`).
+      const preflightReadOnly = async (i) => {
+        const { elRef, val, obs, entry } = resolvedItems[i];
+        const loc = page.getByRef(entry.pwRef);
+        try {
+          if (typeof loc.scrollIntoViewIfNeeded === "function") {
+            await loc.scrollIntoViewIfNeeded({ timeout: 2000 });
+          }
+        } catch {
+          const vErr = await verifyTargetFresh(page, obs, entry, batchVerifyOpts);
+          return { ok: false, reason: !vErr.ok ? vErr.reason : "pre_dispatch_failed" };
+        }
+        const vLive = await verifyTargetFresh(page, obs, entry, {
+          ...batchVerifyOpts,
+          checkOcclusion: true,
+          probeFillValue: val,
+        });
+        if (!vLive.ok) return { ok: false, reason: vLive.reason };
+        if (vLive.probeFillAccepted === false) return { ok: false, reason: "invalid_fill_value" };
+        if (vLive.maxLength >= 0 && val.length > vLive.maxLength) return { ok: false, reason: "maxlength_exceeded" };
+        if (vLive.occluded) return { ok: false, reason: "overlay_occluded" };
+        return { ok: true, loc, vLive };
+      };
+      for (let i = 0; i < resolvedItems.length; i += 1) {
+        const chk = await preflightReadOnly(i);
+        if (!chk.ok) {
+          return failBatch({
+            completedCount: 0,
+            failedIndex: i,
+            failedRef: resolvedItems[i].elRef,
+            reason: chk.reason,
+            preValidation: true,
+            captureSnapshot: false,
+          });
+        }
+      }
+
+      // Phase 1B-2: Hover-overlay preflight probe across `0..n-1` (only runs after all read-only
+      // checks pass for the whole batch).
+      if (hasExplicitMouse) {
+        for (let i = 0; i < resolvedItems.length; i += 1) {
+          const { elRef, val, obs, entry } = resolvedItems[i];
+          const chk = await preflightReadOnly(i);
+          if (!chk.ok) {
+            return failBatch({
+              completedCount: 0,
+              failedIndex: i,
+              failedRef: elRef,
+              reason: chk.reason,
+              preValidation: true,
+              captureSnapshot: false,
+            });
+          }
+          const { loc, vLive } = chk;
+          if (!vLive.hitPoint || !vLive.topPoint) {
+            return failBatch({
+              completedCount: 0,
+              failedIndex: i,
+              failedRef: elRef,
+              reason: "overlay_occluded",
+              preValidation: true,
+              captureSnapshot: false,
+            });
+          }
+          let boxBeforeHover = null;
+          try {
+            if (typeof loc.boundingBox === "function") {
+              boxBeforeHover = await loc.boundingBox({ timeout: 1000 });
+              if (
+                !boxBeforeHover ||
+                !(boxBeforeHover.width > 0) ||
+                !(boxBeforeHover.height > 0) ||
+                vLive.topPoint.x < boxBeforeHover.x - 1 ||
+                vLive.topPoint.x > boxBeforeHover.x + boxBeforeHover.width + 1 ||
+                vLive.topPoint.y < boxBeforeHover.y - 1 ||
+                vLive.topPoint.y > boxBeforeHover.y + boxBeforeHover.height + 1
+              ) {
+                return failBatch({
+                  completedCount: 0,
+                  failedIndex: i,
+                  failedRef: elRef,
+                  reason: "overlay_occluded",
+                  preValidation: true,
+                  captureSnapshot: false,
+                });
+              }
+            }
+            await page.mouse.move(vLive.topPoint.x, vLive.topPoint.y);
+          } catch {
+            const vErr = await verifyTargetFresh(page, obs, entry, batchVerifyOpts);
+            return failBatch({
+              completedCount: 0,
+              failedIndex: i,
+              failedRef: elRef,
+              reason: !vErr.ok ? vErr.reason : "pre_dispatch_failed",
+              preValidation: true,
+              captureSnapshot: false,
+            });
+          }
+          await page
+            .evaluate(() =>
+              typeof requestAnimationFrame === "function"
+                ? new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+                : undefined,
+            )
+            .catch(() => {});
+          const postHover = await verifyTargetFresh(page, obs, entry, {
+            ...batchVerifyOpts,
+            checkOcclusion: true,
+            expectedHitPoint: vLive.hitPoint,
+            expectedTopPoint: vLive.topPoint,
+            probeFillValue: val,
+          });
+          if (!postHover.ok) {
+            return failBatch({
+              completedCount: 0,
+              failedIndex: i,
+              failedRef: elRef,
+              reason: postHover.reason,
+              preValidation: true,
+              captureSnapshot: false,
+            });
+          }
+          if (postHover.probeFillAccepted === false) {
+            return failBatch({
+              completedCount: 0,
+              failedIndex: i,
+              failedRef: elRef,
+              reason: "invalid_fill_value",
+              preValidation: true,
+              captureSnapshot: false,
+            });
+          }
+          if (postHover.occluded) {
+            return failBatch({
+              completedCount: 0,
+              failedIndex: i,
+              failedRef: elRef,
+              reason: "overlay_occluded",
+              preValidation: true,
+              captureSnapshot: false,
+            });
+          }
+          if (postHover.maxLength >= 0 && val.length > postHover.maxLength) {
+            return failBatch({
+              completedCount: 0,
+              failedIndex: i,
+              failedRef: elRef,
+              reason: "maxlength_exceeded",
+              preValidation: true,
+              captureSnapshot: false,
+            });
+          }
+          if (boxBeforeHover && typeof loc.boundingBox === "function") {
+            const afterBox = await loc.boundingBox({ timeout: 1000 }).catch(() => null);
+            if (
+              !afterBox ||
+              Math.abs(afterBox.x - boxBeforeHover.x) > 1 ||
+              Math.abs(afterBox.y - boxBeforeHover.y) > 1 ||
+              Math.abs(afterBox.width - boxBeforeHover.width) > 1 ||
+              Math.abs(afterBox.height - boxBeforeHover.height) > 1
+            ) {
+              return failBatch({
+                completedCount: 0,
+                failedIndex: i,
+                failedRef: elRef,
+                reason: "overlay_occluded",
+                preValidation: true,
+                captureSnapshot: false,
+              });
+            }
+          }
+        }
+      }
+
+      // Phase 1C: Final read-only preflight confirmation sweep across `0..n-1` AFTER all hover
+      // probes finish and BEFORE Phase 2 writes field 0 (no pointer movement). Catches later
+      // hover/scroll handlers mutating earlier fields (e.g. `C.onmouseenter` disabling `B`, `m-5903`).
+      if (resolvedItems.length > 1) {
+        for (let i = 0; i < resolvedItems.length; i += 1) {
+          const chk = await preflightReadOnly(i);
+          if (!chk.ok) {
+            return failBatch({
+              completedCount: 0,
+              failedIndex: i,
+              failedRef: resolvedItems[i].elRef,
+              reason: chk.reason,
+              preValidation: true,
+              captureSnapshot: false,
+            });
+          }
+        }
+      }
+
+      // Phase 2: Ordered native Playwright execution (`0..n-1`), stopping immediately on first failure.
+      let completedCount = 0;
+      for (let k = 0; k < resolvedItems.length; k += 1) {
+        const { elRef, val, obs, entry } = resolvedItems[k];
+        const stepRes = await executeNativeVerifiedFill(
+          page,
+          obs,
+          entry,
+          val,
+          {
+            requireMainFrame: true,
+            rejectFileInput: true,
+            requireUniqueLocator: true,
+            allowSubmitterDisabledChange: true,
+            checkOcclusion: true,
+            enforceMaxLength: true,
+            scrollBeforeVerify: true,
+            probeFillValue: val,
+            verifyEditOutcome: true,
+          },
+          (v) => {
+            dispatched = v;
+          },
+        );
+        if (!stepRes.ok) {
+          if (
+            stepRes.observedSlice &&
+            typeof stepRes.observedSlice.start === "number" &&
+            typeof stepRes.observedSlice.len === "number" &&
+            stepRes.observedSlice.start >= 0 &&
+            stepRes.observedSlice.len >= 3
+          ) {
+            const normVal = entry.meta.tag === "textarea" ? val.replace(/\r\n?/g, "\n") : val;
+            const derived = normVal.slice(
+              stepRes.observedSlice.start,
+              stepRes.observedSlice.start + stepRes.observedSlice.len,
+            );
+            if (derived.trim().length >= 3) {
+              batchValues.push(derived);
+            }
+          }
+          if (completedCount > 0) {
+            st.structuralChangeCount += 1;
+          }
+          return failBatch({
+            completedCount,
+            failedIndex: k,
+            failedRef: elRef,
+            reason: stepRes.reason,
+            preValidation: false,
+            captureSnapshot: !stepRes.uncertain,
+          });
+        }
+        fieldResults[k] = { index: k, elementRef: elRef, status: "filled" };
+        completedCount += 1;
+        pushBounded(st.domChanges, `filled ${elRef}`);
+      }
+
+      st.structuralChangeCount += 1;
+      const lastEntry = resolvedItems[resolvedItems.length - 1].entry;
+      const freshObs = await buildObservation(tabRef, page, {
+        expectedTarget: lastEntry,
+        suppressValueSnippetsForRefs: batchPwRefs,
+        redactInputValues: batchValues,
+      });
+      return {
+        ok: true,
+        ...freshObs,
+        failure: null,
+        completedCount,
+        fieldResults,
+        authExpired: false,
+      };
     } else if (kind === "press") {
       const elRef = action.element_ref ?? action.elementRef ?? null;
       const parsedKey = parseKeyChord(action.key);
@@ -3160,7 +4167,7 @@ async function handlePerform(params) {
     const safeUrl = (isAuth ? strictAuthOriginPath(page.url()) : sanitizeUrl(page.url(), false)) || null;
     if (dispatched) {
       clearActiveObservation();
-      const safeStep = ["open", "inspect", "click", "fill", "press", "wait", "selectTab", "closeTab"].includes(kind)
+      const safeStep = ["open", "inspect", "click", "fill", "fillFields", "press", "wait", "selectTab", "closeTab"].includes(kind)
         ? kind
         : "action";
       return {
@@ -3177,7 +4184,7 @@ async function handlePerform(params) {
       };
     }
     if (isAuth) {
-      const safeStep = ["open", "inspect", "click", "fill", "press", "wait", "selectTab", "closeTab"].includes(kind)
+      const safeStep = ["open", "inspect", "click", "fill", "fillFields", "press", "wait", "selectTab", "closeTab"].includes(kind)
         ? kind
         : "action";
       return {
