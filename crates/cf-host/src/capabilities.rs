@@ -3988,8 +3988,8 @@ fi
 exit 1
 "#,
                 log = ad_invoked.display(),
-                os = std::env::consts::OS,
-                arch = std::env::consts::ARCH,
+                os = identity.os,
+                arch = identity.arch,
             ),
         );
         write_reviewed_manifest(&ad_bin);
@@ -4042,8 +4042,8 @@ fi
 exit 1
 "#,
                 log = ad_invoked.display(),
-                os = std::env::consts::OS,
-                arch = std::env::consts::ARCH,
+                os = identity.os,
+                arch = identity.arch,
             ),
         );
         write_reviewed_manifest(&ad_bin);
