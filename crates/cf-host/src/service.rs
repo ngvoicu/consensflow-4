@@ -640,7 +640,7 @@ enum StopError {
 enum SpawnedHost {
     Child(std::process::Child),
     #[cfg(windows)]
-    WmiPid(u32),
+    Wmi(WmiProcess),
 }
 
 impl SpawnedHost {
@@ -648,7 +648,7 @@ impl SpawnedHost {
         match self {
             Self::Child(child) => child.id(),
             #[cfg(windows)]
-            Self::WmiPid(pid) => *pid,
+            Self::Wmi(proc) => proc.pid,
         }
     }
 
@@ -660,7 +660,7 @@ impl SpawnedHost {
                 Err(err) => Some(format!("process state unknown ({err})")),
             },
             #[cfg(windows)]
-            Self::WmiPid(pid) => windows_pid_exit_reason(*pid),
+            Self::Wmi(proc) => proc.check_exited(),
         }
     }
 
@@ -679,7 +679,7 @@ impl SpawnedHost {
                 child.wait().is_ok()
             }
             #[cfg(windows)]
-            Self::WmiPid(pid) => windows_terminate_and_confirm_dead(*pid),
+            Self::Wmi(proc) => proc.terminate_and_confirm_dead(),
         }
     }
 
@@ -687,65 +687,127 @@ impl SpawnedHost {
         match self {
             Self::Child(child) => std::mem::forget(child),
             #[cfg(windows)]
-            Self::WmiPid(_) => {}
+            Self::Wmi(proc) => drop(proc),
         }
     }
 }
 
 #[cfg(windows)]
-fn windows_pid_exit_reason(pid: u32) -> Option<String> {
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER};
-    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+struct WmiProcess {
+    pid: u32,
+    /// Owned process handle opened immediately after `Win32_Process::Create` (closed on `Drop`).
+    /// `None` if handle acquisition failed at spawn or after exit was observed; we NEVER reopen
+    /// a bare PID later so a reused PID can never cause termination of an unrelated process.
+    handle: Option<std::os::windows::io::OwnedHandle>,
+    exited: bool,
+    exit_reason: Option<String>,
+}
 
+#[cfg(windows)]
+impl WmiProcess {
     const STILL_ACTIVE: u32 = 259;
 
-    // SAFETY: Win32 handle is validated non-null and always closed via `CloseHandle`.
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            let err = GetLastError();
-            return if err == ERROR_INVALID_PARAMETER {
-                Some("exited".to_owned())
-            } else {
-                Some(format!("process state unknown (Win32 error {err})"))
+    fn from_spawned_pid(pid: u32) -> Self {
+        use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_INVALID_PARAMETER};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        };
+
+        // SAFETY: `OpenProcess` returns NULL on error or a new process handle we immediately wrap
+        // in `OwnedHandle` so `CloseHandle` is always called on drop.
+        let raw =
+            unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
+        if raw.is_null() {
+            // SAFETY: reads thread-local error set by `OpenProcess`.
+            let err = unsafe { GetLastError() };
+            if err == ERROR_INVALID_PARAMETER {
+                return Self { pid, handle: None, exited: true, exit_reason: Some("exited".to_owned()) };
+            }
+            return Self {
+                pid,
+                handle: None,
+                exited: false,
+                exit_reason: Some(format!("process handle unavailable at spawn (Win32 error {err})")),
             };
         }
+        // SAFETY: `raw` is a valid non-null owned process handle returned by `OpenProcess`.
+        let owned = unsafe { OwnedHandle::from_raw_handle(raw) };
         let mut code: u32 = 0;
-        let ok = GetExitCodeProcess(handle, &mut code);
-        let err = GetLastError();
-        let _ = CloseHandle(handle);
-        if ok == 0 {
-            Some(format!("process state unknown (Win32 error {err})"))
-        } else if code == STILL_ACTIVE {
-            None
-        } else {
-            Some(format!("exited (code {code})"))
+        // SAFETY: `owned` is a valid open handle with `PROCESS_QUERY_LIMITED_INFORMATION`.
+        let ok = unsafe { GetExitCodeProcess(owned.as_raw_handle(), &mut code) };
+        if ok != 0 && code != Self::STILL_ACTIVE {
+            return Self { pid, handle: None, exited: true, exit_reason: Some(format!("exited (code {code})")) };
         }
+        Self { pid, handle: Some(owned), exited: false, exit_reason: None }
     }
-}
 
-#[cfg(windows)]
-fn windows_terminate_and_confirm_dead(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    };
+    fn check_exited(&mut self) -> Option<String> {
+        use std::os::windows::io::AsRawHandle as _;
 
-    const STILL_ACTIVE: u32 = 259;
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::System::Threading::GetExitCodeProcess;
 
-    // SAFETY: Win32 handle is validated non-null and always closed via `CloseHandle`.
-    unsafe {
-        let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid);
-        if handle.is_null() {
-            return GetLastError() == ERROR_INVALID_PARAMETER;
+        if self.exited {
+            return Some(self.exit_reason.clone().unwrap_or_else(|| "exited".to_owned()));
         }
-        let _ = TerminateProcess(handle, 1);
-        let waited = WaitForSingleObject(handle, 2_000);
-        let mut code: u32 = STILL_ACTIVE;
-        let got_code = GetExitCodeProcess(handle, &mut code) != 0;
-        let _ = CloseHandle(handle);
-        waited == WAIT_OBJECT_0 || (got_code && code != STILL_ACTIVE)
+        let Some(handle) = self.handle.as_ref() else {
+            return Some(self.exit_reason.clone().unwrap_or_else(|| "process handle unavailable".to_owned()));
+        };
+        let mut code: u32 = 0;
+        // SAFETY: `handle` is an owned process handle with `PROCESS_QUERY_LIMITED_INFORMATION`.
+        let ok = unsafe { GetExitCodeProcess(handle.as_raw_handle(), &mut code) };
+        if ok == 0 {
+            // SAFETY: reads thread-local error set by `GetExitCodeProcess`.
+            let err = unsafe { GetLastError() };
+            return Some(format!("process state unknown (Win32 error {err})"));
+        }
+        if code == Self::STILL_ACTIVE {
+            return None;
+        }
+        self.exited = true;
+        self.handle = None;
+        let reason = format!("exited (code {code})");
+        self.exit_reason = Some(reason.clone());
+        Some(reason)
+    }
+
+    fn terminate_and_confirm_dead(&mut self) -> bool {
+        use std::os::windows::io::AsRawHandle as _;
+
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, TerminateProcess, WaitForSingleObject};
+
+        if self.exited {
+            return true;
+        }
+        let Some(handle) = self.handle.as_ref() else {
+            // Never open or terminate by bare PID when handle acquisition failed at spawn.
+            return false;
+        };
+        let mut code: u32 = Self::STILL_ACTIVE;
+        // SAFETY: `handle` is our pinned owned process handle.
+        if unsafe { GetExitCodeProcess(handle.as_raw_handle(), &mut code) } != 0 && code != Self::STILL_ACTIVE {
+            self.exited = true;
+            self.exit_reason = Some(format!("exited (code {code})"));
+            self.handle = None;
+            return true;
+        }
+        // SAFETY: `handle` is our pinned owned process handle with `PROCESS_TERMINATE` and `PROCESS_SYNCHRONIZE`.
+        unsafe {
+            let _ = TerminateProcess(handle.as_raw_handle(), 1);
+            let waited = WaitForSingleObject(handle.as_raw_handle(), 2_000);
+            code = Self::STILL_ACTIVE;
+            let got_code = GetExitCodeProcess(handle.as_raw_handle(), &mut code) != 0;
+            if waited == WAIT_OBJECT_0 || (got_code && code != Self::STILL_ACTIVE) {
+                self.exited = true;
+                self.exit_reason = Some(format!("exited (code {code})"));
+                self.handle = None;
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -1147,7 +1209,7 @@ fn spawn_detached_host(
         // and can remain bound to sshd's Job Object. WMI spawns cleanly via WmiPrvSE with zero
         // inherited handles and outside any SSH Job Object while returning the spawned PID.
         if let Ok(pid) = spawn_windows_wmi_host(host_bin, cf4_bin, cf_home, socket) {
-            return Ok(SpawnedHost::WmiPid(pid));
+            return Ok(SpawnedHost::Wmi(WmiProcess::from_spawned_pid(pid)));
         }
         use std::os::windows::process::CommandExt as _;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -1258,6 +1320,48 @@ async fn wait_for_hello(
     }
 }
 
+/// Reads the kernel-verified peer process ID on a locally connected IPC stream
+/// (`LOCAL_PEEREPID` on macOS, `SO_PEERCRED` on Linux, `GetNamedPipeServerProcessId` on Windows).
+fn connected_peer_pid(stream: &crate::wire::Connected) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        stream
+            .peer_cred()
+            .ok()
+            .and_then(|cred| cred.pid())
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|&pid| pid != 0)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle as _;
+
+        let mut pid: u32 = 0;
+        // SAFETY: `stream` is an open named pipe client handle that outlives this call.
+        let ok =
+            unsafe { windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId(stream.as_raw_handle(), &mut pid) };
+        (ok != 0 && pid != 0).then_some(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = stream;
+        None
+    }
+}
+
+async fn connect_any_with_peer_pid(
+    socket: &Path,
+    client_name: &str,
+) -> Result<(crate::session::HostSession, HostResponse, Option<u32>), ClientError> {
+    let stream = crate::wire::connect(socket).await?;
+    let peer_pid = connected_peer_pid(&stream);
+    let (session, reply) =
+        crate::session::HostSession::from_stream_any(stream, crate::session::HelloOptions::local(client_name))
+            .await
+            .map_err(ClientError::from)?;
+    Ok((session, reply, peer_pid))
+}
+
 struct RollbackExpectation<'a> {
     prev_pid: u32,
     failed_candidate_version: &'a str,
@@ -1267,9 +1371,21 @@ struct RollbackExpectation<'a> {
     observed_candidate_boot_ids: &'a [String],
 }
 
-fn verify_rollback_reply(reply: &HostResponse, expect: &RollbackExpectation<'_>) -> Result<(), String> {
+fn verify_rollback_reply(
+    reply: &HostResponse,
+    peer_pid: Option<u32>,
+    expect: &RollbackExpectation<'_>,
+) -> Result<(), String> {
     if expect.candidate_still_alive {
         return Err("failed candidate process is still alive; cannot confirm previous host recovery".to_owned());
+    }
+    if let Some(pid) = peer_pid {
+        if pid != expect.prev_pid {
+            return Err(format!(
+                "rollback probe answered by IPC peer pid {pid} instead of spawned previous host pid {}",
+                expect.prev_pid
+            ));
+        }
     }
     match reply {
         HostResponse::Hello { .. } => {
@@ -1285,26 +1401,44 @@ fn verify_rollback_reply(reply: &HostResponse, expect: &RollbackExpectation<'_>)
             if expect.candidate_pid.is_some_and(|cid| info.host_pid == cid) {
                 return Err(format!("rollback probe answered by failed candidate pid {}", info.host_pid));
             }
-            if info.host_version == expect.failed_candidate_version {
-                return Err(format!("rollback probe reported failed candidate version {:?}", info.host_version));
-            }
-            if let Some(prior_ver) = expect.prior_version {
-                if info.host_version != prior_ver {
-                    return Err(format!(
-                        "rollback probe reported version {:?}, expected previous version {:?}",
-                        info.host_version, prior_ver
-                    ));
-                }
-            }
             if info.boot_id.trim().is_empty() {
                 return Err("rollback probe reported empty boot_id".to_owned());
             }
             if expect.observed_candidate_boot_ids.iter().any(|b| b == &info.boot_id) {
                 return Err(format!("rollback probe reported failed candidate boot_id {:?}", info.boot_id));
             }
+            match expect.prior_version {
+                Some(prior_ver) => {
+                    if info.host_version != prior_ver {
+                        return Err(format!(
+                            "rollback probe reported version {:?}, expected previous version {:?}",
+                            info.host_version, prior_ver
+                        ));
+                    }
+                }
+                None => {
+                    // When prior version was unknown and kernel peer PID could not confirm this
+                    // is our spawned previous host process, reject a response matching the failed
+                    // candidate's version conservatively. When peer_pid == Some(prev_pid), accept
+                    // cleanly (including same-version rollbacks).
+                    if peer_pid != Some(expect.prev_pid) && info.host_version == expect.failed_candidate_version {
+                        return Err(format!(
+                            "rollback probe reported failed candidate version {:?} without confirmed IPC peer pid",
+                            info.host_version
+                        ));
+                    }
+                }
+            }
             Ok(())
         }
         HostResponse::Error { code, .. } if code == HostErrorCode::ProtocolMismatch.as_str() => {
+            if peer_pid != Some(expect.prev_pid) {
+                return Err(format!(
+                    "rollback probe returned protocol-mismatch from unconfirmed IPC peer {peer_pid:?} \
+                     (expected pid {})",
+                    expect.prev_pid
+                ));
+            }
             if expect.prior_version.is_some() {
                 return Err(
                     "rollback probe returned protocol-mismatch, but previous host previously spoke a compatible protocol"
@@ -1334,13 +1468,14 @@ async fn wait_for_previous_host_serving(
             return Err(last_probe_err);
         }
         let probe_wait = remaining.min(Duration::from_secs(2));
-        match tokio::time::timeout(probe_wait, HostClient::connect_any(socket, "stage-activate-rollback-probe")).await {
-            Ok(Ok((client, reply))) => {
-                drop(client);
+        match tokio::time::timeout(probe_wait, connect_any_with_peer_pid(socket, "stage-activate-rollback-probe")).await
+        {
+            Ok(Ok((session, reply, peer_pid))) => {
+                drop(session);
                 if let Some(exited) = prev_proc.check_exited() {
                     return Err(format!("previous host {exited} while probing rollback socket"));
                 }
-                match verify_rollback_reply(&reply, expect) {
+                match verify_rollback_reply(&reply, peer_pid, expect) {
                     Ok(()) => return Ok(()),
                     Err(why) => last_probe_err = why,
                 }
@@ -2040,6 +2175,124 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage_activate_rejects_different_pid_protocol_mismatch_on_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = MockHostGuard::new(tmp.path());
+        let cf_home = tmp.path().join("h");
+        let socket = cf_home.join("host.sock");
+        let prev_dir = cf_home.join("r/prev");
+        let bad_dir = cf_home.join("r/bad");
+        let rogue_old_dir = cf_home.join("r/rogue-old-proto");
+
+        // No prior running host (`prior_version = None`). Previous binary stays alive without
+        // binding (simulating a slow/blocked start), while a different process binds `host.sock`
+        // 80ms after `current` returns to `prev` and answers `protocol-mismatch`.
+        write_exec(&prev_dir.join("cf-host"), "#!/bin/sh\nexec sleep 10\n");
+        write_dummy_cf4(&prev_dir);
+        set_current_release(&cf_home, &prev_dir).unwrap();
+
+        write_exec(&bad_dir.join("cf-host"), "#!/bin/sh\nexit 1\n");
+        write_dummy_cf4(&bad_dir);
+        write_mock_host(&rogue_old_dir, "4.0.0-old", "auto", "old-protocol", guard.pidfile());
+
+        let watch_home = cf_home.clone();
+        let watch_prev = prev_dir.clone();
+        let watch_bad = bad_dir.clone();
+        let watch_rogue = rogue_old_dir.clone();
+        let watch_sock = socket.clone();
+        let rogue_task = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let mut saw_bad = false;
+            while tokio::time::Instant::now() < deadline {
+                let cur = read_current_release(&watch_home);
+                if cur.as_deref() == Some(watch_bad.as_path()) {
+                    saw_bad = true;
+                } else if saw_bad && cur.as_deref() == Some(watch_prev.as_path()) {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let (host_bin, cf4_bin) = release_binaries(&watch_rogue);
+                    if let Ok(proc) = spawn_detached_host(&host_bin, &cf4_bin, &watch_home, &watch_sock) {
+                        proc.detach();
+                    }
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        let err = stage_activate(&cf_home, &bad_dir, "4.0.0-new", Duration::from_millis(600)).await.unwrap_err();
+        rogue_task.abort();
+        assert!(
+            matches!(err, ServiceError::RollbackPointerOnly { .. }),
+            "different-PID protocol-mismatch responder must report RollbackPointerOnly, not RolledBack: {err:?}"
+        );
+        assert!(err.to_string().contains("IPC peer pid"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage_activate_preserves_serving_previous_host_on_same_version_rollback() {
+        // Case 1: Prior host was running `4.0.0-alpha.38`, stage-activate expects `4.0.0-alpha.38`,
+        // candidate fails (`exit 1`). Restored `4.0.0-alpha.38` host must be confirmed RolledBack
+        // and stay alive/serving (never killed by blanket `host_version == expected_version` check).
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let guard = MockHostGuard::new(tmp.path());
+            let cf_home = tmp.path().join("h");
+            let socket = cf_home.join("host.sock");
+            let prev_dir = cf_home.join("r/prev");
+            let bad_dir = cf_home.join("r/bad");
+
+            write_mock_host(&prev_dir, "4.0.0-alpha.38", "auto", "hello", guard.pidfile());
+            set_current_release(&cf_home, &prev_dir).unwrap();
+            let before = start_mock_host(&prev_dir, &cf_home, &socket).await.expect("prev hello");
+
+            write_exec(&bad_dir.join("cf-host"), "#!/bin/sh\nexit 1\n");
+            write_dummy_cf4(&bad_dir);
+
+            let err =
+                stage_activate(&cf_home, &bad_dir, "4.0.0-alpha.38", Duration::from_millis(600)).await.unwrap_err();
+            assert!(
+                matches!(err, ServiceError::RolledBack { .. }),
+                "same-version rollback with serving previous host must confirm RolledBack: {err:?}"
+            );
+            assert_eq!(read_current_release(&cf_home).as_deref(), Some(prev_dir.as_path()));
+
+            let (_client, reply) = HostClient::connect(&socket, "verify-same-ver-alive").await.unwrap();
+            let restored = HostHelloInfo::from_response(&reply).unwrap();
+            assert_eq!(restored.host_version, "4.0.0-alpha.38");
+            assert_ne!(restored.boot_id, before.boot_id);
+        }
+
+        // Case 2: No prior running host (`prior_version = None`), same-version rollback (`4.0.0-alpha.38`).
+        // Kernel IPC peer PID confirms the responder is the spawned previous host, so it stays alive.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let guard = MockHostGuard::new(tmp.path());
+            let cf_home = tmp.path().join("h");
+            let socket = cf_home.join("host.sock");
+            let prev_dir = cf_home.join("r/prev");
+            let bad_dir = cf_home.join("r/bad");
+
+            write_mock_host(&prev_dir, "4.0.0-alpha.38", "auto", "hello", guard.pidfile());
+            set_current_release(&cf_home, &prev_dir).unwrap();
+
+            write_exec(&bad_dir.join("cf-host"), "#!/bin/sh\nexit 1\n");
+            write_dummy_cf4(&bad_dir);
+
+            let err =
+                stage_activate(&cf_home, &bad_dir, "4.0.0-alpha.38", Duration::from_millis(600)).await.unwrap_err();
+            assert!(
+                matches!(err, ServiceError::RolledBack { .. }),
+                "same-version rollback with confirmed peer PID must confirm RolledBack: {err:?}"
+            );
+            let (_client, reply) = HostClient::connect(&socket, "verify-same-ver-no-prior").await.unwrap();
+            let restored = HostHelloInfo::from_response(&reply).unwrap();
+            assert_eq!(restored.host_version, "4.0.0-alpha.38");
+        }
+    }
+
     #[test]
     fn verify_rollback_reply_enforces_process_version_boot_and_protocol_rules() {
         use cf_proto::{MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
@@ -2074,32 +2327,54 @@ mod tests {
             observed_candidate_boot_ids: &observed_boots,
         };
 
-        // Matching spawned PID, prior version, fresh boot ID -> accepted.
-        assert!(verify_rollback_reply(&make_hello(200, "4.0.0-prev", "boot-restored"), &base).is_ok());
+        // Matching spawned PID, IPC peer PID, prior version, fresh boot ID -> accepted.
+        assert!(verify_rollback_reply(&make_hello(200, "4.0.0-prev", "boot-restored"), Some(200), &base).is_ok());
+
+        // Spoofed JSON host_pid with mismatched kernel IPC peer PID -> rejected.
+        assert!(verify_rollback_reply(&make_hello(200, "4.0.0-prev", "boot-restored"), Some(300), &base).is_err());
+
+        // Same-version rollback (`prior_version == failed_candidate_version`) with confirmed prev_pid -> accepted.
+        let same_ver = RollbackExpectation {
+            failed_candidate_version: "4.0.0-alpha.38",
+            prior_version: Some("4.0.0-alpha.38"),
+            ..base
+        };
+        assert!(
+            verify_rollback_reply(&make_hello(200, "4.0.0-alpha.38", "boot-restored"), Some(200), &same_ver).is_ok()
+        );
 
         // Candidate still alive -> rejects both Hello and protocol-mismatch.
         let alive_cand = RollbackExpectation { candidate_still_alive: true, ..base };
-        assert!(verify_rollback_reply(&make_hello(200, "4.0.0-prev", "boot-restored"), &alive_cand).is_err());
-        assert!(
-            verify_rollback_reply(&proto_mismatch, &RollbackExpectation { prior_version: None, ..alive_cand }).is_err()
-        );
+        assert!(verify_rollback_reply(&make_hello(200, "4.0.0-prev", "boot-restored"), Some(200), &alive_cand).is_err());
+        assert!(verify_rollback_reply(
+            &proto_mismatch,
+            Some(200),
+            &RollbackExpectation { prior_version: None, ..alive_cand }
+        )
+        .is_err());
 
         // Different PID -> rejected.
-        assert!(verify_rollback_reply(&make_hello(300, "4.0.0-prev", "boot-restored"), &base).is_err());
+        assert!(verify_rollback_reply(&make_hello(300, "4.0.0-prev", "boot-restored"), Some(300), &base).is_err());
 
-        // Failed candidate version -> rejected even without prior_version.
+        // Without prior_version: confirmed peer_pid accepts same-version; unconfirmed peer_pid rejects failed candidate version.
         let no_prior = RollbackExpectation { prior_version: None, ..base };
-        assert!(verify_rollback_reply(&make_hello(200, "4.0.0-new", "boot-restored"), &no_prior).is_err());
+        assert!(verify_rollback_reply(&make_hello(200, "4.0.0-new", "boot-restored"), Some(200), &no_prior).is_ok());
+        assert!(verify_rollback_reply(&make_hello(200, "4.0.0-new", "boot-restored"), None, &no_prior).is_err());
 
         // Wrong version vs known prior_version -> rejected.
-        assert!(verify_rollback_reply(&make_hello(200, "4.0.0-other", "boot-restored"), &base).is_err());
+        assert!(verify_rollback_reply(&make_hello(200, "4.0.0-new", "boot-restored"), Some(200), &base).is_err());
+        assert!(verify_rollback_reply(&make_hello(200, "4.0.0-other", "boot-restored"), Some(200), &base).is_err());
 
-        // Candidate boot_id -> rejected.
-        assert!(verify_rollback_reply(&make_hello(200, "4.0.0-prev", "boot-candidate"), &base).is_err());
+        // Candidate boot_id -> rejected even on same-version rollback.
+        assert!(
+            verify_rollback_reply(&make_hello(200, "4.0.0-alpha.38", "boot-candidate"), Some(200), &same_ver).is_err()
+        );
 
-        // protocol-mismatch rejected when prior host spoke compatible protocol; accepted when not.
-        assert!(verify_rollback_reply(&proto_mismatch, &base).is_err());
-        assert!(verify_rollback_reply(&proto_mismatch, &no_prior).is_ok());
+        // protocol-mismatch requires confirmed IPC peer_pid == prev_pid AND no compatible prior_version.
+        assert!(verify_rollback_reply(&proto_mismatch, Some(200), &base).is_err());
+        assert!(verify_rollback_reply(&proto_mismatch, Some(300), &no_prior).is_err());
+        assert!(verify_rollback_reply(&proto_mismatch, None, &no_prior).is_err());
+        assert!(verify_rollback_reply(&proto_mismatch, Some(200), &no_prior).is_ok());
     }
 
     #[test]
