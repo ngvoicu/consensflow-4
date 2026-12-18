@@ -1,10 +1,11 @@
 //! Per-host capability settings (`Browser Use` / `Computer Use`), read-only 6-harness config
-//! scanning, zero-cost local `Verify` probes, and 12-row status view (`BCU-07` — Stream A Track 1).
+//! scanning, zero-cost local `Verify` probes, browser runtime provisioning, and 12-row status view
+//! (`BCU-07` — Stream A Track 1, `m-5361`).
 //!
-//! `server.rs` delegates `HostRequest::HostCapabilitiesGet`, `HostCapabilitiesSet`, and
-//! `HostCapabilitiesVerify` directly here. Every status row and every terminal launch calls the
-//! exact same pure [`cf_harness::capabilities::plan_harness_capabilities`] function so Settings
-//! and launches can never disagree.
+//! `server.rs` delegates `HostRequest::HostCapabilitiesGet`, `HostCapabilitiesSet`,
+//! `HostCapabilitiesVerify`, and `HostBrowserProvision` directly here. Every status row and every
+//! terminal launch calls the exact same pure [`cf_harness::capabilities::plan_harness_capabilities`]
+//! function so Settings and launches can never disagree.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Read as _, Write as _};
@@ -14,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use cf_base::env::Env;
 use cf_base::time::{Clock as _, SystemClock};
+use cf_engine::BoardError;
 use cf_harness::capabilities::{
     classify_mcp_server, combined_fingerprint, plan_harness_capabilities, scan_harness_config, CapabilityEngineState,
     CompetingServerKind, DesktopSessionKind, EngineReadiness, HarnessCapabilityPlan, HarnessConfigScan, MachineFacts,
@@ -21,23 +23,26 @@ use cf_harness::capabilities::{
 };
 use cf_process::{Heard, Program};
 use cf_proto::{
-    CapabilityKind, CapabilityMode, HarnessEffectiveIntegration, HostCapabilitiesSettings, HostCapabilitiesView,
-    HostErrorCode, HostRequest, HostResponse,
+    BrowserRuntimeState, BrowserRuntimeStatusView, CapabilityKind, CapabilityMode, HarnessEffectiveIntegration,
+    HostCapabilitiesSettings, HostCapabilitiesView, HostErrorCode, HostRequest, HostResponse,
 };
 use serde_json::Value;
 
 use crate::board::{BoardRuntime, LaunchedCapabilities};
-use crate::browser::{BrowserEngine as _, BrowserEngineProbe, PlaywrightLibraryEngine};
+use crate::browser::{BrowserEngineProbe, BrowserProvisionError, BrowserService, ProvisionLockGuard};
 use crate::history::Folders;
 use crate::server::HostIdentity;
 
 /// Strict upper bound for any single local zero-cost `Verify` subprocess probe.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// In-memory cache of the most recent local `HostCapabilitiesVerify` run on this host.
+/// In-memory result of the most recent local `HostCapabilitiesVerify` (or successful
+/// `HostBrowserProvision`) run on this host.
 ///
-/// Cleared on host restart (never persisted), settings change, config/binary fingerprint change,
-/// or browser engine readiness change.
+/// Used only while the settings revision, host fingerprint (harness configs and binaries, browser
+/// runtime files and status), and browser engine state still match the host's, and cleared when
+/// they no longer do. Replaced by the next Verify or provisioning; also cleared on host restart
+/// (never persisted), settings change, or a failed provisioning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VerifiedCapabilitiesCache {
     pub(crate) revision: u64,
@@ -45,7 +50,7 @@ pub(crate) struct VerifiedCapabilitiesCache {
     pub(crate) per_harness_fingerprints: BTreeMap<String, String>,
     pub(crate) browser_engine_state: String,
     /// Disposable engine self-test probe outcome recorded during `Verify` when `BrowserUse` is
-    /// `ConsensFlow` (`None` when `BrowserUse` is `Native` and no self-test was run).
+    /// `ConsensFlow`, or by provisioning (`None` when `BrowserUse` is `Native` and no self-test ran).
     pub(crate) browser_self_test: Option<BrowserEngineProbe>,
     pub(crate) verified_at_ms: u64,
     pub(crate) probe_outcomes: BTreeMap<String, SurfaceProbeOutcome>,
@@ -137,33 +142,28 @@ pub(crate) fn browser_engine_state_key(probe: &BrowserEngineProbe, runtime_finge
 }
 
 /// Maps the local [`BrowserEngineProbe`] and desktop session facts into the planner's
-/// [`EngineReadiness`].
-///
-/// Computer Use honestly reports `UnsupportedMachine` on headless/Session 0 hosts and
-/// `EngineMissing` on interactive hosts in `alpha.35` — never falsely claiming `Working`.
+/// [`EngineReadiness`] for a member launch, which acts on readiness alone.
 pub(crate) fn engine_readiness(
     os: &str,
     env: &Env,
     browser_probe: &BrowserEngineProbe,
     browser_self_test_passed: bool,
 ) -> EngineReadiness {
-    let browser = if browser_probe.available {
-        CapabilityEngineState::Ready
-    } else {
-        let detail = browser_probe
-            .detail
-            .clone()
-            .unwrap_or_else(|| "ConsensFlow browser engine is not installed on this host.".to_owned());
-        let lower = detail.to_ascii_lowercase();
-        let is_browser_binary_missing =
-            (lower.contains("chromium") || lower.contains("browser binary")) && !lower.contains("not configured");
-        if is_browser_binary_missing {
-            CapabilityEngineState::BrowserMissing { detail: detail.clone(), install_hint: Some(detail) }
-        } else {
-            CapabilityEngineState::EngineMissing { detail }
-        }
-    };
+    runtime_engine_readiness(os, env, browser_probe, None, browser_self_test_passed)
+}
 
+/// [`engine_readiness`], with an unavailable browser engine explained by the host's browser
+/// `runtime` status when it is known (see [`browser_engine_state`]).
+///
+/// Computer Use honestly reports `UnsupportedMachine` on headless/Session 0 hosts and
+/// `EngineMissing` on interactive hosts in `alpha.35` — never falsely claiming `Working`.
+fn runtime_engine_readiness(
+    os: &str,
+    env: &Env,
+    browser_probe: &BrowserEngineProbe,
+    runtime: Option<&BrowserRuntimeStatusView>,
+    browser_self_test_passed: bool,
+) -> EngineReadiness {
     let computer = match desktop_session_kind(os, env) {
         DesktopSessionKind::NoDisplay => CapabilityEngineState::UnsupportedMachine {
             reason: "noDisplay",
@@ -181,11 +181,52 @@ pub(crate) fn engine_readiness(
     };
 
     EngineReadiness {
-        browser,
+        browser: browser_engine_state(browser_probe, runtime),
         computer,
         browser_self_test_passed: browser_probe.available && browser_self_test_passed,
         computer_self_test_passed: false,
     }
+}
+
+/// The planner's state of ConsensFlow's browser engine.
+///
+/// The probe (or disposable self-test) alone decides whether the engine is ready, exactly as member
+/// launches decide. When it is not, the runtime status says why in Choice B's terms (`m-5361`):
+/// Node.js and npm are installed by hand, while the runtime and its Chrome for Testing are installed
+/// or repaired from Host Settings — no remediation ever asks for a terminal `npm install`.
+fn browser_engine_state(
+    probe: &BrowserEngineProbe,
+    runtime: Option<&BrowserRuntimeStatusView>,
+) -> CapabilityEngineState {
+    if probe.available {
+        return CapabilityEngineState::Ready;
+    }
+    let probe_detail = || {
+        probe.detail.clone().unwrap_or_else(|| "ConsensFlow's browser engine is not installed on this host.".to_owned())
+    };
+    let Some(runtime) = runtime else {
+        return CapabilityEngineState::EngineMissing { detail: probe_detail() };
+    };
+    let runtime_detail = || runtime.detail.clone().unwrap_or_else(probe_detail);
+    let detail = match runtime.state {
+        BrowserRuntimeState::MissingBrowser | BrowserRuntimeState::RevisionMismatch => {
+            let detail = runtime_detail();
+            return CapabilityEngineState::BrowserMissing { install_hint: Some(detail.clone()), detail };
+        }
+        BrowserRuntimeState::MissingNode | BrowserRuntimeState::MissingNpm => {
+            runtime.manual_prerequisite.clone().unwrap_or_else(runtime_detail)
+        }
+        BrowserRuntimeState::Failed => runtime.manual_prerequisite.clone().unwrap_or_else(|| {
+            format!(
+                "Select Repair runtime in Host Settings to finish installing ConsensFlow's browser runtime. Last attempt: {}",
+                runtime_detail()
+            )
+        }),
+        BrowserRuntimeState::MissingRuntime | BrowserRuntimeState::Provisioning => runtime_detail(),
+        // Installed, yet the probe or the disposable self-test failed: its own words say why.
+        BrowserRuntimeState::Ready => probe_detail(),
+    };
+    CapabilityEngineState::EngineMissing { detail }
 }
 
 /// Computes a per-harness cache fingerprint combining the personal config scan hash with the
@@ -218,24 +259,41 @@ struct ScannedHarness {
 struct HostScanSnapshot {
     desktop: DesktopSessionKind,
     launch_dir_has_percent: bool,
+    browser_probe: BrowserEngineProbe,
     browser_engine_state: String,
-    engine: EngineReadiness,
+    /// The browser runtime as scanned, before any verification (`disposable_verified` is false).
+    browser_runtime: BrowserRuntimeStatusView,
     harnesses: Vec<ScannedHarness>,
     per_harness_fingerprints: BTreeMap<String, String>,
     combined_fingerprint: String,
 }
 
-fn collect_host_scan(board: Option<&Arc<BoardRuntime>>, identity: &HostIdentity, env: &Env) -> HostScanSnapshot {
+impl HostScanSnapshot {
+    /// Engine readiness for this scan, from the disposable self-test when one ran.
+    fn engine(&self, os: &str, env: &Env, browser_self_test: Option<&BrowserEngineProbe>) -> EngineReadiness {
+        let (probe, self_test_passed) = browser_self_test.map_or((&self.browser_probe, false), |p| (p, p.available));
+        runtime_engine_readiness(os, env, probe, Some(&self.browser_runtime), self_test_passed)
+    }
+}
+
+/// Scans the host as it is now. `installed` is the lock of an install that has just finished: its
+/// holder sees the runtime as installed, while everyone else still sees `Provisioning` until the
+/// install's outcome is cached and the lock released.
+fn collect_host_scan(
+    board: Option<&Arc<BoardRuntime>>,
+    browser: &BrowserService,
+    identity: &HostIdentity,
+    env: &Env,
+    installed: Option<&ProvisionLockGuard>,
+) -> HostScanSnapshot {
     let desktop = desktop_session_kind(&identity.os, env);
-    let (browser_probe, runtime_fp) = match board {
-        Some(board) => (board.browser().probe_in_env(env), board.browser().runtime_fingerprint_in_env(env)),
-        None => {
-            let engine = PlaywrightLibraryEngine::new();
-            (engine.probe_in_env(env), engine.runtime_fingerprint_in_env(env))
-        }
+    let browser_probe = browser.probe_in_env(env);
+    let runtime_fp = browser.runtime_fingerprint_in_env(env);
+    let browser_runtime = match installed {
+        Some(guard) => browser.runtime_status_after_provision(env, false, guard),
+        None => browser.runtime_status_in_env(env, false),
     };
     let browser_engine_state = browser_engine_state_key(&browser_probe, &runtime_fp);
-    let engine = engine_readiness(&identity.os, env, &browser_probe, false);
     let folders = Folders::of(env);
 
     let launches_root = board
@@ -247,9 +305,12 @@ fn collect_host_scan(board: Option<&Arc<BoardRuntime>>, identity: &HostIdentity,
     let mut harnesses = Vec::with_capacity(6);
     let mut per_harness_fingerprints = BTreeMap::new();
     let desktop_str = format!("{desktop:?}");
-    let mut fp_parts: Vec<(&str, String)> = Vec::with_capacity(9);
+    let mut fp_parts: Vec<(&str, String)> = Vec::with_capacity(10);
     fp_parts.push(("desktop", desktop_str));
     fp_parts.push(("browser_runtime", runtime_fp));
+    // Runtime state, Playwright version, Chromium revisions, and the persistent browser this host
+    // signs in with, none of which the runtime files alone show.
+    fp_parts.push(("browser_runtime_status", format!("{browser_runtime:?}")));
     fp_parts.push(("agy_hook_path", if launch_dir_has_percent { "unsupported" } else { "ok" }.to_owned()));
 
     for meta in cf_harness::all_meta() {
@@ -270,31 +331,30 @@ fn collect_host_scan(board: Option<&Arc<BoardRuntime>>, identity: &HostIdentity,
     HostScanSnapshot {
         desktop,
         launch_dir_has_percent,
+        browser_probe,
         browser_engine_state,
-        engine,
+        browser_runtime,
         harnesses,
         per_harness_fingerprints,
         combined_fingerprint,
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "pure view builder joining snapshot, engine readiness, verify probes, and live panes"
-)]
-fn build_view_from_snapshot(
+/// Builds the fixed 12-row (`6 harnesses × 2 capabilities`) [`HostCapabilitiesView`] from settings,
+/// a host scan, the verification that holds for that scan (if any), and the live panes.
+fn view_of(
     settings: HostCapabilitiesSettings,
     identity: &HostIdentity,
     env: &Env,
     snapshot: &HostScanSnapshot,
-    engine: &EngineReadiness,
-    probe_outcomes: Option<&BTreeMap<String, SurfaceProbeOutcome>>,
-    verified_at_ms: Option<u64>,
+    verified: Option<&VerifiedCapabilitiesCache>,
     live_launched: &[LaunchedCapabilities],
 ) -> HostCapabilitiesView {
     let host_platform = format!("{}/{}", identity.os, identity.arch);
     let headless = is_headless(&identity.os, env);
     let machine_label = format!("{} ({host_platform})", identity.hostname);
+    let browser_self_test = verified.and_then(|v| v.browser_self_test.as_ref());
+    let engine = snapshot.engine(&identity.os, env, browser_self_test);
 
     let mut rows = Vec::with_capacity(12);
     for scanned in &snapshot.harnesses {
@@ -306,8 +366,8 @@ fn build_view_from_snapshot(
             machine_label: machine_label.clone(),
             launch_dir_has_percent: snapshot.launch_dir_has_percent,
         };
-        let probe = probe_outcomes.and_then(|map| map.get(scanned.id));
-        let plan = plan_harness_capabilities(scanned.id, settings, &scanned.scan, &machine, engine, probe);
+        let probe = verified.and_then(|v| v.probe_outcomes.get(scanned.id));
+        let plan = plan_harness_capabilities(scanned.id, settings, &scanned.scan, &machine, &engine, probe);
 
         for mut row in [plan.browser_row, plan.computer_row] {
             row.machine_label = machine_label.clone();
@@ -333,87 +393,47 @@ fn build_view_from_snapshot(
     HostCapabilitiesView {
         settings,
         rows,
-        verified_at_ms,
+        verified_at_ms: verified.map(|v| v.verified_at_ms),
         host_platform,
         is_headless: headless,
         auth_browser_supported: auth_browser_supported(&identity.os, headless),
+        browser_runtime: Some(BrowserRuntimeStatusView {
+            // As the engine reports it: only a ready runtime is verified.
+            disposable_verified: browser_self_test.is_some_and(|probe| probe.available)
+                && snapshot.browser_runtime.state == BrowserRuntimeState::Ready,
+            ..snapshot.browser_runtime.clone()
+        }),
     }
 }
 
-/// Builds the fixed 12-row (`6 harnesses × 2 capabilities`) [`HostCapabilitiesView`] from persisted
-/// settings, local read-only config scans, and optional cached `Verify` probe results.
+/// Builds the unverified [`HostCapabilitiesView`] of a host without a board.
 #[cfg(test)]
 pub(crate) fn build_view(
     settings: HostCapabilitiesSettings,
     identity: &HostIdentity,
     env: &Env,
-    verified_at_ms: Option<u64>,
 ) -> HostCapabilitiesView {
-    let snapshot = collect_host_scan(None, identity, env);
-    build_view_from_snapshot(settings, identity, env, &snapshot, &snapshot.engine, None, verified_at_ms, &[])
+    let snapshot = collect_host_scan(None, &BrowserService::new(), identity, env, None);
+    view_of(settings, identity, env, &snapshot, None, &[])
 }
 
-fn effective_engine_with_cache(
-    os: &str,
-    env: &Env,
-    snapshot: &HostScanSnapshot,
-    cached: Option<&VerifiedCapabilitiesCache>,
-) -> EngineReadiness {
-    match cached.and_then(|c| c.browser_self_test.as_ref()) {
-        Some(self_test_probe) => engine_readiness(os, env, self_test_probe, self_test_probe.available),
-        None => snapshot.engine.clone(),
-    }
-}
-
-/// Handles owner-only `HostRequest::HostCapabilitiesGet`, `HostCapabilitiesSet`, and
-/// `HostCapabilitiesVerify` requests delegated from `server.rs`.
+/// Handles owner-only `HostRequest::HostCapabilitiesGet`, `HostCapabilitiesSet`,
+/// `HostCapabilitiesVerify`, and `HostBrowserProvision` requests delegated from `server.rs`.
+///
+/// `browser` is the host's one shared browser service (the board's, when it runs one), so every
+/// request sees the same provisioning, with or without a board.
 pub(crate) fn handle_request(
     req: HostRequest,
     board: Option<&Arc<BoardRuntime>>,
+    browser: &BrowserService,
     identity: &HostIdentity,
     env: &Env,
 ) -> HostResponse {
     match req {
-        HostRequest::HostCapabilitiesGet => {
-            let settings = match board {
-                Some(board) => match board.host_capabilities_get() {
-                    Ok(settings) => settings,
-                    Err(err) => {
-                        return HostResponse::Error {
-                            code: HostErrorCode::BoardFailed.as_str().to_owned(),
-                            message: err.to_string(),
-                        };
-                    }
-                },
-                None => HostCapabilitiesSettings::default(),
-            };
-            let snapshot = collect_host_scan(board, identity, env);
-            let cached = board.and_then(|b| {
-                let cache = b.verified_capabilities_get()?;
-                if cache.revision == settings.revision
-                    && cache.config_fingerprint == snapshot.combined_fingerprint
-                    && cache.browser_engine_state == snapshot.browser_engine_state
-                {
-                    Some(cache)
-                } else {
-                    b.clear_verified_capabilities();
-                    None
-                }
-            });
-            let engine = effective_engine_with_cache(&identity.os, env, &snapshot, cached.as_ref());
-            let live_launched = board.map(|b| b.live_launched_capabilities()).unwrap_or_default();
-            let view = build_view_from_snapshot(
-                settings,
-                identity,
-                env,
-                &snapshot,
-                &engine,
-                cached.as_ref().map(|c| &c.probe_outcomes),
-                cached.as_ref().map(|c| c.verified_at_ms),
-                &live_launched,
-            );
-            HostResponse::HostCapabilities { view }
-        }
+        HostRequest::HostCapabilitiesGet => match stored_settings(board) {
+            Ok(settings) => current_view(settings, board, browser, identity, env),
+            Err(err) => board_failed(&err),
+        },
         HostRequest::HostCapabilitiesSet { browser_use, computer_use } => {
             let Some(board) = board else {
                 return HostResponse::Error {
@@ -421,93 +441,187 @@ pub(crate) fn handle_request(
                     message: "this host runs no board store for host capability settings".to_owned(),
                 };
             };
-            let settings = match board.host_capabilities_set(browser_use, computer_use) {
-                Ok(settings) => settings,
-                Err(err) => {
-                    return HostResponse::Error {
-                        code: HostErrorCode::BoardFailed.as_str().to_owned(),
-                        message: err.to_string(),
-                    };
-                }
-            };
-            let snapshot = collect_host_scan(Some(board), identity, env);
-            let cached = board.verified_capabilities_get().filter(|c| {
-                c.revision == settings.revision
-                    && c.config_fingerprint == snapshot.combined_fingerprint
-                    && c.browser_engine_state == snapshot.browser_engine_state
-            });
-            if cached.is_none() {
-                board.clear_verified_capabilities();
+            match board.host_capabilities_set(browser_use, computer_use) {
+                Ok(settings) => current_view(settings, Some(board), browser, identity, env),
+                Err(err) => board_failed(&err),
             }
-            let engine = effective_engine_with_cache(&identity.os, env, &snapshot, cached.as_ref());
-            let live_launched = board.live_launched_capabilities();
-            let view = build_view_from_snapshot(
-                settings,
-                identity,
-                env,
-                &snapshot,
-                &engine,
-                cached.as_ref().map(|c| &c.probe_outcomes),
-                cached.as_ref().map(|c| c.verified_at_ms),
-                &live_launched,
-            );
-            HostResponse::HostCapabilities { view }
         }
         HostRequest::HostCapabilitiesVerify => {
-            let settings = match board {
-                Some(board) => match board.host_capabilities_get() {
-                    Ok(settings) => settings,
-                    Err(err) => {
-                        return HostResponse::Error {
-                            code: HostErrorCode::BoardFailed.as_str().to_owned(),
-                            message: err.to_string(),
-                        };
-                    }
-                },
-                None => HostCapabilitiesSettings::default(),
-            };
-            let snapshot = collect_host_scan(board, identity, env);
-            let (verify_engine, browser_self_test) = if settings.browser_use == CapabilityMode::ConsensFlow {
-                let self_test_probe = match board {
-                    Some(board) => board.browser().self_test_in_env(env),
-                    None => PlaywrightLibraryEngine::new().self_test_in_env(env),
-                };
-                let eng = engine_readiness(&identity.os, env, &self_test_probe, self_test_probe.available);
-                (eng, Some(self_test_probe))
-            } else {
-                (snapshot.engine.clone(), None)
-            };
-            let probe_outcomes = run_verify_probes(settings, identity, env, &snapshot, &verify_engine);
-            let now_ms = SystemClock.now_ms();
-            if let Some(board) = board {
-                board.verified_capabilities_set(Some(VerifiedCapabilitiesCache {
-                    revision: settings.revision,
-                    config_fingerprint: snapshot.combined_fingerprint.clone(),
-                    per_harness_fingerprints: snapshot.per_harness_fingerprints.clone(),
-                    browser_engine_state: snapshot.browser_engine_state.clone(),
-                    browser_self_test,
-                    verified_at_ms: now_ms,
-                    probe_outcomes: probe_outcomes.clone(),
-                }));
+            // Taken before anything is read: whatever is cached or cleared after it is newer.
+            let since = board.map_or(0, |board| board.verified_capabilities_epoch());
+            match stored_settings(board) {
+                Ok(settings) => {
+                    let self_test =
+                        (settings.browser_use == CapabilityMode::ConsensFlow).then(|| browser.self_test_in_env(env));
+                    verified_view(settings, board, browser, identity, env, self_test, Verification::Requested { since })
+                }
+                Err(err) => board_failed(&err),
             }
-            let live_launched = board.map(|b| b.live_launched_capabilities()).unwrap_or_default();
-            let view = build_view_from_snapshot(
-                settings,
-                identity,
-                env,
-                &snapshot,
-                &verify_engine,
-                Some(&probe_outcomes),
-                Some(now_ms),
-                &live_launched,
-            );
-            HostResponse::HostCapabilities { view }
         }
+        HostRequest::HostBrowserProvision => provision(board, browser, identity, env),
         _ => HostResponse::Error {
             code: HostErrorCode::InvalidFrame.as_str().to_owned(),
             message: "unexpected request routed to host capabilities handler".to_owned(),
         },
     }
+}
+
+/// The host's stored capability settings (the defaults on a host without a board).
+fn stored_settings(board: Option<&Arc<BoardRuntime>>) -> Result<HostCapabilitiesSettings, BoardError> {
+    board.map_or(Ok(HostCapabilitiesSettings::default()), |board| board.host_capabilities_get())
+}
+
+fn board_failed(err: &impl std::fmt::Display) -> HostResponse {
+    HostResponse::Error { code: HostErrorCode::BoardFailed.as_str().to_owned(), message: err.to_string() }
+}
+
+/// The host as it is now, with the cached verification while it still holds for this scan. A
+/// verification that no longer holds is cleared, so member launches (which compare less of the
+/// host) stop using it too — unless it was cached or cleared after this scan began, which this scan
+/// cannot judge, or an install is running, which caches or clears its own outcome before it
+/// releases its lock (`m-5416`).
+fn current_view(
+    settings: HostCapabilitiesSettings,
+    board: Option<&Arc<BoardRuntime>>,
+    browser: &BrowserService,
+    identity: &HostIdentity,
+    env: &Env,
+) -> HostResponse {
+    let scanned_epoch = board.map(|board| board.verified_capabilities_epoch());
+    let snapshot = collect_host_scan(board, browser, identity, env, None);
+    let holds = |cache: &VerifiedCapabilitiesCache| {
+        cache.revision == settings.revision
+            && cache.config_fingerprint == snapshot.combined_fingerprint
+            && cache.browser_engine_state == snapshot.browser_engine_state
+    };
+    let verified = if snapshot.browser_runtime.state == BrowserRuntimeState::Provisioning {
+        // Shown unverified but left cached: the install may have just cached its own verification.
+        None
+    } else {
+        board
+            .zip(scanned_epoch)
+            .and_then(|(board, scanned_epoch)| board.verified_capabilities_retain(scanned_epoch, holds))
+            .filter(holds)
+    };
+    let live_launched = board.map(|b| b.live_launched_capabilities()).unwrap_or_default();
+    HostResponse::HostCapabilities {
+        view: view_of(settings, identity, env, &snapshot, verified.as_ref(), &live_launched),
+    }
+}
+
+/// What a verification follows, which decides the runtime it sees and whether its result may
+/// replace what is cached.
+enum Verification<'a> {
+    /// `HostCapabilitiesVerify`, begun at cache epoch `since`: cached only if nothing was cached or
+    /// cleared since, so it never replaces a newer verification, a provisioning's, or a clear.
+    Requested { since: u64 },
+    /// An install that has just succeeded, its lock still held: made against the runtime as
+    /// installed, and cached over whatever is there before the lock is released.
+    Provisioned(&'a ProvisionLockGuard),
+}
+
+/// Verifies the host as scanned now: runs the zero-cost surface probes against the engine
+/// readiness `browser_self_test` shows (none ran under Native Browser Use), caches the result for
+/// this scan as `verification` allows, and returns the verified view.
+fn verified_view(
+    settings: HostCapabilitiesSettings,
+    board: Option<&Arc<BoardRuntime>>,
+    browser: &BrowserService,
+    identity: &HostIdentity,
+    env: &Env,
+    browser_self_test: Option<BrowserEngineProbe>,
+    verification: Verification<'_>,
+) -> HostResponse {
+    let installed = match verification {
+        Verification::Requested { .. } => None,
+        Verification::Provisioned(guard) => Some(guard),
+    };
+    let snapshot = collect_host_scan(board, browser, identity, env, installed);
+    let engine = snapshot.engine(&identity.os, env, browser_self_test.as_ref());
+    let probe_outcomes = run_verify_probes(settings, identity, env, &snapshot, &engine);
+    let verified = VerifiedCapabilitiesCache {
+        revision: settings.revision,
+        config_fingerprint: snapshot.combined_fingerprint.clone(),
+        per_harness_fingerprints: snapshot.per_harness_fingerprints.clone(),
+        browser_engine_state: snapshot.browser_engine_state.clone(),
+        browser_self_test,
+        verified_at_ms: SystemClock.now_ms(),
+        probe_outcomes,
+    };
+    let live_launched = board.map(|b| b.live_launched_capabilities()).unwrap_or_default();
+    let view = view_of(settings, identity, env, &snapshot, Some(&verified), &live_launched);
+    if let Some(board) = board {
+        match verification {
+            Verification::Requested { since } => {
+                if !board.verified_capabilities_publish_if_epoch(since, verified) {
+                    // Something newer was cached or cleared meanwhile: show the host as that says.
+                    return match stored_settings(Some(board)) {
+                        Ok(settings) => current_view(settings, Some(board), browser, identity, env),
+                        Err(err) => board_failed(&err),
+                    };
+                }
+            }
+            Verification::Provisioned(_) => board.verified_capabilities_bump_and_set(Some(verified)),
+        }
+    }
+    HostResponse::HostCapabilities { view }
+}
+
+/// Installs ConsensFlow's pinned browser runtime and its Chrome for Testing on this host
+/// (`m-5361` Choice B), then verifies the host as Verify does, with the disposable self-test the
+/// install ends with. A failed install never reports success and drops any earlier verification.
+///
+/// The provisioning lock is held from before the install until its outcome is cached or cleared:
+/// until then a second install is refused as busy and every other view shows `Provisioning`.
+fn provision(
+    board: Option<&Arc<BoardRuntime>>,
+    browser: &BrowserService,
+    identity: &HostIdentity,
+    env: &Env,
+) -> HostResponse {
+    // Refused without touching the cache: the install already running caches its own outcome.
+    match browser.acquire_provision_lock() {
+        Ok(guard) => provision_locked(board, browser, identity, env, &guard),
+        Err(err) => provision_refused(err),
+    }
+}
+
+/// What [`provision`] does while it holds the provisioning lock `guard`: installs, then caches the
+/// verification of the host as installed, or clears the cache when the install or reading the
+/// settings fails.
+fn provision_locked(
+    board: Option<&Arc<BoardRuntime>>,
+    browser: &BrowserService,
+    identity: &HostIdentity,
+    env: &Env,
+    guard: &ProvisionLockGuard,
+) -> HostResponse {
+    let installed = match browser.provision_in_env_locked(env, guard) {
+        // Settings are read after the install, which may take minutes, so the verification
+        // matches what the host is set to by the time it is cached.
+        Ok(self_test) => stored_settings(board).map(|settings| (settings, self_test)).map_err(|err| board_failed(&err)),
+        Err(err) => Err(provision_refused(err)),
+    };
+    match installed {
+        Ok((settings, self_test)) => {
+            verified_view(settings, board, browser, identity, env, Some(self_test), Verification::Provisioned(guard))
+        }
+        Err(failed) => {
+            if let Some(board) = board {
+                board.verified_capabilities_bump_and_set(None);
+            }
+            failed
+        }
+    }
+}
+
+fn provision_refused(err: BrowserProvisionError) -> HostResponse {
+    let (code, message) = match err {
+        BrowserProvisionError::Busy(message) => ("browser-provision-busy", message),
+        BrowserProvisionError::PrerequisiteMissing(message) => ("browser-prerequisite-missing", message),
+        BrowserProvisionError::Failed(message) => ("browser-provision-failed", message),
+    };
+    HostResponse::Error { code: code.to_owned(), message }
 }
 
 /// Runs zero-cost local surface probes for all 6 harnesses (`eval-bcu-06.md` §3.3).
@@ -1253,9 +1367,7 @@ mod tests {
     use cf_proto::{HarnessCapabilityRow, HarnessCapabilityState};
 
     #[cfg(unix)]
-    use crate::browser::{
-        BrowserEngine, BrowserEngineError, BrowserLaunchRequest, BrowserService, OwnedBrowserSession,
-    };
+    use crate::browser::{BrowserEngine, BrowserEngineError, BrowserLaunchRequest, OwnedBrowserSession};
 
     #[cfg(unix)]
     struct ReadyMockBrowserEngine;
@@ -1344,7 +1456,7 @@ mod tests {
         assert!(!auth_browser_supported("macos", true));
 
         let identity = mac_identity();
-        let view = build_view(HostCapabilitiesSettings::default(), &identity, &linux_headless, None);
+        let view = build_view(HostCapabilitiesSettings::default(), &identity, &linux_headless);
         assert_eq!(view.rows.len(), 12);
         assert_eq!(view.host_platform, "macos/aarch64");
         assert!(view.auth_browser_supported);
@@ -1375,7 +1487,6 @@ mod tests {
                 },
                 &identity,
                 &env_with_claude,
-                None,
             );
             let claude_browser = row_of(&planned, "claude", CapabilityKind::BrowserUse);
             let claude_computer = row_of(&planned, "claude", CapabilityKind::ComputerUse);
@@ -1528,7 +1639,7 @@ exit 99
 
         // 1. Under default Native/Native, Verify MUST NOT spawn `claude`, `codex`, or `pi`!
         let HostResponse::HostCapabilities { view: native_verify } =
-            handle_request(HostRequest::HostCapabilitiesVerify, Some(&board), &identity, &env)
+            handle_request(HostRequest::HostCapabilitiesVerify, Some(&board), board.browser(), &identity, &env)
         else {
             panic!("expected HostCapabilities");
         };
@@ -1549,6 +1660,7 @@ exit 99
                 computer_use: Some(CapabilityMode::ConsensFlow),
             },
             Some(&board),
+            board.browser(),
             &identity,
             &env,
         ) else {
@@ -1568,7 +1680,7 @@ exit 99
         // 3. Run Verify under ConsensFlow -> Claude (stream-json), Codex (mcp list --json), Agy (hook self-test)
         //    all reach Working; Pi/Muse/Devin stay Unverified; pi is STILL never invoked; Computer Use stays Unavailable.
         let HostResponse::HostCapabilities { view: verified } =
-            handle_request(HostRequest::HostCapabilitiesVerify, Some(&board), &identity, &env)
+            handle_request(HostRequest::HostCapabilitiesVerify, Some(&board), board.browser(), &identity, &env)
         else {
             panic!("expected HostCapabilities");
         };
@@ -1595,7 +1707,7 @@ exit 99
 
         // 4. HostCapabilitiesGet reuses cached Verify results when nothing changed.
         let HostResponse::HostCapabilities { view: cached_get } =
-            handle_request(HostRequest::HostCapabilitiesGet, Some(&board), &identity, &env)
+            handle_request(HostRequest::HostCapabilitiesGet, Some(&board), board.browser(), &identity, &env)
         else {
             panic!("expected HostCapabilities");
         };
@@ -1613,7 +1725,7 @@ args = ["-y", "@playwright/mcp", "--headless"]
         )
         .unwrap();
         let HostResponse::HostCapabilities { view: invalidated } =
-            handle_request(HostRequest::HostCapabilitiesGet, Some(&board), &identity, &env)
+            handle_request(HostRequest::HostCapabilitiesGet, Some(&board), board.browser(), &identity, &env)
         else {
             panic!("expected HostCapabilities");
         };
@@ -1646,7 +1758,7 @@ done
 "#,
         );
         let HostResponse::HostCapabilities { view: drift } =
-            handle_request(HostRequest::HostCapabilitiesVerify, Some(&board), &identity, &env)
+            handle_request(HostRequest::HostCapabilitiesVerify, Some(&board), board.browser(), &identity, &env)
         else {
             panic!("expected HostCapabilities");
         };
@@ -1682,7 +1794,7 @@ done
         )
         .unwrap();
         let HostResponse::HostCapabilities { view: after_restart } =
-            handle_request(HostRequest::HostCapabilitiesGet, Some(&restarted), &identity, &env)
+            handle_request(HostRequest::HostCapabilitiesGet, Some(&restarted), restarted.browser(), &identity, &env)
         else {
             panic!("expected HostCapabilities");
         };
@@ -1805,7 +1917,7 @@ exec /bin/sleep 60
 
         // At revision 1 (matches launched revision): needs_relaunch == false.
         let HostResponse::HostCapabilities { view: rev1 } =
-            handle_request(HostRequest::HostCapabilitiesGet, Some(&board), &identity, &env)
+            handle_request(HostRequest::HostCapabilitiesGet, Some(&board), board.browser(), &identity, &env)
         else {
             panic!("expected HostCapabilities");
         };
@@ -1815,6 +1927,7 @@ exec /bin/sleep 60
         let HostResponse::HostCapabilities { view: rev2 } = handle_request(
             HostRequest::HostCapabilitiesSet { browser_use: Some(CapabilityMode::Native), computer_use: None },
             Some(&board),
+            board.browser(),
             &identity,
             &env,
         ) else {
@@ -1829,7 +1942,7 @@ exec /bin/sleep 60
         let _ =
             board.handle(None, Some("demo"), None, None, cf_proto::BoardCall::MemberStop { name: chief.name }).unwrap();
         let HostResponse::HostCapabilities { view: after_stop } =
-            handle_request(HostRequest::HostCapabilitiesGet, Some(&board), &identity, &env)
+            handle_request(HostRequest::HostCapabilitiesGet, Some(&board), board.browser(), &identity, &env)
         else {
             panic!("expected HostCapabilities");
         };
@@ -1910,7 +2023,7 @@ esac
         .unwrap();
 
         let HostResponse::HostCapabilities { view } =
-            handle_request(HostRequest::HostCapabilitiesVerify, Some(&board), &mac_identity(), &env)
+            handle_request(HostRequest::HostCapabilitiesVerify, Some(&board), board.browser(), &mac_identity(), &env)
         else {
             panic!("expected HostCapabilities");
         };
@@ -1938,6 +2051,7 @@ esac
             HostRequest::HostCapabilitiesGet,
             HostRequest::HostCapabilitiesSet { browser_use: Some(CapabilityMode::ConsensFlow), computer_use: None },
             HostRequest::HostCapabilitiesVerify,
+            HostRequest::HostBrowserProvision,
             HostRequest::BrowserAuthStatus,
             HostRequest::BrowserAuthOpen { url: None },
             HostRequest::BrowserAuthResume,
@@ -2014,6 +2128,15 @@ esac
         };
         assert!(view.verified_at_ms.is_some());
         assert_eq!(view.rows.len(), 12);
+        assert!(view.browser_runtime.is_some(), "every capabilities view carries the browser runtime");
+
+        // Provisioning reaches the capabilities handler; this host has no Node.js, so it is refused
+        // plainly and nothing is installed.
+        let provision = client.request(HostRequest::HostBrowserProvision).await.unwrap();
+        assert!(
+            matches!(provision, HostResponse::Error { ref code, .. } if code == "browser-prerequisite-missing"),
+            "{provision:?}"
+        );
 
         // Malformed stored host_capabilities mode returns fixed no-echo HostResponse::Error.
         {
@@ -2106,7 +2229,7 @@ exit 99
         .unwrap();
 
         let HostResponse::HostCapabilities { view } =
-            handle_request(HostRequest::HostCapabilitiesVerify, Some(&board), &mac_identity(), &env)
+            handle_request(HostRequest::HostCapabilitiesVerify, Some(&board), board.browser(), &mac_identity(), &env)
         else {
             panic!("expected HostCapabilities");
         };
@@ -2136,7 +2259,7 @@ exit 99
         )
         .unwrap();
         let HostResponse::HostCapabilities { view: mixed_view } =
-            handle_request(HostRequest::HostCapabilitiesVerify, Some(&board), &mac_identity(), &env)
+            handle_request(HostRequest::HostCapabilitiesVerify, Some(&board), board.browser(), &mac_identity(), &env)
         else {
             panic!("expected HostCapabilities");
         };
@@ -2162,7 +2285,7 @@ exit 99
         )
         .unwrap();
         let HostResponse::HostCapabilities { view: cf_board_view } =
-            handle_request(HostRequest::HostCapabilitiesVerify, Some(&board), &mac_identity(), &env)
+            handle_request(HostRequest::HostCapabilitiesVerify, Some(&board), board.browser(), &mac_identity(), &env)
         else {
             panic!("expected HostCapabilities");
         };
@@ -2300,7 +2423,7 @@ exit 99
         .unwrap();
 
         let HostResponse::HostCapabilities { view: pre_get } =
-            handle_request(HostRequest::HostCapabilitiesGet, Some(&board), &mac_identity(), &env)
+            handle_request(HostRequest::HostCapabilitiesGet, Some(&board), board.browser(), &mac_identity(), &env)
         else {
             panic!("expected HostCapabilities");
         };
@@ -2308,7 +2431,7 @@ exit 99
         assert_eq!(row_of(&pre_get, "agy", CapabilityKind::BrowserUse).state, HarnessCapabilityState::Enabled);
 
         let HostResponse::HostCapabilities { view: failed_verify } =
-            handle_request(HostRequest::HostCapabilitiesVerify, Some(&board), &mac_identity(), &env)
+            handle_request(HostRequest::HostCapabilitiesVerify, Some(&board), board.browser(), &mac_identity(), &env)
         else {
             panic!("expected HostCapabilities");
         };
@@ -2322,7 +2445,7 @@ exit 99
         std::fs::set_permissions(&fake_chromium, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let HostResponse::HostCapabilities { view: working_verify } =
-            handle_request(HostRequest::HostCapabilitiesVerify, Some(&board), &mac_identity(), &env)
+            handle_request(HostRequest::HostCapabilitiesVerify, Some(&board), board.browser(), &mac_identity(), &env)
         else {
             panic!("expected HostCapabilities");
         };
@@ -2331,7 +2454,7 @@ exit 99
 
         // Cached Get preserves Working without re-running self_test_in_env.
         let HostResponse::HostCapabilities { view: cached_get } =
-            handle_request(HostRequest::HostCapabilitiesGet, Some(&board), &mac_identity(), &env)
+            handle_request(HostRequest::HostCapabilitiesGet, Some(&board), board.browser(), &mac_identity(), &env)
         else {
             panic!("expected HostCapabilities");
         };
@@ -2342,7 +2465,7 @@ exit 99
         // 3. Emptying the runtime binary on disk invalidates cached Working immediately via runtime fingerprint!
         std::fs::write(&fake_chromium, b"").unwrap();
         let HostResponse::HostCapabilities { view: after_corrupt } =
-            handle_request(HostRequest::HostCapabilitiesGet, Some(&board), &mac_identity(), &env)
+            handle_request(HostRequest::HostCapabilitiesGet, Some(&board), board.browser(), &mac_identity(), &env)
         else {
             panic!("expected HostCapabilities");
         };
@@ -2438,7 +2561,7 @@ args = ["-y", "@playwright/mcp"]
 
         // Same revision (1) and matching effective integration -> needs_relaunch == false.
         let HostResponse::HostCapabilities { view: steady } =
-            handle_request(HostRequest::HostCapabilitiesGet, Some(&board), &mac_identity(), &env)
+            handle_request(HostRequest::HostCapabilitiesGet, Some(&board), board.browser(), &mac_identity(), &env)
         else {
             panic!("expected HostCapabilities");
         };
@@ -2450,7 +2573,7 @@ args = ["-y", "@playwright/mcp"]
         // BrowserUse row MUST flag needs_relaunch == true while ComputerUse stays false!
         std::fs::write(home.join(".codex/config.toml"), "[mcp_servers.broken\n").unwrap();
         let HostResponse::HostCapabilities { view: drifted } =
-            handle_request(HostRequest::HostCapabilitiesGet, Some(&board), &mac_identity(), &env)
+            handle_request(HostRequest::HostCapabilitiesGet, Some(&board), board.browser(), &mac_identity(), &env)
         else {
             panic!("expected HostCapabilities");
         };
@@ -2466,7 +2589,7 @@ args = ["-y", "@playwright/mcp"]
             board.handle(None, Some("demo"), None, None, cf_proto::BoardCall::MemberStop { name: chief.name }).unwrap();
         assert_eq!(board.caller_effective_browser(chief.id, None), None);
         let HostResponse::HostCapabilities { view: stopped } =
-            handle_request(HostRequest::HostCapabilitiesGet, Some(&board), &mac_identity(), &env)
+            handle_request(HostRequest::HostCapabilitiesGet, Some(&board), board.browser(), &mac_identity(), &env)
         else {
             panic!("expected HostCapabilities");
         };
@@ -2474,5 +2597,883 @@ args = ["-y", "@playwright/mcp"]
 
         board.closing();
         board.closed();
+    }
+
+    /// An offline host for ConsensFlow's browser runtime in one temporary folder: a home, a harness
+    /// folder with a stand-in `agy`, and a browser root. Its stand-in `node` and `npm` install a stub
+    /// `playwright-core` and an empty Chrome for Testing file and answer the adapter's init/close
+    /// round trip; nothing real is downloaded, installed, or launched.
+    #[cfg(unix)]
+    struct OfflineBrowserHost {
+        tmp: tempfile::TempDir,
+    }
+
+    #[cfg(unix)]
+    impl OfflineBrowserHost {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            for dir in ["home", "bin", "browser", "tools"] {
+                std::fs::create_dir_all(tmp.path().join(dir)).unwrap();
+            }
+            write_executable(&tmp.path().join("bin"), "agy", "#!/bin/sh\nexit 0\n");
+            Self { tmp }
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.tmp.path().join(name)
+        }
+
+        fn browser_root(&self) -> PathBuf {
+            self.path("browser")
+        }
+
+        /// The host's environment, without vendor browser discovery. `PATH` holds the harness
+        /// folder, plus the system folders the stand-ins' install steps use when `system_folders`.
+        fn env(&self, system_folders: bool) -> Env {
+            let bin = self.path("bin").display().to_string();
+            let path = if system_folders { format!("{bin}:/usr/bin:/bin") } else { bin };
+            Env::from_pairs([
+                ("HOME", self.path("home").into_os_string()),
+                ("PATH", path.into()),
+                ("TERM_PROGRAM", "iTerm.app".into()),
+                ("CF4_BROWSER_ROOT", self.browser_root().into_os_string()),
+                ("CF4_BROWSER_DISABLE_VENDOR_DISCOVERY", "1".into()),
+            ])
+        }
+
+        /// A board over this host's environment with the given capability settings.
+        fn board(&self, env: &Env, browser_use: CapabilityMode, computer_use: CapabilityMode) -> Arc<BoardRuntime> {
+            self.board_with(env, browser_use, computer_use, Arc::new(BrowserService::new()))
+        }
+
+        /// [`Self::board`], sharing `browser` as the host's browser service.
+        fn board_with(
+            &self,
+            env: &Env,
+            browser_use: CapabilityMode,
+            computer_use: CapabilityMode,
+            browser: Arc<BrowserService>,
+        ) -> Arc<BoardRuntime> {
+            let ledger = cf_ledger::Ledger::open(&self.path("board.sqlite3")).unwrap();
+            ledger.host_capabilities_set(Some(browser_use), Some(computer_use)).unwrap();
+            let cfg = crate::BoardConfig {
+                ledger_path: self.path("board.sqlite3"),
+                launches_root: self.path("launches"),
+                cf4: "/usr/bin/true".into(),
+                env: env.clone(),
+                harnesses: cf_harness::all(),
+                leftovers: crate::Leftovers::default(),
+                #[cfg(feature = "fault-inject")]
+                crash_at: None,
+            };
+            BoardRuntime::open_with_browser(
+                ledger,
+                Arc::new(SystemClock),
+                cfg,
+                &self.path("host.sock"),
+                Arc::new(crate::PaneRegistry::new()),
+                browser,
+                tokio::runtime::Handle::current(),
+            )
+            .unwrap()
+        }
+
+        /// A stand-in `node` reporting `version`, alone in its own folder (no `npm` beside it). It
+        /// answers Playwright's `install chromium` by writing an empty revision-1259 Chrome for
+        /// Testing file, and the adapter's init/close round trip without launching anything.
+        fn node(&self, version: &str) -> PathBuf {
+            let dir = self.path(&format!("node-{version}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let chrome = cft_executable(Path::new("$PLAYWRIGHT_BROWSERS_PATH"), "1259");
+            write_executable(
+                &dir,
+                "node",
+                &format!(
+                    r##"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo {version}
+  exit 0
+fi
+if [ "$2" = "install" ]; then
+  target="{chrome}"
+  mkdir -p "${{target%/*}}"
+  printf '#!/bin/sh\nexit 0\n' > "$target"
+  chmod 755 "$target"
+  exit 0
+fi
+while IFS= read -r line; do
+  id=${{line#*\"id\":}}
+  id=${{id%%[!0-9]*}}
+  case "$line" in
+    *'"method":"close"'*)
+      printf '{{"id":%s,"ok":true,"result":{{"closed":true}}}}\n' "$id"
+      exit 0
+      ;;
+    *)
+      printf '{{"id":%s,"ok":true,"result":{{"ready":true}}}}\n' "$id"
+      ;;
+  esac
+done
+"##,
+                    chrome = chrome.display()
+                ),
+            )
+        }
+
+        /// A stand-in `npm` that records its arguments in `tools/npm-args.txt` and copies a stub
+        /// `playwright-core` under its `--prefix`. With `gate`, it first touches the `started` file
+        /// and waits (at most 10 s) for the `release` file.
+        fn npm(&self, gate: Option<(&Path, &Path)>) -> PathBuf {
+            let template = self.path("playwright-core-template");
+            write_stub_playwright_core(&template);
+            let wait = gate.map_or_else(String::new, |(started, release)| {
+                format!(
+                    ": > '{}'\ni=0\nwhile [ ! -f '{}' ] && [ $i -lt 500 ]; do sleep 0.02; i=$((i + 1)); done\n",
+                    started.display(),
+                    release.display()
+                )
+            });
+            write_executable(
+                &self.path("tools"),
+                "npm",
+                &format!(
+                    r##"#!/bin/sh
+printf '%s\n' "$@" > '{log}'
+{wait}prefix=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--prefix" ]; then prefix="$arg"; fi
+  prev="$arg"
+done
+mkdir -p "$prefix/node_modules"
+cp -R '{template}' "$prefix/node_modules/playwright-core"
+"##,
+                    log = self.path("tools/npm-args.txt").display(),
+                    template = template.display()
+                ),
+            )
+        }
+
+        fn npm_args(&self) -> Vec<String> {
+            std::fs::read_to_string(self.path("tools/npm-args.txt")).unwrap().lines().map(str::to_owned).collect()
+        }
+    }
+
+    /// Chrome for Testing's executable in `browsers`' `chromium-<revision>` folder on this platform.
+    #[cfg(unix)]
+    fn cft_executable(browsers: &Path, revision: &str) -> PathBuf {
+        let parts: &[&str] = if cfg!(target_os = "macos") {
+            &["chrome-mac-arm64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"]
+        } else {
+            &["chrome-linux64", "chrome"]
+        };
+        parts.iter().fold(browsers.join(format!("chromium-{revision}")), |at, part| at.join(part))
+    }
+
+    /// An empty, executable Chrome for Testing file of `revision` under `browsers` (never launched).
+    #[cfg(unix)]
+    fn write_fake_cft(browsers: &Path, revision: &str) {
+        let chrome = cft_executable(browsers, revision);
+        std::fs::create_dir_all(chrome.parent().unwrap()).unwrap();
+        write_executable(
+            chrome.parent().unwrap(),
+            &chrome.file_name().unwrap().to_string_lossy(),
+            "#!/bin/sh\nexit 0\n",
+        );
+    }
+
+    /// A stub `playwright-core` package pinned to ConsensFlow's version and Chromium revision 1259.
+    #[cfg(unix)]
+    fn write_stub_playwright_core(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            format!(r#"{{"name":"playwright-core","version":"{}"}}"#, crate::browser::PINNED_PLAYWRIGHT_VERSION),
+        )
+        .unwrap();
+        std::fs::write(dir.join("browsers.json"), r#"{"browsers":[{"name":"chromium","revision":"1259"}]}"#).unwrap();
+        std::fs::write(dir.join("index.mjs"), "export default {};\n").unwrap();
+        std::fs::write(dir.join("cli.js"), "// stub: the stand-in node answers `install chromium`\n").unwrap();
+    }
+
+    #[cfg(unix)]
+    fn view_from(res: HostResponse) -> HostCapabilitiesView {
+        match res {
+            HostResponse::HostCapabilities { view } => view,
+            other => panic!("expected HostCapabilities, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    fn runtime_of(view: &HostCapabilitiesView) -> &BrowserRuntimeStatusView {
+        view.browser_runtime.as_ref().expect("every capabilities view carries the browser runtime")
+    }
+
+    /// Choice B (`m-5361`): nothing the host says asks for a terminal `npm install`.
+    #[cfg(unix)]
+    fn assert_no_terminal_npm_install(view: &HostCapabilitiesView) {
+        let runtime = runtime_of(view);
+        let said = [runtime.detail.as_deref(), runtime.manual_prerequisite.as_deref()]
+            .into_iter()
+            .flatten()
+            .chain(view.rows.iter().filter_map(|row| row.remediation.as_deref()));
+        for text in said {
+            assert!(!text.contains("npm install"), "terminal npm install hint: {text}");
+        }
+    }
+
+    /// `m-5361`: every view carries the browser runtime's Choice B state, and rows word an
+    /// unavailable engine by it (Node.js and npm by hand, the rest from Host Settings), while a
+    /// change of the persistent browser drops a cached verification.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_runtime_status_follows_choice_b_states_on_every_view() {
+        use cf_proto::PersistentBrowserKind;
+
+        use crate::browser::{PlaywrightEngineConfig, PlaywrightLibraryEngine};
+
+        let host = OfflineBrowserHost::new();
+        let mut env = host.env(false);
+        // The one vendor browser this host trusts as signed, which appears only at step 8.
+        let vendor = host.path("tools").join("Google Chrome");
+        let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
+            vendor_browser_override: Some(vendor.clone()),
+            trust_vendor_override_for_tests: true,
+            ..PlaywrightEngineConfig::default()
+        });
+        let browser = Arc::new(BrowserService::with_engine(Arc::new(engine)));
+        let board = host.board_with(&env, CapabilityMode::ConsensFlow, CapabilityMode::Native, browser);
+        let identity = mac_identity();
+        let get = |env: &Env| {
+            view_from(handle_request(HostRequest::HostCapabilitiesGet, Some(&board), board.browser(), &identity, env))
+        };
+        let agy_browser = |view: &HostCapabilitiesView| row_of(view, "agy", CapabilityKind::BrowserUse).clone();
+
+        // 1. No Node.js: a manual prerequisite, stated plainly.
+        let no_node = get(&env);
+        let runtime = runtime_of(&no_node);
+        assert_eq!(runtime.state, BrowserRuntimeState::MissingNode, "{runtime:?}");
+        assert!(!runtime.can_auto_provision);
+        assert!(!runtime.disposable_verified);
+        let prerequisite = runtime.manual_prerequisite.clone().unwrap();
+        assert!(prerequisite.contains("Node.js 20"), "{prerequisite}");
+        let agy = agy_browser(&no_node);
+        assert_eq!((agy.state, agy.reason.as_str()), (HarnessCapabilityState::Unavailable, "engineMissing"));
+        assert_eq!(agy.remediation.as_deref(), Some(prerequisite.as_str()));
+        assert_no_terminal_npm_install(&no_node);
+
+        // 2. Node.js older than 20.
+        env.set("CF4_BROWSER_NODE", host.node("v18.19.0"));
+        let old_node = get(&env);
+        let runtime = runtime_of(&old_node);
+        assert_eq!(runtime.state, BrowserRuntimeState::MissingNode, "{runtime:?}");
+        assert!(runtime.manual_prerequisite.as_deref().unwrap().contains("v18.19.0"), "{runtime:?}");
+        assert_no_terminal_npm_install(&old_node);
+
+        // 3. Node.js 22 without npm: the probe alone would point at Host Settings; the row asks for npm.
+        env.set("CF4_BROWSER_NODE", host.node("v22.11.0"));
+        let no_npm = get(&env);
+        let runtime = runtime_of(&no_npm);
+        assert_eq!(runtime.state, BrowserRuntimeState::MissingNpm, "{runtime:?}");
+        assert!(!runtime.can_auto_provision);
+        let prerequisite = runtime.manual_prerequisite.clone().unwrap();
+        assert!(prerequisite.contains("npm"), "{prerequisite}");
+        assert_eq!(agy_browser(&no_npm).remediation.as_deref(), Some(prerequisite.as_str()));
+        assert_no_terminal_npm_install(&no_npm);
+
+        // 4. Node.js and npm: the runtime installs from Host Settings.
+        env.set("CF4_BROWSER_NPM", host.npm(None));
+        let no_runtime = get(&env);
+        let runtime = runtime_of(&no_runtime);
+        assert_eq!(runtime.state, BrowserRuntimeState::MissingRuntime, "{runtime:?}");
+        assert!(runtime.can_auto_provision);
+        assert_eq!(runtime.manual_prerequisite, None);
+        assert_eq!(runtime.pinned_playwright_version, crate::browser::PINNED_PLAYWRIGHT_VERSION);
+        let agy = agy_browser(&no_runtime);
+        assert_eq!(agy.reason, "engineMissing");
+        assert!(agy.remediation.as_deref().unwrap().contains("Install runtime"), "{agy:?}");
+        assert_no_terminal_npm_install(&no_runtime);
+
+        // 5. Runtime without its browser.
+        write_stub_playwright_core(&host.browser_root().join("runtime/node_modules/playwright-core"));
+        let no_browser = get(&env);
+        let runtime = runtime_of(&no_browser);
+        assert_eq!(runtime.state, BrowserRuntimeState::MissingBrowser, "{runtime:?}");
+        assert!(runtime.can_auto_provision);
+        assert_eq!(runtime.installed_playwright_version.as_deref(), Some(crate::browser::PINNED_PLAYWRIGHT_VERSION));
+        assert_eq!(runtime.expected_chromium_revision.as_deref(), Some("1259"));
+        let agy = agy_browser(&no_browser);
+        assert_eq!(agy.reason, "browserMissing");
+        assert!(agy.remediation.as_deref().unwrap().contains("Install runtime"), "{agy:?}");
+
+        // 6. Only another Chromium revision: repaired from Host Settings, never launched.
+        write_fake_cft(&host.browser_root().join("browsers"), "1300");
+        let mismatch = get(&env);
+        let runtime = runtime_of(&mismatch);
+        assert_eq!(runtime.state, BrowserRuntimeState::RevisionMismatch, "{runtime:?}");
+        assert!(runtime.can_auto_provision);
+        assert_eq!(runtime.expected_chromium_revision.as_deref(), Some("1259"));
+        assert_eq!(runtime.installed_chromium_revision.as_deref(), Some("1300"));
+        let agy = agy_browser(&mismatch);
+        assert_eq!(agy.reason, "browserMissing");
+        assert!(agy.remediation.as_deref().unwrap().contains("Repair runtime"), "{agy:?}");
+        assert_no_terminal_npm_install(&mismatch);
+
+        // 7. The pinned revision, with vendor discovery off: Chrome for Testing for trusted content only.
+        write_fake_cft(&host.browser_root().join("browsers"), "1259");
+        let ready = get(&env);
+        let runtime = runtime_of(&ready);
+        assert_eq!(runtime.state, BrowserRuntimeState::Ready, "{runtime:?}");
+        assert!(!runtime.can_auto_provision);
+        assert!(!runtime.disposable_verified, "Get never runs the disposable self-test");
+        assert_eq!(runtime.installed_chromium_revision.as_deref(), Some("1259"));
+        assert_eq!(runtime.persistent_browser_kind, PersistentBrowserKind::CftTrustedOnly);
+        assert_eq!(runtime.persistent_browser_label.as_deref(), Some("Chrome for Testing"));
+        assert!(runtime.persistent_browser_notice.as_deref().unwrap().contains("trusted content only"));
+        assert_eq!(agy_browser(&ready).state, HarnessCapabilityState::Enabled);
+
+        let verified = view_from(handle_request(
+            HostRequest::HostCapabilitiesVerify,
+            Some(&board),
+            board.browser(),
+            &identity,
+            &env,
+        ));
+        assert!(runtime_of(&verified).disposable_verified);
+        assert_eq!(agy_browser(&verified).state, HarnessCapabilityState::Working);
+        let cached = get(&env);
+        assert_eq!(cached.verified_at_ms, verified.verified_at_ms);
+        assert!(runtime_of(&cached).disposable_verified);
+
+        // 8. A browser that only claims to be vendor-signed is not taken for one (r1 Blocker #5)...
+        let mut unsigned_env = env.clone();
+        unsigned_env
+            .set("CF4_BROWSER_VENDOR_BIN", write_executable(&host.path("tools"), "Chromium", "#!/bin/sh\nexit 0\n"));
+        let unsigned = view_from(handle_request(
+            HostRequest::HostCapabilitiesGet,
+            None,
+            &BrowserService::new(),
+            &identity,
+            &unsigned_env,
+        ));
+        assert_eq!(runtime_of(&unsigned).persistent_browser_kind, PersistentBrowserKind::CftTrustedOnly);
+
+        //    ...while a vendor-signed browser appearing is used for persistent sessions, and the
+        //    verification made for the host as it was no longer holds.
+        write_executable(vendor.parent().unwrap(), "Google Chrome", "#!/bin/sh\nexit 0\n");
+        let vendor_view = get(&env);
+        let runtime = runtime_of(&vendor_view);
+        assert_eq!(runtime.state, BrowserRuntimeState::Ready);
+        assert_eq!(runtime.persistent_browser_kind, PersistentBrowserKind::VendorSigned);
+        assert_eq!(runtime.persistent_browser_label.as_deref(), Some("Google Chrome"));
+        assert_eq!(vendor_view.verified_at_ms, None);
+        assert!(board.verified_capabilities_get().is_none(), "member launches stop using it too");
+        assert!(!runtime.disposable_verified);
+        assert_eq!(agy_browser(&vendor_view).state, HarnessCapabilityState::Enabled);
+    }
+
+    /// `m-5361`: provisioning never fakes success. It refuses plainly while Node.js 20+ or npm is
+    /// missing (no terminal `npm install` hint, nothing installed, with or without a board), reports
+    /// a failed install as failed, and either way drops any earlier verification.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_provision_never_fakes_success() {
+        let host = OfflineBrowserHost::new();
+        let mut env = host.env(false);
+        env.set("CF4_BROWSER_NODE", host.node("v18.19.0"));
+        let board = host.board(&env, CapabilityMode::ConsensFlow, CapabilityMode::Native);
+        let identity = mac_identity();
+
+        let _ = handle_request(HostRequest::HostCapabilitiesVerify, Some(&board), board.browser(), &identity, &env);
+        assert!(board.verified_capabilities_get().is_some());
+
+        let old_node =
+            handle_request(HostRequest::HostBrowserProvision, Some(&board), board.browser(), &identity, &env);
+        let HostResponse::Error { code, message } = old_node else { panic!("expected a refusal, got {old_node:?}") };
+        assert_eq!(code, "browser-prerequisite-missing");
+        assert!(message.contains("v18.19.0") && message.contains("Node.js 20"), "{message}");
+        assert!(!message.contains("npm install"), "{message}");
+        assert!(board.verified_capabilities_get().is_none(), "a refused provisioning drops the verification");
+        let after =
+            view_from(handle_request(HostRequest::HostCapabilitiesGet, Some(&board), board.browser(), &identity, &env));
+        assert_eq!(runtime_of(&after).state, BrowserRuntimeState::MissingNode, "a refusal is no failed install");
+
+        env.set("CF4_BROWSER_NODE", host.node("v22.11.0"));
+        let boardless_browser = BrowserService::new();
+        for (board, browser) in [(Some(&board), board.browser().as_ref()), (None, &boardless_browser)] {
+            let no_npm = handle_request(HostRequest::HostBrowserProvision, board, browser, &identity, &env);
+            let HostResponse::Error { code, message } = no_npm else { panic!("expected a refusal, got {no_npm:?}") };
+            assert_eq!(code, "browser-prerequisite-missing");
+            assert!(message.contains("npm") && !message.contains("npm install"), "{message}");
+        }
+        assert!(!host.browser_root().join("runtime").exists(), "nothing is installed without the prerequisites");
+
+        // A failing install step is reported as failed; Get then offers a repair from Host Settings.
+        let failing_npm =
+            write_executable(&host.path("tools"), "npm", "#!/bin/sh\necho 'simulated offline failure' >&2\nexit 1\n");
+        env.set("CF4_BROWSER_NPM", failing_npm);
+        let _ = handle_request(HostRequest::HostCapabilitiesVerify, Some(&board), board.browser(), &identity, &env);
+        let failed = handle_request(HostRequest::HostBrowserProvision, Some(&board), board.browser(), &identity, &env);
+        assert!(
+            matches!(failed, HostResponse::Error { ref code, .. } if code == "browser-provision-failed"),
+            "{failed:?}"
+        );
+        assert!(board.verified_capabilities_get().is_none(), "a failed install drops the verification");
+        let after =
+            view_from(handle_request(HostRequest::HostCapabilitiesGet, Some(&board), board.browser(), &identity, &env));
+        let runtime = runtime_of(&after);
+        assert_eq!(runtime.state, BrowserRuntimeState::Failed, "{runtime:?}");
+        assert!(runtime.can_auto_provision);
+        let agy = row_of(&after, "agy", CapabilityKind::BrowserUse);
+        assert_eq!(agy.reason, "engineMissing");
+        assert!(agy.remediation.as_deref().unwrap().starts_with("Select Repair runtime"), "{agy:?}");
+        assert_no_terminal_npm_install(&after);
+    }
+
+    /// `m-5361`: provisioning installs the pinned runtime and browser, then verifies the host with
+    /// its disposable self-test and caches that for the host as it now is. While it runs, a second
+    /// request is refused as busy and Get shows `Provisioning` without the stale verification.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_provision_installs_verifies_and_is_busy_while_running() {
+        let host = OfflineBrowserHost::new();
+        let started = host.path("npm-started");
+        let release = host.path("npm-release");
+        let mut env = host.env(true);
+        env.set("CF4_BROWSER_NODE", host.node("v22.11.0"));
+        env.set("CF4_BROWSER_NPM", host.npm(Some((&started, &release))));
+        let board = host.board(&env, CapabilityMode::ConsensFlow, CapabilityMode::Native);
+        let identity = mac_identity();
+        let get = || {
+            view_from(handle_request(HostRequest::HostCapabilitiesGet, Some(&board), board.browser(), &identity, &env))
+        };
+
+        assert_eq!(runtime_of(&get()).state, BrowserRuntimeState::MissingRuntime);
+        let stale = view_from(handle_request(
+            HostRequest::HostCapabilitiesVerify,
+            Some(&board),
+            board.browser(),
+            &identity,
+            &env,
+        ));
+        let stale_at = stale.verified_at_ms.unwrap();
+        assert!(!runtime_of(&stale).disposable_verified);
+        assert_eq!(row_of(&stale, "agy", CapabilityKind::BrowserUse).state, HarnessCapabilityState::Unavailable);
+
+        let installing = {
+            let (board, identity, env) = (Arc::clone(&board), identity.clone(), env.clone());
+            std::thread::spawn(move || {
+                handle_request(HostRequest::HostBrowserProvision, Some(&board), board.browser(), &identity, &env)
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !started.exists() {
+            assert!(Instant::now() < deadline, "the stand-in npm never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let busy = handle_request(HostRequest::HostBrowserProvision, Some(&board), board.browser(), &identity, &env);
+        assert!(matches!(busy, HostResponse::Error { ref code, .. } if code == "browser-provision-busy"), "{busy:?}");
+        assert!(board.verified_capabilities_get().is_some(), "a busy refusal leaves the cache to the running install");
+        let during = get();
+        let runtime = runtime_of(&during);
+        assert_eq!(runtime.state, BrowserRuntimeState::Provisioning, "{runtime:?}");
+        assert!(!runtime.can_auto_provision);
+        assert_eq!(during.verified_at_ms, None, "the verification made before the install no longer holds");
+
+        std::fs::write(&release, "go\n").unwrap();
+        let provisioned = view_from(installing.join().unwrap());
+        let runtime = runtime_of(&provisioned);
+        assert_eq!(runtime.state, BrowserRuntimeState::Ready, "{runtime:?}");
+        assert!(runtime.disposable_verified);
+        assert_eq!(runtime.installed_playwright_version.as_deref(), Some(crate::browser::PINNED_PLAYWRIGHT_VERSION));
+        assert_eq!(runtime.installed_chromium_revision.as_deref(), Some("1259"));
+        let provisioned_at = provisioned.verified_at_ms.unwrap();
+        assert!(provisioned_at > stale_at);
+        assert_eq!(row_of(&provisioned, "agy", CapabilityKind::BrowserUse).state, HarnessCapabilityState::Working);
+        assert_eq!(
+            host.npm_args(),
+            [
+                "install".to_owned(),
+                "--prefix".to_owned(),
+                host.browser_root().join("runtime").display().to_string(),
+                "--no-audit".to_owned(),
+                "--no-fund".to_owned(),
+                "--no-save".to_owned(),
+                "--ignore-scripts".to_owned(),
+                format!("playwright-core@{}", crate::browser::PINNED_PLAYWRIGHT_VERSION),
+            ]
+        );
+
+        // The verification was cached for the host as it is after the install.
+        let after = get();
+        assert_eq!(after.verified_at_ms, Some(provisioned_at));
+        assert!(runtime_of(&after).disposable_verified);
+        assert_eq!(row_of(&after, "agy", CapabilityKind::BrowserUse).state, HarnessCapabilityState::Working);
+    }
+
+    /// r1 Blocker #6: a host without a board shares its one browser service across requests, as
+    /// `server.rs` does, so while an install runs a second one is refused as busy and Get shows
+    /// `Provisioning`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn boardless_host_shares_one_provisioning() {
+        let host = OfflineBrowserHost::new();
+        let started = host.path("npm-started");
+        let release = host.path("npm-release");
+        let mut env = host.env(true);
+        env.set("CF4_BROWSER_NODE", host.node("v22.11.0"));
+        env.set("CF4_BROWSER_NPM", host.npm(Some((&started, &release))));
+        let browser = Arc::new(BrowserService::new());
+        let identity = mac_identity();
+        let request = |req: HostRequest| handle_request(req, None, &browser, &identity, &env);
+
+        let installing = {
+            let (browser, identity, env) = (Arc::clone(&browser), identity.clone(), env.clone());
+            std::thread::spawn(move || {
+                handle_request(HostRequest::HostBrowserProvision, None, &browser, &identity, &env)
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !started.exists() {
+            assert!(Instant::now() < deadline, "the stand-in npm never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let busy = request(HostRequest::HostBrowserProvision);
+        assert!(matches!(busy, HostResponse::Error { ref code, .. } if code == "browser-provision-busy"), "{busy:?}");
+        let during = view_from(request(HostRequest::HostCapabilitiesGet));
+        assert_eq!(runtime_of(&during).state, BrowserRuntimeState::Provisioning);
+
+        std::fs::write(&release, "go\n").unwrap();
+        let provisioned = view_from(installing.join().unwrap());
+        let runtime = runtime_of(&provisioned);
+        assert_eq!(runtime.state, BrowserRuntimeState::Ready, "{runtime:?}");
+        assert!(runtime.disposable_verified);
+        let after = view_from(request(HostRequest::HostCapabilitiesGet));
+        assert_eq!(runtime_of(&after).state, BrowserRuntimeState::Ready);
+    }
+
+    /// One point a [`PausableInstallEngine`] step stops at, once: `reached` tells the test the step
+    /// is there, and the step goes on when the test passes `release`.
+    #[cfg(unix)]
+    struct Pause {
+        reached: std::sync::Barrier,
+        release: std::sync::Barrier,
+    }
+
+    #[cfg(unix)]
+    impl Pause {
+        /// Makes the next step that holds at `slot` stop there.
+        fn arm(slot: &std::sync::Mutex<Option<Arc<Pause>>>) -> Arc<Pause> {
+            let pause = Arc::new(Pause { reached: std::sync::Barrier::new(2), release: std::sync::Barrier::new(2) });
+            *slot.lock().unwrap() = Some(Arc::clone(&pause));
+            pause
+        }
+
+        fn hold(slot: &std::sync::Mutex<Option<Arc<Pause>>>) {
+            let armed = slot.lock().unwrap().take();
+            if let Some(pause) = armed {
+                pause.reached.wait();
+                pause.release.wait();
+            }
+        }
+    }
+
+    /// A browser engine whose disposable self-test and finished install can each stop once where
+    /// the test says, to line requests up as a race would. Its install only marks it installed.
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct PausableInstallEngine {
+        installed: std::sync::atomic::AtomicBool,
+        provisioning: Arc<std::sync::atomic::AtomicBool>,
+        /// Stops the next self-test after it has tested the runtime.
+        self_test_pause: std::sync::Mutex<Option<Arc<Pause>>>,
+        /// Stops the next finished install when it reads the runtime as installed, before its
+        /// outcome is cached.
+        installed_pause: std::sync::Mutex<Option<Arc<Pause>>>,
+    }
+
+    #[cfg(unix)]
+    impl PausableInstallEngine {
+        fn is_installed(&self) -> bool {
+            self.installed.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// The runtime's status, as the install lock's holder sees it when `settled`.
+        fn status(&self, disposable_verified: bool, settled: bool) -> BrowserRuntimeStatusView {
+            let state = if !settled && self.provisioning.load(std::sync::atomic::Ordering::SeqCst) {
+                BrowserRuntimeState::Provisioning
+            } else if self.is_installed() {
+                BrowserRuntimeState::Ready
+            } else {
+                BrowserRuntimeState::MissingRuntime
+            };
+            BrowserRuntimeStatusView {
+                state,
+                can_auto_provision: state == BrowserRuntimeState::MissingRuntime,
+                pinned_playwright_version: crate::browser::PINNED_PLAYWRIGHT_VERSION.to_owned(),
+                installed_playwright_version: None,
+                expected_chromium_revision: None,
+                installed_chromium_revision: None,
+                persistent_browser_kind: cf_proto::PersistentBrowserKind::CftTrustedOnly,
+                persistent_browser_label: None,
+                persistent_browser_notice: None,
+                disposable_verified: disposable_verified && state == BrowserRuntimeState::Ready,
+                manual_prerequisite: None,
+                detail: None,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl BrowserEngine for PausableInstallEngine {
+        fn probe(&self) -> BrowserEngineProbe {
+            let installed = self.is_installed();
+            BrowserEngineProbe {
+                available: installed,
+                engine_name: "pausable-mock".to_owned(),
+                browser_version: installed.then(|| "130.0.0".to_owned()),
+                detail: (!installed).then(|| "the browser runtime is not installed".to_owned()),
+            }
+        }
+
+        fn self_test_in_env(&self, _env: &Env) -> BrowserEngineProbe {
+            let probe = self.probe();
+            Pause::hold(&self.self_test_pause);
+            probe
+        }
+
+        fn runtime_fingerprint_in_env(&self, _env: &Env) -> String {
+            format!("installed={}", self.is_installed())
+        }
+
+        fn runtime_status_in_env(&self, _env: &Env, disposable_verified: bool) -> BrowserRuntimeStatusView {
+            self.status(disposable_verified, false)
+        }
+
+        fn runtime_status_after_provision(
+            &self,
+            _env: &Env,
+            disposable_verified: bool,
+            guard: &ProvisionLockGuard,
+        ) -> BrowserRuntimeStatusView {
+            Pause::hold(&self.installed_pause);
+            self.status(disposable_verified, guard.holds(&self.provisioning))
+        }
+
+        fn acquire_provision_lock(&self) -> Result<ProvisionLockGuard, BrowserProvisionError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.provisioning
+                .compare_exchange(false, true, SeqCst, SeqCst)
+                .map_err(|_| BrowserProvisionError::Busy("an install is running".to_owned()))?;
+            Ok(ProvisionLockGuard::new(Arc::clone(&self.provisioning)))
+        }
+
+        fn provision_in_env_locked(
+            &self,
+            _env: &Env,
+            _guard: &ProvisionLockGuard,
+        ) -> Result<BrowserEngineProbe, BrowserProvisionError> {
+            self.installed.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.probe())
+        }
+
+        fn start(&self, _launch: BrowserLaunchRequest) -> Result<Box<dyn OwnedBrowserSession>, BrowserEngineError> {
+            Err(BrowserEngineError::Unsupported("mock only".to_owned()))
+        }
+    }
+
+    /// r1 Blocker #6: a Verify begun before an install but finished after it never replaces the
+    /// install's verification, and answers with the host as that verification shows it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slow_verify_never_replaces_a_later_provisioning() {
+        let host = OfflineBrowserHost::new();
+        let env = host.env(false);
+        let engine = Arc::new(PausableInstallEngine::default());
+        let browser = Arc::new(BrowserService::with_engine(Arc::clone(&engine) as Arc<dyn BrowserEngine>));
+        let board = host.board_with(&env, CapabilityMode::ConsensFlow, CapabilityMode::Native, browser);
+        let identity = mac_identity();
+        let request = |req: HostRequest| handle_request(req, Some(&board), board.browser(), &identity, &env);
+
+        // The Verify self-tests the runtime before it is installed, then stops.
+        let self_test = Pause::arm(&engine.self_test_pause);
+        let slow_verify = {
+            let (board, identity, env) = (Arc::clone(&board), identity.clone(), env.clone());
+            std::thread::spawn(move || {
+                handle_request(HostRequest::HostCapabilitiesVerify, Some(&board), board.browser(), &identity, &env)
+            })
+        };
+        self_test.reached.wait();
+
+        let provisioned = view_from(request(HostRequest::HostBrowserProvision));
+        let provisioned_at = provisioned.verified_at_ms.unwrap();
+        assert!(runtime_of(&provisioned).disposable_verified);
+        assert_eq!(row_of(&provisioned, "agy", CapabilityKind::BrowserUse).state, HarnessCapabilityState::Working);
+
+        self_test.release.wait();
+        let late = view_from(slow_verify.join().unwrap());
+        assert_eq!(late.verified_at_ms, Some(provisioned_at), "the late Verify answers with the cached one");
+        assert!(runtime_of(&late).disposable_verified);
+        let cached = board.verified_capabilities_get().unwrap();
+        assert!(cached.browser_self_test.is_some_and(|probe| probe.available), "the install's self-test stays cached");
+
+        let after = view_from(request(HostRequest::HostCapabilitiesGet));
+        assert_eq!(after.verified_at_ms, Some(provisioned_at));
+        let runtime = runtime_of(&after);
+        assert_eq!(runtime.state, BrowserRuntimeState::Ready, "{runtime:?}");
+        assert!(runtime.disposable_verified);
+        assert_eq!(row_of(&after, "agy", CapabilityKind::BrowserUse).state, HarnessCapabilityState::Working);
+    }
+
+    /// r1 Blocker #6: an install holds the provisioning lock until its outcome is cached, so until
+    /// then a second install is refused as busy and Get shows `Provisioning`; the verification it
+    /// caches is the one it answered with, made for the host as Get sees it afterwards.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provisioning_stays_busy_until_its_verification_is_cached() {
+        let host = OfflineBrowserHost::new();
+        let env = host.env(false);
+        let engine = Arc::new(PausableInstallEngine::default());
+        let browser = Arc::new(BrowserService::with_engine(Arc::clone(&engine) as Arc<dyn BrowserEngine>));
+        let board = host.board_with(&env, CapabilityMode::ConsensFlow, CapabilityMode::Native, browser);
+        let identity = mac_identity();
+        let request = |req: HostRequest| handle_request(req, Some(&board), board.browser(), &identity, &env);
+
+        // The install finishes, then stops before its outcome is cached.
+        let installed = Pause::arm(&engine.installed_pause);
+        let installing = {
+            let (board, identity, env) = (Arc::clone(&board), identity.clone(), env.clone());
+            std::thread::spawn(move || {
+                handle_request(HostRequest::HostBrowserProvision, Some(&board), board.browser(), &identity, &env)
+            })
+        };
+        installed.reached.wait();
+
+        let busy = request(HostRequest::HostBrowserProvision);
+        assert!(matches!(busy, HostResponse::Error { ref code, .. } if code == "browser-provision-busy"), "{busy:?}");
+        assert!(board.verified_capabilities_get().is_none(), "nothing is cached yet");
+        let during = view_from(request(HostRequest::HostCapabilitiesGet));
+        assert_eq!(runtime_of(&during).state, BrowserRuntimeState::Provisioning);
+        assert_eq!(during.verified_at_ms, None);
+
+        installed.release.wait();
+        let provisioned = view_from(installing.join().unwrap());
+        let provisioned_at = provisioned.verified_at_ms.unwrap();
+        let runtime = runtime_of(&provisioned);
+        assert_eq!(runtime.state, BrowserRuntimeState::Ready, "{runtime:?}");
+        assert!(runtime.disposable_verified);
+
+        let after = view_from(request(HostRequest::HostCapabilitiesGet));
+        assert_eq!(after.verified_at_ms, Some(provisioned_at), "Get reuses the install's verification");
+        assert_eq!(runtime_of(&after), runtime_of(&provisioned));
+        assert_eq!(row_of(&after, "agy", CapabilityKind::BrowserUse).state, HarnessCapabilityState::Working);
+    }
+
+    /// `m-5416`: a Get that runs after an install has cached its verification, but before the install
+    /// releases its lock, sees `Provisioning` and shows no verification, yet leaves the install's
+    /// verification cached; once the lock is released, Get shows it.
+    ///
+    /// No step of an install stops in that window, so the test holds the lock itself and runs the
+    /// install's locked part under it, as `provision` does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_get_after_provision_cache_write_before_lock_drop_keeps_fresh_cache() {
+        let host = OfflineBrowserHost::new();
+        let env = host.env(false);
+        let engine: Arc<dyn BrowserEngine> = Arc::new(PausableInstallEngine::default());
+        let browser = Arc::new(BrowserService::with_engine(engine));
+        let board = host.board_with(&env, CapabilityMode::ConsensFlow, CapabilityMode::Native, browser);
+        let identity = mac_identity();
+        let request = |req: HostRequest| handle_request(req, Some(&board), board.browser(), &identity, &env);
+        let cached_at = || board.verified_capabilities_get().map(|cache| cache.verified_at_ms);
+
+        let guard = board.browser().acquire_provision_lock().unwrap();
+        let provisioned = view_from(provision_locked(Some(&board), board.browser(), &identity, &env, &guard));
+        let provisioned_at = provisioned.verified_at_ms.unwrap();
+        assert_eq!(cached_at(), Some(provisioned_at), "the install has cached its verification");
+
+        let during = view_from(request(HostRequest::HostCapabilitiesGet));
+        let runtime = runtime_of(&during);
+        assert_eq!(runtime.state, BrowserRuntimeState::Provisioning, "{runtime:?}");
+        assert_eq!(during.verified_at_ms, None);
+        assert_eq!(cached_at(), Some(provisioned_at), "a Get during the install leaves its verification cached");
+        let busy = request(HostRequest::HostBrowserProvision);
+        assert!(matches!(busy, HostResponse::Error { ref code, .. } if code == "browser-provision-busy"), "{busy:?}");
+
+        drop(guard);
+        let after = view_from(request(HostRequest::HostCapabilitiesGet));
+        assert_eq!(after.verified_at_ms, Some(provisioned_at), "Get shows the install's verification");
+        let runtime = runtime_of(&after);
+        assert_eq!(runtime.state, BrowserRuntimeState::Ready, "{runtime:?}");
+        assert!(runtime.disposable_verified);
+        assert_eq!(row_of(&after, "agy", CapabilityKind::BrowserUse).state, HarnessCapabilityState::Working);
+    }
+
+    /// `m-5376` (Windows x64 over OpenSSH): a Session 0 host is headless, keeps signed-in browsing
+    /// and Computer Use off without pointing anywhere else, and still installs, verifies, and uses
+    /// disposable Browser Use.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn windows_session0_keeps_disposable_browser_use_and_provisioning() {
+        let host = OfflineBrowserHost::new();
+        let mut env = host.env(true);
+        env.set("CF4_BROWSER_NODE", host.node("v22.11.0"));
+        env.set("CF4_BROWSER_NPM", host.npm(None));
+        let board = host.board(&env, CapabilityMode::ConsensFlow, CapabilityMode::ConsensFlow);
+        let identity = HostIdentity {
+            os: "windows".into(),
+            arch: "x86_64".into(),
+            hostname: "zeewin2".into(),
+            home_dir: r"C:\Users\dev".into(),
+            path_sep: r"\".into(),
+            ..mac_identity()
+        };
+        let assert_session0 = |view: &HostCapabilitiesView| {
+            assert!(view.is_headless);
+            assert!(!view.auth_browser_supported, "no signed-in browser without a desktop session");
+            let computer = row_of(view, "agy", CapabilityKind::ComputerUse);
+            assert_eq!((computer.state, computer.reason.as_str()), (HarnessCapabilityState::Unsupported, "session0"));
+        };
+
+        let probe = BrowserService::new().probe_in_env(&env);
+        assert!(matches!(
+            engine_readiness("windows", &env, &probe, false).computer,
+            CapabilityEngineState::UnsupportedMachine { reason: "session0", .. }
+        ));
+        assert_session0(&view_from(handle_request(
+            HostRequest::HostCapabilitiesGet,
+            Some(&board),
+            board.browser(),
+            &identity,
+            &env,
+        )));
+
+        let provisioned = view_from(handle_request(
+            HostRequest::HostBrowserProvision,
+            Some(&board),
+            board.browser(),
+            &identity,
+            &env,
+        ));
+        assert_session0(&provisioned);
+        let runtime = runtime_of(&provisioned);
+        assert_eq!(runtime.state, BrowserRuntimeState::Ready, "{runtime:?}");
+        assert!(runtime.disposable_verified);
+        assert_eq!(row_of(&provisioned, "agy", CapabilityKind::BrowserUse).state, HarnessCapabilityState::Working);
+
+        // A Services session is Session 0 too; Verify's disposable self-test still passes there.
+        env.set("SESSIONNAME", "Services");
+        let verified = view_from(handle_request(
+            HostRequest::HostCapabilitiesVerify,
+            Some(&board),
+            board.browser(),
+            &identity,
+            &env,
+        ));
+        assert_session0(&verified);
+        assert!(runtime_of(&verified).disposable_verified);
+        assert_eq!(row_of(&verified, "agy", CapabilityKind::BrowserUse).state, HarnessCapabilityState::Working);
     }
 }

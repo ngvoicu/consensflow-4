@@ -1312,6 +1312,15 @@ pub struct UpdateReadiness {
     pub open_projects: Vec<String>,
 }
 
+/// The host's cached verification ([`crate::capabilities::VerifiedCapabilitiesCache`]) and the
+/// epoch of its last write. Every write bumps the epoch, so a verification begun before another
+/// write can tell its result is older than what is cached now.
+#[derive(Default)]
+struct VerifiedCapabilities {
+    epoch: u64,
+    cache: Option<crate::capabilities::VerifiedCapabilitiesCache>,
+}
+
 pub struct BoardRuntime {
     board: Board,
     cfg: BoardConfig,
@@ -1398,9 +1407,10 @@ pub struct BoardRuntime {
     /// Per-pane capability snapshot recorded BEFORE a terminal spawns so `caller_effective_browser`
     /// and the host capabilities status view (`needs_relaunch`) observe its exact launched state.
     launched_capabilities: Mutex<HashMap<PaneKey, LaunchedCapabilities>>,
-    /// In-memory cache of the most recent local `HostCapabilitiesVerify` run (cleared on settings
-    /// change, config/binary fingerprint drift, engine readiness change, or host restart).
-    verified_capabilities: Mutex<Option<crate::capabilities::VerifiedCapabilitiesCache>>,
+    /// In-memory cache of the most recent local `HostCapabilitiesVerify` or provisioning run
+    /// (cleared on settings change, config/binary fingerprint drift, engine readiness change, a
+    /// failed provisioning, or host restart).
+    verified_capabilities: Mutex<VerifiedCapabilities>,
     /// Monotonic in-memory incarnation token counter for live projects.
     /// SQLite `projects.id` and `projects.slug` can both be reused after deletion and recreation;
     /// this strictly monotonic token gives every project incarnation a unique runtime identity
@@ -1622,7 +1632,7 @@ impl BoardRuntime {
             error_streaks: ErrorStreaks::default(),
             last_inbox_for_you: Mutex::new(HashMap::new()),
             launched_capabilities: Mutex::new(HashMap::new()),
-            verified_capabilities: Mutex::new(None),
+            verified_capabilities: Mutex::new(VerifiedCapabilities::default()),
             next_project_incarnation: std::sync::atomic::AtomicU64::new(next_incarnation),
             project_incarnations: Mutex::new(initial_incarnations),
             closing: std::sync::atomic::AtomicBool::new(false),
@@ -1764,24 +1774,70 @@ impl BoardRuntime {
         let before = self.board.ledger().host_capabilities().ok();
         let updated = self.board.ledger().host_capabilities_set(browser_use, computer_use)?;
         if before.as_ref() != Some(&updated) {
-            self.clear_verified_capabilities();
+            self.verified_capabilities_bump_and_set(None);
         }
         Ok(updated)
     }
 
-    /// Clears any in-memory `HostCapabilitiesVerify` cache on this host.
-    pub(crate) fn clear_verified_capabilities(&self) {
-        *self.verified_capabilities.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    fn verified_capabilities(&self) -> std::sync::MutexGuard<'_, VerifiedCapabilities> {
+        self.verified_capabilities.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Reads the in-memory `HostCapabilitiesVerify` cache, if populated since host start.
     pub(crate) fn verified_capabilities_get(&self) -> Option<crate::capabilities::VerifiedCapabilitiesCache> {
-        self.verified_capabilities.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        self.verified_capabilities().cache.clone()
     }
 
-    /// Stores or clears the in-memory `HostCapabilitiesVerify` cache.
-    pub(crate) fn verified_capabilities_set(&self, cache: Option<crate::capabilities::VerifiedCapabilitiesCache>) {
-        *self.verified_capabilities.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = cache;
+    /// The epoch of the last write to the in-memory verification cache: taken when a verification
+    /// begins, it tells whether anything was cached or cleared since.
+    pub(crate) fn verified_capabilities_epoch(&self) -> u64 {
+        self.verified_capabilities().epoch
+    }
+
+    /// Caches `cache` only if nothing was cached or cleared since `expected_epoch`, so a slow
+    /// verification never replaces a newer one, a provisioning's, or a settings change's clear.
+    /// Returns whether it was cached.
+    pub(crate) fn verified_capabilities_publish_if_epoch(
+        &self,
+        expected_epoch: u64,
+        cache: crate::capabilities::VerifiedCapabilitiesCache,
+    ) -> bool {
+        let mut verified = self.verified_capabilities();
+        if verified.epoch != expected_epoch {
+            return false;
+        }
+        verified.epoch += 1;
+        verified.cache = Some(cache);
+        true
+    }
+
+    /// Caches or clears the in-memory verification whatever was cached before (a settings change
+    /// or a provisioning outcome), making every verification begun earlier stale.
+    pub(crate) fn verified_capabilities_bump_and_set(
+        &self,
+        cache: Option<crate::capabilities::VerifiedCapabilitiesCache>,
+    ) {
+        let mut verified = self.verified_capabilities();
+        verified.epoch += 1;
+        verified.cache = cache;
+    }
+
+    /// Keeps the in-memory verification while `keep` holds for it and clears it otherwise, under
+    /// one lock, unless something was cached or cleared since `scanned_epoch` (when the judging
+    /// scan began), which that scan cannot judge. Returns what is kept.
+    ///
+    /// The clear does not bump the epoch: it drops a verification that no longer holds, which
+    /// leaves any verification still running as fresh as before.
+    pub(crate) fn verified_capabilities_retain(
+        &self,
+        scanned_epoch: u64,
+        keep: impl FnOnce(&crate::capabilities::VerifiedCapabilitiesCache) -> bool,
+    ) -> Option<crate::capabilities::VerifiedCapabilitiesCache> {
+        let mut verified = self.verified_capabilities();
+        if verified.epoch == scanned_epoch && !verified.cache.as_ref().is_some_and(keep) {
+            verified.cache = None;
+        }
+        verified.cache.clone()
     }
 
     /// Returns the recorded [`LaunchedCapabilities`] for every currently live or launching

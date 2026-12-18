@@ -1,0 +1,244 @@
+//! Choice B host-private browser runtime provisioning (`m-5361`, `m-5423`).
+//!
+//! Installs pinned `playwright-core` into `<browser_root>/runtime` and matching full Chrome for
+//! Testing (`--no-shell`) into `<browser_root>/browsers` via tracked, bounded child processes
+//! with verified process-tree teardown and recovery-manifest cleanup.
+
+use std::ffi::OsString;
+use std::io::Read as _;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use cf_base::env::Env;
+
+use super::discovery::{
+    build_clean_child_env, build_npm_invocation, find_playwright_cli, node_manual_prerequisite,
+    npm_manual_prerequisite, DiscoveredRuntime,
+};
+use super::process::{
+    ensure_private_dir, spawn_tracked, stop_tracked_child, OwnedProcessKind, SpawnStdio, TrackedSpawn,
+};
+use super::sanitize::{sanitize_error_message, sanitize_text};
+use super::{BrowserProvisionError, BrowserShutdownState};
+
+/// Pinned `playwright-core` npm package version installed by Choice B provisioning (`m-5361`).
+pub const PINNED_PLAYWRIGHT_VERSION: &str = "1.66.0";
+
+/// Bounded timeout for Choice B step 1 (`npm install playwright-core@...`).
+const PROVISION_NPM_TIMEOUT: Duration = Duration::from_secs(180);
+/// Bounded timeout for Choice B step 2 (`playwright-core install chromium --no-shell`).
+const PROVISION_BROWSER_TIMEOUT: Duration = Duration::from_secs(300);
+/// Maximum stderr bytes buffered privately from a provisioning child for failure diagnostics.
+const MAX_PROVISION_STDERR_BYTES: usize = 2048;
+
+/// Installs pinned `playwright-core` into `<browser_root>/runtime` and its exact matching Chrome
+/// for Testing binary into `<browser_root>/browsers`. Caller runs disposable `self_test_in_env`
+/// afterwards before declaring success.
+pub(crate) fn provision_runtime_and_browser(
+    rt: &DiscoveredRuntime,
+    playwright_module_override: Option<&Path>,
+    env: &Env,
+    timeout_override: Option<Duration>,
+) -> Result<(), BrowserProvisionError> {
+    let Some(ref node_bin) = rt.node_bin else {
+        return Err(BrowserProvisionError::PrerequisiteMissing(node_manual_prerequisite(rt.node_issue.as_ref())));
+    };
+    let Some(ref npm_runner) = rt.npm_runner else {
+        return Err(BrowserProvisionError::PrerequisiteMissing(npm_manual_prerequisite()));
+    };
+
+    let runtime_dir = rt.browser_root.join("runtime");
+    let browsers_dir = rt.browser_root.join("browsers");
+    ensure_private_dir(&runtime_dir).and_then(|()| ensure_private_dir(&browsers_dir)).map_err(|err| {
+        BrowserProvisionError::Failed(format!("failed to prepare host-private browser directories: {err}"))
+    })?;
+
+    let npm_timeout = timeout_override.unwrap_or(PROVISION_NPM_TIMEOUT);
+    let browser_timeout = timeout_override.unwrap_or(PROVISION_BROWSER_TIMEOUT);
+
+    // Step 1: Install pinned `playwright-core@<PINNED_PLAYWRIGHT_VERSION>` into `<browser_root>/runtime`.
+    let npm_args: Vec<OsString> = vec![
+        OsString::from("install"),
+        OsString::from("--prefix"),
+        runtime_dir.as_os_str().to_os_string(),
+        OsString::from("--no-audit"),
+        OsString::from("--no-fund"),
+        OsString::from("--no-save"),
+        OsString::from("--ignore-scripts"),
+        OsString::from(format!("playwright-core@{PINNED_PLAYWRIGHT_VERSION}")),
+    ];
+    let (npm_program, npm_exec_args) = build_npm_invocation(node_bin, npm_runner, npm_args, env);
+    run_tracked_provisioning_step(
+        "npm runtime install",
+        &npm_program,
+        npm_exec_args,
+        &rt.browser_root,
+        env,
+        node_bin.parent(),
+        &[(OsString::from("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD"), OsString::from("1"))],
+        npm_timeout,
+    )
+    .map_err(BrowserProvisionError::Failed)?;
+
+    // Step 2: Locate `playwright-core/cli.js` and install matching full Chromium (`--no-shell`)
+    // strictly into `<browser_root>/browsers`.
+    let Some(cli_path) = find_playwright_cli(&rt.browser_root, playwright_module_override, env) else {
+        return Err(BrowserProvisionError::Failed(
+            "playwright-core CLI entry point was not found after runtime install".to_owned(),
+        ));
+    };
+
+    let browser_args: Vec<OsString> = vec![
+        cli_path.into_os_string(),
+        OsString::from("install"),
+        OsString::from("chromium"),
+        OsString::from("--no-shell"),
+    ];
+    run_tracked_provisioning_step(
+        "Chrome for Testing install",
+        node_bin,
+        browser_args,
+        &rt.browser_root,
+        env,
+        node_bin.parent(),
+        &[(OsString::from("PLAYWRIGHT_BROWSERS_PATH"), browsers_dir.as_os_str().to_os_string())],
+        browser_timeout,
+    )
+    .map_err(BrowserProvisionError::Failed)
+}
+
+/// Runs one tracked Choice B provisioning child process with bounded timeout, drained stdio pipes,
+/// verified process-tree teardown, and recovery-manifest cleanup (`browser/process.rs`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_tracked_provisioning_step(
+    label: &str,
+    program: &Path,
+    args: Vec<OsString>,
+    browser_root: &Path,
+    env: &Env,
+    prepend_path_dir: Option<&Path>,
+    extra_env: &[(OsString, OsString)],
+    timeout: Duration,
+) -> Result<(), String> {
+    let step_temp = browser_root.join("tmp").join(format!("prov-{}", uuid::Uuid::new_v4().simple()));
+    ensure_private_dir(&step_temp).map_err(|e| format!("{label} failed to create temp dir: {e}"))?;
+
+    let mut child_env = build_clean_child_env(env, Some(&step_temp), None);
+    if let Some(bin_dir) = prepend_path_dir {
+        if let Some((_, path_val)) = child_env.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("PATH")) {
+            let mut entries = vec![bin_dir.to_path_buf()];
+            entries.extend(std::env::split_paths(path_val.as_os_str()));
+            if let Ok(joined) = std::env::join_paths(entries) {
+                *path_val = joined;
+            }
+        }
+    }
+    for (ek, ev) in extra_env {
+        child_env.retain(|(k, _)| !k.eq_ignore_ascii_case(ek));
+        child_env.push((ek.clone(), ev.clone()));
+    }
+
+    let mut tracked = spawn_tracked(TrackedSpawn {
+        kind: OwnedProcessKind::Provisioner,
+        program: program.to_path_buf(),
+        args,
+        cwd: Some(step_temp.clone()),
+        env: child_env,
+        clear_env: true,
+        stdio: SpawnStdio::NullInPipedOutErr,
+        hide_window: true,
+        browser_root: browser_root.to_path_buf(),
+        owned_temp_root: Some(step_temp),
+    })
+    .map_err(|e| sanitize_error_message(&format!("{label} failed to start: {e}")))?;
+
+    // Drain stdout completely to prevent pipe-buffer stalls.
+    if let Some(mut stdout) = tracked.child.stdout.take() {
+        let _ = std::thread::Builder::new().name("cf-browser-prov-out".to_owned()).spawn(move || {
+            let mut buf = [0u8; 2048];
+            while let Ok(1..) = stdout.read(&mut buf) {}
+        });
+    }
+    // Drain stderr completely while retaining only a bounded tail for sanitized failure diagnosis.
+    let err_tail = Arc::new(Mutex::new(String::new()));
+    if let Some(mut stderr) = tracked.child.stderr.take() {
+        let tail_ref = Arc::clone(&err_tail);
+        let _ = std::thread::Builder::new().name("cf-browser-prov-err".to_owned()).spawn(move || {
+            let mut buf = [0u8; 1024];
+            while let Ok(n @ 1..) = stderr.read(&mut buf) {
+                let piece = String::from_utf8_lossy(&buf[..n]);
+                let mut guard = tail_ref.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.push_str(&piece);
+                if guard.len() > MAX_PROVISION_STDERR_BYTES {
+                    let keep_from = guard.len() - MAX_PROVISION_STDERR_BYTES;
+                    let mut cut = keep_from;
+                    while cut < guard.len() && !guard.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    guard.drain(..cut);
+                }
+            }
+        });
+    }
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match tracked.child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => {
+                let _ = stop_tracked_child(&mut tracked, true, 3_000);
+                return Err(sanitize_error_message(&format!("{label} failed while waiting: {err}")));
+            }
+        }
+    };
+
+    match status {
+        None => {
+            let teardown = stop_tracked_child(&mut tracked, true, 5_000);
+            match teardown {
+                BrowserShutdownState::CleanupPending { detail } => Err(sanitize_error_message(&format!(
+                    "{label} timed out after {} seconds; cleanup is still pending: {detail}",
+                    timeout.as_secs()
+                ))),
+                BrowserShutdownState::Closed | BrowserShutdownState::AlreadyClosed => {
+                    Err(format!("{label} timed out after {} seconds", timeout.as_secs()))
+                }
+            }
+        }
+        Some(st) => {
+            let cleanup = match stop_tracked_child(&mut tracked, false, 3_000) {
+                BrowserShutdownState::Closed | BrowserShutdownState::AlreadyClosed => Ok(()),
+                BrowserShutdownState::CleanupPending { .. } => match stop_tracked_child(&mut tracked, true, 3_000) {
+                    BrowserShutdownState::Closed | BrowserShutdownState::AlreadyClosed => Ok(()),
+                    BrowserShutdownState::CleanupPending { detail } => Err(detail),
+                },
+            };
+            if st.success() {
+                if let Err(detail) = cleanup {
+                    return Err(sanitize_error_message(&format!("{label} cleanup is still pending: {detail}")));
+                }
+                Ok(())
+            } else {
+                let hint = err_tail.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                let last_line = hint.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+                let base = if last_line.is_empty() {
+                    format!("{label} failed ({st})")
+                } else {
+                    format!("{label} failed ({st}): {}", sanitize_text(last_line, 180))
+                };
+                if let Err(detail) = cleanup {
+                    Err(sanitize_error_message(&format!("{base}; cleanup is still pending: {detail}")))
+                } else {
+                    Err(sanitize_error_message(&base))
+                }
+            }
+        }
+    }
+}

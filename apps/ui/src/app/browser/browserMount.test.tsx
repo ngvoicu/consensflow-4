@@ -146,7 +146,7 @@ const BROWSER_HOST = ["browser-use", "host-capabilities"];
  * It says it has no screen when asked (`screen` says what it answers instead), counts each
  * terminal's attaches and detaches, and goes and comes back as the test says (`become`).
  */
-function windowHost(capabilities: string[] = BROWSER_HOST, screen: "headless" | "refused" | "unreachable" = "headless") {
+function windowHost(capabilities: string[] = BROWSER_HOST, screen: "headless" | "refused" | "unreachable" = "headless", browser: Partial<BrowserAuthSessionView> = {}) {
   const hostInfo = (can: string[]) => ({ hostId: "h1", bootId: "b1", os: "linux", arch: "x86_64", hostname: "box", homeDir: "/home/demo", pathSep: "/", capabilities: can });
   const connected = (since: number, can: string[] = capabilities): LinkState => ({ kind: "connected", hostVersion: "4.0.0-alpha.35", since, host: hostInfo(can) });
   let linkState = connected(1);
@@ -156,7 +156,7 @@ function windowHost(capabilities: string[] = BROWSER_HOST, screen: "headless" | 
   const sent: BrowserRequest[] = [];
   const attached: Record<string, number> = {};
   const detached: Record<string, number> = {};
-  let session: BrowserAuthSessionView = { state: "idle", interactiveViewerAvailable: false, viewerTokenActive: false, updatedAtMs: 1 };
+  let session: BrowserAuthSessionView = { state: "idle", interactiveViewerAvailable: false, viewerTokenActive: false, updatedAtMs: 1, ...browser };
   let viewers = 0;
 
   const request = async (req: HostRequest): Promise<HostResponse> => {
@@ -211,7 +211,8 @@ function windowHost(capabilities: string[] = BROWSER_HOST, screen: "headless" | 
         session = { ...session, state: "awaitingLogin", interactiveViewerAvailable: true };
         break;
       case "browserAuthClear":
-        session = { state: "idle", interactiveViewerAvailable: false, viewerTokenActive: false, updatedAtMs: session.updatedAtMs + 1 };
+        // The profile goes; the browser it was kept in is the same one.
+        session = { ...session, state: "idle", interactiveViewerAvailable: false, viewerTokenActive: false, updatedAtMs: session.updatedAtMs + 1 };
         break;
       default:
         break;
@@ -310,6 +311,34 @@ describe("the Browser button on the window's top bar", () => {
     // Still one read of each: nothing was asked a second time on the way.
     expect(host.of("browserAuthStatus")).toHaveLength(1);
     expect(host.of("hostCapabilitiesGet")).toHaveLength(1);
+  });
+
+  it("says in the dialog which browser signed-in sessions run in, as the host tells it: Chrome for Testing as a warning, the vendor's own plainly", async () => {
+    const notice = "Using Chrome for Testing (trusted content only; no vendor auto-updates). Install a signed production browser (Chrome, Edge, or Brave) on this host for general real-account browsing.";
+    const host = windowHost(BROWSER_HOST, "headless", { persistentBrowserKind: "cftTrustedOnly", persistentBrowserLabel: "Chrome for Testing", persistentBrowserNotice: notice });
+    const page = await mount(<App link={host.link} />);
+    await press(trigger(page));
+    const said = () => dialogOf(page)?.querySelector<HTMLElement>(".browser-auth .persistent-browser");
+    expect(said()?.dataset.kind).toBe("cftTrustedOnly");
+    expect(said()?.dataset.tone).toBe("warn");
+    expect(said()?.textContent).toBe(`Chrome for Testing: trusted content only. ${notice}`);
+    // Beside the same-user notice, which stays, and there still while the owner signs in.
+    expect(dialogOf(page)?.querySelector(".browser-auth-notice")?.textContent).toContain("shared across projects on Local");
+    await press(button(dialogOf(page), "Open CF4 browser"));
+    expect(page.querySelector(".browser-auth-state")?.textContent).toBe("Awaiting sign-in");
+    expect(said()?.textContent).toContain(notice);
+    // One read of the browser and one of the host: the notice asked for nothing more.
+    expect(host.of("browserAuthStatus")).toHaveLength(1);
+    expect(host.of("hostCapabilitiesGet")).toHaveLength(1);
+
+    act(() => root?.unmount());
+    document.body.replaceChildren();
+    const vendor = windowHost(BROWSER_HOST, "headless", { persistentBrowserKind: "vendorSigned", persistentBrowserLabel: "Google Chrome" });
+    const other = await mount(<App link={vendor.link} />);
+    await press(trigger(other));
+    const plain = dialogOf(other)?.querySelector<HTMLElement>(".browser-auth .persistent-browser");
+    expect(plain?.dataset.tone).toBeUndefined();
+    expect(plain?.textContent).toBe("Signed-in sessions use Google Chrome, a vendor-signed browser. It runs in ConsensFlow's isolated profile, never your personal profiles.");
   });
 
   it("is not there on a host too old for the CF4 browser, which is asked nothing about it", async () => {

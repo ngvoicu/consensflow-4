@@ -9,8 +9,10 @@
 
 pub mod auth;
 pub mod diagnostics;
+pub mod discovery;
 pub mod playwright;
 pub mod process;
+pub mod provision;
 pub mod sanitize;
 pub mod viewer;
 
@@ -19,6 +21,7 @@ mod tests;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -26,22 +29,24 @@ use cf_base::env::Env;
 use cf_engine::{BoardError, Caller};
 use cf_ledger::Project;
 use cf_proto::{
-    BoardCall, BoardReply, BrowserAction, BrowserActionResult, BrowserAuthState, BrowserDiagnosticKind,
-    BrowserDiagnosticResult, BrowserTarget, HarnessEffectiveIntegration, HostErrorCode, HostEvent, HostRequest,
-    HostResponse,
+    BoardCall, BoardReply, BrowserAction, BrowserActionResult, BrowserAuthSessionView, BrowserAuthState,
+    BrowserDiagnosticKind, BrowserDiagnosticResult, BrowserRuntimeState, BrowserRuntimeStatusView, BrowserTarget,
+    HarnessEffectiveIntegration, HostErrorCode, HostEvent, HostRequest, HostResponse, PersistentBrowserKind,
 };
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-pub use playwright::{PlaywrightEngineConfig, PlaywrightLibraryEngine};
+pub use playwright::{PlaywrightEngineConfig, PlaywrightLibraryEngine, PINNED_PLAYWRIGHT_VERSION};
 
 use crate::board::BoardRuntime;
+use crate::capabilities::{auth_browser_supported, is_headless};
 use crate::server::HostIdentity;
 
 use auth::{
-    auth_browser_supported, clear_host_profile_dir, close_all_and_partition, close_and_confirm,
-    ensure_host_profile_dir, is_headless_host, verify_profile_unlocked, AuthRegistry, AuthenticatedHolder,
-    ControlledAcquire, ControlledSessionSlot, CONTROLLED_CLOSE_DEADLINE_MS, MANUAL_CLOSE_DEADLINE_MS,
+    clear_host_profile_dir, close_all_and_partition, close_and_confirm, ensure_host_profile_dir,
+    verify_profile_storage_initialized, verify_profile_storage_writable, verify_profile_unlocked, AuthRegistry,
+    AuthenticatedHolder, ControlledAcquire, ControlledSessionSlot, CONTROLLED_CLOSE_DEADLINE_MS,
+    MANUAL_CLOSE_DEADLINE_MS,
 };
 use diagnostics::DIAG_CLOSE_DEADLINE_MS;
 use process::{resolve_browser_root, ActiveDiagnosticRegistry, StartGate, StartScope};
@@ -144,6 +149,51 @@ pub enum BrowserEngineError {
     Internal(String),
 }
 
+/// Typed failure returned by [`BrowserEngine::provision_in_env`] /
+/// [`BrowserService::provision_in_env`] (`m-5361` Choice B).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum BrowserProvisionError {
+    #[error("browser runtime provisioning is already in progress: {0}")]
+    Busy(String),
+    #[error("browser runtime prerequisite missing: {0}")]
+    PrerequisiteMissing(String),
+    #[error("browser runtime provisioning failed: {0}")]
+    Failed(String),
+}
+
+/// RAII lock guard holding exclusive browser runtime provisioning ownership on a [`BrowserEngine`]
+/// until dropped (allowing callers such as `capabilities.rs` to keep the provisioning lock held
+/// continuously across installation and post-provision cache publication/invalidation).
+#[derive(Debug)]
+pub struct ProvisionLockGuard {
+    provisioning: Option<Arc<AtomicBool>>,
+}
+
+impl ProvisionLockGuard {
+    /// Creates an inert unlocked guard for mock or non-provisioning engines.
+    pub fn unlocked() -> Self {
+        Self { provisioning: None }
+    }
+
+    /// Creates an armed guard that resets `provisioning` back to `false` on `Drop`.
+    pub(crate) fn new(provisioning: Arc<AtomicBool>) -> Self {
+        Self { provisioning: Some(provisioning) }
+    }
+
+    /// Returns `true` iff this guard holds the exact `provisioning` flag passed by the engine.
+    pub(crate) fn holds(&self, flag: &Arc<AtomicBool>) -> bool {
+        self.provisioning.as_ref().is_some_and(|held| Arc::ptr_eq(held, flag))
+    }
+}
+
+impl Drop for ProvisionLockGuard {
+    fn drop(&mut self) {
+        if let Some(flag) = &self.provisioning {
+            flag.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
 /// One host-owned live browser session behind the single swappable [`BrowserEngine`] contract
 /// (`eval-bcu-04`, `eval-bcu-04b`).
 pub trait OwnedBrowserSession: Send + Sync {
@@ -162,6 +212,13 @@ pub trait OwnedBrowserSession: Send + Sync {
     /// mock sessions; real [`ManualBrowserSession`] inspects `child.try_wait()` non-destructively.
     fn wait_clean_exit(&self, _timeout_ms: u64) -> Result<CleanExitStatus, BrowserEngineError> {
         Ok(CleanExitStatus::CleanZero)
+    }
+
+    /// Returns `true` if a manual sign-in session observed an OS credential-store initialization
+    /// failure (e.g. Keychain / Secret Service / KWallet / OSCrypt unavailable) so logins could
+    /// not be persisted (`m-5361` E).
+    fn credential_store_failed(&self) -> bool {
+        false
     }
 
     /// Closes the session and its owned process tree within `deadline_ms`.
@@ -190,6 +247,120 @@ pub trait BrowserEngine: Send + Sync {
     /// `env` so `Verify` cache invalidates when Node, adapter script, Playwright, or Chromium change.
     fn runtime_fingerprint_in_env(&self, _env: &Env) -> String {
         String::new()
+    }
+
+    /// Reports structured host-private browser runtime, provisioning readiness, and persistent
+    /// browser distribution status strictly within `env` (`m-5361`).
+    fn runtime_status_in_env(&self, env: &Env, disposable_verified: bool) -> BrowserRuntimeStatusView {
+        let probe = self.probe_in_env(env);
+        if probe.available {
+            BrowserRuntimeStatusView {
+                state: BrowserRuntimeState::Ready,
+                can_auto_provision: false,
+                pinned_playwright_version: PINNED_PLAYWRIGHT_VERSION.to_owned(),
+                installed_playwright_version: None,
+                expected_chromium_revision: None,
+                installed_chromium_revision: None,
+                persistent_browser_kind: PersistentBrowserKind::CftTrustedOnly,
+                persistent_browser_label: Some(playwright::CFT_PERSISTENT_LABEL.to_owned()),
+                persistent_browser_notice: Some(playwright::CFT_PERSISTENT_NOTICE.to_owned()),
+                disposable_verified,
+                manual_prerequisite: None,
+                detail: probe.detail,
+            }
+        } else {
+            BrowserRuntimeStatusView {
+                state: BrowserRuntimeState::Failed,
+                can_auto_provision: false,
+                pinned_playwright_version: PINNED_PLAYWRIGHT_VERSION.to_owned(),
+                installed_playwright_version: None,
+                expected_chromium_revision: None,
+                installed_chromium_revision: None,
+                persistent_browser_kind: PersistentBrowserKind::Unavailable,
+                persistent_browser_label: None,
+                persistent_browser_notice: None,
+                disposable_verified: false,
+                manual_prerequisite: None,
+                detail: probe.detail,
+            }
+        }
+    }
+
+    /// Acquires exclusive browser runtime provisioning ownership on this engine, returning an RAII
+    /// [`ProvisionLockGuard`] that releases the lock on `Drop`. Defaults to an inert unlocked guard
+    /// for mock/non-provisioning engines.
+    fn acquire_provision_lock(&self) -> Result<ProvisionLockGuard, BrowserProvisionError> {
+        Ok(ProvisionLockGuard::unlocked())
+    }
+
+    /// Provisions ConsensFlow's pinned host-private `playwright-core` runtime and revision-matched
+    /// Chrome for Testing binary strictly within `env` while the caller holds `guard`, then runs
+    /// `self_test_in_env` (`m-5361`).
+    fn provision_in_env_locked(
+        &self,
+        _env: &Env,
+        _guard: &ProvisionLockGuard,
+    ) -> Result<BrowserEngineProbe, BrowserProvisionError> {
+        Err(BrowserProvisionError::Failed(
+            "automatic browser runtime provisioning is not supported by this browser engine".to_owned(),
+        ))
+    }
+
+    /// Provisions ConsensFlow's pinned host-private `playwright-core` runtime and revision-matched
+    /// Chrome for Testing binary strictly within `env`, then runs `self_test_in_env` (`m-5361`).
+    fn provision_in_env(&self, env: &Env) -> Result<BrowserEngineProbe, BrowserProvisionError> {
+        let guard = self.acquire_provision_lock()?;
+        self.provision_in_env_locked(env, &guard)
+    }
+
+    /// Reports settled post-provision runtime status in `env` for the caller holding `_guard`
+    /// (ignoring `self.provisioning == true` while regular `runtime_status_in_env` continues
+    /// returning `Provisioning` until `_guard` drops).
+    fn runtime_status_after_provision(
+        &self,
+        env: &Env,
+        disposable_verified: bool,
+        _guard: &ProvisionLockGuard,
+    ) -> BrowserRuntimeStatusView {
+        self.runtime_status_in_env(env, disposable_verified)
+    }
+
+    /// Returns `true` when this engine uses real Chromium persistent profiles and therefore requires
+    /// initialized profile storage metadata (`Local State` / `Default/*`) before `BrowserAuthResume`
+    /// can transition to `Authenticated`. Defaults to `false` for synthetic in-memory mock engines.
+    fn requires_initialized_profile_storage(&self) -> bool {
+        false
+    }
+
+    /// Verifies that any persistent browser binding metadata inside `profile_dir` is intact,
+    /// executable, and (for vendor-signed bindings) still passes provenance verification.
+    fn verify_profile_binding_available(&self, browser_root: &Path, profile_dir: &Path) -> Result<(), String> {
+        if profile_dir.join(playwright::BROWSER_BINDING_FILE).exists() {
+            playwright::verify_profile_binding_available(browser_root, profile_dir)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Returns non-secret persistent browser disclosure `(kind, label, notice)` for
+    /// [`BrowserAuthSessionView`]. Defaults to `(None, None, None)` for synthetic mock engines so
+    /// status reads do not trigger extra `probe_in_env` calls.
+    fn persistent_browser_disclosure_in_env(
+        &self,
+        _env: &Env,
+    ) -> (Option<PersistentBrowserKind>, Option<String>, Option<String>) {
+        (None, None, None)
+    }
+
+    /// Checks whether this engine can launch a persistent authenticated session (`ManualOnly` /
+    /// `ControlledPersistent`) in `env`. Defaults to a single [`BrowserEngine::probe_in_env`] call.
+    fn persistent_runtime_ready_in_env(&self, env: &Env) -> Result<(), String> {
+        let probe = self.probe_in_env(env);
+        if probe.available {
+            Ok(())
+        } else {
+            Err(probe.detail.unwrap_or_else(|| "CF4 managed browser adapter is not configured on this host".to_owned()))
+        }
     }
 
     /// Launches one owned browser session under host-generated paths and identity.
@@ -300,15 +471,13 @@ impl BrowserCore {
         pending_detail
     }
 
-    fn drain_pending_disposables_for_member(&self, member_id: i64, task_id: Option<i64>) -> usize {
+    fn drain_pending_disposables_where(&self, pred: impl Fn(&SessionOwnerKey) -> bool) -> (usize, Vec<String>) {
         let matched: Vec<(PendingDisposable, process::StartReservation)> = {
             let mut list = self.pending_disposable_cleanup.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut keep = Vec::new();
             let mut take = Vec::new();
             for item in list.drain(..) {
-                let m = item.key.member_id == Some(member_id);
-                let t = task_id.is_none() || item.key.task_id == task_id;
-                if m && t {
+                if pred(&item.key) {
                     let close_res =
                         self.start_gate.reserve_close(StartScope::Isolated, Some(item.key.project_incarnation));
                     take.push((item, close_res));
@@ -320,42 +489,32 @@ impl BrowserCore {
             take
         };
         let mut closed = 0;
+        let mut errors = Vec::new();
         for (item, close_res) in matched {
-            if close_and_confirm(item.session.as_ref(), DISPOSABLE_CLOSE_DEADLINE_MS).is_ok() {
-                closed += 1;
-            } else {
-                self.pending_disposable_cleanup.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(item);
+            match close_and_confirm(item.session.as_ref(), DISPOSABLE_CLOSE_DEADLINE_MS) {
+                Ok(()) => closed += 1,
+                Err(detail) => {
+                    errors.push(detail);
+                    self.pending_disposable_cleanup
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(item);
+                }
             }
             drop(close_res);
         }
-        closed
+        (closed, errors)
+    }
+
+    fn drain_pending_disposables_for_member(&self, member_id: i64, task_id: Option<i64>) -> usize {
+        self.drain_pending_disposables_where(|k| {
+            k.member_id == Some(member_id) && (task_id.is_none() || k.task_id == task_id)
+        })
+        .0
     }
 
     fn drain_pending_disposables_for_project_incarnation(&self, project_incarnation: u64) -> Result<(), String> {
-        let matched: Vec<(PendingDisposable, process::StartReservation)> = {
-            let mut list = self.pending_disposable_cleanup.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut keep = Vec::new();
-            let mut take = Vec::new();
-            for item in list.drain(..) {
-                if item.key.project_incarnation == project_incarnation {
-                    let close_res =
-                        self.start_gate.reserve_close(StartScope::Isolated, Some(item.key.project_incarnation));
-                    take.push((item, close_res));
-                } else {
-                    keep.push(item);
-                }
-            }
-            *list = keep;
-            take
-        };
-        let mut errors = Vec::new();
-        for (item, close_res) in matched {
-            if let Err(detail) = close_and_confirm(item.session.as_ref(), DISPOSABLE_CLOSE_DEADLINE_MS) {
-                errors.push(detail);
-                self.pending_disposable_cleanup.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(item);
-            }
-            drop(close_res);
-        }
+        let (_, errors) = self.drain_pending_disposables_where(|k| k.project_incarnation == project_incarnation);
         if errors.is_empty() {
             Ok(())
         } else {
@@ -364,30 +523,7 @@ impl BrowserCore {
     }
 
     fn drain_pending_disposables_for_key(&self, key: &SessionOwnerKey) -> Result<(), String> {
-        let matched: Vec<(PendingDisposable, process::StartReservation)> = {
-            let mut list = self.pending_disposable_cleanup.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut keep = Vec::new();
-            let mut take = Vec::new();
-            for item in list.drain(..) {
-                if &item.key == key {
-                    let close_res =
-                        self.start_gate.reserve_close(StartScope::Isolated, Some(item.key.project_incarnation));
-                    take.push((item, close_res));
-                } else {
-                    keep.push(item);
-                }
-            }
-            *list = keep;
-            take
-        };
-        let mut errors = Vec::new();
-        for (item, close_res) in matched {
-            if let Err(detail) = close_and_confirm(item.session.as_ref(), DISPOSABLE_CLOSE_DEADLINE_MS) {
-                errors.push(detail);
-                self.pending_disposable_cleanup.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(item);
-            }
-            drop(close_res);
-        }
+        let (_, errors) = self.drain_pending_disposables_where(|k| k == key);
         if errors.is_empty() {
             Ok(())
         } else {
@@ -679,7 +815,84 @@ impl BrowserService {
 
     /// Returns a non-secret fingerprint of the resolved browser runtime in `env`.
     pub fn runtime_fingerprint_in_env(&self, env: &Env) -> String {
-        self.core.engine.runtime_fingerprint_in_env(env)
+        let effective = self.env_with_browser_root(env);
+        self.core.engine.runtime_fingerprint_in_env(&effective)
+    }
+
+    /// Reports structured host-private browser runtime, provisioning readiness, and persistent
+    /// browser distribution status strictly within `env` (`m-5361`).
+    pub fn runtime_status_in_env(&self, env: &Env, disposable_verified: bool) -> BrowserRuntimeStatusView {
+        let effective = self.env_with_browser_root(env);
+        self.core.engine.runtime_status_in_env(&effective, disposable_verified)
+    }
+
+    /// Acquires the exclusive provisioning lock on the active browser engine so callers (e.g.
+    /// `capabilities.rs`) can keep provisioning serialized continuously until after cache
+    /// publication or invalidation.
+    pub fn acquire_provision_lock(&self) -> Result<ProvisionLockGuard, BrowserProvisionError> {
+        self.core.engine.acquire_provision_lock()
+    }
+
+    /// Provisions ConsensFlow's pinned host-private browser runtime and revision-matched Chrome
+    /// for Testing binary strictly within `env` while the caller holds `guard`, returning the
+    /// verified disposable self-test probe (`m-5361`).
+    pub fn provision_in_env_locked(
+        &self,
+        env: &Env,
+        guard: &ProvisionLockGuard,
+    ) -> Result<BrowserEngineProbe, BrowserProvisionError> {
+        let effective = self.env_with_browser_root(env);
+        self.core.engine.provision_in_env_locked(&effective, guard)
+    }
+
+    /// Reports settled post-provision browser runtime status strictly within `env` for the holder
+    /// of `_guard` without releasing the provisioning lock early.
+    pub fn runtime_status_after_provision(
+        &self,
+        env: &Env,
+        disposable_verified: bool,
+        guard: &ProvisionLockGuard,
+    ) -> BrowserRuntimeStatusView {
+        let effective = self.env_with_browser_root(env);
+        self.core.engine.runtime_status_after_provision(&effective, disposable_verified, guard)
+    }
+
+    /// Provisions ConsensFlow's pinned host-private browser runtime and revision-matched Chrome
+    /// for Testing binary strictly within `env`, returning the verified disposable self-test probe
+    /// (`m-5361`).
+    pub fn provision_in_env(&self, env: &Env) -> Result<BrowserEngineProbe, BrowserProvisionError> {
+        let guard = self.acquire_provision_lock()?;
+        self.provision_in_env_locked(env, &guard)
+    }
+
+    fn env_with_browser_root(&self, env: &Env) -> Env {
+        let override_root =
+            self.core.browser_root_override.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        match override_root {
+            Some(root) if env.path("CF4_BROWSER_ROOT").is_none() => {
+                let mut cloned = env.clone();
+                cloned.set("CF4_BROWSER_ROOT", root.into_os_string());
+                cloned
+            }
+            _ => env.clone(),
+        }
+    }
+
+    fn persistent_runtime_ready(&self, env: &Env) -> Result<(), String> {
+        let effective = self.env_with_browser_root(env);
+        self.core.engine.persistent_runtime_ready_in_env(&effective)
+    }
+
+    fn auth_status_view(
+        &self,
+        browser_root: &Path,
+        env: &Env,
+        viewer_avail: bool,
+        viewer_active: bool,
+    ) -> BrowserAuthSessionView {
+        let effective = self.env_with_browser_root(env);
+        let (kind, label, notice) = self.core.engine.persistent_browser_disclosure_in_env(&effective);
+        self.core.auth.status_view(browser_root, viewer_avail, viewer_active, kind, label, notice)
     }
 
     pub(crate) fn seed_host_env(&self, env: &Env) {
@@ -1067,6 +1280,36 @@ impl BrowserService {
         Ok(generation)
     }
 
+    fn abort_manual_resume(
+        &self,
+        browser_root: &Path,
+        gen: u64,
+        storage_failed: bool,
+        interrupted_detail: Option<&str>,
+    ) -> HostResponse {
+        if let Some(detached) = self.core.auth.detach_manual_if_current(gen) {
+            if close_and_confirm(detached.as_ref(), MANUAL_CLOSE_DEADLINE_MS).is_err() {
+                self.core.auth.retain_pending_cleanup(vec![detached]);
+            }
+        }
+        let _ = self.core.stop_host_viewer_and_display();
+        self.core.auth.mark_handover_interrupted(browser_root);
+        self.core.auth.set_state(BrowserAuthState::Stopped);
+        if storage_failed {
+            return HostResponse::Error {
+                code: "browser-storage-unavailable".to_owned(),
+                message: "OS credential storage failed while running the CF4 sign-in browser, so logins could not be persisted; verify your desktop keychain or keyring is unlocked and sign in again".to_owned(),
+            };
+        }
+        let detail = interrupted_detail.map(sanitize_error_message).unwrap_or_default();
+        HostResponse::Error {
+            code: "browser-handover-interrupted".to_owned(),
+            message: format!(
+                "the manual browser did not exit cleanly; reopen the CF4 browser and close it normally before resuming ({detail})"
+            ),
+        }
+    }
+
     /// Handles owner-only host-level `HostRequest::BrowserAuth*` and `HostRequest::BrowserViewer*`
     /// requests delegated from `server.rs`. For `BrowserViewerStart` / `BrowserViewerInput` /
     /// `BrowserViewerStop`, `server.rs` always supplies `viewer_owner = Some(ViewerOwner { conn_id,
@@ -1088,7 +1331,7 @@ impl BrowserService {
                     return HostResponse::Error { code: "invalid-profile-path".to_owned(), message: msg };
                 }
                 let viewer_active = self.core.viewer_manager.has_active_viewer();
-                let session = self.core.auth.status_view(&browser_root, viewer_avail, viewer_active);
+                let session = self.auth_status_view(&browser_root, env, viewer_avail, viewer_active);
                 HostResponse::BrowserAuth { session }
             }
             HostRequest::BrowserAuthOpen { url } => {
@@ -1100,7 +1343,7 @@ impl BrowserService {
                     None => None,
                 };
 
-                let headless = is_headless_host(&identity.os, env);
+                let headless = is_headless(&identity.os, env);
                 let has_explicit_xvnc = env.path("CF4_XVNC_BIN").is_some_and(|p| p.is_file());
                 if !auth_browser_supported(&identity.os, headless) && !has_explicit_xvnc {
                     return HostResponse::Error {
@@ -1112,11 +1355,7 @@ impl BrowserService {
                     };
                 }
 
-                let probe = self.core.engine.probe_in_env(env);
-                if !probe.available {
-                    let message = probe
-                        .detail
-                        .unwrap_or_else(|| "CF4 managed browser adapter is not configured on this host".to_owned());
+                if let Err(message) = self.persistent_runtime_ready(env) {
                     return HostResponse::Error { code: "browser-unavailable".to_owned(), message };
                 }
 
@@ -1255,7 +1494,7 @@ impl BrowserService {
                 }
 
                 let viewer_active = self.core.viewer_manager.has_active_viewer();
-                let session = self.core.auth.status_view(&browser_root, viewer_avail, viewer_active);
+                let session = self.auth_status_view(&browser_root, env, viewer_avail, viewer_active);
                 HostResponse::BrowserAuth { session }
             }
             HostRequest::BrowserAuthResume => {
@@ -1272,8 +1511,10 @@ impl BrowserService {
                 }
 
                 // Step 1: Positive clean-exit verification on any active ManualOnly browser!
-                // NEVER force-kill an open manual browser on Resume (`eval-bcu-04b` §4).
-                // Clear the handover-pending marker ONLY after BOTH `CleanZero` AND `verify_profile_unlocked` succeed!
+                // NEVER force-kill an open manual browser on Resume (`eval-bcu-04b` §4), and NEVER
+                // grant `Authenticated` if OS credential storage failed (`m-5361` E).
+                // Clear the handover-pending marker ONLY after `CleanZero`, healthy OS credential
+                // storage, AND `verify_profile_unlocked` ALL succeed!
                 let mut verified_fresh_clean_zero = false;
                 if let Some((gen, manual)) = self.core.auth.peek_manual_session() {
                     match manual.wait_clean_exit(MANUAL_CLEAN_EXIT_WAIT_MS) {
@@ -1284,40 +1525,26 @@ impl BrowserService {
                             };
                         }
                         Ok(CleanExitStatus::Interrupted { detail }) => {
-                            if let Some(detached) = self.core.auth.detach_manual_if_current(gen) {
-                                if close_and_confirm(detached.as_ref(), MANUAL_CLOSE_DEADLINE_MS).is_err() {
-                                    self.core.auth.retain_pending_cleanup(vec![detached]);
-                                }
-                            }
-                            let _ = self.core.stop_host_viewer_and_display();
-                            self.core.auth.mark_handover_interrupted(&browser_root);
-                            self.core.auth.set_state(BrowserAuthState::Stopped);
-                            return HostResponse::Error {
-                                code: "browser-handover-interrupted".to_owned(),
-                                message: format!(
-                                    "the manual browser did not exit cleanly; reopen the CF4 browser and close it normally before resuming ({})",
-                                    sanitize_error_message(&detail)
-                                ),
-                            };
+                            return self.abort_manual_resume(
+                                &browser_root,
+                                gen,
+                                manual.credential_store_failed(),
+                                Some(&detail),
+                            );
                         }
                         Err(err) => {
-                            if let Some(detached) = self.core.auth.detach_manual_if_current(gen) {
-                                if close_and_confirm(detached.as_ref(), MANUAL_CLOSE_DEADLINE_MS).is_err() {
-                                    self.core.auth.retain_pending_cleanup(vec![detached]);
-                                }
-                            }
-                            let _ = self.core.stop_host_viewer_and_display();
-                            self.core.auth.mark_handover_interrupted(&browser_root);
-                            self.core.auth.set_state(BrowserAuthState::Stopped);
-                            return HostResponse::Error {
-                                code: "browser-handover-interrupted".to_owned(),
-                                message: format!(
-                                    "the manual browser did not exit cleanly; reopen the CF4 browser and close it normally before resuming ({})",
-                                    sanitize_error_message(&err.to_string())
-                                ),
-                            };
+                            let detail = err.to_string();
+                            return self.abort_manual_resume(
+                                &browser_root,
+                                gen,
+                                manual.credential_store_failed(),
+                                Some(&detail),
+                            );
                         }
                         Ok(CleanExitStatus::CleanZero) => {
+                            if manual.credential_store_failed() {
+                                return self.abort_manual_resume(&browser_root, gen, true, None);
+                            }
                             let _ = self.core.auth.detach_manual_if_current(gen);
                             verified_fresh_clean_zero = true;
                         }
@@ -1335,7 +1562,8 @@ impl BrowserService {
                 }
 
                 // Step 3: Refuse Resume if a previous sign-in was interrupted or aborted (disconnect,
-                // watchdog, manual Stop, host crash, or non-zero exit) until a fresh sign-in exits cleanly!
+                // watchdog, manual Stop, host crash, credential-store failure, or non-zero exit)
+                // until a fresh sign-in exits cleanly!
                 if !verified_fresh_clean_zero && self.core.auth.is_handover_interrupted(&browser_root) {
                     return HostResponse::Error {
                         code: "browser-handover-interrupted".to_owned(),
@@ -1362,13 +1590,38 @@ impl BrowserService {
                     return HostResponse::Error { code: "profile-locked".to_owned(), message: msg };
                 }
 
-                // Clear the pre-launch handover-pending marker ONLY after positive CleanZero + unlock!
+                // Verify persistent profile storage initialized cleanly and is writable.
+                let storage_check = if self.core.engine.requires_initialized_profile_storage() {
+                    verify_profile_storage_initialized(&profile_dir)
+                } else {
+                    verify_profile_storage_writable(&profile_dir)
+                };
+                if let Err(msg) = storage_check {
+                    let _ = self.core.stop_host_viewer_and_display();
+                    self.core.auth.mark_handover_interrupted(&browser_root);
+                    self.core.auth.set_state(BrowserAuthState::Stopped);
+                    return HostResponse::Error {
+                        code: "browser-storage-unavailable".to_owned(),
+                        message: format!(
+                            "persistent browser profile storage failed to initialize, so logins could not be persisted ({msg})"
+                        ),
+                    };
+                }
+
+                // Refuse silently mixing profiles or trusting tampered/missing binding metadata.
+                if let Err(msg) = self.core.engine.verify_profile_binding_available(&browser_root, &profile_dir) {
+                    let _ = self.core.stop_host_viewer_and_display();
+                    self.core.auth.set_state(BrowserAuthState::Stopped);
+                    return HostResponse::Error { code: "browser-unavailable".to_owned(), message: msg };
+                }
+
+                // Clear the pre-launch handover-pending marker ONLY after positive CleanZero + unlock + storage!
                 if verified_fresh_clean_zero {
                     self.core.auth.clear_handover_interrupted(&browser_root);
                 }
 
                 self.core.auth.set_state(BrowserAuthState::Authenticated);
-                let session = self.core.auth.status_view(&browser_root, viewer_avail, false);
+                let session = self.auth_status_view(&browser_root, env, viewer_avail, false);
                 HostResponse::BrowserAuth { session }
             }
             HostRequest::BrowserAuthStop => {
@@ -1388,7 +1641,7 @@ impl BrowserService {
                     };
                 }
 
-                let session = self.core.auth.status_view(&browser_root, viewer_avail, false);
+                let session = self.auth_status_view(&browser_root, env, viewer_avail, false);
                 HostResponse::BrowserAuth { session }
             }
             HostRequest::BrowserAuthClear => {
@@ -1428,7 +1681,7 @@ impl BrowserService {
 
                 self.core.auth.clear_handover_interrupted(&browser_root);
                 self.core.auth.set_state(BrowserAuthState::Idle);
-                let session = self.core.auth.status_view(&browser_root, viewer_avail, false);
+                let session = self.auth_status_view(&browser_root, env, viewer_avail, false);
                 HostResponse::BrowserAuth { session }
             }
             HostRequest::BrowserViewerStart { cols, rows } => {
@@ -1453,7 +1706,7 @@ impl BrowserService {
                 }
 
                 // 2. Remote Xvnc viewer is only used on headless Linux hosts.
-                let headless = is_headless_host(&identity.os, env);
+                let headless = is_headless(&identity.os, env);
                 if identity.os != "linux" || !headless {
                     return HostResponse::Error {
                         code: "viewer-unavailable".to_owned(),
@@ -1896,19 +2149,16 @@ impl BrowserService {
                             "authenticated browser session was stopped or switched before launch".to_owned(),
                         ));
                     }
-                    // `reservation` AND `launch_guard` are BOTH held across `probe_in_env` and
+                    // `reservation` AND `launch_guard` are BOTH held across readiness check and
                     // `start_in_env`: `Stop`/`AuthOpen` invalidates `reservation`, and any competing
                     // agent holder is immediately refused BEFORE touching `<browser_root>/host-profile`.
-                    let probe = self.core.engine.probe_in_env(env);
+                    let ready = self.persistent_runtime_ready(env);
                     if !reservation.is_valid() || !live_check() || !self.core.auth.is_generation_current(generation) {
                         return Err(BoardError::Refused(
                             "authenticated browser session was stopped or switched during probe".to_owned(),
                         ));
                     }
-                    if !probe.available {
-                        let detail = probe
-                            .detail
-                            .unwrap_or_else(|| "CF4 Browser Use adapter is not configured on this host".to_owned());
+                    if let Err(detail) = ready {
                         return Err(BoardError::Refused(sanitize_error_message(&detail)));
                     }
 

@@ -246,11 +246,17 @@ const HOST_CAPABILITIES_NEED: Need = {
   refusedAgain: "The reconnected host does not support host capability settings.",
 };
 
+/**
+ * What a request to the host itself needs it to advertise. None of these is a board change: each
+ * is sent once, on the connection it was asked on, and never again on a reconnect. That holds for
+ * `hostBrowserProvision` too, whose install the host goes on with by itself when the window drops.
+ */
 function hostNeedsOf(request: HostRequest): Need[] {
   switch (request.op) {
     case "hostCapabilitiesGet":
     case "hostCapabilitiesSet":
     case "hostCapabilitiesVerify":
+    case "hostBrowserProvision":
       return [HOST_CAPABILITIES_NEED];
     case "browserAuthStatus":
     case "browserAuthOpen":

@@ -126,6 +126,7 @@ pub enum OwnedProcessKind {
     ManualBrowser,
     Diagnostic,
     ViewerXvnc,
+    Provisioner,
 }
 
 /// Strictly non-secret recovery metadata persisted in `<browser_root>/owned-processes.json`.
@@ -164,7 +165,13 @@ struct OwnedProcessesManifest {
 pub enum SpawnStdio {
     /// Stdin, stdout, and stderr all piped (used by private JSON-RPC adapter).
     PipedAll,
-    /// Stdin, stdout, and stderr all discarded to `/dev/null` (used by manual sign-in browser & `Xvnc`).
+    /// Stdin and stdout discarded to `/dev/null`, stderr privately piped (used by manual sign-in
+    /// browser so credential-store failure patterns can be detected in-memory without storing raw stderr).
+    NullInOutPipedErr,
+    /// Stdin discarded to `/dev/null`, stdout and stderr piped (used by tracked provisioning commands
+    /// so children never block waiting on stdin while output pipes are drained).
+    NullInPipedOutErr,
+    /// Stdin, stdout, and stderr all discarded to `/dev/null` (used by `Xvnc`).
     NullAll,
 }
 
@@ -221,6 +228,12 @@ pub fn spawn_tracked(spec: TrackedSpawn) -> std::io::Result<TrackedChild> {
     match spec.stdio {
         SpawnStdio::PipedAll => {
             cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        }
+        SpawnStdio::NullInOutPipedErr => {
+            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        }
+        SpawnStdio::NullInPipedOutErr => {
+            cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         }
         SpawnStdio::NullAll => {
             cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());

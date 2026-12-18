@@ -942,6 +942,45 @@ describe("a board change cut off by a dropped connection", () => {
     link2.dispose();
   });
 
+  it("gates hostBrowserProvision on host-capabilities, and never sends it again on a reconnect", async () => {
+    const provision: HostRequest = { op: "hostBrowserProvision" };
+    const bare = machine(["mac-a"]);
+    const old = new ShellLink(bare.calls, 5);
+    await settle();
+    await expect(old.request(provision)).rejects.toThrow(/does not support host capability settings\. Nothing was sent/);
+    expect(bare.sent).toEqual([]);
+    old.dispose();
+
+    // A host that keeps a CF4 browser, and no capability settings, is not asked either.
+    const browserOnly = machine(["mac-a"]);
+    browserOnly.advertise("browser-use");
+    const other = new ShellLink(browserOnly.calls, 5);
+    await settle();
+    await expect(other.request(provision)).rejects.toThrow(/does not support host capability settings\. Nothing was sent/);
+    expect(browserOnly.sent).toEqual([]);
+    other.dispose();
+
+    const fake = machine(["mac-a", "mac-a"]);
+    fake.advertise("host-capabilities");
+    const link = new ShellLink(fake.calls, 5);
+    await settle();
+    await expect(link.request(provision)).resolves.toEqual({ kind: "ok" });
+    // Sent as asked: no op_id, for the host has no change of the board to apply once.
+    expect(fake.sent).toEqual([provision]);
+
+    // The connection goes while the host installs: the install is the host's to finish, and is not asked for twice.
+    const drop = new Error("host connection closed");
+    fake.answer(() => {
+      fake.say({ kind: "gone" });
+      return Promise.reject(drop);
+    });
+    expect(await outcome(link.request(provision))).toEqual({ answer: undefined, error: drop });
+    await settle(30);
+    expect(link.state()).toMatchObject({ kind: "connected", host: { hostId: "mac-a" } });
+    expect(fake.sent).toEqual([provision, provision]);
+    link.dispose();
+  });
+
   it("never replays browserRun or browserDiagnose on disconnect even when caller supplies a manual op_id", async () => {
     const fake = machine(["mac-a", "mac-a"]);
     fake.advertise("browser-use");

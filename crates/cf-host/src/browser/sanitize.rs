@@ -367,7 +367,13 @@ pub fn sanitize_text(input: &str, max_bytes: usize) -> String {
     for key in [
         "password",
         "passwd",
+        "passphrase",
+        "passcode",
+        "pass",
+        "pwd",
+        "client_secret",
         "secret",
+        "private_key",
         "token",
         "access_token",
         "refresh_token",
@@ -382,6 +388,9 @@ pub fn sanitize_text(input: &str, max_bytes: usize) -> String {
         "code",
         "session_id",
         "sessionid",
+        "sid",
+        "signature",
+        "sig",
     ] {
         s = redact_json_field_ci(&s, key);
     }
@@ -391,7 +400,13 @@ pub fn sanitize_text(input: &str, max_bytes: usize) -> String {
         "playwright_mcp_extension_token=",
         "password=",
         "passwd=",
+        "passphrase=",
+        "passcode=",
+        "pass=",
+        "pwd=",
+        "client_secret=",
         "secret=",
+        "private_key=",
         "access_token=",
         "refresh_token=",
         "id_token=",
@@ -400,8 +415,12 @@ pub fn sanitize_text(input: &str, max_bytes: usize) -> String {
         "apikey=",
         "token=",
         "cookie=",
-        "session=",
         "session_id=",
+        "sessionid=",
+        "session=",
+        "sid=",
+        "signature=",
+        "sig=",
         "otp=",
         "totp=",
         "code=",
@@ -427,11 +446,12 @@ pub fn sanitize_text(input: &str, max_bytes: usize) -> String {
 
 /// Strict host-side scrubber for `BrowserTarget::Authenticated` text fields (`eval-bcu-04b` §4):
 /// strips ALL embedded URLs to `origin + scrubbed_pathname`, strips standalone `?query` / `#fragment`
-/// tokens, redacts 4+ digit numeric sequences (OTPs/PINs/codes), and applies [`sanitize_text`].
+/// tokens, redacts contiguous and grouped 4+ digit numeric sequences (OTPs/PINs/codes such as
+/// `654321`, `123 456`, `1 2 3 4 5 6`, `123-456`), and applies [`sanitize_text`].
 pub fn sanitize_authenticated_text(input: &str, max_bytes: usize) -> String {
     let urls_stripped = sanitize_embedded_urls_inner(input, true, true);
     let no_qf = strip_query_and_fragment_tokens(&urls_stripped);
-    let no_otp = redact_digit_runs(&no_qf, 4);
+    let no_otp = redact_grouped_digit_sequences(&no_qf, 4);
     sanitize_text(&no_otp, max_bytes)
 }
 
@@ -669,24 +689,72 @@ fn strip_query_and_fragment_tokens(input: &str) -> String {
     out
 }
 
-/// Redacts standalone runs of `min_digits` or more ASCII digits (e.g. 6-digit OTP `654321`)
-/// while preserving short indices like `el-1-2` or HTTP status codes (`401`).
-fn redact_digit_runs(input: &str, min_digits: usize) -> String {
+/// Redacts contiguous or grouped runs of `min_digits` or more ASCII digits separated only by ASCII
+/// spaces, hyphens, or dots (e.g. `654321`, `123 456`, `1 2 3 4 5 6`, `123-456` -> `[redacted-code]`),
+/// while leaving short element refs like `[el-1-2]`, `[el-12-34]`, `[gen 1]`, and HTTP status codes
+/// (`401`) intact.
+fn redact_grouped_digit_sequences(input: &str, min_digits: usize) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i].is_ascii_digit() {
+            // Preserve structural host element refs at line start (`[el-<gen>-<idx>]`).
+            let at_el_ref_prefix = (i == 4 && input.starts_with("[el-")) || (i >= 5 && input[..i].ends_with("\n[el-"));
+            if at_el_ref_prefix {
+                let mut j = i;
+                let mut gen_digits = 0usize;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    gen_digits += 1;
+                    j += 1;
+                }
+                if (1..=3).contains(&gen_digits) && j < bytes.len() && bytes[j] == b'-' {
+                    j += 1;
+                    let mut idx_digits = 0usize;
+                    while j < bytes.len() && bytes[j].is_ascii_digit() {
+                        idx_digits += 1;
+                        j += 1;
+                    }
+                    if (1..=3).contains(&idx_digits) && j < bytes.len() && bytes[j] == b']' {
+                        out.push_str(&input[i..j]);
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+
             let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
+            let mut end = i;
+            let mut digits = 0usize;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                digits += 1;
+                end += 1;
             }
-            let len = i - start;
-            if len >= min_digits {
-                out.push_str("[redacted]");
+            loop {
+                if end >= bytes.len() {
+                    break;
+                }
+                let mut k = end;
+                while k < bytes.len() && matches!(bytes[k], b' ' | b'-' | b'.') {
+                    k += 1;
+                }
+                if k > end && k < bytes.len() && bytes[k].is_ascii_digit() {
+                    end = k;
+                    while end < bytes.len() && bytes[end].is_ascii_digit() {
+                        digits += 1;
+                        end += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            if digits >= min_digits {
+                out.push_str("[redacted-code]");
             } else {
-                out.push_str(&input[start..i]);
+                out.push_str(&input[start..end]);
             }
+            i = end;
             continue;
         }
         let ch = input[i..].chars().next().unwrap_or(' ');
@@ -785,9 +853,7 @@ fn redact_kv_ci(input: &str, key_eq_lower: &str) -> String {
         out.push_str(&rest[..key_end]);
         out.push_str("[redacted]");
         let after = &rest[key_end..];
-        let val_len = after
-            .find(|c: char| c.is_whitespace() || matches!(c, '&' | ';' | ',' | '"' | '\'' | ')' | ']' | '}'))
-            .unwrap_or(after.len());
+        let val_len = scan_kv_value_len(after);
         cursor += key_end + val_len;
     }
     out
@@ -838,4 +904,68 @@ fn redact_json_field_ci(input: &str, key_lower: &str) -> String {
         cursor += after_key_idx;
     }
     out
+}
+
+fn scan_kv_value_len(after: &str) -> usize {
+    let mut pos = 0;
+    while pos < after.len() {
+        if after[pos..].starts_with("[redacted") {
+            if let Some(rel_end) = after[pos..].find(']') {
+                pos += rel_end + 1;
+                continue;
+            }
+        }
+        let ch = after[pos..].chars().next().unwrap_or(' ');
+        if ch.is_whitespace() || matches!(ch, '&' | ';' | ',' | '"' | '\'' | ')' | ']' | '}') {
+            break;
+        }
+        pos += ch.len_utf8();
+    }
+    pos
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_text_redacts_password_and_secret_aliases_in_kv_and_json() {
+        let kv_input = "pwd=CANARY_PWD pass=CANARY_PASS passphrase=CANARY_PHRASE passcode=CANARY_PCODE sid=CANARY_SID sessionid=CANARY_SESSID client_secret=CANARY_CSEC private_key=CANARY_PKEY sig=CANARY_SIG signature=CANARY_SIGNATURE bypass=safe_ok";
+        let kv_out = sanitize_text(kv_input, 2048);
+        for canary in [
+            "CANARY_PWD",
+            "CANARY_PASS",
+            "CANARY_PHRASE",
+            "CANARY_PCODE",
+            "CANARY_SID",
+            "CANARY_SESSID",
+            "CANARY_CSEC",
+            "CANARY_PKEY",
+            "CANARY_SIG",
+            "CANARY_SIGNATURE",
+        ] {
+            assert!(!kv_out.contains(canary), "KV canary {canary} leaked: {kv_out}");
+        }
+        assert!(kv_out.contains("bypass=safe_ok"), "unrelated key must stay intact: {kv_out}");
+
+        let json_input = r#"{"pwd":"J_PWD","pass":"J_PASS","passphrase":"J_PHRASE","passcode":"J_PCODE","sid":"J_SID","name":"Alice"}"#;
+        let json_out = sanitize_text(json_input, 2048);
+        for canary in ["J_PWD", "J_PASS", "J_PHRASE", "J_PCODE", "J_SID"] {
+            assert!(!json_out.contains(canary), "JSON canary {canary} leaked: {json_out}");
+        }
+        assert!(json_out.contains("\"name\":\"Alice\""), "non-secret JSON field must stay intact: {json_out}");
+    }
+
+    #[test]
+    fn sanitize_authenticated_text_redacts_grouped_otps_and_preserves_refs() {
+        let obs = "Page: Account (https://app.example.test/account) [gen 1]\n[el-1-2] button \"Save\"\n[el-12-34] button \"Delete\"\nCode 123 456 and 1 2 3 4 5 6 and 123-456 and 123 - 456 and 1 2 - 3 4 and 78.90.12 and pwd=CANARY_PWD_123";
+        let out = sanitize_authenticated_text(obs, 4096);
+        assert!(out.contains("[gen 1]"), "generation tag must remain intact: {out}");
+        assert!(out.contains("[el-1-2] button \"Save\""), "short element ref must remain intact: {out}");
+        assert!(out.contains("[el-12-34] button \"Delete\""), "element ref must remain intact: {out}");
+        assert!(out.contains("[redacted-code]"), "grouped OTPs must map to [redacted-code]: {out}");
+        for forbidden in ["123 456", "1 2 3 4 5 6", "123-456", "123 - 456", "1 2 - 3 4", "78.90.12", "CANARY_PWD_123"] {
+            assert!(!out.contains(forbidden), "OTP/secret canary {forbidden:?} leaked: {out}");
+        }
+    }
 }

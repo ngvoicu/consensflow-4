@@ -2,6 +2,8 @@
 // This host's shared CF4 browser, on the owner's side (BCU-08, m-5229): the panel that opens it
 // for sign-in, hands it back to agents, stops it and clears its host profile, and the remote view
 // of it on a host with no screen, whose frames are drawn and whose pointer and keys are sent back.
+// The panel also says which browser signed-in sessions run in (m-5361, G1): the vendor's own
+// plainly, Chrome for Testing as a warning.
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -202,6 +204,11 @@ function browserHost(start: Partial<BrowserAuthSessionView> = {}) {
 const button = (page: ParentNode, words: string) => [...page.querySelectorAll<HTMLButtonElement>("button")].find((one) => one.textContent?.trim() === words);
 const stateOf = (page: ParentNode) => page.querySelector<HTMLElement>(".browser-auth-state");
 const noticeOf = (page: ParentNode) => page.querySelector(".browser-auth-notice")?.textContent;
+/** What the panel says of the browser signed-in sessions run in. */
+const distributionOf = (page: ParentNode) => page.querySelector<HTMLElement>(".browser-auth .persistent-browser");
+/** What the host says of the vendor's browser and of Chrome for Testing, as `cf-host` words them. */
+const VENDOR_NOTICE = "Using Google Chrome with ConsensFlow's isolated host profile directory (never touches personal browser profiles).";
+const CFT_NOTICE = "Using Chrome for Testing (trusted content only; no vendor auto-updates). Install a signed production browser (Chrome, Edge, or Brave) on this host for general real-account browsing.";
 const urlOf = (page: ParentNode) => page.querySelector<HTMLInputElement>('input[name="browserAuthUrl"]');
 const viewerOf = (page: ParentNode) => page.querySelector<HTMLElement>(".browser-viewer");
 const surfaceOf = (page: ParentNode) => page.querySelector<HTMLElement>(".browser-viewer-surface");
@@ -272,6 +279,98 @@ describe("BrowserAuthPanel", () => {
     const host = browserHost({ sameUserNotice: HOST_NOTICE });
     const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Local" />);
     expect(noticeOf(page)).toBe(HOST_NOTICE);
+  });
+
+  it("says nothing of which browser the sessions run in where the host does not tell", async () => {
+    const page = await mount(<BrowserAuthPanel bridge={browserHost().bridge} hostLabel="Local" />);
+    expect(distributionOf(page)).toBeNull();
+  });
+
+  it("names the vendor-signed browser signed-in sessions run in, plainly and beside the same-user notice", async () => {
+    const host = browserHost({ sameUserNotice: HOST_NOTICE, persistentBrowserKind: "vendorSigned", persistentBrowserLabel: "Google Chrome", persistentBrowserNotice: VENDOR_NOTICE });
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Local" />);
+    const said = distributionOf(page);
+    expect(said?.dataset.kind).toBe("vendorSigned");
+    // Nothing to be careful of: not in the colour of a warning, and not announced as one.
+    expect(said?.dataset.tone).toBeUndefined();
+    expect(said?.getAttribute("role")).toBeNull();
+    // The browser by name, then what the host says of it, word for word.
+    expect(said?.textContent).toBe(`Signed-in sessions use Google Chrome, a vendor-signed browser. ${VENDOR_NOTICE}`);
+    // Beside the same-user notice, which is said as before, word for word.
+    expect(noticeOf(page)).toBe(HOST_NOTICE);
+    expect(page.querySelector(".browser-auth-notice")?.nextElementSibling).toBe(said);
+    expect(page.querySelector('[role="alert"]')).toBeNull();
+
+    // Where the host says nothing of it, that its profile is ConsensFlow's own is said all the same.
+    act(() => root?.unmount());
+    document.body.replaceChildren();
+    const unsaid = browserHost({ persistentBrowserKind: "vendorSigned", persistentBrowserLabel: "Microsoft Edge" });
+    const other = await mount(<BrowserAuthPanel bridge={unsaid.bridge} hostLabel="Local" />);
+    expect(distributionOf(other)?.textContent).toBe("Signed-in sessions use Microsoft Edge, a vendor-signed browser. It runs in ConsensFlow's isolated profile, never your personal profiles.");
+    expect(distributionOf(other)?.dataset.tone).toBeUndefined();
+  });
+
+  it("warns, in the host's words, that Chrome for Testing is for trusted content only, in every state", async () => {
+    const host = browserHost({ persistentBrowserKind: "cftTrustedOnly", persistentBrowserLabel: "Chrome for Testing", persistentBrowserNotice: CFT_NOTICE });
+    const page = await mount(<BrowserAuthPanel bridge={host.bridge} hostLabel="Linux Box" isHeadless />);
+    const said = distributionOf(page);
+    expect(said?.dataset.kind).toBe("cftTrustedOnly");
+    expect(said?.dataset.tone).toBe("warn");
+    expect(said?.textContent).toBe(`Chrome for Testing: trusted content only. ${CFT_NOTICE}`);
+    expect(said?.querySelector("strong")?.textContent).toBe("Chrome for Testing: trusted content only.");
+    // A warning by its mark too, which is not the vendor's.
+    expect(said?.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+    // Read, not announced as a failure; and the same-user notice is there as it was.
+    expect(said?.getAttribute("role")).toBeNull();
+    expect(page.querySelector('[role="alert"]')).toBeNull();
+    expect(noticeOf(page)).toContain("This is not operating-system isolation");
+
+    // There while the owner signs in, once signed in, and when stopped: the browser is the same one.
+    for (const [act, state] of [
+      ["Open CF4 browser", "Awaiting sign-in"],
+      ["Resume agent", "Authenticated"],
+      ["Stop", "Stopped"],
+    ] as const) {
+      await press(button(page, act));
+      expect(stateOf(page)?.textContent).toBe(state);
+      expect(distributionOf(page)?.dataset.tone).toBe("warn");
+      expect(distributionOf(page)?.textContent).toContain(CFT_NOTICE);
+    }
+    expect(host.sent.map((one) => one.op)).toEqual(["browserAuthStatus", "browserAuthOpen", "browserAuthResume", "browserAuthStop"]);
+  });
+
+  it("says the limits of Chrome for Testing itself where the host sends no words for them", async () => {
+    const page = await mount(<BrowserAuthPanel bridge={browserHost({ persistentBrowserKind: "cftTrustedOnly" }).bridge} hostLabel="Linux Box" />);
+    expect(distributionOf(page)?.dataset.tone).toBe("warn");
+    expect(distributionOf(page)?.textContent).toBe(
+      "Chrome for Testing: trusted content only. It gets no vendor auto-updates. Install a signed production browser (Chrome, Edge or Brave) on Linux Box for general real-account browsing.",
+    );
+  });
+
+  it("tells the vendor's browser from Chrome for Testing by its mark, not by colour alone", async () => {
+    const mark = (page: ParentNode) => [...(distributionOf(page)?.querySelectorAll("svg path") ?? [])].map((one) => one.getAttribute("d")).join(" ");
+    const vendor = await mount(<BrowserAuthPanel bridge={browserHost({ persistentBrowserKind: "vendorSigned", persistentBrowserLabel: "Google Chrome" }).bridge} hostLabel="Local" />);
+    const vendorMark = mark(vendor);
+    act(() => root?.unmount());
+    document.body.replaceChildren();
+    const testing = await mount(<BrowserAuthPanel bridge={browserHost({ persistentBrowserKind: "cftTrustedOnly" }).bridge} hostLabel="Local" />);
+    expect(vendorMark).not.toBe("");
+    expect(mark(testing)).not.toBe("");
+    expect(mark(testing)).not.toBe(vendorMark);
+  });
+
+  it("warns that there is no browser for signed-in sessions where the host says why, and says nothing where it does not", async () => {
+    const why = "No Chrome, Edge or Brave was found on this host, and Chrome for Testing is not installed.";
+    const told = await mount(<BrowserAuthPanel bridge={browserHost({ persistentBrowserKind: "unavailable", persistentBrowserNotice: why }).bridge} hostLabel="Linux Box" />);
+    expect(distributionOf(told)?.dataset.kind).toBe("unavailable");
+    expect(distributionOf(told)?.dataset.tone).toBe("warn");
+    expect(distributionOf(told)?.textContent).toBe(`No browser for signed-in sessions on Linux Box. ${why}`);
+
+    act(() => root?.unmount());
+    document.body.replaceChildren();
+    const untold = await mount(<BrowserAuthPanel bridge={browserHost({ persistentBrowserKind: "unavailable" }).bridge} hostLabel="Linux Box" />);
+    expect(distributionOf(untold)).toBeNull();
+    expect(stateOf(untold)?.textContent).toBe("Idle");
   });
 
   it("opens the CF4 browser with no start page, or with the one typed", async () => {

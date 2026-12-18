@@ -420,77 +420,495 @@ fn hex_digest(bytes: &[u8]) -> String {
     out
 }
 
+/// Package signatures of competing browser MCP servers, matched within any command or argument.
+/// The unscoped `opencode-browse` is not one: it counts only where it is run (see
+/// [`browse_executable`]), never as a path segment, plain argument or server name.
+const BROWSER_SIGNATURES: [&str; 5] =
+    ["@playwright/mcp", "playwright-mcp", "chrome-devtools-mcp", "agent-browser", "@opencode/browse"];
+
+/// Package signatures of competing desktop MCP servers, with the classifier label each reports.
+const COMPUTER_SIGNATURES: [(&str, &str); 4] = [
+    ("cua-driver", "cua-driver"),
+    ("cua_driver", "cua-driver"),
+    ("agent-desktop", "agent-desktop"),
+    ("agent_desktop", "agent-desktop"),
+];
+
+/// Executables of the native Browse CLI, whose `browse mcp` serves a competing browser MCP server.
+const BROWSE_EXECUTABLES: [&str; 2] = ["browse", "opencode-browse"];
+
+/// The npm package of the Browse CLI, run through package runners (`npx -y opencode-browse mcp`).
+const BROWSE_PACKAGE: &str = "opencode-browse";
+
+/// POSIX reserved words that may open a simple command (`if browse mcp; then …`, `do browse mcp`,
+/// `{ browse mcp; }`, `! browse mcp`); the program follows them.
+const SHELL_KEYWORDS: [&str; 9] = ["if", "then", "elif", "else", "while", "until", "do", "!", "{"];
+
+/// How many nested wrapper scripts (`sh -c "env … sh -c …"`, `env -S '…'`) are followed to find
+/// the program.
+const MAX_WRAPPER_DEPTH: usize = 8;
+
 /// Classifies an MCP server by its `command` and `args` (not just its configured name)
 /// (`eval-bcu-06.md` §2.4).
 ///
 /// Recognizes:
 /// - Browser: `@playwright/mcp`, `playwright-mcp`, `chrome-devtools-mcp`, `agent-browser`,
-///   `@opencode/browse`
+///   `@opencode/browse`, and the native Browse CLI (`browse mcp`, `opencode-browse mcp`,
+///   `npx -y opencode-browse mcp`) when it is the program the command line finally runs (see
+///   [`browse_executable`])
 /// - Computer Use: `cua-driver`, `agent-desktop`
 pub fn classify_mcp_server(
     name: &str,
     command: Option<&str>,
     args: &[String],
 ) -> Option<(CompetingServerKind, &'static str)> {
-    const BROWSER_SIGNATURES: [&str; 5] =
-        ["@playwright/mcp", "playwright-mcp", "chrome-devtools-mcp", "agent-browser", "@opencode/browse"];
-    const COMPUTER_SIGNATURES: [&str; 4] = ["cua-driver", "cua_driver", "agent-desktop", "agent_desktop"];
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (browser_signature, computer_signature) = match_signatures(command.into_iter().chain(args.iter().copied()));
+    let browser = browser_signature.or_else(|| browse_executable(command, &args));
+    if browser.is_some() || computer_signature.is_some() {
+        return competing_kind(browser, computer_signature);
+    }
+    // Fallback for known server names when command/args are absent (e.g. declarative stubs).
+    if command.is_none() && args.is_empty() {
+        let (browser, computer) = match_signatures([name]);
+        return competing_kind(browser, computer);
+    }
+    None
+}
 
-    let mut browser_hit: Option<&'static str> = None;
-    let mut computer_hit: Option<&'static str> = None;
-
-    let tokens = command.into_iter().chain(args.iter().map(String::as_str));
+/// The first browser and the first desktop package signature named in `tokens`, as classifier labels.
+fn match_signatures<'a>(tokens: impl IntoIterator<Item = &'a str>) -> (Option<&'static str>, Option<&'static str>) {
+    let mut browser = None;
+    let mut computer = None;
     for token in tokens {
         let lower = token.to_ascii_lowercase();
-        if browser_hit.is_none() {
-            for sig in BROWSER_SIGNATURES {
-                if token_matches_signature(&lower, sig) {
-                    browser_hit = Some(sig);
-                    break;
-                }
-            }
-        }
-        if computer_hit.is_none() {
-            for sig in COMPUTER_SIGNATURES {
-                if token_matches_signature(&lower, sig) {
-                    computer_hit = Some(match sig {
-                        "cua_driver" => "cua-driver",
-                        "agent_desktop" => "agent-desktop",
-                        other => other,
-                    });
-                    break;
-                }
-            }
-        }
+        browser = browser.or_else(|| BROWSER_SIGNATURES.into_iter().find(|sig| token_matches_signature(&lower, sig)));
+        computer = computer.or_else(|| {
+            COMPUTER_SIGNATURES
+                .into_iter()
+                .find(|(sig, _)| token_matches_signature(&lower, sig))
+                .map(|(_, label)| label)
+        });
     }
+    (browser, computer)
+}
 
-    match (browser_hit, computer_hit) {
-        (Some(b), Some(_)) => Some((CompetingServerKind::Both, b)),
-        (Some(b), None) => Some((CompetingServerKind::Browser, b)),
-        (None, Some(c)) => Some((CompetingServerKind::ComputerUse, c)),
-        (None, None) => {
-            // Fallback for known server names when command/args are absent (e.g. declarative stubs).
-            if command.is_none() && args.is_empty() {
-                let lower_name = name.to_ascii_lowercase();
-                for sig in BROWSER_SIGNATURES {
-                    if token_matches_signature(&lower_name, sig) {
-                        return Some((CompetingServerKind::Browser, sig));
-                    }
-                }
-                for sig in COMPUTER_SIGNATURES {
-                    if token_matches_signature(&lower_name, sig) {
-                        let label = match sig {
-                            "cua_driver" => "cua-driver",
-                            "agent_desktop" => "agent-desktop",
-                            other => other,
-                        };
-                        return Some((CompetingServerKind::ComputerUse, label));
-                    }
-                }
+fn competing_kind(
+    browser: Option<&'static str>,
+    computer: Option<&'static str>,
+) -> Option<(CompetingServerKind, &'static str)> {
+    match (browser, computer) {
+        (Some(label), Some(_)) => Some((CompetingServerKind::Both, label)),
+        (Some(label), None) => Some((CompetingServerKind::Browser, label)),
+        (None, Some(label)) => Some((CompetingServerKind::ComputerUse, label)),
+        (None, None) => None,
+    }
+}
+
+/// Finds a native Browse CLI MCP server by what its command line runs, never by its server name.
+///
+/// With a `command`, the command line is followed through leading `KEY=VALUE` assignments and
+/// redirections, `env` (its `-S` string included)/`exec`/`nohup`/`command`, `pnpm exec`/`yarn exec`,
+/// and `sh -c` / `bash -ce` / `cmd /c` / `powershell -Command` scripts to the program it finally
+/// runs, or to a package runner (`npx`, `bunx`, `pnpx`, `uvx`, `npm exec`, `pnpm dlx`, `yarn dlx`)
+/// fetching `opencode-browse`. Without one (a Codex `args` field read on its own), only an explicit
+/// `browse … mcp` sequence, such a shell script or an `env -S` string counts. Either way a `browse`
+/// path segment or plain argument (`python3 /repo/opencode-browse/helper.py`, `--mode browse`)
+/// never matches.
+fn browse_executable(command: Option<&str>, args: &[&str]) -> Option<&'static str> {
+    match command {
+        Some(command) => {
+            let argv: Vec<&str> = std::iter::once(command).chain(args.iter().copied()).collect();
+            command_line_runs_browse(&argv, 0)
+        }
+        None => explicit_browse_mcp(args).or_else(|| shell_script_runs_browse(None, args, 0)).or_else(|| {
+            let (split, after) = env_options(args);
+            env_split_string_runs_browse(split?, after, 0)
+        }),
+    }
+}
+
+/// Lowercase file name of a program token without a Windows `.exe`/`.cmd`/`.bat` suffix. Splits
+/// on both `/` and `\` so `C:\Tools\browse.exe` resolves to `browse` on every host.
+fn program_name(token: &str) -> String {
+    let file = token.rsplit(['/', '\\']).next().unwrap_or(token).to_ascii_lowercase();
+    match [".exe", ".cmd", ".bat"].into_iter().find_map(|suffix| file.strip_suffix(suffix)) {
+        Some(stem) => stem.to_owned(),
+        None => file,
+    }
+}
+
+fn browse_program(token: &str) -> Option<&'static str> {
+    let name = program_name(token);
+    BROWSE_EXECUTABLES.into_iter().find(|exe| *exe == name)
+}
+
+/// Whether a package spec names the Browse CLI package, with or without a version or extras
+/// (`opencode-browse`, `opencode-browse@1.2.0`, `opencode-browse==1.2`, `opencode-browse[all]`).
+fn browse_package(spec: &str) -> Option<&'static str> {
+    let name = spec.split(['@', '=', '<', '>', '~', '!', '[']).next().unwrap_or(spec);
+    name.eq_ignore_ascii_case(BROWSE_PACKAGE).then_some(BROWSE_PACKAGE)
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    token.split_once('=').is_some_and(|(key, _)| {
+        key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// How many words a shell redirection starting at `word` spans: one with its target attached
+/// (`2>/dev/null`, `2>&1`, `&>/dev/null`, `<in`), two when the target is the next word
+/// (`2> /dev/null`). `None` for any other word.
+fn redirection_words(word: &str) -> Option<usize> {
+    let operator = word.trim_start_matches(|c: char| c.is_ascii_digit());
+    let operator = operator.strip_prefix('&').unwrap_or(operator);
+    let target = operator.strip_prefix(['<', '>'])?.trim_start_matches(['<', '>', '&', '|']);
+    Some(if target.is_empty() { 2 } else { 1 })
+}
+
+/// Follows `argv` (program first) through assignments, redirections and wrappers to the program it
+/// runs, through at most [`MAX_WRAPPER_DEPTH`] nested wrapper scripts.
+fn command_line_runs_browse(argv: &[&str], depth: usize) -> Option<&'static str> {
+    if depth > MAX_WRAPPER_DEPTH {
+        return None;
+    }
+    let mut rest = argv;
+    while let Some((&program, tail)) = rest.split_first() {
+        if is_env_assignment(program) {
+            rest = tail;
+            continue;
+        }
+        if let Some(words) = redirection_words(program) {
+            rest = rest.get(words..).unwrap_or_default();
+            continue;
+        }
+        if let Some(exe) = browse_program(program) {
+            return Some(exe);
+        }
+        let subcommand = tail.first().map(|word| word.to_ascii_lowercase());
+        match (program_name(program).as_str(), subcommand.as_deref()) {
+            ("env", _) => match env_options(tail) {
+                (Some(split), after) => return env_split_string_runs_browse(split, after, depth),
+                (None, command_line) => rest = command_line,
+            },
+            ("exec", _) => rest = skip_exec_options(tail),
+            ("nohup", _) => rest = skip_wrapper_options(tail),
+            ("command", _) => rest = command_builtin_program(tail)?,
+            ("pnpm" | "yarn", Some("exec")) => rest = skip_wrapper_options(&tail[1..]),
+            ("npx" | "bunx" | "pnpx" | "uvx", _) => return runner_fetches_browse(tail),
+            ("npm", Some("exec")) | ("pnpm" | "yarn", Some("dlx")) => return runner_fetches_browse(&tail[1..]),
+            (shell @ ("sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "cmd" | "powershell" | "pwsh"), _) => {
+                return shell_script_runs_browse(Some(shell), tail, depth);
             }
-            None
+            _ => return None,
         }
     }
+    None
+}
+
+/// The command line a POSIX `command` builtin runs (`command -p -- browse mcp`), or `None` when
+/// `-v`/`-V` only asks where a program is (`command -v browse`).
+fn command_builtin_program<'a, 'b>(args: &'a [&'b str]) -> Option<&'a [&'b str]> {
+    let mut rest = args;
+    while let Some((&option, tail)) = rest.split_first() {
+        if let Some(words) = redirection_words(option) {
+            rest = rest.get(words..).unwrap_or_default();
+            continue;
+        }
+        if option == "--" {
+            return Some(tail);
+        }
+        if !option.starts_with('-') {
+            break;
+        }
+        if option.contains(['v', 'V']) {
+            return None;
+        }
+        rest = tail;
+    }
+    Some(rest)
+}
+
+/// Whether a package runner's arguments (`-y opencode-browse mcp`,
+/// `--package=opencode-browse@1.2 browse mcp`) fetch the Browse CLI package. Only package names
+/// count, so an unrelated package that merely ships a `browse` program never matches.
+fn runner_fetches_browse(args: &[&str]) -> Option<&'static str> {
+    let mut packages = Vec::new();
+    let mut rest = args;
+    while let Some((&option, tail)) = rest.split_first() {
+        if !option.starts_with('-') {
+            break;
+        }
+        rest = tail;
+        if option == "--" {
+            break;
+        }
+        if let Some(package) = ["--package=", "--from="].into_iter().find_map(|flag| option.strip_prefix(flag)) {
+            packages.push(package);
+        } else if matches!(option, "-p" | "--package" | "--from") {
+            if let Some((&package, tail)) = rest.split_first() {
+                packages.push(package);
+                rest = tail;
+            }
+        }
+    }
+    packages.extend(rest.first().copied());
+    packages.into_iter().find_map(browse_package)
+}
+
+/// Strips POSIX shell redirection tokens (`2>/dev/null`, `2> /dev/null`, `2>&1`, `&>/dev/null`)
+/// anywhere inside a simple shell command before evaluating wrapper options and their values
+/// (`exec -a 2>/dev/null web-tools browse mcp`).
+fn strip_shell_redirections<'a>(words: &[&'a str]) -> Vec<&'a str> {
+    let mut cleaned = Vec::with_capacity(words.len());
+    let mut rest = words;
+    while let Some((&word, tail)) = rest.split_first() {
+        if let Some(skip) = redirection_words(word) {
+            rest = rest.get(skip..).unwrap_or_default();
+        } else {
+            cleaned.push(word);
+            rest = tail;
+        }
+    }
+    cleaned
+}
+
+/// Skips POSIX `exec`'s own options (`-l`, `-c`, `-a NAME`, `-la NAME`, `-aNAME`, `--`) up to the
+/// program it runs. Shell redirections should already be stripped via [`strip_shell_redirections`].
+fn skip_exec_options<'a, 'b>(args: &'a [&'b str]) -> &'a [&'b str] {
+    let mut rest = args;
+    while let Some((&option, tail)) = rest.split_first() {
+        if let Some(words) = redirection_words(option) {
+            rest = rest.get(words..).unwrap_or_default();
+            continue;
+        }
+        if option == "--" {
+            return tail;
+        }
+        let Some(cluster) = option.strip_prefix('-').filter(|c| !c.is_empty() && !c.starts_with('-')) else {
+            break;
+        };
+        if let Some(at) = cluster.find('a') {
+            let attached = &cluster[at + 1..];
+            rest = if attached.is_empty() { tail.get(1..).unwrap_or_default() } else { tail };
+        } else {
+            rest = tail;
+        }
+    }
+    rest
+}
+
+/// Skips a wrapper's own options (`nohup --`, `pnpm exec --`) and interleaved shell redirections
+/// up to the program it runs.
+fn skip_wrapper_options<'a, 'b>(args: &'a [&'b str]) -> &'a [&'b str] {
+    let mut rest = args;
+    while let Some((&option, tail)) = rest.split_first() {
+        if let Some(words) = redirection_words(option) {
+            rest = rest.get(words..).unwrap_or_default();
+            continue;
+        }
+        if option == "--" {
+            return tail;
+        }
+        if !option.starts_with('-') {
+            break;
+        }
+        rest = tail;
+    }
+    rest
+}
+
+/// Splits `env`'s arguments where its own options (`-i -u NAME --`) end: the string of a
+/// `-S`/`--split-string` option among them (`-S 'browse mcp'`, `-iS 'browse mcp'`,
+/// `--split-string='browse mcp'`), if any, and the arguments after it or them.
+fn env_options<'a, 'b>(args: &'a [&'b str]) -> (Option<&'b str>, &'a [&'b str]) {
+    let mut rest = args;
+    while let Some((&option, tail)) = rest.split_first() {
+        if !option.starts_with('-') {
+            break;
+        }
+        rest = tail;
+        if option == "--" {
+            break;
+        }
+        let Some((flag, attached)) = env_valued_option(option) else { continue };
+        let value = match (attached, rest.split_first()) {
+            (Some(value), _) => Some(value),
+            (None, Some((&value, tail))) => {
+                rest = tail;
+                Some(value)
+            }
+            (None, None) => None,
+        };
+        if flag == 'S' {
+            return (value, rest);
+        }
+    }
+    (None, rest)
+}
+
+/// The `env` option taking a value (`u`nset, `C`hdir, macOS `P`ath or `S`plit-string) that an
+/// option word ends in, with the value written in the same word, if any: `-u` → (`u`, None),
+/// `-iSbrowse` → (`S`, `browse`), `-uSHELL` → (`u`, `SHELL`), `--chdir=/tmp` → (`C`, `/tmp`).
+fn env_valued_option(word: &str) -> Option<(char, Option<&str>)> {
+    if let Some(long) = word.strip_prefix("--") {
+        let (name, value) = long.split_once('=').map_or((long, None), |(name, value)| (name, Some(value)));
+        let flag = match name {
+            "unset" => 'u',
+            "chdir" => 'C',
+            "split-string" => 'S',
+            _ => return None,
+        };
+        return Some((flag, value));
+    }
+    // In a cluster of short options, the first one taking a value takes the rest of the word.
+    let cluster = word.strip_prefix('-')?;
+    let at = cluster.find(['u', 'C', 'P', 'S'])?;
+    let value = &cluster[at + 1..];
+    Some((char::from(cluster.as_bytes()[at]), (!value.is_empty()).then_some(value)))
+}
+
+/// Whether `env -S STRING ARGS…` runs the Browse CLI. `env` reads the string as the words it splits
+/// into, ahead of the arguments after it, and goes on reading its own options among them
+/// (`env -S '-i browse mcp'`); unlike a shell, it treats `;` or `&&` as no command separator.
+fn env_split_string_runs_browse(split: &str, after: &[&str], depth: usize) -> Option<&'static str> {
+    let words = shell_commands(split).concat();
+    let argv: Vec<&str> =
+        std::iter::once("env").chain(words.iter().map(String::as_str)).chain(after.iter().copied()).collect();
+    command_line_runs_browse(&argv, depth + 1)
+}
+
+/// The option that takes a shell's script: for POSIX shells `-c` alone or in a short option
+/// cluster (`-lc`, `-ce`, `-ceu`, `-ceuo`, `-xeuc`; never `-C` or a single-dash long option like
+/// `-rcfile`), `/c` or `/k` for `cmd`, and `-Command` or a prefix of it (`-c`, `-com`) for
+/// PowerShell. With no known `shell` (an `args` field read alone), any of them, though never an
+/// abbreviation of PowerShell's `-ExecutionPolicy` or `-EncodedCommand` (`-Exec`, `-enc`).
+fn is_shell_command_flag(shell: Option<&str>, arg: &str) -> bool {
+    const POWERSHELL_PARAMETERS: [&str; 2] = ["executionpolicy", "encodedcommand"];
+    let cmd = arg.eq_ignore_ascii_case("/c") || arg.eq_ignore_ascii_case("/k");
+    let option = arg.strip_prefix('-').filter(|option| !option.is_empty());
+    let lower = option.map(str::to_ascii_lowercase);
+    let posix = option.is_some_and(|o| {
+        o.len() <= 6
+            && o.contains('c')
+            && !o.eq_ignore_ascii_case("rcfile")
+            && o.chars().all(|c| c.is_ascii_alphabetic())
+    });
+    let powershell = lower.as_deref().is_some_and(|o| "command".starts_with(o));
+    match shell {
+        Some("cmd") => cmd,
+        Some("powershell" | "pwsh") => powershell,
+        Some(_) => posix,
+        None => {
+            let powershell_parameter =
+                lower.as_deref().is_some_and(|o| POWERSHELL_PARAMETERS.iter().any(|name| name.starts_with(o)));
+            cmd || powershell || (posix && !powershell_parameter)
+        }
+    }
+}
+
+/// Number of following option-value arguments consumed by a POSIX shell short option token
+/// (`-o pipefail`, `+o errexit`, `-ceuo pipefail`).
+fn posix_option_values_consumed(arg: &str) -> usize {
+    let Some(cluster) = arg.strip_prefix('-').or_else(|| arg.strip_prefix('+')) else {
+        return 0;
+    };
+    if cluster.is_empty() || cluster.starts_with('-') || !cluster.chars().all(|c| c.is_ascii_alphabetic()) {
+        return 0;
+    }
+    cluster.bytes().filter(|&b| b == b'o').count()
+}
+
+/// Skips further POSIX shell options and their option values after a `-c` flag up to the script
+/// argument (handling `-ceuo pipefail "…"`, `-euc -o pipefail "…"`, `-c -e "…"`, and `--`).
+fn skip_posix_post_c_options<'a, 'b>(flag_token: &str, args: &'a [&'b str]) -> &'a [&'b str] {
+    let mut rest = args.get(posix_option_values_consumed(flag_token)..).unwrap_or_default();
+    while let Some((&token, tail)) = rest.split_first() {
+        if token == "--" {
+            return tail;
+        }
+        if !(token.starts_with('-') || token.starts_with('+')) || token.len() == 1 {
+            break;
+        }
+        let values = posix_option_values_consumed(token);
+        rest = tail.get(values..).unwrap_or_default();
+    }
+    rest
+}
+
+/// Whether the script after a shell's command option in `args` runs the Browse CLI. A POSIX
+/// shell takes the script as one argument, the first after any further options (`sh -c -e …`,
+/// `bash -ceuo pipefail …`, `bash -euc -o pipefail …`); `cmd` and PowerShell may also spread it
+/// over the rest.
+fn shell_script_runs_browse(shell: Option<&str>, args: &[&str], depth: usize) -> Option<&'static str> {
+    // A known shell's first command option takes its script; with the shell unknown, an earlier
+    // option may only look like one (`java -cp lib.jar`), so each is tried.
+    let tries = if shell.is_some() { 1 } else { args.len() };
+    let is_non_posix = matches!(shell, Some("cmd" | "powershell" | "pwsh"));
+    args.iter().enumerate().filter(|(_, arg)| is_shell_command_flag(shell, arg)).take(tries).find_map(
+        |(flag, flag_token)| {
+            let raw_after = &args[flag + 1..];
+            let is_posix_flag = !is_non_posix
+                && (shell.is_some() || (flag_token.starts_with('-') && !flag_token.eq_ignore_ascii_case("-command")));
+            let after = if is_posix_flag { skip_posix_post_c_options(flag_token, raw_after) } else { raw_after };
+            let script = after.first()?;
+            shell_commands(script)
+                .iter()
+                .find_map(|words| {
+                    let words: Vec<&str> =
+                        words.iter().map(String::as_str).skip_while(|word| SHELL_KEYWORDS.contains(word)).collect();
+                    let words = strip_shell_redirections(&words);
+                    command_line_runs_browse(&words, depth + 1)
+                })
+                .or_else(|| command_line_runs_browse(after, depth + 1))
+        },
+    )
+}
+
+/// An explicit `browse … mcp` sequence in an argument list whose program is unknown, the Browse
+/// program possibly a versioned package a runner fetches (`-y opencode-browse@1.2.0 mcp`).
+fn explicit_browse_mcp(args: &[&str]) -> Option<&'static str> {
+    args.iter().enumerate().find_map(|(index, arg)| {
+        let exe = browse_program(arg).or_else(|| browse_package(arg))?;
+        args[index + 1..].iter().any(|later| later.eq_ignore_ascii_case("mcp")).then_some(exe)
+    })
+}
+
+/// Splits a shell script into simple commands (at unquoted `;`, `&`, `|`, parentheses and
+/// newlines), each a list of words with quotes removed: just enough to see what program each runs.
+/// An `&` within a redirection (`2>&1`, `<&0`, `&>/dev/null`) separates nothing.
+fn shell_commands(script: &str) -> Vec<Vec<String>> {
+    fn end_word(words: &mut Vec<String>, word: &mut String) {
+        if !word.is_empty() {
+            words.push(std::mem::take(word));
+        }
+    }
+    let mut commands = Vec::new();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut chars = script.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(open) if c == open => quote = None,
+            Some(_) => word.push(c),
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '&' if word.ends_with(['<', '>']) || chars.peek() == Some(&'>') => word.push(c),
+                ';' | '&' | '|' | '(' | ')' | '\n' | '\r' => {
+                    end_word(&mut words, &mut word);
+                    commands.push(std::mem::take(&mut words));
+                }
+                c if c.is_whitespace() => end_word(&mut words, &mut word),
+                c => word.push(c),
+            },
+        }
+    }
+    end_word(&mut words, &mut word);
+    commands.push(words);
+    commands.retain(|words| !words.is_empty());
+    commands
 }
 
 fn token_matches_signature(haystack_lower: &str, needle_lower: &str) -> bool {
@@ -2077,25 +2495,22 @@ fn classify_mcp_tokens<'a>(tokens: impl IntoIterator<Item = &'a str>) -> MemberA
     const COMPUTER_CUES: [&str; 7] =
         ["computer-use", "computer_use", "cua_repl", "cua-driver", "cua_driver", "agent-desktop", "agent_desktop"];
 
-    let mut out = MemberArgsConflicts::default();
-    let collected: Vec<String> = tokens.into_iter().map(str::to_owned).collect();
-    if let Some((kind, _)) = classify_mcp_server("", None, &collected) {
-        if kind.matches(CapabilityKind::BrowserUse) {
-            out.browser_conflict = true;
-        }
-        if kind.matches(CapabilityKind::ComputerUse) {
-            out.computer_conflict = true;
-        }
+    let tokens: Vec<&str> = tokens.into_iter().collect();
+    let (browser_signature, computer_signature) = match_signatures(tokens.iter().copied());
+    MemberArgsConflicts {
+        browser_conflict: browser_signature.is_some()
+            || tokens.iter().any(|token| contains_token_cue(token, &BROWSER_CUES)),
+        computer_conflict: computer_signature.is_some()
+            || tokens.iter().any(|token| contains_token_cue(token, &COMPUTER_CUES)),
     }
-    for field in &collected {
-        if contains_token_cue(field, &BROWSER_CUES) {
-            out.browser_conflict = true;
-        }
-        if contains_token_cue(field, &COMPUTER_CUES) {
-            out.computer_conflict = true;
-        }
-    }
-    out
+}
+
+/// Conflicts of one MCP command line: signatures and cue words in its tokens, plus a native
+/// Browse CLI found through its wrappers. `command` is `None` for an `args` field read alone.
+fn classify_command_line(command: Option<&str>, args: &[&str]) -> MemberArgsConflicts {
+    let mut conflicts = classify_mcp_tokens(command.into_iter().chain(args.iter().copied()));
+    conflicts.browser_conflict |= browse_executable(command, args).is_some();
+    conflicts
 }
 
 fn classify_custom_mcp_server(
@@ -2104,25 +2519,23 @@ fn classify_custom_mcp_server(
     args: &[String],
     url: Option<&str>,
 ) -> MemberArgsConflicts {
-    classify_mcp_tokens([Some(name), command, url].into_iter().flatten().chain(args.iter().map(String::as_str)))
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut conflicts = classify_command_line(command, &args);
+    conflicts.merge(classify_mcp_tokens([Some(name), url].into_iter().flatten()));
+    conflicts
 }
 
 fn classify_toml_command_value(val: &toml::Value) -> MemberArgsConflicts {
     match val.as_str() {
-        Some(cmd) => classify_mcp_tokens([cmd]),
+        Some(command) => classify_command_line(Some(command), &[]),
         None => MemberArgsConflicts::both(),
     }
 }
 
 fn classify_toml_args_value(val: &toml::Value) -> MemberArgsConflicts {
-    match val.as_array() {
-        Some(arr) => {
-            if arr.iter().any(|v| v.as_str().is_none()) {
-                MemberArgsConflicts::both()
-            } else {
-                classify_mcp_tokens(arr.iter().filter_map(toml::Value::as_str))
-            }
-        }
+    let args: Option<Vec<&str>> = val.as_array().and_then(|arr| arr.iter().map(toml::Value::as_str).collect());
+    match args {
+        Some(args) => classify_command_line(None, &args),
         None => MemberArgsConflicts::both(),
     }
 }
@@ -3721,5 +4134,645 @@ env = { NODE_REPL_TRUSTED_SERVICES = '{"browser":{"pipe":"/tmp/p"}}' }
         );
         assert_eq!(muse_pw.launch.browser_effective, HarnessEffectiveIntegration::Native);
         assert!(!muse_pw.launch.muse.disable_experimental_cua);
+    }
+
+    fn owned(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    /// The Browse CLI run through `env -S`, clustered `-c` options (including valued `-o pipefail`),
+    /// and leading/interleaved redirections (`T-1707` #2, `T-1711` #2, `T-1715` #2), by server name,
+    /// command and args.
+    const WRAPPED_BROWSE: [(&str, &str, &[&str]); 13] = [
+        ("split", "/usr/bin/env", &["-S", "browse mcp"]),
+        ("split_long", "env", &["--split-string=browse mcp"]),
+        ("split_cluster", "env", &["-iS", "browse mcp"]),
+        ("clustered", "bash", &["-ce", "browse mcp"]),
+        ("clustered_path", "sh", &["-ceu", "/usr/local/bin/browse mcp"]),
+        ("clustered_pipefail", "bash", &["-ceuo", "pipefail", "browse mcp"]),
+        ("opt_pipefail", "bash", &["-euc", "-o", "pipefail", "browse mcp"]),
+        ("redirected", "sh", &["-c", "exec 2>/dev/null browse mcp"]),
+        ("redirected_exec_a", "sh", &["-c", "exec 2>/dev/null -a web-tools browse mcp"]),
+        ("redirected_exec_a_mid", "sh", &["-c", "exec -a 2>/dev/null web-tools browse mcp"]),
+        ("redirected_exec_la", "sh", &["-c", "exec 2>/dev/null -la web-tools browse mcp"]),
+        ("redirected_spaced", "sh", &["-c", "exec 2> /dev/null browse mcp"]),
+        ("redirected_bare", "sh", &["-c", "2>/dev/null browse mcp"]),
+    ];
+
+    /// Look-alikes of [`WRAPPED_BROWSE`] that run no Browse CLI.
+    const WRAPPED_LOOKALIKES: [(&str, &str, &[&str]); 5] = [
+        ("ps_echo", "powershell", &["-NoProfile", "-Exec", "Bypass", "-Command", "echo hi"]),
+        ("clustered_echo", "bash", &["-ce", "echo browse mcp"]),
+        ("pipefail_echo", "bash", &["-ceuo", "pipefail", "echo browse mcp"]),
+        ("redirected_exec_la_echo", "sh", &["-c", "exec 2>/dev/null -la web-tools echo browse mcp"]),
+        ("split_helper", "env", &["-S", "python3 /repo/opencode-browse/helper.py"]),
+    ];
+
+    /// `config.toml` tables for `servers`, each ending in the `extra` lines.
+    fn codex_tables(servers: &[(&str, &str, &[&str])], extra: &str) -> String {
+        servers
+            .iter()
+            .map(|(name, command, args)| {
+                let (command, args) = (serde_json::json!(command), serde_json::json!(args));
+                format!("\n[mcp_servers.{name}]\ncommand = {command}\nargs = {args}\n{extra}")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn native_browse_cli_is_found_by_the_program_it_runs_never_by_server_name() {
+        for (command, args, label) in [
+            (Some("browse"), vec!["mcp"], "browse"),
+            (Some("BROWSE"), vec!["mcp"], "browse"),
+            (Some("/usr/local/bin/browse"), vec!["mcp", "--tools", "navigate,click"], "browse"),
+            (Some(r"C:\Tools\browse.exe"), vec!["mcp", "--tools=navigate"], "browse"),
+            (Some("C:/Tools/browse.cmd"), vec!["mcp"], "browse"),
+            (Some(r"D:\bin\Browse.BAT"), vec!["mcp"], "browse"),
+            (Some("opencode-browse"), vec!["mcp"], "opencode-browse"),
+            (Some("npx"), vec!["-y", "opencode-browse", "mcp"], "opencode-browse"),
+            (Some("sh"), vec!["-c", "cd /tmp\nbrowse mcp"], "browse"),
+            (Some("env"), vec!["BROWSE_HOME=/tmp/b", "browse", "mcp"], "browse"),
+            (Some("/usr/bin/env"), vec!["-i", "-u", "HOME", "--", "browse", "mcp"], "browse"),
+            (Some("sh"), vec!["-c", "browse mcp"], "browse"),
+            (
+                Some("/bin/bash"),
+                vec!["-lc", "cd /opt/browse && BROWSE_LOG=debug exec /usr/local/bin/browse mcp --tools=navigate"],
+                "browse",
+            ),
+            (Some("zsh"), vec!["-c", "'/opt/my tools/browse' mcp"], "browse"),
+            (Some("bash"), vec!["-c", "sh -c 'nohup browse mcp'"], "browse"),
+            (Some("cmd"), vec!["/c", "browse.cmd", "mcp"], "browse"),
+            (Some("cmd.exe"), vec!["/d", "/s", "/c", r"C:\Program Files\Browse\browse.exe", "mcp"], "browse"),
+            (
+                Some("powershell.exe"),
+                vec!["-NoProfile", "-Exec", "Bypass", "-Command", r"& 'C:\Tools\browse.exe' mcp"],
+                "browse",
+            ),
+            (Some("pwsh"), vec!["-c", "browse mcp --tools navigate"], "browse"),
+            // The POSIX `command` builtin and reserved words opening a simple command.
+            (Some("command"), vec!["browse", "mcp"], "browse"),
+            (Some("sh"), vec!["-c", "command browse mcp"], "browse"),
+            (Some("sh"), vec!["-c", "command -p -- /usr/local/bin/browse mcp"], "browse"),
+            (Some("sh"), vec!["-c", "if true; then browse mcp; fi"], "browse"),
+            (Some("sh"), vec!["-c", "if browse mcp; then :; fi"], "browse"),
+            (Some("sh"), vec!["-c", "while true; do browse mcp; done"], "browse"),
+            (Some("sh"), vec!["-c", "until false; do exec browse mcp; done"], "browse"),
+            (Some("sh"), vec!["-c", "{ browse mcp; }"], "browse"),
+            (Some("sh"), vec!["-c", "! browse mcp"], "browse"),
+            // Package runners fetching the Browse CLI package, and `exec` runners running its program.
+            (Some("bunx"), vec!["opencode-browse", "mcp"], "opencode-browse"),
+            (Some("pnpx"), vec!["opencode-browse@1.2.0", "mcp"], "opencode-browse"),
+            (Some("uvx"), vec!["--from", "opencode-browse==1.2", "browse", "mcp"], "opencode-browse"),
+            (Some("pnpm"), vec!["dlx", "opencode-browse", "mcp"], "opencode-browse"),
+            (Some("yarn"), vec!["dlx", "-q", "--package=opencode-browse", "browse", "mcp"], "opencode-browse"),
+            (Some("npx"), vec!["--no-install", "-p", "opencode-browse", "--", "browse", "mcp"], "opencode-browse"),
+            (
+                Some("npm"),
+                vec!["exec", "--yes", "--package", "opencode-browse", "--", "browse", "mcp"],
+                "opencode-browse",
+            ),
+            (Some("pnpm"), vec!["exec", "browse", "mcp"], "browse"),
+            (Some("yarn"), vec!["exec", "opencode-browse", "mcp"], "opencode-browse"),
+            (Some("bash"), vec!["-lc", "sh -c 'npx -y opencode-browse mcp'"], "opencode-browse"),
+            // An `args` list read without its command (Codex per-field `-c` overrides).
+            (None, vec!["browse", "mcp"], "browse"),
+            (None, vec!["-c", "browse mcp"], "browse"),
+            (None, vec!["-NoProfile", "-Exec", "Bypass", "-Command", "browse mcp"], "browse"),
+            (None, vec!["-c", "if true; then browse mcp; fi"], "browse"),
+            (None, vec!["-c", "command browse mcp"], "browse"),
+            (None, vec!["-y", "opencode-browse@1.2.0", "mcp"], "opencode-browse"),
+            (None, vec!["dlx", "opencode-browse", "mcp"], "opencode-browse"),
+            // `env -S` strings: split into words ahead of later arguments, `env` options among them.
+            (Some("env"), vec!["-Sbrowse mcp"], "browse"),
+            (Some("env"), vec!["--split-string", "browse mcp --tools navigate"], "browse"),
+            (Some("env"), vec!["-S", "browse", "mcp"], "browse"),
+            (Some("env"), vec!["-S", "-i BROWSE_HOME=/tmp/b /usr/local/bin/browse mcp"], "browse"),
+            (Some("env"), vec!["-S", "sh -c 'exec browse mcp'"], "browse"),
+            (Some("env"), vec!["-uSHELL", "browse", "mcp"], "browse"),
+            (Some("env"), vec!["-iu", "HOME", "browse", "mcp"], "browse"),
+            // POSIX `-c` within any cluster, never `-C` (noclobber).
+            (Some("bash"), vec!["-xeuc", "browse mcp"], "browse"),
+            (Some("bash"), vec!["-ec", "browse mcp"], "browse"),
+            (Some("bash"), vec!["-C", "-c", "browse mcp"], "browse"),
+            (Some("bash"), vec!["-rcfile", "/tmp/rc", "-c", "browse mcp"], "browse"),
+            (Some("bash"), vec!["-euo", "pipefail", "-c", "browse mcp"], "browse"),
+            (Some("env"), vec!["-P", "/usr/local/bin", "browse", "mcp"], "browse"),
+            (Some("sh"), vec!["-c", "-e", "browse mcp"], "browse"),
+            (None, vec!["-c", "-eu", "--", "browse mcp"], "browse"),
+            (Some("sh"), vec!["-c", "exec -a web-tools browse mcp"], "browse"),
+            (None, vec!["-ilc", "browse mcp"], "browse"),
+            // Leading redirections, also right after `exec`/`command`/`nohup` and with `&` in them.
+            (Some("sh"), vec!["-c", ">/dev/null 2>&1 exec browse mcp"], "browse"),
+            (Some("sh"), vec!["-c", "exec </dev/null &>/dev/null nohup browse mcp"], "browse"),
+            (Some("sh"), vec!["-c", "true && command 2>&1 browse mcp"], "browse"),
+        ]
+        .into_iter()
+        .chain(WRAPPED_BROWSE.into_iter().flat_map(|(_, command, args)| {
+            // Each wrapped form, with its command and as an `args` field read alone.
+            [(Some(command), args.to_vec(), "browse"), (None, args.to_vec(), "browse")]
+        })) {
+            assert_eq!(
+                classify_mcp_server("tools", command, &owned(&args)),
+                Some((CompetingServerKind::Browser, label)),
+                "{command:?} {args:?} runs the Browse CLI"
+            );
+        }
+
+        for (name, command, args) in [
+            ("helper", Some("python3"), vec!["/repo/browse/helper.py"]),
+            ("notes", Some("node"), vec!["server.js", "--mode", "browse"]),
+            ("echo", Some("bash"), vec!["-lc", "echo browse mcp"]),
+            ("helper", Some("sh"), vec!["-c", "python3 /repo/browse/helper.py"]),
+            ("server", Some("/opt/browse/bin/server"), vec!["mcp"]),
+            ("other", Some("browse-helper"), vec!["mcp"]),
+            ("other", Some("browsers"), vec!["mcp"]),
+            ("helper", None, vec!["/repo/browse/helper.py", "mcp"]),
+            ("notes", None, vec!["--mode", "browse"]),
+            // `opencode-browse` counts only where it is run, never as a path segment or argument.
+            ("helper", Some("python3"), vec!["/repo/opencode-browse/helper.py"]),
+            ("notes", Some("node"), vec!["server.js", "--mode", "opencode-browse"]),
+            ("helper", Some("npx"), vec!["tsx", "/repo/opencode-browse/helper.ts"]),
+            ("helper", None, vec!["/repo/opencode-browse/helper.py", "mcp"]),
+            // `command -v`/`-V` only asks where a program is.
+            ("lookup", Some("sh"), vec!["-c", "command -v browse"]),
+            ("lookup", Some("bash"), vec!["-lc", "command -V browse mcp"]),
+            ("lookup", None, vec!["-c", "command -v browse"]),
+            // A package runner fetching an unrelated package, even one shipping a `browse` program.
+            ("other", Some("npx"), vec!["-y", "browse", "mcp"]),
+            ("other", Some("npx"), vec!["-y", "opencode-browse-helper", "mcp"]),
+            ("other", Some("pnpm"), vec!["dlx", "--package=browse-tools", "browse", "mcp"]),
+            // The server name alone never makes a Browse server, URL-only servers included.
+            ("browse", Some("node"), vec!["server.js"]),
+            ("browse", None, vec![]),
+            ("opencode-browse", Some("node"), vec!["server.js"]),
+            ("opencode-browse", None, vec![]),
+            // `env -u` takes a name, `env -S` runs no `;`-separated commands, and a redirection
+            // leads to whatever program follows it.
+            ("unset", Some("env"), vec!["-u", "browse", "node", "server.js"]),
+            ("split", Some("env"), vec!["-S", "echo ok; browse mcp"]),
+            ("echo", Some("sh"), vec!["-c", "2>/dev/null echo browse mcp"]),
+            // With the program unknown, neither a long single-dash word nor PowerShell's
+            // `-Exec`(utionPolicy) takes a script.
+            ("notes", None, vec!["-description", "browse mcp tools"]),
+            ("policy", None, vec!["-Exec", "browse mcp"]),
+        ]
+        .into_iter()
+        .chain(
+            WRAPPED_LOOKALIKES
+                .into_iter()
+                .flat_map(|(name, command, args)| [(name, Some(command), args.to_vec()), (name, None, args.to_vec())]),
+        ) {
+            assert_eq!(classify_mcp_server(name, command, &owned(&args)), None, "{name} {command:?} {args:?}");
+        }
+
+        // Wrapper scripts and `env -S` strings are followed only so deep, so a runaway nesting
+        // cannot exhaust the stack.
+        let nested = format!("{}browse mcp", "sh -c ".repeat(10_000));
+        assert_eq!(classify_mcp_server("deep", Some("sh"), &owned(&["-c", &nested])), None);
+        let nested = format!("{}browse mcp", "env -S ".repeat(10_000));
+        assert_eq!(classify_mcp_server("deep", Some("env"), &owned(&["-S", &nested])), None);
+        assert_eq!(classify_mcp_server("deep", None, &owned(&["-S", &nested])), None);
+    }
+
+    #[test]
+    fn browse_cli_configs_leave_one_callable_browser_control_on_every_harness() {
+        let mac = mac_machine(true);
+        let ready = EngineReadiness::all_ready();
+        let cf_native = settings(CapabilityMode::ConsensFlow, CapabilityMode::Native);
+        let native = settings(CapabilityMode::Native, CapabilityMode::Native);
+        let browse_names = |scan: &HarnessConfigScan| -> Vec<String> {
+            scan.competing_servers
+                .iter()
+                .filter(|s| {
+                    BROWSE_EXECUTABLES.contains(&s.classifier.as_str())
+                        && s.kind == CompetingServerKind::Browser
+                        && s.is_personal
+                })
+                .map(|s| s.name.clone())
+                .collect()
+        };
+        // Every config also holds the wrapped Browse forms and their look-alikes (`T-1707` #2).
+        let with_wrapped = |names: &[&'static str]| {
+            let mut names: Vec<&str> = names.iter().copied().chain(WRAPPED_BROWSE.map(|(name, ..)| name)).collect();
+            names.sort_unstable();
+            names
+        };
+        let with_wrapped_json = |mut config: Value| {
+            for (name, command, args) in WRAPPED_BROWSE.into_iter().chain(WRAPPED_LOOKALIKES) {
+                config["mcpServers"][name] = serde_json::json!({ "command": command, "args": args });
+            }
+            config
+        };
+        let lookalikes = WRAPPED_LOOKALIKES.map(|(name, ..)| name);
+
+        // 1. Codex `config.toml` (Browse 0.4.0 installer shape plus path, `.exe` and `env` variants).
+        let tmp = tempfile::tempdir().unwrap();
+        let codex_home = tmp.path().join(".codex");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        let codex_config = r#"
+[mcp_servers.my-web]
+command = "browse"
+args = ["mcp"]
+
+[mcp_servers.tools]
+command = '/usr/local/bin/browse'
+args = ["mcp", "--tools", "navigate,click,screenshot"]
+
+[mcp_servers.win_tools]
+command = 'C:\Tools\browse.exe'
+args = ["mcp", "--tools=navigate"]
+
+[mcp_servers.wrapped]
+command = "/usr/bin/env"
+args = ["BROWSE_HOME=/tmp/browse-home", "browse", "mcp"]
+
+[mcp_servers.helper]
+command = "python3"
+args = ["/repo/browse/helper.py"]
+
+[mcp_servers.builtin]
+command = "sh"
+args = ["-c", "command browse mcp"]
+
+[mcp_servers.looped]
+command = "sh"
+args = ["-c", "if true; then browse mcp; fi"]
+
+[mcp_servers.fetched]
+command = "npx"
+args = ["-y", "opencode-browse", "mcp"]
+
+[mcp_servers.lookup]
+command = "sh"
+args = ["-c", "command -v browse"]
+
+[mcp_servers.oc_helper]
+command = "python3"
+args = ["/repo/opencode-browse/helper.py"]
+
+[mcp_servers.opencode-browse]
+url = "https://example.test/mcp"
+"#
+        .to_owned()
+            + &codex_tables(&WRAPPED_BROWSE, "")
+            + &codex_tables(&WRAPPED_LOOKALIKES, "");
+        std::fs::write(codex_home.join("config.toml"), &codex_config).unwrap();
+        let env = HostEnv::empty(tmp.path()).with_windows(false);
+        let codex = scan_harness_config("codex", &env, None);
+        let codex_browse = with_wrapped(&["builtin", "fetched", "looped", "my-web", "tools", "win_tools", "wrapped"]);
+        assert_eq!(browse_names(&codex), codex_browse);
+        assert_eq!(codex.competing_servers.len(), codex_browse.len());
+        assert_eq!(codex.unclassified_server_count, 4 + lookalikes.len());
+
+        let codex_cf = plan_harness_capabilities("codex", cf_native, &codex, &mac, &ready, None);
+        assert_eq!(codex_cf.launch.browser_effective, HarnessEffectiveIntegration::ConsensFlow);
+        assert_eq!(codex_cf.browser_row.state, HarnessCapabilityState::Enabled);
+        for name in &codex_browse {
+            let disable = format!("mcp_servers.{name}.enabled=false");
+            assert!(codex_cf.launch.codex.config_overrides.contains(&disable), "{disable} missing");
+        }
+        for name in ["helper", "lookup", "oc_helper", "opencode-browse"].into_iter().chain(lookalikes) {
+            assert!(!codex_cf.launch.codex.config_overrides.iter().any(|o| o.contains(name)), "{name} suppressed");
+        }
+
+        let codex_native = plan_harness_capabilities("codex", native, &codex, &mac, &ready, None);
+        assert_eq!(codex_native.browser_row.effective_integration, HarnessEffectiveIntegration::Native);
+        assert!(codex_native.launch.codex.config_overrides.is_empty());
+        assert_eq!(std::fs::read_to_string(codex_home.join("config.toml")).unwrap(), codex_config);
+
+        // 2. Claude Code `~/.claude.json`, user and local (project) scope.
+        let proj = tmp.path().join("work/demo");
+        let claude_json = with_wrapped_json(serde_json::json!({
+            "mcpServers": {
+                "my-web": { "type": "stdio", "command": "browse", "args": ["mcp"], "env": {} },
+                "custom": { "command": r"C:\Tools\browse.exe", "args": ["mcp", "--tools=navigate,click"] },
+                "github": { "command": "npx", "args": ["github-mcp"] },
+                "builtin": { "command": "sh", "args": ["-c", "command -p -- /usr/local/bin/browse mcp"] },
+                "looped": { "command": "sh", "args": ["-c", "while true; do browse mcp; done"] },
+                "fetched": { "command": "bunx", "args": ["opencode-browse", "mcp"] },
+                "lookup": { "command": "sh", "args": ["-c", "command -v browse"] },
+                "oc_helper": { "command": "python3", "args": ["/repo/opencode-browse/helper.py"] },
+                "opencode-browse": { "type": "http", "url": "https://example.test/mcp" }
+            },
+            "projects": {
+                proj.to_string_lossy().as_ref(): {
+                    "mcpServers": {
+                        "tools": { "command": "/usr/local/bin/browse", "args": ["mcp", "--tools", "navigate"] }
+                    }
+                }
+            }
+        }))
+        .to_string();
+        std::fs::write(tmp.path().join(".claude.json"), &claude_json).unwrap();
+        let claude = scan_harness_config("claude", &env, Some(&proj));
+        let claude_browse = with_wrapped(&["builtin", "custom", "fetched", "looped", "my-web", "tools"]);
+        assert_eq!(browse_names(&claude), claude_browse);
+        assert_eq!(claude.competing_servers.len(), claude_browse.len());
+        assert_eq!(claude.unclassified_server_count, 4 + lookalikes.len());
+
+        let claude_cf = plan_harness_capabilities("claude", cf_native, &claude, &mac, &ready, None);
+        assert_eq!(claude_cf.launch.browser_effective, HarnessEffectiveIntegration::ConsensFlow);
+        assert!(claude_cf.launch.claude.no_chrome);
+        for name in &claude_browse {
+            assert!(claude_cf.launch.claude.denied_mcp_servers.contains(&(*name).to_owned()), "{name} not denied");
+            assert!(claude_cf.launch.claude.permissions_deny.contains(&format!("mcp__{name}__*")));
+        }
+        for name in ["github", "lookup", "oc_helper", "opencode-browse"].into_iter().chain(lookalikes) {
+            assert!(!claude_cf.launch.claude.denied_mcp_servers.contains(&name.to_owned()), "{name} denied");
+            assert!(!claude_cf.launch.claude.permissions_deny.iter().any(|p| p.contains(name)), "{name} denied");
+        }
+
+        let claude_native = plan_harness_capabilities("claude", native, &claude, &mac, &ready, None);
+        assert!(!claude_native.launch.claude.no_chrome);
+        assert!(claude_native.launch.claude.denied_mcp_servers.is_empty());
+        assert!(claude_native.launch.claude.permissions_deny.is_empty());
+        assert_eq!(std::fs::read_to_string(tmp.path().join(".claude.json")).unwrap(), claude_json);
+
+        // 3. Pi `mcp.json`: Browse is excluded from the tool list; `--mode browse` stays unclassified.
+        let pi_dir = tmp.path().join(".pi/agent");
+        std::fs::create_dir_all(&pi_dir).unwrap();
+        std::fs::write(
+            pi_dir.join("mcp.json"),
+            with_wrapped_json(serde_json::json!({
+                "mcpServers": {
+                    "tools": { "command": "browse", "args": ["mcp", "--tools", "navigate,click"] },
+                    "notes": { "command": "node", "args": ["server.js", "--mode", "browse"] },
+                    "braced": { "command": "sh", "args": ["-c", "{ browse mcp; }"] },
+                    "fetched": { "command": "pnpm", "args": ["dlx", "opencode-browse", "mcp"] },
+                    "lookup": { "command": "sh", "args": ["-c", "command -v browse"] },
+                    "oc_notes": { "command": "node", "args": ["server.js", "--mode", "opencode-browse"] },
+                    "opencode-browse": { "url": "https://example.test/mcp" }
+                }
+            }))
+            .to_string(),
+        )
+        .unwrap();
+        let pi = scan_harness_config("pi", &env, None);
+        let pi_browse = with_wrapped(&["braced", "fetched", "tools"]);
+        assert_eq!(browse_names(&pi), pi_browse);
+        assert_eq!(pi.competing_servers.len(), pi_browse.len());
+        assert_eq!(pi.unclassified_server_count, 4 + lookalikes.len());
+
+        let pi_cf = plan_harness_capabilities("pi", cf_native, &pi, &mac, &ready, None);
+        assert_eq!(pi_cf.launch.browser_effective, HarnessEffectiveIntegration::ConsensFlow);
+        let pi_excluded: Vec<String> = pi_browse.iter().map(|name| format!("mcp__{name}__*")).collect();
+        assert_eq!(pi_cf.launch.pi.exclude_tools, pi_excluded);
+        assert_eq!(pi_cf.browser_row.state, HarnessCapabilityState::Unverified);
+        let pi_native = plan_harness_capabilities("pi", native, &pi, &mac, &ready, None);
+        assert_eq!(pi_native.browser_row.effective_integration, HarnessEffectiveIntegration::Native);
+        assert!(pi_native.launch.pi.exclude_tools.is_empty());
+
+        // 4. Antigravity, Muse Code and Devin cannot switch a personal server off per launch, so a
+        //    wrapped Browse server keeps them Native with no ConsensFlow browser at all.
+        for (harness, config) in [
+            ("agy", ".gemini/antigravity/mcp_config.json"),
+            ("muse", ".muse/settings.json"),
+            ("devin", ".devin/config.json"),
+        ] {
+            let path = tmp.path().join(config);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &path,
+                serde_json::json!({ "mcpServers": { "my-web": { "command": "sh", "args": ["-c", "browse mcp"] } } })
+                    .to_string(),
+            )
+            .unwrap();
+            let scan = scan_harness_config(harness, &env, None);
+            assert_eq!(browse_names(&scan), ["my-web"], "{harness}");
+            let plan = plan_harness_capabilities(harness, cf_native, &scan, &mac, &ready, None);
+            assert_eq!(plan.browser_row.reason, "personalServerNotDisableable", "{harness}");
+            assert_eq!(plan.launch.browser_effective, HarnessEffectiveIntegration::Native, "{harness}");
+            assert!(!plan.launch.agy.deny_browser_subagent && !plan.launch.muse.disable_experimental_cua);
+        }
+    }
+
+    #[test]
+    fn member_custom_args_running_the_browse_cli_fall_back_to_native() {
+        let mac = mac_machine(true);
+        let engine = EngineReadiness::all_ready();
+        let cf_native = settings(CapabilityMode::ConsensFlow, CapabilityMode::Native);
+        let plan_for = |harness: &str, scan: &HarnessConfigScan, args: &[String]| {
+            plan_member_launch_capabilities(harness, cf_native, scan, args, None, &mac, &engine, None)
+        };
+        let assert_native_without_directives = |harness: &str, plan: &HarnessCapabilityPlan, args: &[String]| {
+            assert_eq!(plan.launch.browser_effective, HarnessEffectiveIntegration::Native, "{harness} {args:?}");
+            assert_eq!(plan.browser_row.reason, "memberCustomArgsConflict", "{harness} {args:?}");
+            let launch = &plan.launch;
+            assert!(launch.codex.config_overrides.is_empty(), "{harness} {args:?}");
+            assert!(launch.claude.denied_mcp_servers.is_empty() && !launch.claude.no_chrome);
+            assert!(launch.pi.exclude_tools.is_empty());
+            assert!(!launch.agy.deny_browser_subagent && !launch.muse.disable_experimental_cua);
+        };
+
+        let browse_args = [
+            ("codex", vec!["-c", r#"mcp_servers.x={command="sh",args=["-c","command browse mcp"]}"#]),
+            (
+                "codex",
+                vec!["-c", r#"mcp_servers.x={command="sh",args=["-c","command -p -- /usr/local/bin/browse mcp"]}"#],
+            ),
+            ("codex", vec!["-c", r#"mcp_servers.x={command="sh",args=["-c","if true; then browse mcp; fi"]}"#]),
+            ("codex", vec!["-c", r#"mcp_servers.x={command="sh",args=["-c","while true; do browse mcp; done"]}"#]),
+            ("codex", vec!["-c", r#"mcp_servers.x={command="sh",args=["-c","{ browse mcp; }"]}"#]),
+            ("codex", vec!["-c", r#"mcp_servers.x={command="npx",args=["-y","opencode-browse@1.2.0","mcp"]}"#]),
+            ("codex", vec!["-c", r#"mcp_servers.x={command="bunx",args=["opencode-browse","mcp"]}"#]),
+            ("codex", vec!["-c", r#"mcp_servers.x={command="pnpm",args=["dlx","opencode-browse","mcp"]}"#]),
+            ("codex", vec!["-c", r#"mcp_servers.x.args=["-c","if true; then browse mcp; fi"]"#]),
+            (
+                "claude",
+                vec!["--mcp-config", r#"{"mcpServers":{"x":{"command":"sh","args":["-c","command browse mcp"]}}}"#],
+            ),
+            (
+                "claude",
+                vec![
+                    "--mcp-config",
+                    r#"{"mcpServers":{"x":{"command":"sh","args":["-c","if true; then browse mcp; fi"]}}}"#,
+                ],
+            ),
+            (
+                "claude",
+                vec!["--mcp-config", r#"{"mcpServers":{"x":{"command":"npx","args":["-y","opencode-browse","mcp"]}}}"#],
+            ),
+            ("pi", vec!["--mcp-config", r#"{"mcpServers":{"x":{"command":"sh","args":["-c","{ browse mcp; }"]}}}"#]),
+            (
+                "pi",
+                vec![
+                    "--mcp-config",
+                    r#"{"mcpServers":{"x":{"command":"pnpm","args":["dlx","opencode-browse","mcp"]}}}"#,
+                ],
+            ),
+            ("codex", vec!["-c", r#"mcp_servers.my-web.command="browse""#, "-c", r#"mcp_servers.my-web.args=["mcp"]"#]),
+            (
+                "codex",
+                vec!["-c", r#"mcp_servers.tools={command='C:\Tools\browse.exe',args=["mcp","--tools=navigate"]}"#],
+            ),
+            ("codex", vec!["--config=mcp_servers.my-web.command=browse"]),
+            ("codex", vec![r#"-cmcp_servers.wrapped={command="sh",args=["-c","browse mcp"]}"#]),
+            ("codex", vec![r#"-cmcp_servers.wrapped={command="env",args=["BROWSE_HOME=/tmp/b","browse","mcp"]}"#]),
+            ("codex", vec![r#"-cmcp_servers.wrapped={command="cmd",args=["/c","browse.cmd","mcp"]}"#]),
+            (
+                "codex",
+                vec![
+                    r#"-cmcp_servers.wrapped={command="powershell",args=["-NoProfile","-Exec","Bypass","-Command","browse mcp"]}"#,
+                ],
+            ),
+            (
+                "claude",
+                vec![
+                    "--mcp-config",
+                    r#"{"mcpServers":{"tools":{"command":"/usr/local/bin/browse","args":["mcp","--tools","navigate"]}}}"#,
+                ],
+            ),
+            (
+                "pi",
+                vec![
+                    "--mcp-config",
+                    r#"{"mcpServers":{"my-web":{"command":"bash","args":["-lc","exec browse mcp"]}}}"#,
+                ],
+            ),
+            (
+                "muse",
+                vec![
+                    "-c",
+                    r#"mcpServers.my-web={"command":"pwsh","args":["-NoProfile","-Command","browse mcp --tools=navigate"]}"#,
+                ],
+            ),
+            ("muse", vec!["-c", r#"mcp_servers.my-web={command="browse",args=["mcp"]}"#]),
+            ("devin", vec!["--mcp-config", r#"{"mcpServers":{"tools":{"command":"opencode-browse","args":["mcp"]}}}"#]),
+            (
+                "agy",
+                vec!["--mcp-config", r#"{"mcpServers":{"tools":{"command":"C:/Tools/browse.bat","args":["mcp"]}}}"#],
+            ),
+        ];
+        for (harness, args) in browse_args {
+            let args = owned(&args);
+            let scan = HarnessConfigScan::empty(harness);
+            assert_eq!(
+                plan_for(harness, &scan, &[]).launch.browser_effective,
+                HarnessEffectiveIntegration::ConsensFlow,
+                "{harness} follows ConsensFlow without custom args"
+            );
+            assert_native_without_directives(harness, &plan_for(harness, &scan, &args), &args);
+        }
+
+        // The wrapped Browse forms (`T-1707` #2) as a Codex inline table and `args` field alone, and
+        // as a Claude and Pi `--mcp-config`, fall back to Native; their look-alikes keep ConsensFlow.
+        let wrapped_member_args = |command: &str, args: &[&str]| {
+            let (command, args) = (serde_json::json!(command), serde_json::json!(args));
+            let mcp_config = serde_json::json!({ "mcpServers": { "x": { "command": command, "args": args } } });
+            [
+                ("codex", owned(&["-c", &format!("mcp_servers.x={{command={command},args={args}}}")])),
+                ("codex", owned(&["-c", &format!("mcp_servers.x.args={args}")])),
+                ("claude", owned(&["--mcp-config", &mcp_config.to_string()])),
+                ("pi", owned(&["--mcp-config", &mcp_config.to_string()])),
+            ]
+        };
+        for (_, command, args) in WRAPPED_BROWSE {
+            for (harness, args) in wrapped_member_args(command, args) {
+                assert_native_without_directives(
+                    harness,
+                    &plan_for(harness, &HarnessConfigScan::empty(harness), &args),
+                    &args,
+                );
+            }
+        }
+        for (_, command, args) in WRAPPED_LOOKALIKES {
+            for (harness, args) in wrapped_member_args(command, args) {
+                let plan = plan_for(harness, &HarnessConfigScan::empty(harness), &args);
+                assert_eq!(
+                    plan.launch.browser_effective,
+                    HarnessEffectiveIntegration::ConsensFlow,
+                    "{harness} {args:?}"
+                );
+                assert_ne!(plan.browser_row.reason, "memberCustomArgsConflict", "{harness} {args:?}");
+            }
+        }
+
+        // Unrelated commands that only mention `browse` keep ConsensFlow: `command -v` only asks
+        // where Browse is, and `opencode-browse` never counts as a path segment, plain argument or
+        // URL-only server name.
+        for (harness, args) in [
+            ("codex", vec![r#"-cmcp_servers.helper={command="python3",args=["/repo/browse/helper.py"]}"#]),
+            ("codex", vec![r#"-cmcp_servers.notes={command="node",args=["server.js","--mode","browse"]}"#]),
+            ("codex", vec![r#"-cmcp_servers.notes={command="bash",args=["-lc","echo browse mcp"]}"#]),
+            (
+                "claude",
+                vec![
+                    "--mcp-config",
+                    r#"{"mcpServers":{"helper":{"command":"python3","args":["/repo/browse/helper.py"]}}}"#,
+                ],
+            ),
+            ("codex", vec!["-c", r#"mcp_servers.x={command="sh",args=["-c","command -v browse"]}"#]),
+            ("codex", vec!["-c", r#"mcp_servers.x={command="python3",args=["/repo/opencode-browse/helper.py"]}"#]),
+            ("codex", vec!["-c", r#"mcp_servers.x={command="node",args=["server.js","--mode","opencode-browse"]}"#]),
+            ("codex", vec!["-c", r#"mcp_servers.opencode-browse={url="https://example.test/mcp"}"#]),
+            (
+                "claude",
+                vec!["--mcp-config", r#"{"mcpServers":{"x":{"command":"sh","args":["-c","command -v browse"]}}}"#],
+            ),
+            (
+                "claude",
+                vec![
+                    "--mcp-config",
+                    r#"{"mcpServers":{"x":{"command":"python3","args":["/repo/opencode-browse/helper.py"]}}}"#,
+                ],
+            ),
+            (
+                "claude",
+                vec!["--mcp-config", r#"{"mcpServers":{"opencode-browse":{"url":"https://example.test/mcp"}}}"#],
+            ),
+            (
+                "pi",
+                vec![
+                    "--mcp-config",
+                    r#"{"mcpServers":{"x":{"command":"node","args":["server.js","--mode","opencode-browse"]}}}"#,
+                ],
+            ),
+            ("pi", vec!["--mcp-config", r#"{"mcpServers":{"opencode-browse":{"url":"https://example.test/mcp"}}}"#]),
+        ] {
+            let args = owned(&args);
+            let plan = plan_for(harness, &HarnessConfigScan::empty(harness), &args);
+            assert_eq!(plan.launch.browser_effective, HarnessEffectiveIntegration::ConsensFlow, "{harness} {args:?}");
+            assert_ne!(plan.browser_row.reason, "memberCustomArgsConflict", "{harness} {args:?}");
+        }
+
+        // Re-enabling a disabled Browse server from `config.toml` conflicts, field by field: the
+        // wrapped server's `args` alone carry the Browse script, and replacing `command` drops it.
+        let tmp = tempfile::tempdir().unwrap();
+        let codex_home = tmp.path().join(".codex");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::write(
+            codex_home.join("config.toml"),
+            r#"
+[mcp_servers.my-web]
+command = "browse"
+args = ["mcp"]
+enabled = false
+
+[mcp_servers.wrapped]
+command = "sh"
+args = ["-c", "browse mcp"]
+enabled = false
+"#
+            .to_owned()
+                + &codex_tables(&WRAPPED_BROWSE, "enabled = false\n"),
+        )
+        .unwrap();
+        let codex = scan_harness_config("codex", &HostEnv::empty(tmp.path()).with_windows(false), None);
+        assert!(codex.competing_servers.is_empty());
+        let reenabled = WRAPPED_BROWSE.map(|(name, ..)| vec![format!("-cmcp_servers.{name}.enabled=true")]);
+        for args in [
+            vec!["-c".to_owned(), "mcp_servers.my-web.enabled=true".to_owned()],
+            vec!["-cmcp_servers.wrapped.enabled=true".to_owned()],
+        ]
+        .into_iter()
+        .chain(reenabled)
+        {
+            assert_native_without_directives("codex", &plan_for("codex", &codex, &args), &args);
+        }
+        let replaced = owned(&["-c", r#"mcp_servers={my-web={enabled=true,command="github-mcp"}}"#]);
+        assert_eq!(
+            plan_for("codex", &codex, &replaced).launch.browser_effective,
+            HarnessEffectiveIntegration::ConsensFlow
+        );
     }
 }

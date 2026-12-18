@@ -5,8 +5,9 @@
 // - Zero dependency on personal Chrome profiles or Playwright browser extensions.
 // - Chromium sandbox enforced ON by default (`chromiumSandbox: true`) unless explicit opt-in.
 // - Authenticated (`controlledPersistent`) mode emits ONLY strict structured metadata
-//   (`origin+pathname`, redacted safe title, structural element catalog — NEVER body text,
-//   values, password/OTP fields, query strings, fragments, console errors, or raw vendor errors).
+//   (`origin+pathname`, redacted safe title, structural element catalog with short strictly
+//   sanitized non-sensitive control labels — NEVER body text, form input values, password/OTP
+//   fields, tokens/secrets, query strings, fragments, console errors, or raw vendor errors).
 // - Layer 3 diagnostics invoke real local `lighthouse` when installed (returning `unavailable`
 //   instead of synthetic scores when absent) and real `largest-contentful-paint` entries only.
 // - Exits cleanly on stdin EOF (parent-death containment) or SIGTERM/SIGINT.
@@ -20,6 +21,18 @@ import { pathToFileURL } from "node:url";
 const MAX_ITEMS = 16;
 const MAX_ITEM_CHARS = 240;
 const MAX_OBSERVATION_CHARS = 14000;
+const MAX_AUTH_LABEL_CHARS = 64;
+const AUTH_SENSITIVE_FIELD_RE =
+  /(password|passwd|passphrase|passcode|pwd|(?<![a-z0-9])(?:pass|sid|sig)(?![a-z0-9])|signature|otp|totp|token|access[-_\s]?token|refresh[-_\s]?token|id[-_\s]?token|secret|client[-_\s]?secret|code|pin|cvv|cvc|ssn|one-time-code|cc-number|cc-csc|mfa|2fa|verify|auth|api[-_\s]?key|apikey|bearer|credential|private[-_\s]?key|access[-_\s]?key|session[-_\s]?id|sessionid|recovery[-_\s]?key|seed[-_\s]?phrase|mnemonic)/i;
+const AUTH_TOKEN_PREFIX_RE =
+  /\b(?:(?:sk|pk|rk|ak)(?=[-_.\d])|(?:ghp|gho|ghu|ghs|ghr|glpat|xoxb|xoxp|xoxa|xoxs)(?=[-_])|aiza|akia|asia|ya29(?=\.)|eyj)[a-z0-9._~+/-]{6,}/i;
+const AUTH_JWT_RE = /\b[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/;
+const AUTH_EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
+const AUTH_QUERY_URL_RE = /(?:https?|wss?|devtools|chrome-devtools):\/\/\S+|[?#][^\s]+/i;
+const AUTH_KV_SECRET_RE =
+  /(?<![a-z0-9])(?:token|access[-_\s]?token|refresh[-_\s]?token|id[-_\s]?token|secret|client[-_\s]?secret|password|passwd|passphrase|passcode|pass|pwd|api[-_\s]?key|apikey|private[-_\s]?key|auth|authorization|cookie|session|session[-_\s]?id|sessionid|sid|sig|signature|jwt|otp|totp|code|pin|bearer)\s*[:=]\s*\S+/i;
+const AUTH_BEARER_BASIC_RE = /\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{4,}/i;
+const AUTH_STANDALONE_OTP_RE = /\b\d(?:[\s.-]*\d){3,}\b/;
 const SENSITIVE_QUERY_KEYS = new Set([
   "token",
   "access_token",
@@ -83,6 +96,11 @@ function writeResponse(payload) {
 
 function clip(str, max = MAX_ITEM_CHARS) {
   const s = String(str ?? "").replace(/[\r\n]+/g, " ").trim();
+  return s.length <= max ? s : s.slice(0, Math.max(0, max - 3)) + "...";
+}
+
+function clipMultiline(str, max = MAX_OBSERVATION_CHARS) {
+  const s = String(str ?? "").replace(/\r\n?/g, "\n").trim();
   return s.length <= max ? s : s.slice(0, Math.max(0, max - 3)) + "...";
 }
 
@@ -214,7 +232,8 @@ function sanitizeAuthenticatedTitle(raw) {
   let s = sanitizeText(raw, 120);
   s = s.replace(/https?:\/\/\S+/gi, (m) => strictAuthOriginPath(m) || "[redacted-url]");
   s = s.replace(/[?#]\S+/g, "");
-  s = s.replace(/\b\d{4,}\b/g, "[redacted]");
+  s = s.replace(new RegExp(AUTH_KV_SECRET_RE.source, "gi"), "[redacted]");
+  s = s.replace(/\b\d(?:[\s.-]*\d){3,}\b/g, "[redacted]");
   s = s.replace(/[A-Za-z0-9_-]{24,}/g, "[redacted]");
   return clip(s, 120);
 }
@@ -283,25 +302,129 @@ function parseColorScheme(spec) {
   return null;
 }
 
-function launchChromiumOptions(extra = {}) {
-  const ignoreDefaultArgs = ["--use-mock-keychain", "--password-store=basic"];
+function looksLikeOpaqueSecretWord(word) {
+  const cleaned = String(word || "").replace(/^[^A-Za-z0-9+/=_-]+|[^A-Za-z0-9+/=_-]+$/g, "");
+  if (!cleaned) return false;
+  if (/^[0-9a-fA-F]{16,}$/.test(cleaned)) return true;
+  if (cleaned.length >= 16 && /^[A-Za-z0-9._~+/=-]+$/.test(cleaned)) {
+    const hasDigit = /\d/.test(cleaned);
+    const hasUpper = /[A-Z]/.test(cleaned);
+    const hasLower = /[a-z]/.test(cleaned);
+    const hasOpaquePunct = /[+/=]/.test(cleaned);
+    if (
+      hasOpaquePunct ||
+      (hasDigit && (hasUpper || hasLower)) ||
+      (cleaned.length >= 20 && hasUpper && hasLower) ||
+      cleaned.length >= 28
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Strictly sanitizes a candidate interactive control label for `controlledPersistent` mode:
+ * - Marks sensitive-looking labels as `sensitive: true` with an empty label (`""`).
+ * - Rejects token-like (`Bearer ...`, `sk-...`, `ghp_...`, JWTs, long hex/base64 secrets),
+ *   secret-like `key=value`, email addresses, URLs/query strings (`?key=val`), and standalone
+ *   4+ digit OTP/PIN sequences.
+ * - Collapses whitespace and caps length to `MAX_AUTH_LABEL_CHARS` (64).
+ */
+function sanitizeAuthenticatedControlLabel(raw) {
+  if (typeof raw !== "string") return { label: "", sensitive: false };
+  const collapsed = raw
+    .replace(/[\x00-\x1f\x7f]+/g, " ")
+    .replace(/["`]+/g, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!collapsed) return { label: "", sensitive: false };
+
+  const tightened = collapsed.replace(/\s*([-_./+:=@?#])\s*/g, "$1");
+  const suffixVariants = [];
+  for (const base of [collapsed, tightened]) {
+    const words = base.split(" ");
+    for (let i = 0; i < words.length; i += 1) {
+      const joinedSuffix = words.slice(i).join("");
+      if (joinedSuffix) suffixVariants.push(joinedSuffix);
+    }
+  }
+
+  if (
+    AUTH_SENSITIVE_FIELD_RE.test(collapsed) ||
+    AUTH_BEARER_BASIC_RE.test(collapsed) ||
+    AUTH_KV_SECRET_RE.test(collapsed) ||
+    AUTH_KV_SECRET_RE.test(tightened) ||
+    AUTH_TOKEN_PREFIX_RE.test(collapsed) ||
+    AUTH_TOKEN_PREFIX_RE.test(tightened) ||
+    AUTH_JWT_RE.test(collapsed) ||
+    AUTH_JWT_RE.test(tightened) ||
+    AUTH_STANDALONE_OTP_RE.test(collapsed) ||
+    AUTH_STANDALONE_OTP_RE.test(tightened) ||
+    suffixVariants.some(
+      (v) => AUTH_TOKEN_PREFIX_RE.test(v) || AUTH_JWT_RE.test(v) || AUTH_STANDALONE_OTP_RE.test(v),
+    )
+  ) {
+    return { label: "", sensitive: true };
+  }
+
+  for (const variant of [collapsed, tightened]) {
+    for (const word of variant.split(" ")) {
+      if (looksLikeOpaqueSecretWord(word)) {
+        return { label: "", sensitive: true };
+      }
+    }
+  }
+
+  if (
+    AUTH_EMAIL_RE.test(collapsed) ||
+    AUTH_EMAIL_RE.test(tightened) ||
+    AUTH_QUERY_URL_RE.test(collapsed) ||
+    AUTH_QUERY_URL_RE.test(tightened)
+  ) {
+    return { label: "", sensitive: false };
+  }
+
+  const cleaned = sanitizeText(collapsed, MAX_AUTH_LABEL_CHARS);
+  if (!cleaned) {
+    return { label: "", sensitive: false };
+  }
+  if (cleaned.includes("[redacted")) {
+    return { label: "", sensitive: true };
+  }
+  return { label: clip(cleaned, MAX_AUTH_LABEL_CHARS), sensitive: false };
+}
+
+function launchChromiumOptions(extra = {}, launchMode = mode) {
+  const isDisposable = launchMode === "disposable";
+  // Disposable (`Verify` & temporary `Isolated`, zero persistent credentials) allows and passes
+  // `--use-mock-keychain` so headless/ephemeral checks never trigger OS keychain dialogs while
+  // keeping Chromium sandbox ON and `--password-store=basic` stripped.
+  // `controlledPersistent` ALWAYS strips `--use-mock-keychain`, `--password-store=basic`, and
+  // `--no-sandbox` (unless explicit opt-in) so real OS credential storage is honored honestly.
+  const ignoreDefaultArgs = isDisposable
+    ? ["--password-store=basic"]
+    : ["--use-mock-keychain", "--password-store=basic"];
   if (!allowNoSandbox) {
     ignoreDefaultArgs.push("--no-sandbox");
   }
   const extraArgs = Array.isArray(extra.args) ? extra.args : [];
   const rest = { ...extra };
   delete rest.args;
+  const baseArgs = [
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-sync",
+    "--disable-background-networking",
+  ];
+  if (isDisposable) {
+    baseArgs.push("--use-mock-keychain");
+  }
   const opts = {
     headless: true,
     chromiumSandbox: !allowNoSandbox,
     ignoreDefaultArgs,
-    args: [
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--disable-sync",
-      "--disable-background-networking",
-      ...extraArgs,
-    ],
+    args: [...baseArgs, ...extraArgs],
     ...rest,
   };
   if (executablePath) {
@@ -499,9 +622,157 @@ async function buildObservation(tabRef, page) {
   try {
     snapshot = await page.evaluate((authMode) => {
       const SENSITIVE_RE =
-        /(password|passwd|otp|totp|token|secret|code|pin|cvv|ssn|one-time-code|cc-number|cc-csc|mfa|2fa|verify|auth)/i;
+        /(password|passwd|passphrase|passcode|pwd|(?<![a-z0-9])(?:pass|sid|sig)(?![a-z0-9])|signature|otp|totp|token|access[-_\s]?token|refresh[-_\s]?token|id[-_\s]?token|secret|client[-_\s]?secret|code|pin|cvv|cvc|ssn|one-time-code|cc-number|cc-csc|mfa|2fa|verify|auth|api[-_\s]?key|apikey|bearer|credential|private[-_\s]?key|access[-_\s]?key|session[-_\s]?id|sessionid|recovery[-_\s]?key|seed[-_\s]?phrase|mnemonic)/i;
+      const EDITABLE_ROLES = new Set(["textbox", "searchbox", "combobox", "spinbutton"]);
+      const EDITABLE_TAGS = new Set(["input", "textarea", "select"]);
+      const BLOCK_TAGS = new Set([
+        "address",
+        "article",
+        "aside",
+        "blockquote",
+        "br",
+        "dd",
+        "details",
+        "dialog",
+        "div",
+        "dl",
+        "dt",
+        "fieldset",
+        "figcaption",
+        "figure",
+        "footer",
+        "form",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "header",
+        "hr",
+        "li",
+        "main",
+        "nav",
+        "ol",
+        "p",
+        "pre",
+        "section",
+        "summary",
+        "table",
+        "tbody",
+        "td",
+        "tfoot",
+        "th",
+        "thead",
+        "tr",
+        "ul",
+      ]);
+      const isEditableElement = (el) => {
+        if (!el || el.nodeType !== 1) return false;
+        const t = (el.tagName || "").toLowerCase();
+        if (EDITABLE_TAGS.has(t)) return true;
+        if (el.isContentEditable) return true;
+        const ceAttr = typeof el.getAttribute === "function" ? el.getAttribute("contenteditable") : null;
+        if (ceAttr !== null && String(ceAttr).trim().toLowerCase() !== "false") return true;
+        const nodeRole =
+          typeof el.getAttribute === "function" ? String(el.getAttribute("role") || "").trim().toLowerCase() : "";
+        return Boolean(nodeRole && nodeRole.split(/\s+/).some((token) => EDITABLE_ROLES.has(token)));
+      };
+      const isInsideEditableSubtree = (node) => {
+        let cur = node && node.nodeType === 1 ? node : node?.parentElement || node?.parentNode || null;
+        let depth = 0;
+        while (cur && cur.nodeType === 1 && depth < 64) {
+          if (isEditableElement(cur)) return true;
+          cur = cur.parentElement || (cur.parentNode && cur.parentNode.nodeType === 1 ? cur.parentNode : null);
+          depth += 1;
+        }
+        if (node && node.nodeType === 1 && typeof node.closest === "function") {
+          try {
+            if (
+              node.closest(
+                'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role~="textbox"], [role~="searchbox"], [role~="combobox"], [role~="spinbutton"]',
+              )
+            ) {
+              return true;
+            }
+          } catch {}
+        }
+        return false;
+      };
+      const safeSubtreeText = (node) => {
+        if (!node) return "";
+        if (node.nodeType === 3) return node.nodeValue || "";
+        if (node.nodeType !== 1) return "";
+        if (isEditableElement(node)) return "";
+        const t = (node.tagName || "").toLowerCase();
+        if (t === "option" || t === "script" || t === "style") {
+          return "";
+        }
+        if (t === "br") return " ";
+        if (node.childNodes && node.childNodes.length > 0) {
+          let out = "";
+          for (const child of node.childNodes) {
+            const piece = safeSubtreeText(child);
+            if (!piece) continue;
+            const childTag = child && child.nodeType === 1 ? (child.tagName || "").toLowerCase() : "";
+            if (childTag && BLOCK_TAGS.has(childTag)) {
+              out += " " + piece + " ";
+            } else {
+              out += piece;
+            }
+          }
+          return out;
+        }
+        return node.innerText || node.textContent || "";
+      };
+      const safeNodeText = (node) => {
+        if (!node || isInsideEditableSubtree(node)) return "";
+        return safeSubtreeText(node);
+      };
+      const getStructuralLabelText = (el) => {
+        const parts = [];
+        const labelledBy = (el.getAttribute("aria-labelledby") || "").trim();
+        if (labelledBy && typeof document.getElementById === "function") {
+          for (const refId of labelledBy.split(/\s+/)) {
+            const refEl = refId ? document.getElementById(refId) : null;
+            if (refEl && !isInsideEditableSubtree(refEl)) {
+              const t = safeNodeText(refEl).replace(/\s+/g, " ").trim();
+              if (t) parts.push(t);
+            }
+          }
+        }
+        if (parts.length === 0 && el.labels && el.labels.length > 0) {
+          for (const lbl of el.labels) {
+            if (lbl && !isInsideEditableSubtree(lbl)) {
+              const t = safeNodeText(lbl).replace(/\s+/g, " ").trim();
+              if (t) parts.push(t);
+            }
+          }
+        }
+        if (parts.length === 0 && el.id && typeof document.querySelector === "function") {
+          try {
+            const escId = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(el.id) : el.id;
+            const lbl = document.querySelector(`label[for="${escId}"]`);
+            if (lbl && !isInsideEditableSubtree(lbl)) {
+              const t = safeNodeText(lbl).replace(/\s+/g, " ").trim();
+              if (t) parts.push(t);
+            }
+          } catch {}
+        }
+        if (parts.length === 0 && typeof el.closest === "function") {
+          const wrapping = el.closest("label");
+          if (wrapping && !isInsideEditableSubtree(wrapping)) {
+            const t = safeNodeText(wrapping).replace(/\s+/g, " ").trim();
+            if (t) parts.push(t);
+          }
+        }
+        return parts.join(" ").replace(/\s+/g, " ").trim();
+      };
       const selectorFor = (el) => {
-        if (el.id) return `#${CSS.escape(el.id)}`;
+        if (el.id) {
+          const escId = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(el.id) : el.id;
+          return `#${escId}`;
+        }
         const parts = [];
         let cur = el;
         while (cur && cur.nodeType === 1 && parts.length < 6) {
@@ -534,6 +805,22 @@ async function buildObservation(tabRef, page) {
         const aria = el.getAttribute("aria-label") || "";
         const placeholder = el.getAttribute("placeholder") || "";
         const autocomplete = el.getAttribute("autocomplete") || "";
+        const structuralLabel = getStructuralLabelText(el);
+        const isActionControl = tag === "button" || tag === "a" || role === "button" || role === "link";
+        const isButtonInput = tag === "input" && (type === "submit" || type === "button" || type === "reset");
+
+        let authCandidate = "";
+        if (isActionControl) {
+          authCandidate = aria || structuralLabel || safeNodeText(el) || el.getAttribute("title") || "";
+        } else if (isButtonInput) {
+          authCandidate =
+            aria || structuralLabel || el.getAttribute("value") || el.getAttribute("title") || name || "";
+        } else {
+          // Non-button form fields (`input`, `textarea`, `select`, `[role="textbox"]`):
+          // NEVER read `el.value`, `el.innerText`, or `el.textContent`.
+          authCandidate = aria || structuralLabel || placeholder || name || "";
+        }
+
         const sensitive =
           type === "password" ||
           type === "hidden" ||
@@ -541,17 +828,19 @@ async function buildObservation(tabRef, page) {
           SENSITIVE_RE.test(id) ||
           SENSITIVE_RE.test(aria) ||
           SENSITIVE_RE.test(placeholder) ||
-          SENSITIVE_RE.test(autocomplete);
+          SENSITIVE_RE.test(autocomplete) ||
+          SENSITIVE_RE.test(structuralLabel) ||
+          SENSITIVE_RE.test(authCandidate);
 
         if (authMode) {
-          // Authenticated mode: strictly structural element catalog ONLY — never extract input
-          // values, password/OTP text, or arbitrary page body text (`eval-bcu-04b` §4).
+          // Authenticated mode: strictly structural element catalog + short sanitized safe control
+          // labels ONLY — never extract form input values, password/OTP text, or body text.
           items.push({
             selector: selectorFor(el),
             tag,
             type,
             role,
-            label: "",
+            label: sensitive ? "" : authCandidate.replace(/\s+/g, " ").trim().slice(0, 128),
             valueSnippet: "",
             sensitive,
           });
@@ -591,18 +880,33 @@ async function buildObservation(tabRef, page) {
   const lines = [`Page: ${title || "(untitled)"} (${safeUrl || "about:blank"}) [gen ${currentGen}]`];
   snapshot.items.forEach((item, idx) => {
     const ref = `el-${currentGen}-${idx + 1}`;
-    elementRefs.set(ref, {
-      generation: currentGen,
-      tabRef,
-      selector: item.selector,
-      sensitive: Boolean(item.sensitive),
-    });
     const kind = item.type ? `${item.tag}[${item.type}]` : item.tag;
     if (isAuth) {
+      const checked = item.sensitive
+        ? { label: "", sensitive: true }
+        : sanitizeAuthenticatedControlLabel(item.label || "");
+      const effectiveSensitive = Boolean(item.sensitive || checked.sensitive);
+      elementRefs.set(ref, {
+        generation: currentGen,
+        tabRef,
+        selector: item.selector,
+        sensitive: effectiveSensitive,
+      });
       const rolePart = item.role ? ` role=${sanitizeText(item.role, 32)}` : "";
-      const sensPart = item.sensitive ? " [sensitive-redacted]" : "";
-      lines.push(`[${ref}] ${kind}${rolePart}${sensPart}`);
+      if (effectiveSensitive) {
+        lines.push(`[${ref}] ${kind}${rolePart} [sensitive-redacted]`);
+      } else if (checked.label) {
+        lines.push(`[${ref}] ${kind}${rolePart} "${checked.label}"`);
+      } else {
+        lines.push(`[${ref}] ${kind}${rolePart}`);
+      }
     } else {
+      elementRefs.set(ref, {
+        generation: currentGen,
+        tabRef,
+        selector: item.selector,
+        sensitive: Boolean(item.sensitive),
+      });
       lines.push(`[${ref}] ${kind} "${sanitizeText(item.label, 80)}"${item.valueSnippet}`);
     }
   });
@@ -616,7 +920,7 @@ async function buildObservation(tabRef, page) {
     openTabs: [...tabs.keys()],
     url: safeUrl || null,
     title: title || null,
-    observation: clip(lines.join("\n"), MAX_OBSERVATION_CHARS),
+    observation: clipMultiline(lines.join("\n"), MAX_OBSERVATION_CHARS),
   };
 }
 
@@ -655,7 +959,7 @@ async function handleInit(params) {
     }
     context = await pw.chromium.launchPersistentContext(
       params.profileDir,
-      launchChromiumOptions({ viewport, colorScheme }),
+      launchChromiumOptions({ viewport, colorScheme }, "controlledPersistent"),
     );
     // Clean session boundary: open one fresh blank page and close ALL preexisting/restored pages
     // so previous projects' or manual sign-in tabs/URLs/DOM state are never inherited across
@@ -677,7 +981,7 @@ async function handleInit(params) {
     activeTabRef = tabRef;
     attachPageListeners(tabRef, freshPage);
   } else {
-    browser = await pw.chromium.launch(launchChromiumOptions());
+    browser = await pw.chromium.launch(launchChromiumOptions({}, "disposable"));
     context = await browser.newContext({ viewport, colorScheme });
   }
   return { ready: true, mode };
@@ -966,9 +1270,12 @@ async function handleDiagnose(params) {
     let diagBrowser = null;
     try {
       diagBrowser = await pw.chromium.launch(
-        launchChromiumOptions({
-          args: [`--remote-debugging-address=127.0.0.1`, `--remote-debugging-port=${port}`],
-        }),
+        launchChromiumOptions(
+          {
+            args: [`--remote-debugging-address=127.0.0.1`, `--remote-debugging-port=${port}`],
+          },
+          "disposable",
+        ),
       );
       const runnerResult = await lighthouseFn(targetUrl, {
         port,
@@ -1023,7 +1330,7 @@ async function handleDiagnose(params) {
   let diagBrowser = null;
   let diagContext = null;
   try {
-    diagBrowser = await pw.chromium.launch(launchChromiumOptions());
+    diagBrowser = await pw.chromium.launch(launchChromiumOptions({}, "disposable"));
     diagContext = await diagBrowser.newContext({ viewport: { width: 1280, height: 800 } });
     const page = await diagContext.newPage();
     const failed = [];

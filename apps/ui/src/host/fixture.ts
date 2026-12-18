@@ -3,7 +3,9 @@
 // harness wrote in one recorded task. The window says so in its top bar.
 
 import type { BoardView } from "../bindings/BoardView";
+import type { BrowserRuntimeStatusView } from "../bindings/BrowserRuntimeStatusView";
 import type { GlobalRulesView } from "../bindings/GlobalRulesView";
+import type { HostCapabilitiesView } from "../bindings/HostCapabilitiesView";
 import type { HostEvent } from "../bindings/HostEvent";
 import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
@@ -142,6 +144,18 @@ const atRest = (member: MemberView, project: ProjectView): MemberView => ({
 
 const NO_PROJECT: HostResponse = { kind: "error", code: "refused", message: "no such project" };
 
+/** What ConsensFlow's browser runtime is pinned to on the made-up host. */
+const PLAYWRIGHT_VERSION = "1.66.0";
+const CHROMIUM_REVISION = "1259";
+/** How long the made-up install takes: long enough for its progress to be seen. */
+export const FIXTURE_PROVISION_MS = 1800;
+/** The browser signed-in sessions run in on the made-up host: a vendor's own, as where Chrome is installed, in the host's words for it. */
+const PERSISTENT_BROWSER = {
+  persistentBrowserKind: "vendorSigned",
+  persistentBrowserLabel: "Google Chrome",
+  persistentBrowserNotice: "Using Google Chrome with ConsensFlow's isolated host profile directory (never touches personal browser profiles).",
+} as const;
+
 class FixtureLink implements Link {
   private listeners = new Set<(event: HostEvent) => void>();
   private readonly connected: LinkState = {
@@ -162,6 +176,36 @@ class FixtureLink implements Link {
   private nextMessageSeq = LOG.length;
   private projects = PROJECTS.map((one) => ({ ...one }));
   private change = BOARD.change;
+  /** The made-up host's two choices, kept as the host keeps them: a save changes the one it names. */
+  private capabilities: HostCapabilitiesView["settings"] = { browserUse: "native", computerUse: "native", revision: 0 };
+  /** ConsensFlow's browser runtime is not on the made-up host until it is asked for. */
+  private runtimeInstalled = false;
+  private verifiedAtMs: number | undefined;
+
+  /** The made-up host's capabilities as they now are: its choices, and whether its browser runtime is installed. */
+  private capabilitiesView(): HostCapabilitiesView {
+    const browserRuntime: BrowserRuntimeStatusView = {
+      state: this.runtimeInstalled ? "ready" : "missingRuntime",
+      canAutoProvision: !this.runtimeInstalled,
+      pinnedPlaywrightVersion: PLAYWRIGHT_VERSION,
+      expectedChromiumRevision: CHROMIUM_REVISION,
+      ...(this.runtimeInstalled
+        ? { installedPlaywrightVersion: PLAYWRIGHT_VERSION, installedChromiumRevision: CHROMIUM_REVISION }
+        : { detail: "ConsensFlow's host-private browser runtime is not installed yet. Run setup from Host Settings to install it automatically." }),
+      ...PERSISTENT_BROWSER,
+      // The install ends with a disposable self-test.
+      disposableVerified: this.runtimeInstalled,
+    };
+    return {
+      settings: this.capabilities,
+      rows: [],
+      ...(this.verifiedAtMs === undefined ? {} : { verifiedAtMs: this.verifiedAtMs }),
+      hostPlatform: "macos/aarch64",
+      isHeadless: false,
+      authBrowserSupported: true,
+      browserRuntime,
+    };
+  }
 
   /** The board of a made-up project: the recorded one while it is at work, and its team at rest otherwise. */
   private boardOf(project: ProjectView): BoardView {
@@ -306,19 +350,24 @@ class FixtureLink implements Link {
           default:
             return { kind: "error", code: "made-up", message: "this is a preview with made-up data: nothing is changed" };
         }
-      case "hostCapabilitiesGet":
       case "hostCapabilitiesSet":
-      case "hostCapabilitiesVerify":
-        return {
-          kind: "hostCapabilities",
-          view: {
-            settings: { browserUse: "native", computerUse: "native", revision: 0 },
-            rows: [],
-            hostPlatform: "macos/aarch64",
-            isHeadless: false,
-            authBrowserSupported: true,
-          },
+        this.capabilities = {
+          browserUse: request.browser_use ?? this.capabilities.browserUse,
+          computerUse: request.computer_use ?? this.capabilities.computerUse,
+          revision: this.capabilities.revision + 1,
         };
+        // What a Verify found is of the choices it was run for.
+        this.verifiedAtMs = undefined;
+        return { kind: "hostCapabilities", view: this.capabilitiesView() };
+      case "hostCapabilitiesVerify":
+        this.verifiedAtMs = Date.now();
+        return { kind: "hostCapabilities", view: this.capabilitiesView() };
+      case "hostBrowserProvision":
+        await new Promise((done) => setTimeout(done, FIXTURE_PROVISION_MS));
+        this.runtimeInstalled = true;
+        return { kind: "hostCapabilities", view: this.capabilitiesView() };
+      case "hostCapabilitiesGet":
+        return { kind: "hostCapabilities", view: this.capabilitiesView() };
       case "browserAuthStatus":
       case "browserAuthOpen":
       case "browserAuthResume":
@@ -328,6 +377,7 @@ class FixtureLink implements Link {
           kind: "browserAuth",
           session: {
             state: "idle",
+            ...PERSISTENT_BROWSER,
             interactiveViewerAvailable: false,
             viewerTokenActive: false,
             updatedAtMs: Date.now(),

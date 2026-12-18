@@ -21,8 +21,8 @@ use std::path::{Path, PathBuf};
 use cf_base::env::Env;
 use cf_proto::{BrowserViewerInputEvent, BrowserViewerView};
 
-use super::auth::is_headless_host;
 use super::ViewerOwner;
+use crate::capabilities::is_headless;
 
 /// Crisp actionable error message returned when `Xvnc` is missing on Linux (`m-4556`).
 pub const XVNC_MISSING_MESSAGE: &str = "Interactive remote browser viewer requires Xvnc, which is not installed on this host. Install the minimal package (`sudo apt install tigervnc-standalone-server` on Debian/Ubuntu or `sudo dnf install tigervnc-server-minimal` on Fedora/RHEL) and retry. ConsensFlow never silently redirects remote authentication to your laptop.";
@@ -50,7 +50,7 @@ pub fn find_xvnc(env: &Env) -> Option<PathBuf> {
 /// `WAYLAND_DISPLAY`) AND `Xvnc` is installed. Never `true` on desktop Linux with a display or
 /// headless Linux missing `Xvnc`.
 pub fn interactive_viewer_available(os: &str, env: &Env) -> bool {
-    os == "linux" && is_headless_host(os, env) && find_xvnc(env).is_some()
+    os == "linux" && is_headless(os, env) && find_xvnc(env).is_some()
 }
 
 /// Clamps viewer geometry to safe bounds.

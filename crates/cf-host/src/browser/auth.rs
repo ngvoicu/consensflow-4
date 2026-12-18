@@ -21,9 +21,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cf_base::env::Env;
 use cf_base::time::{Clock as _, SystemClock};
-use cf_proto::{BrowserAuthSessionView, BrowserAuthState};
+use cf_proto::{BrowserAuthSessionView, BrowserAuthState, PersistentBrowserKind};
 
 use super::process::{ensure_private_dir, write_private_file_atomic, StartGate, StartReservation, StartScope};
 use super::sanitize::verify_path_under_root;
@@ -48,44 +47,6 @@ pub const CONTROLLED_CLOSE_DEADLINE_MS: u64 = 4_000;
 /// Error returned when a profile directory still carries a live or unverified lock entry.
 pub const PROFILE_LOCKED_ERR: &str =
     "browser profile is still locked by a live or unverified process; close the browser cleanly before resuming or clearing";
-
-/// Detects whether this host currently lacks an interactive graphical desktop session.
-pub fn is_headless_host(os: &str, env: &Env) -> bool {
-    match os {
-        "linux" => {
-            let has_display = env.text("DISPLAY").is_some_and(|v| !v.trim().is_empty());
-            let has_wayland = env.text("WAYLAND_DISPLAY").is_some_and(|v| !v.trim().is_empty());
-            !(has_display || has_wayland)
-        }
-        "windows" => {
-            if env.text("CF4_RUN_MODE") == Some("boot") {
-                return true;
-            }
-            match env.text("SESSIONNAME").map(str::trim).filter(|s| !s.is_empty()) {
-                Some(name) => {
-                    let lower = name.to_ascii_lowercase();
-                    !(lower == "console" || lower.starts_with("rdp-"))
-                }
-                None => true,
-            }
-        }
-        "macos" => {
-            env.text("CF4_RUN_MODE") == Some("boot")
-                && env.text("DISPLAY").is_none()
-                && env.text("TERM_PROGRAM").is_none()
-        }
-        _ => true,
-    }
-}
-
-/// Whether CF4-managed persistent authenticated browser sign-in is supported on this platform.
-pub fn auth_browser_supported(os: &str, headless: bool) -> bool {
-    match os {
-        "linux" => true,
-        "macos" | "windows" => !headless,
-        _ => false,
-    }
-}
 
 /// Identifies the single active run across this host holding the host-shared
 /// `ControlledPersistent` browser session, ensuring host-wide single-agent exclusivity and clean
@@ -277,6 +238,9 @@ impl AuthRegistry {
         browser_root: &Path,
         interactive_viewer_available: bool,
         viewer_token_active: bool,
+        persistent_browser_kind: Option<PersistentBrowserKind>,
+        persistent_browser_label: Option<String>,
+        persistent_browser_notice: Option<String>,
     ) -> BrowserAuthSessionView {
         let (state, updated_at_ms) = {
             let mut guard = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -292,6 +256,9 @@ impl AuthRegistry {
         BrowserAuthSessionView {
             state,
             same_user_notice: Some(SAME_USER_NOTICE.to_owned()),
+            persistent_browser_kind,
+            persistent_browser_label,
+            persistent_browser_notice,
             interactive_viewer_available,
             viewer_token_active,
             updated_at_ms,
@@ -936,6 +903,125 @@ pub fn ensure_host_profile_dir(browser_root: &Path) -> Result<PathBuf, String> {
     ensure_private_dir(&target).map_err(|e| format!("failed to prepare host CF4 browser profile: {e}"))?;
     verify_path_under_root(browser_root, &target)?;
     Ok(target)
+}
+
+/// Verifies that `profile_dir` is a readable, writable non-symlink directory so persistent
+/// credentials/cookies can actually be initialized and flushed on disk (`m-5361` E).
+pub fn verify_profile_storage_writable(profile_dir: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(profile_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err("refusing to use symlinked browser profile directory".to_owned());
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err("browser profile path is not a directory".to_owned());
+        }
+        Err(e) => return Err(format!("failed to inspect browser profile storage: {e}")),
+        Ok(_) => {}
+    }
+    std::fs::read_dir(profile_dir).map_err(|e| format!("browser profile directory is not readable: {e}"))?;
+    let probe_path = profile_dir.join(format!(".cf4-storage-probe-{}", uuid::Uuid::new_v4().simple()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&probe_path).map_err(|e| format!("browser profile directory is not writable: {e}"))?;
+    drop(file);
+    let _ = std::fs::remove_file(&probe_path);
+    Ok(())
+}
+
+/// Returns `true` if `rel_parts` inside `profile_dir` resolves with zero symlink components to a
+/// non-empty regular file.
+fn is_real_nonempty_profile_file(profile_dir: &Path, rel_parts: &[&str]) -> bool {
+    let mut cur = profile_dir.to_path_buf();
+    for (idx, part) in rel_parts.iter().enumerate() {
+        cur.push(part);
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        let is_last = idx + 1 == rel_parts.len();
+        if is_last {
+            return meta.is_file() && meta.len() > 0;
+        }
+        if !meta.is_dir() {
+            return false;
+        }
+    }
+    false
+}
+
+/// Returns `true` if `dir` (a real non-symlink directory) contains at least one non-symlink
+/// non-empty regular file (checking up to `depth` nested subdirectories so Chromium's
+/// `Default/Local Storage/leveldb/*` and `Default/Sessions/*` both qualify while empty stub dirs
+/// do not).
+fn dir_contains_real_nonempty_file(dir: &Path, depth: usize) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() && meta.len() > 0 {
+            return true;
+        }
+        if meta.is_dir() && depth > 0 && dir_contains_real_nonempty_file(&path, depth - 1) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if `rel_parts` inside `profile_dir` resolves with zero symlink components to a
+/// non-empty directory containing real Chromium storage data.
+fn is_real_nonempty_profile_dir(profile_dir: &Path, rel_parts: &[&str]) -> bool {
+    let mut cur = profile_dir.to_path_buf();
+    for part in rel_parts {
+        cur.push(part);
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return false;
+        }
+    }
+    dir_contains_real_nonempty_file(&cur, 2)
+}
+
+/// Verifies BOTH that `profile_dir` is writable ([`verify_profile_storage_writable`]) AND that
+/// Chromium actually initialized persistent profile storage metadata (at least one real
+/// non-symlink, non-empty artifact among `Local State`, `Default/Preferences`,
+/// `Default/Secure Preferences`, `Default/Cookies`, `Default/Network/Cookies`, or non-empty
+/// `Default/Local Storage` / `Default/Sessions`).
+pub fn verify_profile_storage_initialized(profile_dir: &Path) -> Result<(), String> {
+    verify_profile_storage_writable(profile_dir)?;
+
+    const FILE_ARTIFACTS: &[&[&str]] = &[
+        &["Local State"],
+        &["Default", "Preferences"],
+        &["Default", "Secure Preferences"],
+        &["Default", "Cookies"],
+        &["Default", "Network", "Cookies"],
+    ];
+    const DIR_ARTIFACTS: &[&[&str]] = &[&["Default", "Local Storage"], &["Default", "Sessions"]];
+
+    if FILE_ARTIFACTS.iter().any(|parts| is_real_nonempty_profile_file(profile_dir, parts))
+        || DIR_ARTIFACTS.iter().any(|parts| is_real_nonempty_profile_dir(profile_dir, parts))
+    {
+        return Ok(());
+    }
+
+    Err("browser profile directory contains no initialized Chromium profile storage metadata".to_owned())
 }
 
 /// Securely deletes `<browser_root>/host-profile` after verifying it is a real (non-symlink)

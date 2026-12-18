@@ -580,6 +580,7 @@ pub(crate) fn persons_alone(req: &HostRequest) -> bool {
         | HostRequest::HostCapabilitiesGet
         | HostRequest::HostCapabilitiesSet { .. }
         | HostRequest::HostCapabilitiesVerify
+        | HostRequest::HostBrowserProvision
         | HostRequest::BrowserAuthStatus
         | HostRequest::BrowserAuthOpen { .. }
         | HostRequest::BrowserAuthResume
@@ -1399,14 +1400,16 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
             }
             req @ (HostRequest::HostCapabilitiesGet
             | HostRequest::HostCapabilitiesSet { .. }
-            | HostRequest::HostCapabilitiesVerify) => {
+            | HostRequest::HostCapabilitiesVerify
+            | HostRequest::HostBrowserProvision) => {
                 let board = board.clone();
+                let browser = Arc::clone(&browser);
                 let identity = Arc::clone(&identity);
                 let env = Arc::clone(&host_env);
                 let tx_clone = ctrl_tx.clone();
                 tokio::spawn(async move {
                     let res = tokio::task::spawn_blocking(move || {
-                        crate::capabilities::handle_request(req, board.as_ref(), &identity, &env)
+                        crate::capabilities::handle_request(req, board.as_ref(), &browser, &identity, &env)
                     })
                     .await
                     .unwrap_or_else(|e| HostResponse::Error {

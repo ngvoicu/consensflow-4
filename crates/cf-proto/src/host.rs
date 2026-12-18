@@ -413,6 +413,11 @@ pub enum HostRequest {
     /// Runs local zero-cost per-host capability verification probes (`BCU-07`).
     /// Person-only, additive on Protocol 24 (`"host-capabilities"`).
     HostCapabilitiesVerify,
+    /// Provisions ConsensFlow's pinned host-private `playwright-core` runtime and revision-matched
+    /// Chrome for Testing binary on this host, invalidates cached capability probes, runs a
+    /// disposable self-test, and returns the refreshed [`HostCapabilitiesView`] (`m-5361`).
+    /// Person-only, refused on `LocalCliProxy`, additive on Protocol 24 (`"host-capabilities"`).
+    HostBrowserProvision,
     /// Reads the host-shared authenticated CF4 browser handover session state (`BCU-08`).
     /// Person-only, additive on Protocol 24 (`"browser-use"`).
     BrowserAuthStatus,
@@ -818,8 +823,9 @@ mod tests {
     fn alpha35_capabilities_browser_and_native_specs_wire_round_trips() {
         use super::{HostEvent, BROWSER_USE_CAPABILITY, HOST_CAPABILITIES_CAPABILITY, NATIVE_SPECS_CAPABILITY};
         use crate::capabilities::{
-            BrowserAuthSessionView, BrowserAuthState, BrowserViewerInputEvent, BrowserViewerView, CapabilityMode,
-            HostCapabilitiesSettings, HostCapabilitiesView,
+            BrowserAuthSessionView, BrowserAuthState, BrowserRuntimeState, BrowserRuntimeStatusView,
+            BrowserViewerInputEvent, BrowserViewerView, CapabilityMode, HostCapabilitiesSettings, HostCapabilitiesView,
+            PersistentBrowserKind,
         };
 
         assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (24, 24));
@@ -831,6 +837,7 @@ mod tests {
             HostRequest::HostCapabilitiesGet,
             HostRequest::HostCapabilitiesSet { browser_use: Some(CapabilityMode::ConsensFlow), computer_use: None },
             HostRequest::HostCapabilitiesVerify,
+            HostRequest::HostBrowserProvision,
             HostRequest::BrowserAuthStatus,
             HostRequest::BrowserAuthOpen { url: Some("https://example.test".into()) },
             HostRequest::BrowserAuthResume,
@@ -857,12 +864,31 @@ mod tests {
                     host_platform: "macos/aarch64".into(),
                     is_headless: false,
                     auth_browser_supported: true,
+                    browser_runtime: Some(BrowserRuntimeStatusView {
+                        state: BrowserRuntimeState::Ready,
+                        can_auto_provision: false,
+                        pinned_playwright_version: "1.66.0".into(),
+                        installed_playwright_version: Some("1.66.0".into()),
+                        expected_chromium_revision: Some("1259".into()),
+                        installed_chromium_revision: Some("1259".into()),
+                        persistent_browser_kind: PersistentBrowserKind::VendorSigned,
+                        persistent_browser_label: Some("Google Chrome".into()),
+                        persistent_browser_notice: None,
+                        disposable_verified: true,
+                        manual_prerequisite: None,
+                        detail: None,
+                    }),
                 },
             },
             HostResponse::BrowserAuth {
                 session: BrowserAuthSessionView {
                     state: BrowserAuthState::Idle,
                     same_user_notice: None,
+                    persistent_browser_kind: Some(PersistentBrowserKind::CftTrustedOnly),
+                    persistent_browser_label: Some("Chrome for Testing".into()),
+                    persistent_browser_notice: Some(
+                        "Using Chrome for Testing (trusted content only; no vendor auto-updates).".into(),
+                    ),
                     interactive_viewer_available: false,
                     viewer_token_active: false,
                     updated_at_ms: 42,

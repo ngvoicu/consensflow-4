@@ -3,16 +3,23 @@
 // Native or ConsensFlow, saved the moment one is picked; under them the host's table of what
 // each of the six harnesses gets, and one Verify. Not drawn, and the host not asked, before the
 // section is first shown, and never on a host too old for it.
+//
+// Choosing ConsensFlow for Browser Use also has the host install ConsensFlow's browser runtime
+// (m-5361, Choice B), and the section keeps apart what Verify checks (disposable sessions) and
+// the browser signed-in sessions run in (G1).
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { BrowserRuntimeState } from "../bindings/BrowserRuntimeState";
+import type { BrowserRuntimeStatusView } from "../bindings/BrowserRuntimeStatusView";
 import type { CapabilityKind } from "../bindings/CapabilityKind";
 import type { HarnessCapabilityRow } from "../bindings/HarnessCapabilityRow";
 import type { HostCapabilitiesView } from "../bindings/HostCapabilitiesView";
 import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
 import type { Bridge } from "../host/bridge";
+import { FIXTURE_PROVISION_MS, fixtureLink } from "../host/fixture";
 import type { HostIdentityInfo } from "../host/link";
 import { AppSettingsDialog } from "./dialogs/AppSettingsDialog";
 import { CapabilitiesSection } from "./dialogs/CapabilitiesSection";
@@ -27,6 +34,7 @@ HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) {
 
 let root: Root | null = null;
 afterEach(() => {
+  vi.useRealTimers();
   act(() => root?.unmount());
   root = null;
   document.body.replaceChildren();
@@ -92,23 +100,63 @@ const row = (harness: string, capability: CapabilityKind, over: Partial<HarnessC
   ...over,
 });
 
-type CapabilitiesRequest = Extract<HostRequest, { op: "hostCapabilitiesGet" | "hostCapabilitiesSet" | "hostCapabilitiesVerify" }>;
+const CAPABILITY_OPS = ["hostCapabilitiesGet", "hostCapabilitiesSet", "hostCapabilitiesVerify", "hostBrowserProvision"] as const;
+type CapabilitiesRequest = Extract<HostRequest, { op: (typeof CAPABILITY_OPS)[number] }>;
+const aboutCapabilities = (req: HostRequest): req is CapabilitiesRequest => (CAPABILITY_OPS as readonly string[]).includes(req.op);
+
+/** ConsensFlow's browser runtime as a host with all of it in place tells it: installed, matched, and Chrome for signed-in sessions. */
+const READY_RUNTIME: BrowserRuntimeStatusView = {
+  state: "ready",
+  canAutoProvision: false,
+  pinnedPlaywrightVersion: "1.66.0",
+  installedPlaywrightVersion: "1.66.0",
+  expectedChromiumRevision: "1259",
+  installedChromiumRevision: "1259",
+  persistentBrowserKind: "vendorSigned",
+  persistentBrowserLabel: "Google Chrome",
+  disposableVerified: false,
+};
+/** The same host before anything is installed, which it can install by itself. */
+const MISSING_RUNTIME: BrowserRuntimeStatusView = {
+  state: "missingRuntime",
+  canAutoProvision: true,
+  pinnedPlaywrightVersion: "1.66.0",
+  expectedChromiumRevision: "1259",
+  persistentBrowserKind: "vendorSigned",
+  persistentBrowserLabel: "Google Chrome",
+  disposableVerified: false,
+};
+/** A ready host that names no browser for signed-in sessions: one on Chrome for Testing, or with none. */
+const { persistentBrowserLabel: _unnamed, ...UNNAMED_RUNTIME } = READY_RUNTIME;
+/** The host's own words (`cf-host`): of a runtime not installed, of one being installed, of a machine with no Node.js and what to do about it. */
+const HOST_NOT_INSTALLED = "ConsensFlow's host-private browser runtime is not installed yet. Run setup from Host Settings to install it automatically.";
+const HOST_INSTALLING = "Installing ConsensFlow's host-private browser runtime and Chrome for Testing.";
+const HOST_NO_NODE = "Node.js 20 or newer was not found on this host.";
+const NEEDS_NODE = "Install Node.js 20 or newer (including npm) on this host.";
+/** What it says of the vendor's browser, and of Chrome for Testing. */
+const VENDOR_NOTICE = "Using Google Chrome with ConsensFlow's isolated host profile directory (never touches personal browser profiles).";
+const CFT_NOTICE = "Using Chrome for Testing (trusted content only; no vendor auto-updates). Install a signed production browser (Chrome, Edge, or Brave) on this host for general real-account browsing.";
 
 /**
  * A host that keeps the two choices as the real one does (a save changes the one it names and
- * counts a revision) and answers each of its three requests with the whole view. `rows` says
- * what its table holds for the choices it has; `verified` is what a Verify finds. It can be
- * slow to answer (`hold`) and refuse (`refuseNext`).
+ * counts a revision) and answers each of its requests with the whole view. `rows` says what its
+ * table holds for the choices it has; `verified` is what a Verify finds. Given a `runtime`, it
+ * tells of ConsensFlow's browser runtime too, as a host that knows of one does: an install makes
+ * it ready, and a Verify of a ready one verifies its disposable sessions. It can be slow to
+ * answer (`hold`), refuse (`refuseNext`), and change its runtime by itself (`become`).
  */
 function capabilitiesHost(
   opts: {
     rows?: (settings: HostCapabilitiesView["settings"]) => HarnessCapabilityRow[];
     verified?: (settings: HostCapabilitiesView["settings"]) => HarnessCapabilityRow[];
     facts?: Partial<Pick<HostCapabilitiesView, "hostPlatform" | "isHeadless" | "authBrowserSupported">>;
+    settings?: Partial<HostCapabilitiesView["settings"]>;
+    runtime?: BrowserRuntimeStatusView;
   } = {},
 ) {
   const sent: CapabilitiesRequest[] = [];
-  let settings: HostCapabilitiesView["settings"] = { browserUse: "native", computerUse: "native", revision: 0 };
+  let settings: HostCapabilitiesView["settings"] = { browserUse: "native", computerUse: "native", revision: 0, ...opts.settings };
+  let runtime = opts.runtime;
   let verifiedAtMs: number | undefined;
   const plain = (now: HostCapabilitiesView["settings"]) =>
     HARNESSES.flatMap((harness) => KINDS.map((kind) => row(harness, kind, { chosen: now[kind], effectiveIntegration: now[kind], reason: now[kind] === "native" ? "nativeNotProbed" : "launchConfigured" })));
@@ -122,6 +170,7 @@ function capabilitiesHost(
     isHeadless: false,
     authBrowserSupported: true,
     ...opts.facts,
+    ...(runtime ? { browserRuntime: runtime } : {}),
   });
   const request = async (req: HostRequest): Promise<HostResponse> => {
     if (req.op === "board") {
@@ -131,7 +180,7 @@ function capabilitiesHost(
       }
       return { kind: "ok" };
     }
-    if (req.op !== "hostCapabilitiesGet" && req.op !== "hostCapabilitiesSet" && req.op !== "hostCapabilitiesVerify") {
+    if (!aboutCapabilities(req)) {
       return { kind: "ok" };
     }
     sent.push(req);
@@ -149,6 +198,12 @@ function capabilitiesHost(
     }
     if (req.op === "hostCapabilitiesVerify") {
       verifiedAtMs = Date.UTC(2026, 11, 17, 12, 53, 7);
+      runtime &&= { ...runtime, disposableVerified: runtime.state === "ready" };
+    }
+    if (req.op === "hostBrowserProvision") {
+      const { manualPrerequisite: _, detail: __, ...rest } = runtime ?? MISSING_RUNTIME;
+      // The install ends with a disposable self-test, and changes nothing of the browser signed-in sessions run in.
+      runtime = { ...rest, state: "ready", canAutoProvision: false, installedPlaywrightVersion: "1.66.0", installedChromiumRevision: "1259", disposableVerified: true };
     }
     return { kind: "hostCapabilities", view: view() };
   };
@@ -172,6 +227,10 @@ function capabilitiesHost(
       return () => letGo();
     },
     refuseNext: (op: CapabilitiesRequest["op"], why: string) => void refusals.set(op, why),
+    /** The host's runtime comes to another state by itself, as when an install started elsewhere ends. */
+    become: (change: Partial<BrowserRuntimeStatusView>) => {
+      runtime = { ...(runtime ?? MISSING_RUNTIME), ...change };
+    },
   };
 }
 
@@ -185,6 +244,15 @@ const locked = (input: HTMLInputElement | null | undefined) => input?.getAttribu
 const rowOf = (page: ParentNode, harness: string, kind: CapabilityKind) => page.querySelector<HTMLTableRowElement>(`tr[data-harness="${harness}"][data-capability="${kind}"]`);
 const alertOf = (page: ParentNode) => panel(page)?.querySelector('[role="alert"]')?.textContent ?? null;
 const statusOf = (page: ParentNode) => panel(page)?.querySelector('.settings-foot [role="status"]')?.textContent ?? null;
+const opsOf = (host: ReturnType<typeof capabilitiesHost>) => host.sent.map((one) => one.op);
+const runtimeOf = (page: ParentNode) => page.querySelector<HTMLElement>(".capability-runtime");
+/** The three lines of the runtime's summary, by what each is headed. */
+const factOf = (page: ParentNode, heading: string) => [...page.querySelectorAll<HTMLElement>(".capability-runtime-facts > div")].find((one) => one.querySelector("dt")?.textContent === heading)?.querySelector("dd") ?? null;
+const runtimeState = (page: ParentNode) => factOf(page, "Automation runtime")?.querySelector<HTMLElement>(".capability-runtime-state");
+/** What is said of the runtime's state: the host's words, or the window's where it sends none. */
+const runtimeMeans = (page: ParentNode) => factOf(page, "Automation runtime")?.querySelector(".capability-runtime-means")?.textContent;
+const signedIn = (page: ParentNode) => factOf(page, "Signed-in browsing")?.querySelector<HTMLElement>(".persistent-browser");
+const INSTALLING = "Installing ConsensFlow browser runtime on Local…";
 
 /** Settings, opened on Global rules, then brought to Capabilities. */
 async function openCapabilities(host: ReturnType<typeof capabilitiesHost>, props: Partial<React.ComponentProps<typeof AppSettingsDialog>> = {}): Promise<HTMLElement> {
@@ -438,7 +506,7 @@ describe("Settings → Capabilities", () => {
     const page = await openCapabilities(host);
     const verify = button(page, "Verify");
     const caption = document.getElementById(verify?.getAttribute("aria-describedby") ?? "");
-    expect(caption?.textContent).toBe("Local probes only — no model calls, no tab inspection.");
+    expect(caption?.textContent).toBe("Verify checks disposable browser automation and harness launch surfaces. Local probes only — no model calls, no tab inspection.");
     expect(page.querySelector(".capability-verified")?.textContent).toContain("Not verified since host start.");
     expect(page.querySelector(".capability-verified time")).toBeNull();
     expect(new Set([...page.querySelectorAll("tbody tr")].map((one) => one.getAttribute("data-state")))).toEqual(new Set(["enabled"]));
@@ -612,6 +680,469 @@ describe("Settings → Capabilities", () => {
   });
 });
 
+describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
+  it("says nothing of a runtime for a host that tells of none", async () => {
+    const host = capabilitiesHost({ settings: { browserUse: "consensflow" } });
+    const page = await openCapabilities(host);
+    expect(runtimeOf(page)).toBeNull();
+    expect(page.querySelector(".persistent-browser")).toBeNull();
+    await press(option(page, "browserUse", "native"));
+    await press(option(page, "browserUse", "consensflow"));
+    // Nothing to install is known of: nothing is asked for.
+    expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet", "hostCapabilitiesSet"]);
+  });
+
+  it("has the host install the runtime the moment ConsensFlow is picked for Browser Use, says so while it runs, and shows it ready", async () => {
+    const host = capabilitiesHost({ runtime: { ...MISSING_RUNTIME, detail: HOST_NOT_INSTALLED } });
+    const said: string[] = [];
+    const page = await openCapabilities(host, { onSaid: (words) => said.push(words) });
+    // Before the pick: what is not there, plainly, and what picking ConsensFlow will do. Nothing to press but Verify.
+    expect(runtimeOf(page)?.querySelector("h4")?.textContent).toBe("ConsensFlow browser");
+    expect(runtimeState(page)?.textContent).toBe("Not installed");
+    expect(runtimeState(page)?.dataset.tone).toBeUndefined();
+    expect(factOf(page, "Automation runtime")?.textContent).toContain("Not installed on Local yet. ConsensFlow installs what is needed when you choose ConsensFlow for Browser Use.");
+    // The host's "run setup" is this window's to offer: it is not said beside the window's own way to it.
+    expect(panel(page)?.textContent).not.toContain("Run setup");
+    expect(factOf(page, "Automation runtime")?.textContent).toContain("Pinned to Playwright 1.66.0 · Chromium 1259");
+    expect([...(panel(page)?.querySelectorAll("button") ?? [])].map((one) => one.textContent)).toEqual(["Verify"]);
+    expect(opsOf(host)).toEqual(["hostCapabilitiesGet"]);
+
+    const letGo = host.hold("hostBrowserProvision");
+    await press(option(page, "browserUse", "consensflow"));
+    // Saved first, then installed: asked of the host at once, with nothing more to press.
+    expect(host.sent.slice(1)).toEqual([{ op: "hostCapabilitiesSet", browser_use: "consensflow" }, { op: "hostBrowserProvision" }]);
+    expect(option(page, "browserUse", "consensflow")?.checked).toBe(true);
+    const status = panel(page)?.querySelector<HTMLElement>('.settings-foot [role="status"]');
+    expect(status?.textContent).toBe(INSTALLING);
+    // Under way, not done: never in the colour of a success.
+    expect(status?.dataset.tone).toBe("pending");
+    expect(runtimeState(page)?.textContent).toBe("Installing");
+    expect(runtimeState(page)?.dataset.state).toBe("provisioning");
+    // No longer "not installed yet", as the host said before it was asked.
+    expect(runtimeMeans(page)).toBe("Being installed on Local.");
+    expect(factOf(page, "Automation runtime")?.querySelector(".capability-progress")?.getAttribute("aria-hidden")).toBe("true");
+    // One thing at a time: nothing else is asked of the host meanwhile.
+    expect(button(page, "Installing…")?.disabled).toBe(true);
+    expect(button(page, "Verify")?.disabled).toBe(true);
+    expect([...page.querySelectorAll<HTMLInputElement>(".capability-option input")].every(locked)).toBe(true);
+    await press(option(page, "computerUse", "consensflow"));
+    expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet", "hostBrowserProvision"]);
+
+    letGo();
+    await settle();
+    expect(statusOf(page)).toBe("ConsensFlow browser runtime is ready on Local.");
+    expect(status?.dataset.tone).toBeUndefined();
+    expect(alertOf(page)).toBeNull();
+    expect(runtimeState(page)?.textContent).toBe("Ready");
+    expect(runtimeState(page)?.dataset.tone).toBe("ok");
+    expect(runtimeMeans(page)).toBe("Installed on Local.");
+    expect(factOf(page, "Automation runtime")?.querySelector(".capability-progress")).toBeNull();
+    expect(factOf(page, "Disposable sessions")?.querySelector(".capability-runtime-state")?.textContent).toBe("Verified");
+    expect([...(panel(page)?.querySelectorAll("button") ?? [])].map((one) => [one.textContent, one.disabled])).toEqual([["Verify", false]]);
+    expect(said).toEqual(["Browser Use on Local is now ConsensFlow.", "ConsensFlow browser runtime is ready on Local."]);
+    expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet", "hostBrowserProvision"]);
+  });
+
+  it("installs nothing where the runtime is ready, and nothing for a pick that is not ConsensFlow for Browser Use", async () => {
+    const ready = capabilitiesHost({ runtime: READY_RUNTIME });
+    const page = await openCapabilities(ready);
+    await press(option(page, "browserUse", "consensflow"));
+    expect(statusOf(page)).toBe("Saved. Browser Use on Local is now ConsensFlow.");
+    expect(opsOf(ready)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet"]);
+    expect([...(panel(page)?.querySelectorAll("button") ?? [])].map((one) => one.textContent)).toEqual(["Verify"]);
+
+    act(() => root?.unmount());
+    document.body.replaceChildren();
+    // Computer Use needs no browser runtime, and neither does Native.
+    const missing = capabilitiesHost({ runtime: MISSING_RUNTIME, settings: { browserUse: "consensflow" } });
+    const other = await openCapabilities(missing);
+    await press(option(other, "computerUse", "consensflow"));
+    await press(option(other, "browserUse", "native"));
+    expect(opsOf(missing)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet", "hostCapabilitiesSet"]);
+    // Native now: nothing stands in the way, so nothing is offered to press.
+    expect(button(other, "Install runtime")).toBeUndefined();
+    expect(runtimeState(other)?.dataset.tone).toBeUndefined();
+  });
+
+  it.each<[BrowserRuntimeState, string, string]>([
+    ["missingRuntime", "Install runtime", "Not installed"],
+    ["missingBrowser", "Install runtime", "Browser not installed"],
+    ["revisionMismatch", "Repair runtime", "Out of date"],
+    ["failed", "Repair runtime", "Install failed"],
+  ])("offers, where ConsensFlow is already chosen and the runtime is %s, one button (%s) that has the host put it right", async (state, act, label) => {
+    const host = capabilitiesHost({ runtime: { ...MISSING_RUNTIME, state, detail: state === "failed" ? "npm exited with code 1" : HOST_NOT_INSTALLED }, settings: { browserUse: "consensflow" } });
+    const page = await openCapabilities(host);
+    // Read, and no more: an install is not started by looking at Settings.
+    expect(opsOf(host)).toEqual(["hostCapabilitiesGet"]);
+    expect(runtimeState(page)?.textContent).toBe(label);
+    // Why an install failed is the host's to say. What to do about the rest is the button's: no "run setup" beside it.
+    expect(runtimeMeans(page)).toBe(state === "failed" ? "npm exited with code 1" : state === "missingRuntime" ? "Not installed on Local yet." : state === "missingBrowser" ? "Its browser is not installed on Local yet." : "The browser installed on Local is not the revision this runtime is pinned to.");
+    // It stands in the way of what was chosen: said in the colour of that.
+    expect(runtimeState(page)?.dataset.tone).toBe(state === "failed" ? "danger" : "warn");
+    expect([...(panel(page)?.querySelectorAll("button") ?? [])].map((one) => one.textContent)).toEqual([act, "Verify"]);
+    expect(button(page, act)?.className).toBe("quiet-button");
+
+    const letGo = host.hold("hostBrowserProvision");
+    await press(button(page, act));
+    expect(host.sent.at(-1)).toEqual({ op: "hostBrowserProvision" });
+    expect(statusOf(page)).toBe(INSTALLING);
+    expect(button(page, "Installing…")?.disabled).toBe(true);
+    letGo();
+    await settle();
+    expect(statusOf(page)).toBe("ConsensFlow browser runtime is ready on Local.");
+    expect(runtimeState(page)?.textContent).toBe("Ready");
+    expect([...(panel(page)?.querySelectorAll("button") ?? [])].map((one) => one.textContent)).toEqual(["Verify"]);
+    expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostBrowserProvision"]);
+  });
+
+  it.each<[BrowserRuntimeState, string]>([
+    ["missingNode", "Needs Node.js"],
+    ["missingNpm", "Needs npm"],
+  ])("says plainly what is to be installed by hand where the runtime is %s, and starts no install", async (state, label) => {
+    const host = capabilitiesHost({ runtime: { ...MISSING_RUNTIME, state, canAutoProvision: false, manualPrerequisite: NEEDS_NODE, detail: HOST_NO_NODE } });
+    const page = await openCapabilities(host, { hostLabel: "Linux Box", isRemote: true });
+    await press(option(page, "browserUse", "consensflow"));
+    // The choice is saved, and nothing is installed: there is something to do on the host first.
+    expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet"]);
+    expect(statusOf(page)).toBe("Saved. Browser Use on Linux Box is now ConsensFlow.");
+    expect(runtimeState(page)?.textContent).toBe(label);
+    expect(runtimeState(page)?.dataset.tone).toBe("warn");
+    // What to do, in the host's words and on which machine: "this host" is the one named.
+    expect(factOf(page, "Automation runtime")?.querySelector(".capability-prerequisite")?.textContent).toBe(`What to do on Linux Box: ${NEEDS_NODE}`);
+    // Why, as the host found it: a Node.js that is there and too old is not called missing.
+    expect(runtimeMeans(page)).toBe(HOST_NO_NODE);
+    expect([...(panel(page)?.querySelectorAll("button") ?? [])].map((one) => one.textContent)).toEqual(["Verify"]);
+    // What to do is said in words, not as a command to paste into a terminal.
+    expect(panel(page)?.textContent).not.toMatch(/npm (--prefix|install)|playwright-core/);
+  });
+
+  it("starts no install while something is to be installed by hand first, whatever else the host says", async () => {
+    const host = capabilitiesHost({ runtime: { ...MISSING_RUNTIME, manualPrerequisite: NEEDS_NODE } });
+    const page = await openCapabilities(host);
+    await press(option(page, "browserUse", "consensflow"));
+    expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet"]);
+    expect(button(page, "Install runtime")).toBeUndefined();
+    expect(factOf(page, "Automation runtime")?.querySelector(".capability-prerequisite")?.textContent).toBe(`What to do on Local: ${NEEDS_NODE}`);
+  });
+
+  it("says each state in its own words where the host sends none", async () => {
+    const said: Array<[BrowserRuntimeState, string]> = [
+      ["ready", "Installed on Local."],
+      ["provisioning", "Being installed on Local."],
+      ["missingRuntime", "Not installed on Local yet."],
+      ["missingBrowser", "Its browser is not installed on Local yet."],
+      ["revisionMismatch", "The browser installed on Local is not the revision this runtime is pinned to."],
+      ["failed", "The last install on Local did not finish."],
+      ["missingNode", "Node.js is missing or too old on Local."],
+      ["missingNpm", "npm is missing on Local."],
+    ];
+    for (const [state, words] of said) {
+      const page = await openCapabilities(capabilitiesHost({ runtime: { ...MISSING_RUNTIME, state, canAutoProvision: false }, settings: { browserUse: "consensflow" } }));
+      expect(runtimeMeans(page)).toBe(words);
+      act(() => root?.unmount());
+      document.body.replaceChildren();
+    }
+  });
+
+  it("offers nothing to press where the host cannot install the runtime by itself", async () => {
+    const host = capabilitiesHost({ runtime: { ...MISSING_RUNTIME, canAutoProvision: false, detail: "This host is reached through a local proxy." } });
+    const page = await openCapabilities(host);
+    await press(option(page, "browserUse", "consensflow"));
+    expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet"]);
+    expect([...(panel(page)?.querySelectorAll("button") ?? [])].map((one) => one.textContent)).toEqual(["Verify"]);
+    // Why, in the host's own words.
+    expect(runtimeMeans(page)).toBe("This host is reached through a local proxy.");
+  });
+
+  it("says why an install failed, and reads the host again for what it now holds", async () => {
+    const host = capabilitiesHost({ runtime: MISSING_RUNTIME });
+    const said: string[] = [];
+    const page = await openCapabilities(host, { onSaid: (words) => said.push(words) });
+    const letGo = host.hold("hostBrowserProvision");
+    await press(option(page, "browserUse", "consensflow"));
+    expect(statusOf(page)).toBe(INSTALLING);
+    // The install fails on the host, which keeps what it came to.
+    host.refuseNext("hostBrowserProvision", "npm exited with code 1");
+    host.become({ state: "failed", detail: "getaddrinfo ENOTFOUND registry.npmjs.org" });
+    letGo();
+    await settle();
+
+    expect(alertOf(page)).toBe("Not installed: npm exited with code 1");
+    expect(statusOf(page)).toBe("");
+    expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet", "hostBrowserProvision", "hostCapabilitiesGet"]);
+    // The choice was saved and stays; the runtime is shown as the host now tells it, with what can be done.
+    expect(option(page, "browserUse", "consensflow")?.checked).toBe(true);
+    expect(runtimeState(page)?.textContent).toBe("Install failed");
+    expect(runtimeState(page)?.dataset.tone).toBe("danger");
+    expect(runtimeMeans(page)).toBe("getaddrinfo ENOTFOUND registry.npmjs.org");
+    expect(button(page, "Verify")?.disabled).toBe(false);
+    expect(said).toEqual(["Browser Use on Local is now ConsensFlow."]);
+
+    // Pressed, Repair asks again, and what was said of the failure is over.
+    await press(button(page, "Repair runtime"));
+    expect(alertOf(page)).toBeNull();
+    expect(statusOf(page)).toBe("ConsensFlow browser runtime is ready on Local.");
+    expect(opsOf(host).slice(-1)).toEqual(["hostBrowserProvision"]);
+  });
+
+  it("does not call an install failed that the host goes on with, or has ended, after this window's request for it was lost", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const host = capabilitiesHost({ runtime: MISSING_RUNTIME, settings: { browserUse: "consensflow" } });
+    const said: string[] = [];
+    const page = await openCapabilities(host, { onSaid: (words) => said.push(words) });
+    // The connection goes while the host installs, and comes back to a host still at it.
+    const letGo = host.hold("hostBrowserProvision");
+    await press(button(page, "Install runtime"));
+    host.refuseNext("hostBrowserProvision", "host connection closed");
+    host.become({ state: "provisioning", canAutoProvision: false, detail: HOST_INSTALLING });
+    letGo();
+    await settle();
+    expect(alertOf(page)).toBeNull();
+    expect(statusOf(page)).toBe(INSTALLING);
+    expect(runtimeMeans(page)).toBe(HOST_INSTALLING);
+    expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostBrowserProvision", "hostCapabilitiesGet"]);
+
+    // Read again until it has ended: ready, with no failure left said.
+    host.become({ ...READY_RUNTIME, disposableVerified: true });
+    await act(async () => void vi.advanceTimersByTime(3000));
+    await settle();
+    expect(runtimeState(page)?.textContent).toBe("Ready");
+    expect(alertOf(page)).toBeNull();
+    expect(opsOf(host)).not.toContain("hostCapabilitiesSet");
+
+    // Lost, and ended meanwhile: it is ready, and said so.
+    act(() => root?.unmount());
+    document.body.replaceChildren();
+    const done = capabilitiesHost({ runtime: MISSING_RUNTIME, settings: { browserUse: "consensflow" } });
+    const other = await openCapabilities(done, { onSaid: (words) => said.push(words) });
+    const release = done.hold("hostBrowserProvision");
+    await press(button(other, "Install runtime"));
+    done.refuseNext("hostBrowserProvision", "host connection closed");
+    done.become({ ...READY_RUNTIME, disposableVerified: true });
+    release();
+    await settle();
+    expect(alertOf(other)).toBeNull();
+    expect(statusOf(other)).toBe("ConsensFlow browser runtime is ready on Local.");
+    expect(said).toEqual(["ConsensFlow browser runtime is ready on Local."]);
+  });
+
+  it("says an install failed when the host cannot be reached for it at all, and still reads it again", async () => {
+    const host = capabilitiesHost({ runtime: MISSING_RUNTIME, settings: { browserUse: "consensflow" } });
+    const asked: string[] = [];
+    const bridge: Bridge = {
+      onEvent: host.bridge.onEvent,
+      request: (req) => {
+        asked.push(req.op);
+        return req.op === "hostBrowserProvision" ? Promise.reject(new Error("host connection closed")) : host.bridge.request(req);
+      },
+    };
+    const page = await mount(<CapabilitiesSection bridge={bridge} supported hostLabel="Local" />);
+    await press(button(page, "Install runtime"));
+    expect(page.querySelector('[role="alert"]')?.textContent).toBe("Not installed: host connection closed");
+    expect(asked).toEqual(["hostCapabilitiesGet", "hostBrowserProvision", "hostCapabilitiesGet"]);
+    expect(button(page, "Install runtime")?.disabled).toBe(false);
+  });
+
+  it("does not call a runtime installed that the host answers is still not ready", async () => {
+    const host = capabilitiesHost({ runtime: MISSING_RUNTIME, settings: { browserUse: "consensflow" } });
+    const bridge: Bridge = {
+      onEvent: host.bridge.onEvent,
+      request: async (req) => {
+        const answer = await host.bridge.request(req);
+        return req.op === "hostBrowserProvision" && answer.kind === "hostCapabilities"
+          ? { ...answer, view: { ...answer.view, browserRuntime: { ...MISSING_RUNTIME, state: "failed", detail: "The self-test could not launch the browser." } } }
+          : answer;
+      },
+    };
+    const said: string[] = [];
+    const page = await mount(<CapabilitiesSection bridge={bridge} supported hostLabel="Local" onSaid={(words) => said.push(words)} />);
+    await press(button(page, "Install runtime"));
+    expect(page.querySelector('[role="alert"]')?.textContent).toBe("Not installed: the browser runtime on Local is not ready.");
+    expect(runtimeState(page)?.textContent).toBe("Install failed");
+    expect(runtimeMeans(page)).toBe("The self-test could not launch the browser.");
+    expect(button(page, "Repair runtime")?.disabled).toBe(false);
+    expect(said).toEqual([]);
+  });
+
+  it("shows an install the host already runs as under way, asks for no second one, and reads the host again until it has ended", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const host = capabilitiesHost({ runtime: { ...MISSING_RUNTIME, state: "provisioning", canAutoProvision: false, detail: HOST_INSTALLING }, settings: { browserUse: "consensflow" } });
+    const page = await openCapabilities(host);
+    const status = panel(page)?.querySelector<HTMLElement>('.settings-foot [role="status"]');
+    expect(status?.textContent).toBe(INSTALLING);
+    expect(status?.dataset.tone).toBe("pending");
+    expect(runtimeState(page)?.textContent).toBe("Installing");
+    expect(runtimeMeans(page)).toBe(HOST_INSTALLING);
+    expect(factOf(page, "Automation runtime")?.querySelector(".capability-progress")).not.toBeNull();
+    // Nothing to press for it, and no Verify to run against a half-installed runtime.
+    expect([...(panel(page)?.querySelectorAll("button") ?? [])].map((one) => [one.textContent, one.disabled])).toEqual([["Verify", true]]);
+    // The choices are the host's to take all the same, and picking ConsensFlow again asks for no install.
+    await press(option(page, "browserUse", "native"));
+    await press(option(page, "browserUse", "consensflow"));
+    expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet", "hostCapabilitiesSet"]);
+
+    // Still installing when read again.
+    await act(async () => void vi.advanceTimersByTime(3000));
+    await settle();
+    expect(opsOf(host).slice(3)).toEqual(["hostCapabilitiesGet"]);
+    expect(status?.textContent).toBe(INSTALLING);
+
+    host.become({ ...READY_RUNTIME, disposableVerified: true });
+    await act(async () => void vi.advanceTimersByTime(3000));
+    await settle();
+    expect(opsOf(host).slice(3)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesGet"]);
+    expect(runtimeState(page)?.textContent).toBe("Ready");
+    expect(status?.textContent).not.toBe(INSTALLING);
+    expect(button(page, "Verify")?.disabled).toBe(false);
+
+    // Ended: the host is not read again for it.
+    await act(async () => void vi.advanceTimersByTime(30_000));
+    await settle();
+    expect(opsOf(host).slice(3)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesGet"]);
+    expect(opsOf(host)).not.toContain("hostBrowserProvision");
+  });
+
+  it("does not hold Settings open for an install: the choice is saved once the host has answered it", async () => {
+    const host = capabilitiesHost({ runtime: MISSING_RUNTIME });
+    let closed = 0;
+    const page = await openCapabilities(host, { onClose: () => (closed += 1) });
+    host.hold("hostBrowserProvision");
+    await press(option(page, "browserUse", "consensflow"));
+    expect(statusOf(page)).toBe(INSTALLING);
+    await press(button(page, "Close"));
+    expect(page.querySelector(".settings-leave")).toBeNull();
+    expect(closed).toBe(1);
+    expect(host.settings().browserUse).toBe("consensflow");
+  });
+});
+
+describe("Settings → Capabilities: what Verify checks, and the browser signed-in sessions run in", () => {
+  it("keeps apart the disposable sessions Verify checks and the signed-in browser it does not", async () => {
+    const host = capabilitiesHost({ runtime: READY_RUNTIME, settings: { browserUse: "consensflow" } });
+    const page = await openCapabilities(host);
+    expect([...page.querySelectorAll(".capability-runtime-facts dt")].map((one) => one.textContent)).toEqual(["Automation runtime", "Disposable sessions", "Signed-in browsing"]);
+
+    // What Verify is for, said where it is pressed.
+    const caption = document.getElementById(button(page, "Verify")?.getAttribute("aria-describedby") ?? "");
+    expect(caption?.textContent).toBe("Verify checks disposable browser automation and harness launch surfaces. Local probes only — no model calls, no tab inspection.");
+    const disposable = factOf(page, "Disposable sessions");
+    expect(disposable?.textContent).toBe("Not verified Isolated browsers ConsensFlow starts and throws away. Checked by Verify.");
+    expect(disposable?.querySelector<HTMLElement>(".capability-runtime-state")?.dataset.tone).toBeUndefined();
+
+    // The vendor's own browser, by name, in ConsensFlow's profile and never the owner's; and not what Verify checks.
+    const vendor = "Signed-in sessions use Google Chrome, a vendor-signed browser. It runs in ConsensFlow's isolated profile, never your personal profiles.";
+    expect(signedIn(page)?.dataset.kind).toBe("vendorSigned");
+    expect(signedIn(page)?.dataset.tone).toBeUndefined();
+    expect(signedIn(page)?.textContent).toBe(vendor);
+    expect(factOf(page, "Signed-in browsing")?.querySelector(".capability-runtime-note")?.textContent).toBe(
+      "Not checked by Verify: signed-in browsing relies on this browser and on Local's OS credential storage (Keychain / secret service).",
+    );
+
+    // A Verify brings the disposable line up to date, and leaves the signed-in one as it was.
+    await press(button(page, "Verify"));
+    expect(disposable?.querySelector<HTMLElement>(".capability-runtime-state")?.textContent).toBe("Verified");
+    expect(disposable?.querySelector<HTMLElement>(".capability-runtime-state")?.dataset.tone).toBe("ok");
+    expect(signedIn(page)?.textContent).toBe(vendor);
+    // Still two choices and one Verify: no engine or browser to pick.
+    expect(panel(page)?.querySelectorAll("select, textarea")).toHaveLength(0);
+    expect(panel(page)?.querySelectorAll("input")).toHaveLength(4);
+    expect([...(panel(page)?.querySelectorAll("button") ?? [])].map((one) => one.textContent)).toEqual(["Verify"]);
+    expect(page.querySelectorAll(".capability-facts > li")).toHaveLength(4);
+  });
+
+  it("warns, in the host's words, where signed-in sessions run in Chrome for Testing: trusted content only", async () => {
+    const host = capabilitiesHost({ runtime: { ...READY_RUNTIME, persistentBrowserKind: "cftTrustedOnly", persistentBrowserLabel: "Chrome for Testing", persistentBrowserNotice: CFT_NOTICE } });
+    const page = await openCapabilities(host);
+    expect(signedIn(page)?.dataset.kind).toBe("cftTrustedOnly");
+    expect(signedIn(page)?.dataset.tone).toBe("warn");
+    expect(signedIn(page)?.textContent).toBe(`Chrome for Testing: trusted content only. ${CFT_NOTICE}`);
+    // A warning by its mark as well as its colour, and none of the vendor's mark.
+    const mark = (at: ParentNode | null | undefined) => [...(at?.querySelectorAll("svg path") ?? [])].map((one) => one.getAttribute("d")).join(" ");
+    expect(mark(signedIn(page))).not.toBe("");
+    // Said, not announced as a failure: nothing went wrong, and the footer's alert stays for what does.
+    expect(alertOf(page)).toBeNull();
+    expect(signedIn(page)?.getAttribute("role")).toBeNull();
+    expect(factOf(page, "Signed-in browsing")?.textContent).not.toContain("personal profiles");
+    // The automation runtime is ready all the same: the two are told apart.
+    expect(runtimeState(page)?.textContent).toBe("Ready");
+
+    act(() => root?.unmount());
+    document.body.replaceChildren();
+    const vendor = await openCapabilities(capabilitiesHost({ runtime: READY_RUNTIME }));
+    expect(mark(signedIn(vendor))).not.toBe("");
+    expect(mark(signedIn(vendor))).not.toBe(mark(signedIn(page)));
+  });
+
+  it("says the limits of Chrome for Testing itself where the host sends no words for them", async () => {
+    const host = capabilitiesHost({ runtime: { ...UNNAMED_RUNTIME, persistentBrowserKind: "cftTrustedOnly" } });
+    const page = await openCapabilities(host, { hostLabel: "Linux Box", isRemote: true });
+    expect(signedIn(page)?.dataset.tone).toBe("warn");
+    expect(signedIn(page)?.textContent).toBe(
+      "Chrome for Testing: trusted content only. It gets no vendor auto-updates. Install a signed production browser (Chrome, Edge or Brave) on Linux Box for general real-account browsing.",
+    );
+  });
+
+  it("says of the vendor's browser what the host says of it, once: the profile is ConsensFlow's own", async () => {
+    const host = capabilitiesHost({ runtime: { ...READY_RUNTIME, persistentBrowserNotice: VENDOR_NOTICE } });
+    const page = await openCapabilities(host);
+    expect(signedIn(page)?.dataset.tone).toBeUndefined();
+    expect(signedIn(page)?.textContent).toBe(`Signed-in sessions use Google Chrome, a vendor-signed browser. ${VENDOR_NOTICE}`);
+    expect(factOf(page, "Signed-in browsing")?.textContent?.match(/personal/g)).toHaveLength(1);
+  });
+
+  it("warns where the host has no browser for signed-in sessions", async () => {
+    const none = capabilitiesHost({ runtime: { ...UNNAMED_RUNTIME, persistentBrowserKind: "unavailable" } });
+    const page = await openCapabilities(none);
+    expect(signedIn(page)?.dataset.kind).toBe("unavailable");
+    expect(signedIn(page)?.dataset.tone).toBe("warn");
+    expect(signedIn(page)?.textContent).toBe("No browser for signed-in sessions on Local.");
+
+    act(() => root?.unmount());
+    document.body.replaceChildren();
+    const why = "No Chrome, Edge or Brave was found, and Chrome for Testing is not installed.";
+    const told = await openCapabilities(capabilitiesHost({ runtime: { ...UNNAMED_RUNTIME, persistentBrowserKind: "unavailable", persistentBrowserNotice: why } }));
+    expect(signedIn(told)?.textContent).toBe(`No browser for signed-in sessions on Local. ${why}`);
+  });
+
+  it("says what is installed where that is not what the runtime is pinned to", async () => {
+    const host = capabilitiesHost({
+      runtime: { ...MISSING_RUNTIME, state: "revisionMismatch", installedPlaywrightVersion: "1.64.0", installedChromiumRevision: "1240" },
+      settings: { browserUse: "consensflow" },
+    });
+    const page = await openCapabilities(host);
+    expect(factOf(page, "Automation runtime")?.querySelector(".capability-runtime-pinned")?.textContent).toBe("Pinned to Playwright 1.66.0 (1.64.0 installed) · Chromium 1259 (1240 installed)");
+    expect(factOf(page, "Automation runtime")?.textContent).toContain("The browser installed on Local is not the revision this runtime is pinned to.");
+  });
+});
+
+describe("the preview's made-up host", () => {
+  it("keeps the choices it is given, installs its browser runtime when asked, and names the browser signed-in sessions run in", async () => {
+    vi.useFakeTimers();
+    const link = fixtureLink();
+    const viewOf = async (request: HostRequest) => {
+      const answer = await link.request(request);
+      if (answer.kind !== "hostCapabilities") throw new Error(`answered ${answer.kind}`);
+      return answer.view;
+    };
+    expect((await viewOf({ op: "hostCapabilitiesGet" })).settings).toEqual({ browserUse: "native", computerUse: "native", revision: 0 });
+    const saved = await viewOf({ op: "hostCapabilitiesSet", browser_use: "consensflow" });
+    expect(saved.settings).toEqual({ browserUse: "consensflow", computerUse: "native", revision: 1 });
+    // Not installed, and the host's to install: what picking ConsensFlow in the preview starts.
+    expect(saved.browserRuntime).toMatchObject({ state: "missingRuntime", canAutoProvision: true, detail: HOST_NOT_INSTALLED, persistentBrowserKind: "vendorSigned", persistentBrowserLabel: "Google Chrome", persistentBrowserNotice: VENDOR_NOTICE, disposableVerified: false });
+
+    const installing = viewOf({ op: "hostBrowserProvision" });
+    await vi.advanceTimersByTimeAsync(FIXTURE_PROVISION_MS);
+    const installed = await installing;
+    expect(installed.settings.browserUse).toBe("consensflow");
+    expect(installed.browserRuntime).toMatchObject({ state: "ready", canAutoProvision: false, installedPlaywrightVersion: "1.66.0", installedChromiumRevision: "1259", disposableVerified: true });
+    expect(installed.browserRuntime?.detail).toBeUndefined();
+    expect((await viewOf({ op: "hostCapabilitiesVerify" })).verifiedAtMs).toBeTypeOf("number");
+
+    const browser = await link.request({ op: "browserAuthStatus" });
+    expect(browser).toMatchObject({ kind: "browserAuth", session: { state: "idle", persistentBrowserKind: "vendorSigned", persistentBrowserLabel: "Google Chrome", persistentBrowserNotice: VENDOR_NOTICE } });
+  });
+});
+
 describe("CapabilitiesSection, by itself", () => {
   it("asks a host that does not know capability settings nothing", async () => {
     const host = capabilitiesHost();
@@ -634,5 +1165,23 @@ describe("CapabilitiesSection, by itself", () => {
     // A Verify is no save: closing does not wait for it.
     await press(button(page, "Verify"));
     expect(states).toEqual(["saving", "idle", "saving", "refused"]);
+  });
+
+  it("tells whoever drew it that a save is over before the install it starts, and nothing of the install", async () => {
+    const host = capabilitiesHost({ runtime: MISSING_RUNTIME });
+    const states: string[] = [];
+    const page = await mount(<CapabilitiesSection bridge={host.bridge} supported hostLabel="Local" onSaveState={(state) => states.push(state)} />);
+    const letGo = host.hold("hostBrowserProvision");
+    await press(option(page, "browserUse", "consensflow"));
+    expect(host.sent.at(-1)).toEqual({ op: "hostBrowserProvision" });
+    expect(states).toEqual(["saving", "idle"]);
+    letGo();
+    await settle();
+    expect(states).toEqual(["saving", "idle"]);
+    // Nor of an install asked for by its button.
+    host.become({ state: "failed", canAutoProvision: true });
+    await press(option(page, "computerUse", "consensflow"));
+    await press(button(page, "Repair runtime"));
+    expect(states).toEqual(["saving", "idle", "saving", "idle"]);
   });
 });

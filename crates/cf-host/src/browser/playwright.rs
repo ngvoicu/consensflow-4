@@ -1,19 +1,10 @@
-//! Swappable host-private Playwright library engine (`BCU-08`, `m-4556`).
+//! Swappable host-private Playwright library engine (`BCU-08`, `m-4556`, `m-5361`, `m-5423`).
 //!
-//! Zero dependency on personal Chrome profiles or user Playwright browser extensions:
-//! - Locates Node.js, CF4-provisioned Playwright library, and CF4-managed Chromium via read-only
-//!   filesystem checks (`probe_in_env`: zero network, zero OS prompts, zero tab inspection,
-//!   rejecting zero-byte/non-file executables).
-//! - Runs a real disposable `init` + `close` round-trip during `self_test_in_env` (bounded 5s
-//!   timeout + verified teardown) and computes a SHA-256 `runtime_fingerprint_in_env` over
-//!   Node, Playwright, Chromium, and the embedded adapter script.
-//! - Materializes the embedded `assets/browser-adapter.mjs` atomically (`0600` on Unix) inside
-//!   `<browser_root>/runtime/`.
-//! - Speaks strictly line-delimited JSON-RPC over private stdin/stdout pipes with non-blocking
-//!   out-of-band cancellation (`try_lock` on stdin!) and verified process-tree teardown.
-//! - Launches `BrowserLaunchMode::ManualOnly` directly on the managed Chromium executable with
-//!   ZERO Playwright driver, ZERO debugging pipes/ports, ZERO automation/capture flags, and
-//!   discarded stdio (`Stdio::null()`).
+//! Runtime/vendor discovery and `.cf4-browser-binding.json` live in [`super::discovery`];
+//! Choice B provisioning lives in [`super::provision`]. This module owns the single active
+//! [`PlaywrightLibraryEngine`] adapter, [`PipeBrowserSession`] (line-delimited JSON-RPC over
+//! private stdin/stdout pipes), and [`ManualBrowserSession`] (standalone sign-in browser with
+//! bounded overlapping in-memory stderr credential-store failure scanning).
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -22,25 +13,46 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ChildStdin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use cf_base::env::Env;
 use cf_proto::{
     BrowserAction, BrowserActionResult, BrowserDiagnosticKind, BrowserDiagnosticResult, BrowserFailureDiagnostics,
-    BrowserTarget,
+    BrowserRuntimeState, BrowserRuntimeStatusView, BrowserTarget, PersistentBrowserKind,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use super::auth::HOST_PROFILE_DIR;
+pub(crate) use super::discovery::verify_profile_binding_available;
+use super::discovery::{
+    build_clean_child_env, check_node_version, discover_system_vendor_browser, find_managed_chromium, find_npm_runner,
+    find_playwright_module, hash_file_meta, is_executable_file, is_nonempty_file, node_manual_prerequisite,
+    npm_manual_prerequisite, read_adjacent_package_version, read_expected_chromium_revision,
+    validate_profile_binding_with, write_profile_binding, DiscoveredRuntime, NodeIssue, NodeVersionCheck,
+    PersistentBrowserSelection, VENDOR_SIGNED_NOTICE,
+};
+#[cfg(test)]
+pub(crate) use super::discovery::{
+    build_npm_invocation, classify_linux_vendor_elf_path, find_npm_runner_for_platform, has_existing_profile_state,
+    parse_macos_codesign_output, parse_windows_authenticode_output, paths_refer_to_same_file,
+    verify_vendor_signed_browser, DiscoveredNpm,
+};
+pub use super::discovery::{
+    BrowserProfileBinding, VerifiedVendorBrowser, BROWSER_BINDING_FILE, CFT_PERSISTENT_LABEL, CFT_PERSISTENT_NOTICE,
+    MIN_NODE_MAJOR_VERSION,
+};
 use super::process::{
     check_tracked_child_clean_exit, ensure_private_dir, resolve_browser_root, spawn_tracked, stop_tracked_child,
     write_private_file_atomic, OwnedProcessKind, SpawnStdio, TrackedChild, TrackedSpawn,
 };
+use super::provision::provision_runtime_and_browser;
+pub use super::provision::PINNED_PLAYWRIGHT_VERSION;
 use super::sanitize::{sanitize_action_result, sanitize_diagnostic_result, sanitize_error_message, sanitize_text};
 use super::{
     BrowserEngine, BrowserEngineError, BrowserEngineProbe, BrowserLaunchMode, BrowserLaunchRequest,
-    BrowserShutdownState, CleanExitStatus, OwnedBrowserSession,
+    BrowserProvisionError, BrowserShutdownState, CleanExitStatus, OwnedBrowserSession, ProvisionLockGuard,
 };
 
 /// Host-private Playwright JSON-RPC adapter script embedded directly in `cf-host`.
@@ -61,6 +73,10 @@ const DIAGNOSE_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_RPC_LINE_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum stderr bytes buffered privately from an adapter child.
 const MAX_STDERR_BYTES: usize = 2048;
+/// Fixed chunk size for bounded overlapping stderr scanning in `ManualBrowserSession`.
+const MANUAL_STDERR_CHUNK_BYTES: usize = 4096;
+/// Per-line trailing overlap retained across chunk boundaries (exceeds longest failure signature).
+const MANUAL_STDERR_OVERLAP_BYTES: usize = 128;
 
 /// Optional overrides for [`PlaywrightLibraryEngine`], enabling deterministic offline testing
 /// without mutating process environment variables or downloading browsers.
@@ -69,52 +85,47 @@ pub struct PlaywrightEngineConfig {
     pub env_override: Option<Env>,
     pub browser_root_override: Option<PathBuf>,
     pub node_override: Option<PathBuf>,
+    pub npm_override: Option<PathBuf>,
+    #[cfg(test)]
     pub adapter_script_override: Option<PathBuf>,
     pub executable_override: Option<PathBuf>,
     pub playwright_module_override: Option<PathBuf>,
+    pub vendor_browser_override: Option<PathBuf>,
+    pub disable_vendor_discovery: bool,
+    pub provision_timeout_override: Option<Duration>,
     pub allow_no_sandbox: bool,
+    /// Test-only opt-in allowing offline tests to pair a synthetic `executable_override` path
+    /// without a matching `chromium-<rev>` directory or `browsers.json`.
+    #[cfg(test)]
+    pub skip_revision_check_for_tests: bool,
+    /// Test-only opt-in allowing offline tests to verify `VendorSigned` pairing using a mock
+    /// `vendor_browser_override` executable (never applies to production `CF4_BROWSER_VENDOR_BIN`).
+    #[cfg(test)]
+    pub trust_vendor_override_for_tests: bool,
 }
 
-/// Discovered local host-private runtime artifacts (strictly read-only, zero network/subprocesses).
-#[derive(Debug, Clone)]
-pub(crate) struct DiscoveredRuntime {
-    pub browser_root: PathBuf,
-    pub node_bin: Option<PathBuf>,
-    pub adapter_script_override: Option<PathBuf>,
-    pub playwright_module: Option<PathBuf>,
-    pub browser_executable: Option<PathBuf>,
-    pub browser_version: Option<String>,
-}
-
-/// Returns `true` iff `path` is an existing regular file with non-zero byte length.
-fn is_nonempty_file(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
-}
-
-/// Returns `true` iff `path` is an existing non-empty executable file (verifying Unix execute bits
-/// `mode & 0o111 != 0` so non-executable binaries fail `probe_in_env` and invalidate cached `Working`).
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
+#[cfg(test)]
+fn test_override_vendor_browser(path: &Path) -> VerifiedVendorBrowser {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    let label = if lower.contains("edge") || lower.contains("msedge") {
+        "Microsoft Edge"
+    } else if lower.contains("brave") {
+        "Brave Browser"
+    } else {
+        "Google Chrome"
     };
-    if !meta.is_file() || meta.len() == 0 {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        (meta.permissions().mode() & 0o111) != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    VerifiedVendorBrowser { label }
 }
 
-/// Swappable host-private Playwright library adapter (`BCU-08`, `m-4556`).
+/// Swappable host-private Playwright library adapter (`BCU-08`, `m-4556`, `m-5361`).
 #[derive(Debug, Default)]
 pub struct PlaywrightLibraryEngine {
     config: PlaywrightEngineConfig,
+    provisioning: Arc<AtomicBool>,
+    /// Stores `(runtime_fingerprint, sanitized_error)` from the most recent failed provision run
+    /// so `runtime_status_in_env` accurately reports `BrowserRuntimeState::Failed` until retry or
+    /// runtime change clears it.
+    last_provision_error: Arc<Mutex<Option<(String, String)>>>,
 }
 
 impl PlaywrightLibraryEngine {
@@ -123,16 +134,27 @@ impl PlaywrightLibraryEngine {
     }
 
     pub fn with_config(config: PlaywrightEngineConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            provisioning: Arc::new(AtomicBool::new(false)),
+            last_provision_error: Arc::new(Mutex::new(None)),
+        }
     }
 
-    /// Discovers local Node.js, CF4-provisioned Playwright library, and CF4-managed Chromium
-    /// executable strictly via read-only `env` + filesystem checks (zero network, zero OS prompts,
-    /// zero personal Chrome profiles, zero Playwright extension tokens, rejecting zero-byte files).
+    /// Discovers local Node.js (`>= 20`), `npm`, CF4-provisioned Playwright library + `browsers.json`
+    /// exact required Chromium revision, and CF4-managed Chromium executable.
     pub(crate) fn discover(&self, env: &Env) -> DiscoveredRuntime {
         let browser_root = resolve_browser_root(env, self.config.browser_root_override.as_deref());
 
-        let node_bin = self
+        #[cfg(test)]
+        let adapter_script_override = self
+            .config
+            .adapter_script_override
+            .clone()
+            .filter(|p| is_nonempty_file(p))
+            .or_else(|| env.path("CF4_BROWSER_ADAPTER_SCRIPT").filter(|p| is_nonempty_file(p)));
+
+        let raw_node_bin = self
             .config
             .node_override
             .clone()
@@ -140,12 +162,20 @@ impl PlaywrightLibraryEngine {
             .or_else(|| env.path("CF4_BROWSER_NODE").filter(|p| is_executable_file(p)))
             .or_else(|| crate::found::program(env, "node").filter(|p| is_executable_file(p)));
 
-        let adapter_script_override = self
-            .config
-            .adapter_script_override
-            .clone()
-            .filter(|p| is_nonempty_file(p))
-            .or_else(|| env.path("CF4_BROWSER_ADAPTER_SCRIPT").filter(|p| is_nonempty_file(p)));
+        let (node_bin, node_version, node_issue) = match raw_node_bin {
+            None => (None, None, Some(NodeIssue::Missing)),
+            #[cfg(test)]
+            Some(path) if adapter_script_override.is_some() => (Some(path), None, None),
+            Some(path) => match check_node_version(&path) {
+                NodeVersionCheck::Supported { raw } => (Some(path), Some(raw), None),
+                NodeVersionCheck::TooOld { raw } => {
+                    (None, Some(raw.clone()), Some(NodeIssue::TooOld { detected: raw }))
+                }
+                NodeVersionCheck::Invalid => (None, None, Some(NodeIssue::Invalid)),
+            },
+        };
+
+        let npm_runner = find_npm_runner(self.config.npm_override.as_deref(), node_bin.as_deref(), env);
 
         let playwright_module = self
             .config
@@ -155,22 +185,345 @@ impl PlaywrightLibraryEngine {
             .or_else(|| env.path("CF4_PLAYWRIGHT_MODULE").filter(|p| is_nonempty_file(p)))
             .or_else(|| find_playwright_module(&browser_root, env));
 
-        let (browser_executable, browser_version) =
-            find_managed_chromium(self.config.executable_override.as_deref(), &browser_root, env);
+        let installed_playwright_version = playwright_module.as_deref().and_then(read_adjacent_package_version);
+        let expected_chromium_revision = playwright_module.as_deref().and_then(read_expected_chromium_revision);
+
+        #[cfg(test)]
+        let skip_revision_check = self.config.skip_revision_check_for_tests;
+        #[cfg(not(test))]
+        let skip_revision_check = false;
+
+        let managed = find_managed_chromium(
+            self.config.executable_override.as_deref(),
+            &browser_root,
+            env,
+            playwright_module.is_some(),
+            expected_chromium_revision.as_deref(),
+            skip_revision_check,
+        );
 
         DiscoveredRuntime {
             browser_root,
             node_bin,
+            node_version,
+            node_issue,
+            npm_runner,
+            #[cfg(test)]
             adapter_script_override,
             playwright_module,
-            browser_executable,
-            browser_version,
+            installed_playwright_version,
+            expected_chromium_revision,
+            installed_chromium_revision: managed.installed_revision,
+            revision_mismatch: managed.revision_mismatch,
+            browser_executable: managed.executable,
+            browser_version: managed.browser_version,
         }
     }
 
     fn effective_allow_no_sandbox(&self, env: &Env) -> bool {
         self.config.allow_no_sandbox
             || env.text("CF4_BROWSER_ALLOW_NO_SANDBOX").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    }
+
+    fn effective_disable_vendor_discovery(&self, env: &Env) -> bool {
+        self.config.disable_vendor_discovery
+            || env
+                .text("CF4_BROWSER_DISABLE_VENDOR_DISCOVERY")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    }
+
+    fn verify_vendor_binary(&self, path: &Path) -> Option<VerifiedVendorBrowser> {
+        if !is_executable_file(path) {
+            return None;
+        }
+        #[cfg(test)]
+        if self.config.trust_vendor_override_for_tests {
+            if let Some(trusted) = &self.config.vendor_browser_override {
+                if paths_refer_to_same_file(path, trusted) {
+                    return Some(test_override_vendor_browser(path));
+                }
+            }
+        }
+        super::discovery::verify_vendor_signed_browser(path)
+    }
+
+    fn find_vendor_signed_browser(&self, env: &Env) -> Option<(PathBuf, &'static str)> {
+        if let Some(path) = &self.config.vendor_browser_override {
+            return self.verify_vendor_binary(path).map(|v| (path.clone(), v.label));
+        }
+        if let Some(path) = env.path("CF4_BROWSER_VENDOR_BIN") {
+            return is_executable_file(&path)
+                .then(|| super::discovery::verify_vendor_signed_browser(&path))
+                .flatten()
+                .map(|v| {
+                    let bound = std::fs::canonicalize(&path).unwrap_or(path);
+                    (bound, v.label)
+                });
+        }
+        if self.effective_disable_vendor_discovery(env) {
+            return None;
+        }
+        // Respect explicit Chromium executable overrides (e.g. offline test fixtures) without
+        // unexpectedly launching a system-installed browser binary.
+        if self.config.executable_override.is_some() || env.path("CF4_BROWSER_EXECUTABLE").is_some() {
+            return None;
+        }
+        discover_system_vendor_browser(env)
+    }
+
+    fn resolve_persistent_browser_for_status(&self, env: &Env, rt: &DiscoveredRuntime) -> PersistentBrowserSelection {
+        let profile_dir = rt.browser_root.join(HOST_PROFILE_DIR);
+        if profile_dir.is_dir() {
+            match validate_profile_binding_with(&rt.browser_root, &profile_dir, |p| self.verify_vendor_binary(p)) {
+                Ok(Some(binding)) => {
+                    let notice = match binding.kind {
+                        PersistentBrowserKind::VendorSigned => VENDOR_SIGNED_NOTICE,
+                        PersistentBrowserKind::CftTrustedOnly => CFT_PERSISTENT_NOTICE,
+                        PersistentBrowserKind::Unavailable => unreachable!(),
+                    };
+                    return PersistentBrowserSelection {
+                        kind: binding.kind,
+                        executable: Some(binding.executable_path),
+                        label: Some(binding.product_label),
+                        notice: Some(notice.to_owned()),
+                    };
+                }
+                Ok(None) => {}
+                Err(invalid) => {
+                    return PersistentBrowserSelection {
+                        kind: PersistentBrowserKind::Unavailable,
+                        executable: None,
+                        label: invalid.label,
+                        notice: Some(invalid.message),
+                    };
+                }
+            }
+        }
+
+        if let Some((path, label)) = self.find_vendor_signed_browser(env) {
+            return PersistentBrowserSelection {
+                kind: PersistentBrowserKind::VendorSigned,
+                executable: Some(path),
+                label: Some(label.to_owned()),
+                notice: Some(VENDOR_SIGNED_NOTICE.to_owned()),
+            };
+        }
+
+        if let Some(cft_path) = rt.browser_executable.as_ref() {
+            return PersistentBrowserSelection {
+                kind: PersistentBrowserKind::CftTrustedOnly,
+                executable: Some(cft_path.clone()),
+                label: Some(CFT_PERSISTENT_LABEL.to_owned()),
+                notice: Some(CFT_PERSISTENT_NOTICE.to_owned()),
+            };
+        }
+
+        PersistentBrowserSelection {
+            kind: PersistentBrowserKind::Unavailable,
+            executable: None,
+            label: None,
+            notice: None,
+        }
+    }
+
+    fn resolve_and_bind_persistent_executable(
+        &self,
+        env: &Env,
+        rt: &DiscoveredRuntime,
+        profile_dir: &Path,
+    ) -> Result<Option<PathBuf>, BrowserEngineError> {
+        match validate_profile_binding_with(&rt.browser_root, profile_dir, |p| self.verify_vendor_binary(p)) {
+            Ok(Some(binding)) => return Ok(Some(binding.executable_path)),
+            Ok(None) => {}
+            Err(invalid) => return Err(BrowserEngineError::Unavailable(invalid.message)),
+        }
+
+        let selected = if let Some((path, label)) = self.find_vendor_signed_browser(env) {
+            Some((PersistentBrowserKind::VendorSigned, path, label.to_owned()))
+        } else {
+            rt.browser_executable
+                .as_ref()
+                .map(|path| (PersistentBrowserKind::CftTrustedOnly, path.clone(), CFT_PERSISTENT_LABEL.to_owned()))
+        };
+
+        let Some((kind, executable_path, product_label)) = selected else {
+            return Ok(None);
+        };
+
+        ensure_private_dir(profile_dir).map_err(|e| {
+            BrowserEngineError::Internal(format!("failed to prepare persistent profile directory: {e}"))
+        })?;
+        let binding =
+            BrowserProfileBinding { version: 1, kind, executable_path: executable_path.clone(), product_label };
+        write_profile_binding(&rt.browser_root, profile_dir, &binding).map_err(BrowserEngineError::Internal)?;
+        Ok(Some(executable_path))
+    }
+
+    fn verify_profile_binding_available_inner(&self, browser_root: &Path, profile_dir: &Path) -> Result<(), String> {
+        validate_profile_binding_with(browser_root, profile_dir, |p| self.verify_vendor_binary(p))
+            .map(|_| ())
+            .map_err(|err| err.message)
+    }
+
+    fn runtime_status_in_env_inner(
+        &self,
+        env: &Env,
+        disposable_verified: bool,
+        ignore_provisioning_flag: bool,
+    ) -> BrowserRuntimeStatusView {
+        let rt = self.discover(env);
+        let persistent = self.resolve_persistent_browser_for_status(env, &rt);
+
+        let build = |state: BrowserRuntimeState,
+                     can_auto_provision: bool,
+                     verified: bool,
+                     manual_prerequisite: Option<String>,
+                     detail: Option<String>| BrowserRuntimeStatusView {
+            state,
+            can_auto_provision,
+            pinned_playwright_version: PINNED_PLAYWRIGHT_VERSION.to_owned(),
+            installed_playwright_version: rt.installed_playwright_version.clone(),
+            expected_chromium_revision: rt.expected_chromium_revision.clone(),
+            installed_chromium_revision: rt.installed_chromium_revision.clone(),
+            persistent_browser_kind: persistent.kind,
+            persistent_browser_label: persistent.label.clone(),
+            persistent_browser_notice: persistent.notice.clone(),
+            disposable_verified: verified,
+            manual_prerequisite,
+            detail,
+        };
+
+        if !ignore_provisioning_flag && self.provisioning.load(Ordering::SeqCst) {
+            return build(
+                BrowserRuntimeState::Provisioning,
+                false,
+                false,
+                None,
+                Some("Installing ConsensFlow's host-private browser runtime and Chrome for Testing.".to_owned()),
+            );
+        }
+
+        if let Some(failed_detail) = self.active_provision_failure(env) {
+            let can_retry = rt.node_bin.is_some() && rt.npm_runner.is_some();
+            let prereq = if rt.node_bin.is_none() {
+                Some(node_manual_prerequisite(rt.node_issue.as_ref()))
+            } else if rt.npm_runner.is_none() {
+                Some(npm_manual_prerequisite())
+            } else {
+                None
+            };
+            return build(BrowserRuntimeState::Failed, can_retry, false, prereq, Some(failed_detail));
+        }
+
+        if rt.test_adapter_script().is_some() && rt.node_bin.is_some() {
+            return build(BrowserRuntimeState::Ready, false, disposable_verified, None, None);
+        }
+
+        if rt.node_bin.is_none() {
+            let detail = match rt.node_issue.as_ref() {
+                Some(NodeIssue::TooOld { detected }) => format!(
+                    "Found Node.js {detected}, but ConsensFlow Browser Use requires Node.js {MIN_NODE_MAJOR_VERSION} or newer."
+                ),
+                _ => format!("Node.js {MIN_NODE_MAJOR_VERSION} or newer was not found on this host."),
+            };
+            return build(
+                BrowserRuntimeState::MissingNode,
+                false,
+                false,
+                Some(node_manual_prerequisite(rt.node_issue.as_ref())),
+                Some(detail),
+            );
+        }
+
+        if rt.playwright_module.is_some() && rt.browser_executable.is_some() && !rt.revision_mismatch {
+            return build(BrowserRuntimeState::Ready, false, disposable_verified, None, None);
+        }
+
+        if rt.revision_mismatch {
+            let can_auto = rt.npm_runner.is_some();
+            let prereq = if can_auto { None } else { Some(npm_manual_prerequisite()) };
+            return build(
+                BrowserRuntimeState::RevisionMismatch,
+                can_auto,
+                false,
+                prereq,
+                Some(revision_mismatch_detail(&rt)),
+            );
+        }
+
+        if rt.npm_runner.is_none() {
+            return build(
+                BrowserRuntimeState::MissingNpm,
+                false,
+                false,
+                Some(npm_manual_prerequisite()),
+                Some("npm was not found on this host alongside Node.js.".to_owned()),
+            );
+        }
+
+        if rt.playwright_module.is_none() {
+            return build(
+                BrowserRuntimeState::MissingRuntime,
+                true,
+                false,
+                None,
+                Some(
+                    "ConsensFlow's host-private browser runtime is not installed yet. Select Install runtime in Host Settings to install it automatically."
+                        .to_owned(),
+                ),
+            );
+        }
+
+        build(
+            BrowserRuntimeState::MissingBrowser,
+            true,
+            false,
+            None,
+            Some(
+                "ConsensFlow's managed Chrome for Testing binary is not installed yet. Select Install runtime in Host Settings to install it automatically."
+                    .to_owned(),
+            ),
+        )
+    }
+
+    fn record_provision_failure(&self, env: &Env, message: String) {
+        let fp = self.runtime_fingerprint_in_env(env);
+        let clean = sanitize_error_message(&message);
+        *self.last_provision_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((fp, clean));
+    }
+
+    fn active_provision_failure(&self, env: &Env) -> Option<String> {
+        let current_fp = self.runtime_fingerprint_in_env(env);
+        let mut guard = self.last_provision_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_ref() {
+            Some((failed_fp, msg)) if failed_fp == &current_fp => Some(msg.clone()),
+            Some(_) => {
+                *guard = None;
+                None
+            }
+            None => None,
+        }
+    }
+}
+
+fn revision_mismatch_detail(rt: &DiscoveredRuntime) -> String {
+    match rt.expected_chromium_revision.as_deref() {
+        Some(expected) => {
+            let installed = rt.installed_chromium_revision.as_deref().unwrap_or("unknown");
+            format!(
+                "Installed Chrome for Testing revision ({installed}) does not match expected revision ({expected}). Select Repair runtime in Host Settings to align the browser runtime."
+            )
+        }
+        None => "ConsensFlow's browser runtime metadata (browsers.json) is missing or unreadable. Select Repair runtime in Host Settings to align the browser runtime."
+            .to_owned(),
+    }
+}
+
+fn resolve_adapter_script(rt: &DiscoveredRuntime) -> Result<PathBuf, BrowserEngineError> {
+    match rt.test_adapter_script() {
+        Some(custom) => Ok(custom.to_path_buf()),
+        None => materialize_adapter_script(&rt.browser_root)
+            .map_err(|e| BrowserEngineError::Internal(format!("failed to materialize browser adapter script: {e}"))),
     }
 }
 
@@ -182,24 +535,25 @@ impl BrowserEngine for PlaywrightLibraryEngine {
 
     fn probe_in_env(&self, env: &Env) -> BrowserEngineProbe {
         let rt = self.discover(env);
-        let runtime_dir = rt.browser_root.join("runtime");
 
-        let Some(_node) = rt.node_bin else {
+        if rt.node_bin.is_none() {
+            let detail = match rt.node_issue {
+                Some(NodeIssue::TooOld { ref detected }) => format!(
+                    "Found Node.js {detected}, but ConsensFlow Browser Use requires Node.js {MIN_NODE_MAJOR_VERSION} or newer."
+                ),
+                _ => format!(
+                    "Node.js (>={MIN_NODE_MAJOR_VERSION}) was not found on this host (or binary is not usable). Install Node.js {MIN_NODE_MAJOR_VERSION} or newer."
+                ),
+            };
             return BrowserEngineProbe {
                 available: false,
                 engine_name: ENGINE_NAME.to_owned(),
                 browser_version: rt.browser_version,
-                detail: Some(format!(
-                    "Node.js (>=20) was not found on this host (or binary is empty). Install Node.js and provision the CF4 browser runtime under {}.",
-                    runtime_dir.display()
-                )),
+                detail: Some(detail),
             };
-        };
+        }
 
-        // When a host/test explicitly configures a custom host-private adapter script
-        // (`CF4_BROWSER_ADAPTER_SCRIPT` or `adapter_script_override`), only the runner + script
-        // are required for adapter availability.
-        if rt.adapter_script_override.is_some() {
+        if rt.test_adapter_script().is_some() {
             return BrowserEngineProbe {
                 available: true,
                 engine_name: ENGINE_NAME.to_owned(),
@@ -213,11 +567,19 @@ impl BrowserEngine for PlaywrightLibraryEngine {
                 available: false,
                 engine_name: ENGINE_NAME.to_owned(),
                 browser_version: rt.browser_version,
-                detail: Some(format!(
-                    "CF4-provisioned Playwright library was not found under {}. Run: npm --prefix {} install --no-save playwright-core",
-                    runtime_dir.display(),
-                    runtime_dir.display()
-                )),
+                detail: Some(
+                    "CF4-provisioned Playwright library was not found on this host. Set up Browser Use from Host Settings."
+                        .to_owned(),
+                ),
+            };
+        }
+
+        if rt.revision_mismatch {
+            return BrowserEngineProbe {
+                available: false,
+                engine_name: ENGINE_NAME.to_owned(),
+                browser_version: None,
+                detail: Some(revision_mismatch_detail(&rt)),
             };
         }
 
@@ -226,10 +588,10 @@ impl BrowserEngine for PlaywrightLibraryEngine {
                 available: false,
                 engine_name: ENGINE_NAME.to_owned(),
                 browser_version: None,
-                detail: Some(format!(
-                    "CF4-managed Chromium binary was not found (personal Chrome is intentionally not used). Run: {} install chromium",
-                    runtime_dir.join("node_modules").join(".bin").join("playwright-core").display()
-                )),
+                detail: Some(
+                    "CF4-managed Chromium browser binary was not found on this host (personal Chrome profiles are intentionally never used). Set up Browser Use from Host Settings."
+                        .to_owned(),
+                ),
             };
         }
 
@@ -238,6 +600,71 @@ impl BrowserEngine for PlaywrightLibraryEngine {
             engine_name: ENGINE_NAME.to_owned(),
             browser_version: rt.browser_version,
             detail: None,
+        }
+    }
+
+    fn runtime_status_in_env(&self, env: &Env, disposable_verified: bool) -> BrowserRuntimeStatusView {
+        self.runtime_status_in_env_inner(env, disposable_verified, false)
+    }
+
+    fn runtime_status_after_provision(
+        &self,
+        env: &Env,
+        disposable_verified: bool,
+        guard: &ProvisionLockGuard,
+    ) -> BrowserRuntimeStatusView {
+        self.runtime_status_in_env_inner(env, disposable_verified, guard.holds(&self.provisioning))
+    }
+
+    fn requires_initialized_profile_storage(&self) -> bool {
+        true
+    }
+
+    fn verify_profile_binding_available(&self, browser_root: &Path, profile_dir: &Path) -> Result<(), String> {
+        self.verify_profile_binding_available_inner(browser_root, profile_dir)
+    }
+
+    fn acquire_provision_lock(&self) -> Result<ProvisionLockGuard, BrowserProvisionError> {
+        if self.provisioning.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            return Err(BrowserProvisionError::Busy(
+                "browser runtime setup is already running on this host".to_owned(),
+            ));
+        }
+        Ok(ProvisionLockGuard::new(Arc::clone(&self.provisioning)))
+    }
+
+    fn provision_in_env_locked(
+        &self,
+        env: &Env,
+        guard: &ProvisionLockGuard,
+    ) -> Result<BrowserEngineProbe, BrowserProvisionError> {
+        let _local_guard = if guard.holds(&self.provisioning) { None } else { Some(self.acquire_provision_lock()?) };
+
+        // Clear previous failure before starting a fresh attempt.
+        *self.last_provision_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let rt = self.discover(env);
+        if let Err(err) = provision_runtime_and_browser(
+            &rt,
+            self.config.playwright_module_override.as_deref(),
+            env,
+            self.config.provision_timeout_override,
+        ) {
+            if let BrowserProvisionError::Failed(ref msg) = err {
+                self.record_provision_failure(env, msg.clone());
+            }
+            return Err(err);
+        }
+
+        // Step 3: Run a real disposable `self_test_in_env` before declaring success.
+        let probe = self.self_test_in_env(env);
+        if probe.available {
+            *self.last_provision_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            Ok(probe)
+        } else {
+            let msg = probe.detail.unwrap_or_else(|| "browser runtime self-test failed after provisioning".to_owned());
+            self.record_provision_failure(env, msg.clone());
+            Err(BrowserProvisionError::Failed(msg))
         }
     }
 
@@ -250,7 +677,7 @@ impl BrowserEngine for PlaywrightLibraryEngine {
             return probe;
         }
         let rt = self.discover(env);
-        let Some(node_bin) = rt.node_bin else {
+        let Some(ref node_bin) = rt.node_bin else {
             return BrowserEngineProbe {
                 available: false,
                 engine_name: ENGINE_NAME.to_owned(),
@@ -258,19 +685,16 @@ impl BrowserEngine for PlaywrightLibraryEngine {
                 detail: Some("Node.js runtime disappeared before self-test".to_owned()),
             };
         };
-        let script_path = match rt.adapter_script_override {
-            Some(custom) => custom,
-            None => match materialize_adapter_script(&rt.browser_root) {
-                Ok(p) => p,
-                Err(err) => {
-                    return BrowserEngineProbe {
-                        available: false,
-                        engine_name: ENGINE_NAME.to_owned(),
-                        browser_version: probe.browser_version,
-                        detail: Some(format!("failed to materialize browser adapter script: {err}")),
-                    };
-                }
-            },
+        let script_path = match resolve_adapter_script(&rt) {
+            Ok(p) => p,
+            Err(err) => {
+                return BrowserEngineProbe {
+                    available: false,
+                    engine_name: ENGINE_NAME.to_owned(),
+                    browser_version: probe.browser_version,
+                    detail: Some(sanitize_error_message(&err.to_string())),
+                };
+            }
         };
         let launch = BrowserLaunchRequest {
             mode: BrowserLaunchMode::Disposable,
@@ -280,7 +704,7 @@ impl BrowserEngine for PlaywrightLibraryEngine {
         };
         let allow_no_sandbox = self.effective_allow_no_sandbox(env);
         let session = match PipeBrowserSession::spawn_with_timeout(
-            &node_bin,
+            node_bin,
             &script_path,
             rt.playwright_module.as_deref(),
             rt.browser_executable.as_deref(),
@@ -321,24 +745,33 @@ impl BrowserEngine for PlaywrightLibraryEngine {
     }
 
     /// Computes a stable SHA-256 fingerprint over resolved Node, Playwright module/version,
-    /// managed Chromium binary, optional adapter override, and embedded `browser-adapter.mjs`.
+    /// `browsers.json` expected revision, managed Chromium binary, optional adapter override,
+    /// and embedded `browser-adapter.mjs`.
     fn runtime_fingerprint_in_env(&self, env: &Env) -> String {
         let rt = self.discover(env);
         let mut hasher = Sha256::new();
-        hasher.update(b"cf4-browser-rt-v1\n");
+        hasher.update(b"cf4-browser-rt-v2\n");
         hasher.update(b"adapter:");
         hasher.update(ADAPTER_SCRIPT_SOURCE.as_bytes());
         hasher.update(b"\n");
 
         hash_file_meta(&mut hasher, "node", rt.node_bin.as_deref());
-        hash_file_meta(&mut hasher, "override-script", rt.adapter_script_override.as_deref());
+        if let Some(nv) = &rt.node_version {
+            hasher.update(b"node-version:");
+            hasher.update(nv.as_bytes());
+            hasher.update(b"\n");
+        }
+        hash_file_meta(&mut hasher, "override-script", rt.test_adapter_script());
         hash_file_meta(&mut hasher, "playwright", rt.playwright_module.as_deref());
-        if let Some(pw) = rt.playwright_module.as_deref() {
-            if let Some(pkg_ver) = read_adjacent_package_version(pw) {
-                hasher.update(b"playwright-version:");
-                hasher.update(pkg_ver.as_bytes());
-                hasher.update(b"\n");
-            }
+        if let Some(pkg_ver) = &rt.installed_playwright_version {
+            hasher.update(b"playwright-version:");
+            hasher.update(pkg_ver.as_bytes());
+            hasher.update(b"\n");
+        }
+        if let Some(exp_rev) = &rt.expected_chromium_revision {
+            hasher.update(b"expected-chromium-rev:");
+            hasher.update(exp_rev.as_bytes());
+            hasher.update(b"\n");
         }
         hash_file_meta(&mut hasher, "chromium", rt.browser_executable.as_deref());
         if let Some(ver) = &rt.browser_version {
@@ -353,6 +786,42 @@ impl BrowserEngine for PlaywrightLibraryEngine {
             let _ = write!(&mut hex, "{b:02x}");
         }
         hex
+    }
+
+    fn persistent_browser_disclosure_in_env(
+        &self,
+        env: &Env,
+    ) -> (Option<PersistentBrowserKind>, Option<String>, Option<String>) {
+        let rt = self.discover(env);
+        let persistent = self.resolve_persistent_browser_for_status(env, &rt);
+        (Some(persistent.kind), persistent.label, persistent.notice)
+    }
+
+    fn persistent_runtime_ready_in_env(&self, env: &Env) -> Result<(), String> {
+        let rt = self.discover(env);
+        if rt.node_bin.is_none() {
+            return Err(self
+                .probe_in_env(env)
+                .detail
+                .unwrap_or_else(|| format!("Node.js (>={MIN_NODE_MAJOR_VERSION}) was not found on this host.")));
+        }
+        if rt.test_adapter_script().is_some() {
+            return Ok(());
+        }
+        if rt.playwright_module.is_none() {
+            return Err(
+                "CF4-provisioned Playwright library was not found on this host. Set up Browser Use from Host Settings."
+                    .to_owned(),
+            );
+        }
+        let persistent = self.resolve_persistent_browser_for_status(env, &rt);
+        if persistent.executable.is_some() {
+            return Ok(());
+        }
+        Err(persistent.notice.unwrap_or_else(|| {
+            "No supported browser binary is installed on this host. Install Chrome, Edge, or Brave, or set up Browser Use from Host Settings."
+                .to_owned()
+        }))
     }
 
     fn start(&self, launch: BrowserLaunchRequest) -> Result<Box<dyn OwnedBrowserSession>, BrowserEngineError> {
@@ -371,16 +840,19 @@ impl BrowserEngine for PlaywrightLibraryEngine {
 
         match launch.mode {
             BrowserLaunchMode::ManualOnly => {
-                let executable = rt.browser_executable.ok_or_else(|| {
-                    BrowserEngineError::Unavailable(
-                        "CF4-managed Chromium binary is not installed on this host (personal Chrome is intentionally not used)".to_owned(),
-                    )
-                })?;
                 let profile_dir = launch.profile_dir.ok_or_else(|| {
                     BrowserEngineError::Refused(
                         "manual sign-in requires a host-managed persistent profile directory".to_owned(),
                     )
                 })?;
+                let executable = self
+                    .resolve_and_bind_persistent_executable(env, &rt, &profile_dir)?
+                    .ok_or_else(|| {
+                        BrowserEngineError::Unavailable(
+                            "no supported persistent browser binary is installed on this host (install Chrome, Edge, or Brave, or set up ConsensFlow Browser Use)"
+                                .to_owned(),
+                        )
+                    })?;
                 let session = ManualBrowserSession::spawn(
                     &executable,
                     &profile_dir,
@@ -392,7 +864,8 @@ impl BrowserEngine for PlaywrightLibraryEngine {
                 )?;
                 Ok(Box::new(session))
             }
-            BrowserLaunchMode::Disposable | BrowserLaunchMode::ControlledPersistent => {
+            BrowserLaunchMode::Disposable => {
+                // Disposable (`Verify` & `Isolated`) ALWAYS uses CF4-managed revision-matched CfT.
                 let probe = self.probe_in_env(env);
                 if !probe.available {
                     return Err(BrowserEngineError::Unavailable(
@@ -401,13 +874,9 @@ impl BrowserEngine for PlaywrightLibraryEngine {
                 }
                 let node_bin = rt
                     .node_bin
+                    .clone()
                     .ok_or_else(|| BrowserEngineError::Unavailable("Node.js runtime not found".to_owned()))?;
-                let script_path = match rt.adapter_script_override {
-                    Some(custom) => custom,
-                    None => materialize_adapter_script(&rt.browser_root).map_err(|e| {
-                        BrowserEngineError::Internal(format!("failed to materialize browser adapter script: {e}"))
-                    })?,
-                };
+                let script_path = resolve_adapter_script(&rt)?;
                 let session = PipeBrowserSession::spawn_with_timeout(
                     &node_bin,
                     &script_path,
@@ -421,48 +890,44 @@ impl BrowserEngine for PlaywrightLibraryEngine {
                 )?;
                 Ok(Box::new(session))
             }
-        }
-    }
-}
-
-fn hash_file_meta(hasher: &mut Sha256, label: &str, path: Option<&Path>) {
-    hasher.update(label.as_bytes());
-    hasher.update(b":");
-    match path {
-        Some(p) => {
-            hasher.update(p.to_string_lossy().as_bytes());
-            if let Ok(meta) = std::fs::metadata(p) {
-                hasher.update(b"|len=");
-                hasher.update(meta.len().to_le_bytes());
-                if let Ok(mtime) =
-                    meta.modified().and_then(|t| t.duration_since(UNIX_EPOCH).map_err(std::io::Error::other))
-                {
-                    hasher.update(b"|mtime=");
-                    hasher.update(mtime.as_nanos().to_le_bytes());
+            BrowserLaunchMode::ControlledPersistent => {
+                let profile_dir = launch.profile_dir.as_deref().ok_or_else(|| {
+                    BrowserEngineError::Refused(
+                        "controlled persistent browser requires a host-managed persistent profile directory".to_owned(),
+                    )
+                })?;
+                let node_bin = rt.node_bin.clone().ok_or_else(|| {
+                    BrowserEngineError::Unavailable(format!(
+                        "Node.js (>={MIN_NODE_MAJOR_VERSION}) runtime not found on this host"
+                    ))
+                })?;
+                if rt.test_adapter_script().is_none() && rt.playwright_module.is_none() {
+                    return Err(BrowserEngineError::Unavailable(
+                        "CF4-provisioned Playwright library was not found on this host".to_owned(),
+                    ));
                 }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    let exec_bits = meta.permissions().mode() & 0o111;
-                    hasher.update(b"|exec=");
-                    hasher.update(exec_bits.to_le_bytes());
+                let persistent_executable = self.resolve_and_bind_persistent_executable(env, &rt, profile_dir)?;
+                if rt.test_adapter_script().is_none() && persistent_executable.is_none() {
+                    return Err(BrowserEngineError::Unavailable(
+                        "no supported persistent browser binary is installed on this host".to_owned(),
+                    ));
                 }
-                #[cfg(not(unix))]
-                {
-                    hasher.update(if is_executable_file(p) { b"|exec=1" } else { b"|exec=0" });
-                }
+                let script_path = resolve_adapter_script(&rt)?;
+                let session = PipeBrowserSession::spawn_with_timeout(
+                    &node_bin,
+                    &script_path,
+                    rt.playwright_module.as_deref(),
+                    persistent_executable.as_deref(),
+                    &rt.browser_root,
+                    &launch,
+                    env,
+                    allow_no_sandbox,
+                    INIT_TIMEOUT,
+                )?;
+                Ok(Box::new(session))
             }
         }
-        None => hasher.update(b"missing"),
     }
-    hasher.update(b"\n");
-}
-
-fn read_adjacent_package_version(entry_file: &Path) -> Option<String> {
-    let pkg_json = entry_file.parent()?.join("package.json");
-    let raw = std::fs::read_to_string(pkg_json).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    val.get("version").and_then(serde_json::Value::as_str).map(str::to_owned)
 }
 
 /// Atomically writes the embedded `browser-adapter.mjs` with `0600` permissions (Unix) inside
@@ -479,180 +944,6 @@ pub fn materialize_adapter_script(browser_root: &Path) -> std::io::Result<PathBu
         write_private_file_atomic(&script_path, ADAPTER_SCRIPT_SOURCE.as_bytes())?;
     }
     Ok(script_path)
-}
-
-fn find_playwright_module(browser_root: &Path, env: &Env) -> Option<PathBuf> {
-    let mut roots = vec![browser_root.join("runtime")];
-    if let Some(cf_home) = env.cf_home() {
-        let alt = cf_home.join("runtime").join("browser");
-        if !roots.contains(&alt) {
-            roots.push(alt);
-        }
-    }
-    for root in roots {
-        let nm = root.join("node_modules");
-        for pkg in ["playwright-core", "playwright"] {
-            for entry in ["index.mjs", "index.js"] {
-                let candidate = nm.join(pkg).join(entry);
-                if is_nonempty_file(&candidate) {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn find_managed_chromium(
-    override_exec: Option<&Path>,
-    browser_root: &Path,
-    env: &Env,
-) -> (Option<PathBuf>, Option<String>) {
-    if let Some(path) = override_exec.filter(|p| is_executable_file(p)) {
-        return (Some(path.to_path_buf()), extract_version_hint(path));
-    }
-    if let Some(path) = env.path("CF4_BROWSER_EXECUTABLE").filter(|p| is_executable_file(p)) {
-        return (Some(path.clone()), extract_version_hint(&path));
-    }
-
-    // Search strictly CF4-managed browser dirs and Playwright browser caches (NEVER personal Chrome!).
-    let mut cache_dirs = vec![browser_root.join("browsers"), browser_root.join("chromium")];
-    if let Some(pw_path) = env.path("PLAYWRIGHT_BROWSERS_PATH").filter(|p| p.as_os_str() != "0") {
-        cache_dirs.push(pw_path);
-    }
-    if let Some(home) = env.user_home() {
-        if cfg!(target_os = "macos") {
-            cache_dirs.push(home.join("Library").join("Caches").join("ms-playwright"));
-        } else if cfg!(target_os = "linux") {
-            if let Some(xdg) = env.path("XDG_CACHE_HOME") {
-                cache_dirs.push(xdg.join("ms-playwright"));
-            }
-            cache_dirs.push(home.join(".cache").join("ms-playwright"));
-        } else if cfg!(windows) {
-            if let Some(local) = env.path("LOCALAPPDATA") {
-                cache_dirs.push(local.join("ms-playwright"));
-            }
-        }
-    }
-
-    for dir in cache_dirs {
-        if let Some(found) = scan_playwright_chromium_cache(&dir) {
-            let ver = extract_version_hint(&found);
-            return (Some(found), ver);
-        }
-    }
-
-    (None, None)
-}
-
-fn scan_playwright_chromium_cache(dir: &Path) -> Option<PathBuf> {
-    if !dir.is_dir() {
-        return None;
-    }
-    if let Some(direct) = chromium_binary_in_dir(dir) {
-        return Some(direct);
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return None;
-    };
-    let mut candidates: Vec<(u64, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else { continue };
-        // Full Chromium builds only (skip headless_shell so standalone manual login & controlled
-        // runs always share the exact same full executable per `eval-bcu-04b`).
-        if let Some(rev_str) = name_str.strip_prefix("chromium-") {
-            if let Ok(rev) = rev_str.parse::<u64>() {
-                if let Some(bin) = chromium_binary_in_dir(&entry.path()) {
-                    candidates.push((rev, bin));
-                }
-            }
-        }
-    }
-    candidates.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-    candidates.into_iter().next().map(|(_, p)| p)
-}
-
-fn chromium_binary_in_dir(dir: &Path) -> Option<PathBuf> {
-    let rels: &[&[&str]] = if cfg!(target_os = "macos") {
-        &[
-            &["chrome-mac-arm64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"],
-            &["chrome-mac", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"],
-            &["chrome-mac-arm64", "Chromium.app", "Contents", "MacOS", "Chromium"],
-            &["chrome-mac", "Chromium.app", "Contents", "MacOS", "Chromium"],
-        ]
-    } else if cfg!(target_os = "linux") {
-        &[&["chrome-linux64", "chrome"], &["chrome-linux", "chrome"], &["chrome-linux-arm64", "chrome"]]
-    } else if cfg!(windows) {
-        &[&["chrome-win64", "chrome.exe"], &["chrome-win", "chrome.exe"]]
-    } else {
-        &[]
-    };
-
-    for parts in rels {
-        let candidate = parts.iter().fold(dir.to_path_buf(), |acc, p| acc.join(p));
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-fn extract_version_hint(executable: &Path) -> Option<String> {
-    for ancestor in executable.ancestors().take(6) {
-        if let Some(name) = ancestor.file_name().and_then(std::ffi::OsStr::to_str) {
-            if let Some(rev) = name.strip_prefix("chromium-") {
-                if !rev.is_empty() {
-                    return Some(format!("chromium-rev-{rev}"));
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Builds a sanitized child environment stripped of personal Playwright extension tokens and CF4
-/// member grants/board socket variables.
-fn build_clean_child_env(env: &Env, temp_dir: Option<&Path>, display: Option<&str>) -> Vec<(OsString, OsString)> {
-    const STRIPPED_KEYS: &[&str] = &[
-        "PLAYWRIGHT_MCP_EXTENSION_TOKEN",
-        "CF4_MEMBER",
-        "CF4_GRANT",
-        "CF4_SOCKET",
-        "CF4_SOCK",
-        "CF4_PROJECT",
-        "CF4_TASK",
-        "CF4_ROLE",
-        "CF4_CHANNEL",
-        "CF4_HOST",
-    ];
-    let mut pairs: Vec<(OsString, OsString)> = Vec::new();
-    for (k, v) in env.iter() {
-        let Some(k_str) = k.to_str() else { continue };
-        if STRIPPED_KEYS.iter().any(|s| s.eq_ignore_ascii_case(k_str)) {
-            continue;
-        }
-        if display.is_some() && (k_str == "DISPLAY" || k_str == "WAYLAND_DISPLAY") {
-            continue;
-        }
-        if temp_dir.is_some() && (k_str == "TMPDIR" || k_str == "TEMP" || k_str == "TMP") {
-            continue;
-        }
-        if k_str.eq_ignore_ascii_case("PATH") {
-            continue;
-        }
-        pairs.push((k.to_os_string(), v.to_os_string()));
-    }
-    pairs.push((OsString::from("PATH"), crate::found::programs_path(env)));
-    if let Some(tmp) = temp_dir {
-        pairs.push((OsString::from("TMPDIR"), tmp.as_os_str().to_os_string()));
-        pairs.push((OsString::from("TEMP"), tmp.as_os_str().to_os_string()));
-        pairs.push((OsString::from("TMP"), tmp.as_os_str().to_os_string()));
-    }
-    if let Some(disp) = display {
-        pairs.push((OsString::from("DISPLAY"), OsString::from(disp)));
-    }
-    pairs
 }
 
 // ---------------------------------------------------------------------------
@@ -1096,17 +1387,210 @@ impl Drop for PipeBrowserSession {
 // Standalone Manual Sign-In Browser (`ManualBrowserSession`)
 // ---------------------------------------------------------------------------
 
+const CREDENTIAL_STORE_DEFINITE_FAILURES: &[&[u8]] = &[
+    b"encryption is not available",
+    b"keychain not found",
+    b"errsecnosuchkeychain",
+    b"errsecinteractionnotallowed",
+    b"errsecauthfailed",
+    b"failed to initialize keychain",
+    b"cannot access keychain",
+    b"failed to initialize password store",
+    b"password store failed",
+    b"password-store failed",
+    b"secret service is not available",
+    b"failed to connect to secret service",
+    b"failed to unlock secret service",
+    b"cryptprotectdata failed",
+    b"cryptunprotectdata failed",
+    b"failed to initialize os_crypt",
+    b"os_crypt initialization failed",
+    b"os_crypt_failed",
+    b"key storage initialization failed",
+];
+
+const CREDENTIAL_STORE_SUBSYSTEMS: &[&[u8]] = &[
+    b"os_crypt",
+    b"oscrypt",
+    b"keychain",
+    b"secret service",
+    b"org.freedesktop.secrets",
+    b"gnome-keyring",
+    b"gnome keyring",
+    b"kwallet",
+    b"password store",
+    b"password-store",
+    b"dpapi",
+];
+
+const CREDENTIAL_STORE_FAILURE_WORDS: &[&[u8]] = &[
+    b"fail",
+    b"error",
+    b"unavailable",
+    b"denied",
+    b"cannot",
+    b"could not",
+    b"unable",
+    b"locked",
+    b"not found",
+    b"not available",
+    b"rejected",
+    b"refused",
+    b"no such",
+];
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let first = needle[0];
+    let mut pos = 0;
+    let last_start = haystack.len() - needle.len();
+    while pos <= last_start {
+        if let Some(rel) = haystack[pos..=last_start].iter().position(|&b| b == first) {
+            let start = pos + rel;
+            if &haystack[start..start + needle.len()] == needle {
+                return true;
+            }
+            pos = start + 1;
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+/// Scans one Chromium stderr line strictly in-memory for known OS credential-store / OSCrypt
+/// initialization failures (`m-5361` E). Raw stderr text is NEVER stored, returned, or logged.
+#[cfg(test)]
+pub(crate) fn stderr_line_indicates_credential_store_failure(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    if CREDENTIAL_STORE_DEFINITE_FAILURES.iter().any(|needle| contains_subslice(bytes, needle)) {
+        return true;
+    }
+    CREDENTIAL_STORE_SUBSYSTEMS.iter().any(|sub| contains_subslice(bytes, sub))
+        && CREDENTIAL_STORE_FAILURE_WORDS.iter().any(|w| contains_subslice(bytes, w))
+}
+
+/// Scans `reader` using bounded overlapping chunk windows (constant memory, ZERO unscanned tail
+/// on arbitrarily long lines) and flips `failed` if any line matches a Chromium OS credential-store
+/// failure signature. Zeroes all scratch buffers before returning; returns `true` iff clean EOF
+/// was reached with zero I/O errors.
+pub(crate) fn scan_manual_stderr_stream<R: std::io::Read>(mut reader: R, failed: &AtomicBool) -> bool {
+    let mut chunk = [0u8; MANUAL_STDERR_CHUNK_BYTES];
+    let mut overlap: Vec<u8> = Vec::with_capacity(MANUAL_STDERR_OVERLAP_BYTES);
+    let mut window: Vec<u8> = Vec::with_capacity(MANUAL_STDERR_OVERLAP_BYTES + MANUAL_STDERR_CHUNK_BYTES);
+    let mut line_saw_subsystem = false;
+    let mut line_saw_failure = false;
+
+    let reached_eof = loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break true,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break false,
+            Ok(n) => {
+                let mut rest = &chunk[..n];
+                while !rest.is_empty() {
+                    let (segment, ended_with_nl) = match rest.iter().position(|&b| b == b'\n') {
+                        Some(pos) => {
+                            let seg = &rest[..pos];
+                            rest = &rest[pos + 1..];
+                            (seg, true)
+                        }
+                        None => {
+                            let seg = rest;
+                            rest = &[];
+                            (seg, false)
+                        }
+                    };
+
+                    if !failed.load(Ordering::Relaxed) {
+                        window.clear();
+                        window.extend_from_slice(&overlap);
+                        window.extend_from_slice(segment);
+                        window.make_ascii_lowercase();
+
+                        if CREDENTIAL_STORE_DEFINITE_FAILURES.iter().any(|p| contains_subslice(&window, p)) {
+                            failed.store(true, Ordering::SeqCst);
+                        } else {
+                            if !line_saw_subsystem
+                                && CREDENTIAL_STORE_SUBSYSTEMS.iter().any(|s| contains_subslice(&window, s))
+                            {
+                                line_saw_subsystem = true;
+                            }
+                            if !line_saw_failure
+                                && CREDENTIAL_STORE_FAILURE_WORDS.iter().any(|w| contains_subslice(&window, w))
+                            {
+                                line_saw_failure = true;
+                            }
+                            if line_saw_subsystem && line_saw_failure {
+                                failed.store(true, Ordering::SeqCst);
+                            }
+                        }
+
+                        overlap.fill(0);
+                        overlap.clear();
+                        if ended_with_nl {
+                            line_saw_subsystem = false;
+                            line_saw_failure = false;
+                        } else if !failed.load(Ordering::Relaxed) {
+                            let keep_from = window.len().saturating_sub(MANUAL_STDERR_OVERLAP_BYTES);
+                            overlap.extend_from_slice(&window[keep_from..]);
+                        }
+                        window.fill(0);
+                        window.clear();
+                    } else if ended_with_nl {
+                        overlap.fill(0);
+                        overlap.clear();
+                        line_saw_subsystem = false;
+                        line_saw_failure = false;
+                    }
+                }
+                chunk.fill(0);
+            }
+        }
+    };
+
+    chunk.fill(0);
+    overlap.fill(0);
+    overlap.clear();
+    window.fill(0);
+    window.clear();
+    reached_eof
+}
+
 /// Standalone CF4-managed browser launched directly for owner manual sign-in (`eval-bcu-04b`).
 ///
-/// Zero Playwright driver, zero debugging pipe/port, zero automation/capture/tracing, stdio
-/// discarded. Refuses all `perform` and `diagnose` calls by construction.
+/// Zero Playwright driver, zero debugging pipe/port, zero automation/capture/tracing; stdin/stdout
+/// discarded and stderr scanned strictly in-memory for static credential-store failure signatures
+/// into a single boolean flag (never storing, returning, or logging raw stderr). Refuses all
+/// `perform` and `diagnose` calls by construction.
 pub struct ManualBrowserSession {
     child: Mutex<Option<TrackedChild>>,
     closed: AtomicBool,
     clean_exited: AtomicBool,
+    credential_store_failed: Arc<AtomicBool>,
+    scan_incomplete: Arc<AtomicBool>,
+    stderr_eof: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl ManualBrowserSession {
+    #[cfg(test)]
+    pub(crate) fn for_scan_state_test(credential_store_failed: bool, scan_incomplete: bool, stderr_eof: bool) -> Self {
+        Self {
+            child: Mutex::new(None),
+            closed: AtomicBool::new(false),
+            clean_exited: AtomicBool::new(false),
+            credential_store_failed: Arc::new(AtomicBool::new(credential_store_failed)),
+            scan_incomplete: Arc::new(AtomicBool::new(scan_incomplete)),
+            stderr_eof: Arc::new((Mutex::new(stderr_eof), Condvar::new())),
+        }
+    }
+
     fn spawn(
         executable: &Path,
         profile_dir: &Path,
@@ -1137,14 +1621,14 @@ impl ManualBrowserSession {
 
         let child_env = build_clean_child_env(env, None, display);
 
-        let tracked = spawn_tracked(TrackedSpawn {
+        let mut tracked = spawn_tracked(TrackedSpawn {
             kind: OwnedProcessKind::ManualBrowser,
             program: executable.to_path_buf(),
             args,
             cwd: None,
             env: child_env,
             clear_env: true,
-            stdio: SpawnStdio::NullAll,
+            stdio: SpawnStdio::NullInOutPipedErr,
             hide_window: false,
             browser_root: browser_root.to_path_buf(),
             // NEVER set `owned_temp_root` to `profile_dir`: crash reconciliation must preserve profiles!
@@ -1152,11 +1636,61 @@ impl ManualBrowserSession {
         })
         .map_err(|e| BrowserEngineError::Unavailable(format!("failed to launch CF4 manual browser: {e}")))?;
 
+        let credential_store_failed = Arc::new(AtomicBool::new(false));
+        let scan_incomplete = Arc::new(AtomicBool::new(false));
+        let stderr_eof = Arc::new((Mutex::new(false), Condvar::new()));
+
+        if let Some(err_stream) = tracked.child.stderr.take() {
+            let failed_ref = Arc::clone(&credential_store_failed);
+            let incomplete_ref = Arc::clone(&scan_incomplete);
+            let eof_ref = Arc::clone(&stderr_eof);
+            let spawn_res = std::thread::Builder::new().name("cf-browser-manual-err".to_owned()).spawn(move || {
+                let reached_eof = scan_manual_stderr_stream(err_stream, &failed_ref);
+                if !reached_eof {
+                    incomplete_ref.store(true, Ordering::SeqCst);
+                }
+                let (lock, cvar) = &*eof_ref;
+                let mut done = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                *done = true;
+                cvar.notify_all();
+            });
+            if spawn_res.is_err() {
+                scan_incomplete.store(true, Ordering::SeqCst);
+                let (lock, cvar) = &*stderr_eof;
+                *lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+                cvar.notify_all();
+            }
+        } else {
+            scan_incomplete.store(true, Ordering::SeqCst);
+            let (lock, cvar) = &*stderr_eof;
+            *lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            cvar.notify_all();
+        }
+
         Ok(Self {
             child: Mutex::new(Some(tracked)),
             closed: AtomicBool::new(false),
             clean_exited: AtomicBool::new(false),
+            credential_store_failed,
+            scan_incomplete,
+            stderr_eof,
         })
+    }
+
+    fn wait_stderr_drain(&self, max_wait: Duration) -> bool {
+        let (lock, cvar) = &*self.stderr_eof;
+        let deadline = Instant::now() + max_wait;
+        let mut done = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*done {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                self.scan_incomplete.store(true, Ordering::SeqCst);
+                return false;
+            }
+            let (next, _) = cvar.wait_timeout(done, rem).unwrap_or_else(std::sync::PoisonError::into_inner);
+            done = next;
+        }
+        true
     }
 }
 
@@ -1180,6 +1714,7 @@ impl OwnedBrowserSession for ManualBrowserSession {
     fn wait_clean_exit(&self, timeout_ms: u64) -> Result<CleanExitStatus, BrowserEngineError> {
         let mut guard = self.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(tracked) = guard.as_mut() else {
+            self.wait_stderr_drain(Duration::from_millis(500));
             return Ok(if self.clean_exited.load(Ordering::SeqCst) {
                 CleanExitStatus::CleanZero
             } else {
@@ -1191,8 +1726,23 @@ impl OwnedBrowserSession for ManualBrowserSession {
             let _ = guard.take();
             self.closed.store(true, Ordering::SeqCst);
             self.clean_exited.store(true, Ordering::SeqCst);
+            drop(guard);
+            self.wait_stderr_drain(Duration::from_millis(500));
+        } else if matches!(outcome, CleanExitStatus::Interrupted { .. }) {
+            drop(guard);
+            self.wait_stderr_drain(Duration::from_millis(250));
         }
         Ok(outcome)
+    }
+
+    fn credential_store_failed(&self) -> bool {
+        if self.closed.load(Ordering::SeqCst) || self.clean_exited.load(Ordering::SeqCst) {
+            let _ = self.wait_stderr_drain(Duration::from_millis(250));
+        }
+        let eof_reached = *self.stderr_eof.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.credential_store_failed.load(Ordering::SeqCst)
+            || self.scan_incomplete.load(Ordering::SeqCst)
+            || !eof_reached
     }
 
     fn close(&self, deadline_ms: u64) -> Result<BrowserShutdownState, BrowserEngineError> {

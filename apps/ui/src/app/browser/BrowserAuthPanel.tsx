@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import type { BrowserAuthSessionView } from "../../bindings/BrowserAuthSessionView";
 import type { BrowserAuthState } from "../../bindings/BrowserAuthState";
 import type { HostRequest } from "../../bindings/HostRequest";
+import type { PersistentBrowserKind } from "../../bindings/PersistentBrowserKind";
 import type { Bridge } from "../../host/bridge";
 import { Icon, ICONS } from "../parts";
 import { BrowserViewerModal } from "./BrowserViewerModal";
@@ -21,6 +22,55 @@ const PAUSED = "Authenticated CF4 automation, captures, tracing, and diagnostics
 /** Said where the host sends no notice of its own: host-shared scope, what is paused, and what is not promised. */
 const sameUserNotice = (hostLabel: string) =>
   `Saved logins in the CF4 browser are shared across projects on ${hostLabel}. While you sign in, ConsensFlow pauses authenticated browser automation, captures, tracing, and diagnostics on this host (isolated disposable sessions stay available). This is not operating-system isolation: other programs running as your user on ${hostLabel} could still read the browser's profile or see its window.`;
+
+/** The marks of a browser that is the vendor's own, and of one to be careful with: told apart by shape, not by colour alone. */
+const VENDOR_SIGNED_MARK = ["M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6l7-3Z", "M9 12l2 2 4-4"] as const;
+const CAUTION_MARK = ["M12 4 2.5 20h19L12 4Z", "M12 10v4", "M12 17h.01"] as const;
+
+/**
+ * Which browser signed-in sessions run in on a host, said the same wherever it is said: the
+ * vendor's own signed browser plainly, and in the colour and mark of a warning where it is Chrome
+ * for Testing (for trusted content only) or where there is none. What the host says of it follows
+ * in the host's own words. Where it says nothing, what must be known all the same is said here:
+ * that the vendor's browser runs in ConsensFlow's own profile, and what Chrome for Testing lacks.
+ */
+export function PersistentBrowserNotice({
+  kind,
+  label,
+  notice,
+  hostLabel,
+}: {
+  kind: PersistentBrowserKind;
+  /** The browser's name, as the host tells it. */
+  label?: string | undefined;
+  /** What the host says of it. */
+  notice?: string | undefined;
+  hostLabel: string;
+}) {
+  const said =
+    kind === "vendorSigned"
+      ? {
+          warns: false,
+          lead: label ? `Signed-in sessions use ${label}, a vendor-signed browser.` : "Signed-in sessions use a vendor-signed browser.",
+          words: notice ?? "It runs in ConsensFlow's isolated profile, never your personal profiles.",
+        }
+      : kind === "cftTrustedOnly"
+        ? {
+            warns: true,
+            lead: `${label ?? "Chrome for Testing"}: trusted content only.`,
+            words: notice ?? `It gets no vendor auto-updates. Install a signed production browser (Chrome, Edge or Brave) on ${hostLabel} for general real-account browsing.`,
+          }
+        : { warns: true, lead: `No browser for signed-in sessions on ${hostLabel}.`, words: notice };
+  return (
+    <p className="persistent-browser" data-kind={kind} data-tone={said.warns ? "warn" : undefined}>
+      <Icon paths={said.warns ? CAUTION_MARK : VENDOR_SIGNED_MARK} />
+      <span>
+        <strong>{said.lead}</strong>
+        {said.words ? ` ${said.words}` : null}
+      </span>
+    </p>
+  );
+}
 
 type AuthRequest = Extract<HostRequest, { op: "browserAuthStatus" | "browserAuthOpen" | "browserAuthResume" | "browserAuthStop" | "browserAuthClear" }>;
 type Act = "read" | "open" | "resume" | "stop" | "clear";
@@ -47,8 +97,9 @@ async function tell(bridge: Bridge, request: AuthRequest): Promise<{ ok: true; s
  * it back to agents (Resume agent), stops it, and clears its saved profile, asked twice.
  * While the owner signs in it says what ConsensFlow pauses and that saved logins are shared
  * across projects on this host, and it always says, in the host's words or its own, that this is
- * no isolation from the owner's other programs. On a host with no screen the sign-in happens in a
- * remote viewer opened from here.
+ * no isolation from the owner's other programs. Where the host tells which browser the sessions
+ * run in, it says that too: Chrome for Testing as a warning. On a host with no screen the sign-in
+ * happens in a remote viewer opened from here.
  *
  * It stands alone: it reads the host browser's state itself, and needs only the bridge and the
  * host's name.
@@ -190,6 +241,15 @@ export function BrowserAuthPanel({
         <Icon paths={ICONS.info} />
         <span>{session?.sameUserNotice ?? sameUserNotice(hostLabel)}</span>
       </p>
+      {/* Where there is no such browser, only what the host says of it is said: the host's refusal says the rest when it is opened. */}
+      {session?.persistentBrowserKind !== undefined && (session.persistentBrowserKind !== "unavailable" || session.persistentBrowserNotice !== undefined) ? (
+        <PersistentBrowserNotice
+          kind={session.persistentBrowserKind}
+          label={session.persistentBrowserLabel}
+          notice={session.persistentBrowserNotice}
+          hostLabel={hostLabel}
+        />
+      ) : null}
 
       {awaiting ? (
         <div className="browser-auth-signin" role="status">

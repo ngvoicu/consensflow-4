@@ -120,8 +120,71 @@ pub struct HarnessCapabilityRow {
     pub detected_conflicts: Vec<String>,
 }
 
+/// Runtime provisioning & readiness state of ConsensFlow's host-private browser automation runtime
+/// (`m-5361` Choice B).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum BrowserRuntimeState {
+    Ready,
+    MissingNode,
+    MissingNpm,
+    MissingRuntime,
+    MissingBrowser,
+    RevisionMismatch,
+    Provisioning,
+    Failed,
+}
+
+/// Distribution backing persistent signed-in CF4 browser sessions (`ManualOnly` &
+/// `ControlledPersistent`) on this host (`m-5361` G1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum PersistentBrowserKind {
+    VendorSigned,
+    CftTrustedOnly,
+    Unavailable,
+}
+
+/// Compact runtime, auto-provisioning, and persistent browser distribution snapshot for this host
+/// (`m-5361`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BrowserRuntimeStatusView {
+    pub state: BrowserRuntimeState,
+    pub can_auto_provision: bool,
+    pub pinned_playwright_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub installed_playwright_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub expected_chromium_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub installed_chromium_revision: Option<String>,
+    pub persistent_browser_kind: PersistentBrowserKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub persistent_browser_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub persistent_browser_notice: Option<String>,
+    #[serde(default)]
+    pub disposable_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub manual_prerequisite: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub detail: Option<String>,
+}
+
 /// Complete per-host capability settings & 12-row verification snapshot returned by
-/// `HostRequest::HostCapabilitiesGet`, `HostCapabilitiesSet`, and `HostCapabilitiesVerify`.
+/// `HostRequest::HostCapabilitiesGet`, `HostCapabilitiesSet`, `HostCapabilitiesVerify`, and
+/// `HostBrowserProvision`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -134,6 +197,9 @@ pub struct HostCapabilitiesView {
     pub host_platform: String,
     pub is_headless: bool,
     pub auth_browser_supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub browser_runtime: Option<BrowserRuntimeStatusView>,
 }
 
 /// Lifecycle state of the host's CF4-managed persistent authenticated browser session.
@@ -162,6 +228,15 @@ pub struct BrowserAuthSessionView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub same_user_notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub persistent_browser_kind: Option<PersistentBrowserKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub persistent_browser_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub persistent_browser_notice: Option<String>,
     pub interactive_viewer_available: bool,
     pub viewer_token_active: bool,
     #[ts(type = "number")]

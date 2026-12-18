@@ -4,7 +4,7 @@
    mixed from one, so a change of theme there is a change here. */
 
 /* A state: a mark and a word in the state's colour. The mark differs by shape, not by colour alone. */
-.capability-state, .browser-auth-state {
+.capability-state, .capability-runtime-state, .browser-auth-state {
   --state: var(--muted);
   display: inline-flex;
   align-items: center;
@@ -119,6 +119,85 @@
 /* Room for two lines, so the table under it does not move when the other choice is picked. */
 .capability-meaning { margin: 0; min-height: 2.96em; font-size: 12px; line-height: 1.48; color: var(--text); }
 .capability-choice[aria-busy="true"] > .capability-meaning { color: var(--muted); }
+
+/* ConsensFlow's browser on this host, a line each and kept apart: the runtime the host installs,
+   the disposable sessions Verify checks, and the browser signed-in sessions run in. */
+.capability-runtime {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  min-width: 0;
+  padding: 12px 16px 6px;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--text) 1.2%, transparent);
+}
+/* As tall with the button as without: nothing under it moves when the runtime is put right. */
+.capability-runtime-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; min-height: 30px; }
+.capability-runtime-head > button { padding-inline: 13px; }
+.capability-runtime-facts { margin: 0; }
+.capability-runtime-facts > div { display: grid; grid-template-columns: 156px minmax(0, 1fr); gap: 4px 16px; padding: 10px 0; }
+.capability-runtime-facts > div + div { border-top: 1px solid var(--line-soft); }
+.capability-runtime-facts dt { padding-top: 3px; font: 700 10px/1.5 var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
+.capability-runtime-facts dd { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; margin: 0; font-size: 12.5px; line-height: 1.55; color: var(--text); }
+.capability-runtime-facts dd > p { margin: 0; overflow-wrap: anywhere; }
+.capability-runtime-state { margin-right: 4px; padding-left: 8px; }
+.capability-runtime-state::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.capability-runtime-state:not([data-tone])::before { background: transparent; box-shadow: inset 0 0 0 1.5px currentColor; }
+.capability-runtime-state[data-tone="ok"] { --state: var(--ok); }
+.capability-runtime-state[data-tone="busy"] { --state: var(--violet); }
+.capability-runtime-state[data-tone="warn"] { --state: var(--amber); }
+.capability-runtime-state[data-tone="danger"] { --state: var(--danger); }
+/* An install has no length known here: a mark that it goes on, still where less motion is asked for. */
+.capability-progress {
+  position: relative;
+  display: block;
+  max-width: 420px;
+  height: 3px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--violet) 20%, transparent);
+  overflow: hidden;
+}
+.capability-progress::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 36%;
+  border-radius: inherit;
+  background: var(--violet);
+  animation: capability-progress 1.5s ease-in-out infinite;
+}
+@keyframes capability-progress { from { transform: translateX(-100%); } to { transform: translateX(280%); } }
+/* What is to be installed by hand, in the host's words: to be read, and copied. */
+.capability-prerequisite { user-select: text; }
+.capability-prerequisite > b { font-weight: 600; color: var(--amber); }
+/* The host's words of the state, as it wrote them: a failed install's keep their lines. */
+.capability-runtime-means { white-space: pre-wrap; user-select: text; }
+.capability-runtime-pinned { font: 11px/1.6 var(--mono); color: var(--muted); }
+.capability-runtime-note { font-size: 12px; color: var(--muted); }
+
+/* Which browser signed-in sessions run in, said the same in Settings and beside the CF4 browser:
+   plainly where it is the vendor's own, and as a warning (by its mark and its words, not its
+   colour alone) where it is Chrome for Testing or there is none. */
+.persistent-browser {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 9px;
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.persistent-browser > .icon { margin-top: 1px; color: var(--ok); }
+.persistent-browser strong { font-weight: 600; }
+.persistent-browser[data-tone="warn"] {
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--amber) 34%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--amber) 7%, transparent);
+}
+.persistent-browser[data-tone="warn"] > .icon, .persistent-browser[data-tone="warn"] strong { color: var(--amber); }
 
 .capability-relaunch-note {
   margin: 0;
@@ -349,6 +428,7 @@ dialog[open]:has(> .browser-viewer) { display: flex; flex-direction: column; }
   .capabilities { padding: 16px; }
   .capability-choices { grid-template-columns: minmax(0, 1fr); }
   .capability-meaning { min-height: 0; }
+  .capability-runtime-facts > div { grid-template-columns: minmax(0, 1fr); }
   .browser-auth { padding: 14px; }
   .browser-dialog-head, .browser-dialog > .browser-auth { padding-left: 14px; padding-right: 14px; }
   .browser-viewer-head, .browser-viewer-foot { padding-left: 14px; padding-right: 14px; }

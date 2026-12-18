@@ -27,11 +27,13 @@ const LOCAL_HOST_HELLO_LIMIT: std::time::Duration = std::time::Duration::from_se
 /// Browser auth and remote viewer mutations bind ownership to the upstream connection's `conn_id`.
 /// Because `LocalCliProxy` multiplexes local CLI clients over the desktop window's single shared
 /// `HostSession`, forwarding these mutations would let another local client hijack or disrupt the
-/// desktop UI's active sign-in browser/viewer (`T-1639` #2).
+/// desktop UI's active sign-in browser/viewer (`T-1639` #2). Browser runtime setup installs
+/// software on the host, so it is the desktop owner's alone too (`m-5361`).
 fn refused_on_multiplexed_proxy(req: &HostRequest) -> bool {
     matches!(
         req,
-        HostRequest::BrowserAuthOpen { .. }
+        HostRequest::HostBrowserProvision
+            | HostRequest::BrowserAuthOpen { .. }
             | HostRequest::BrowserAuthResume
             | HostRequest::BrowserAuthStop
             | HostRequest::BrowserAuthClear
@@ -319,7 +321,7 @@ async fn handle_proxy_client(
         if refused_on_multiplexed_proxy(&req) {
             let res = HostResponse::Error {
                 code: HostErrorCode::NotAllowed.as_str().to_owned(),
-                message: "browser authentication and viewer controls are not allowed over the multiplexed local CLI proxy; use the desktop app directly"
+                message: "browser runtime setup, browser authentication, and viewer controls are not allowed over the multiplexed local CLI proxy; use the desktop app directly"
                     .to_owned(),
             };
             if out_tx.send(WireFrame::Response { id, res }).await.is_err() {
@@ -616,6 +618,49 @@ mod tests {
             assert!(matches!(reply, HostResponse::Error { code, .. } if code == "peer-unverified"));
             tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
         }
+        upstream.close();
+    }
+
+    /// `m-5361`: browser runtime setup installs software on the host, so a local CLI client never
+    /// reaches it through the desktop window's shared session. The upstream fixture answers Hello
+    /// to anything, so `not-allowed` shows the proxy itself refused the request.
+    #[tokio::test]
+    async fn proxy_refuses_browser_runtime_provisioning() {
+        use super::{handle_proxy_client, HelloOptions, HostSession, LocalSide};
+        use cf_proto::HostRequest;
+        use std::{sync::Arc, time::Duration};
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch");
+        std::fs::create_dir_all(&root).unwrap();
+        let tmp = tempfile::tempdir_in(cf_base::paths::canonical(root).unwrap()).unwrap();
+        let host = tmp.path().join("up");
+        a_local_host(&host, std::process::id());
+        let (upstream, cached) = HostSession::connect_local(&host, HelloOptions::local("fixture")).await.unwrap();
+        let upstream = Arc::new(upstream);
+        let near = tmp.path().join("near");
+        let mut listener = Listener::bind(&near).unwrap();
+
+        let client = tokio::spawn(crate::HostClient::connect(near.clone(), "cli"));
+        let (socket, pid) = listener.accept().await.unwrap();
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(handle_proxy_client(
+            socket,
+            pid,
+            upstream.clone(),
+            LocalSide { board: None, host_sockets: Vec::new() },
+            Some(cached),
+            shutdown,
+        ));
+        let (client, _) = client.await.unwrap().unwrap();
+        let reply = client.request_timeout(HostRequest::HostBrowserProvision, Duration::from_secs(5)).await.unwrap();
+        assert!(
+            matches!(reply, HostResponse::Error { ref code, ref message }
+                if code == "not-allowed" && message.contains("browser runtime setup")),
+            "{reply:?}"
+        );
+        // The refusal keeps the connection open: close it so the proxy's client task ends.
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
         upstream.close();
     }
 

@@ -17,9 +17,10 @@ pub use board::{
 };
 pub use capabilities::{
     BrowserAction, BrowserActionResult, BrowserAuthSessionView, BrowserAuthState, BrowserDiagnosticKind,
-    BrowserDiagnosticResult, BrowserFailureDiagnostics, BrowserTarget, BrowserViewerInputEvent, BrowserViewerView,
-    CapabilityKind, CapabilityMode, HarnessCapabilityRow, HarnessCapabilityState, HarnessEffectiveIntegration,
-    HostCapabilitiesSettings, HostCapabilitiesView,
+    BrowserDiagnosticResult, BrowserFailureDiagnostics, BrowserRuntimeState, BrowserRuntimeStatusView, BrowserTarget,
+    BrowserViewerInputEvent, BrowserViewerView, CapabilityKind, CapabilityMode, HarnessCapabilityRow,
+    HarnessCapabilityState, HarnessEffectiveIntegration, HostCapabilitiesSettings, HostCapabilitiesView,
+    PersistentBrowserKind,
 };
 pub use host::{
     negotiate_protocol, FsEntry, FsRoot, HostErrorCode, HostEvent, HostRequest, HostResponse, PaneSummary, SessionMode,

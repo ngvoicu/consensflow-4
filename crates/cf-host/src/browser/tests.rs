@@ -432,6 +432,7 @@ fn playwright_probe_reports_crisp_remediation_without_personal_chrome() {
     let env = Env::from_pairs([
         ("HOME", home.to_string_lossy().as_ref()),
         ("PATH", empty_path.to_string_lossy().as_ref()),
+        ("PATHEXT", ".CMD;.EXE"),
         ("PLAYWRIGHT_MCP_EXTENSION_TOKEN", "CANARY_SHOULD_BE_IGNORED"),
     ]);
     let engine = PlaywrightLibraryEngine::new();
@@ -441,14 +442,15 @@ fn playwright_probe_reports_crisp_remediation_without_personal_chrome() {
     assert!(probe_no_node.detail.as_deref().unwrap_or("").contains("Node.js"), "{probe_no_node:?}");
 
     // Zero-byte Node binary MUST be rejected by probe_in_env!
-    let fake_node = empty_path.join(if cfg!(windows) { "node.exe" } else { "node" });
+    let fake_node = empty_path.join(if cfg!(windows) { "node.cmd" } else { "node" });
     std::fs::write(&fake_node, "").unwrap();
     let probe_empty_node = engine.probe_in_env(&env);
     assert!(!probe_empty_node.available);
     assert!(probe_empty_node.detail.as_deref().unwrap_or("").contains("Node.js"), "{probe_empty_node:?}");
 
-    // Non-empty executable Node binary -> next missing item is CF4-provisioned Playwright library.
-    std::fs::write(&fake_node, "#!/bin/sh\nexit 0\n").unwrap();
+    // Executable Node (>=20) binary -> next missing item is CF4-provisioned Playwright library.
+    std::fs::write(&fake_node, if cfg!(windows) { "@echo v20.11.0\r\n" } else { "#!/bin/sh\necho v20.11.0\n" })
+        .unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -457,16 +459,28 @@ fn playwright_probe_reports_crisp_remediation_without_personal_chrome() {
     let probe_no_pw = engine.probe_in_env(&env);
     assert!(!probe_no_pw.available);
     assert!(probe_no_pw.detail.as_deref().unwrap_or("").contains("Playwright"), "{probe_no_pw:?}");
+    assert!(
+        !probe_no_pw.detail.as_deref().unwrap_or("").contains("npm install playwright-core"),
+        "detail must not expose raw terminal npm install command: {probe_no_pw:?}"
+    );
 
     // Add CF4-provisioned playwright-core -> next missing item is CF4-managed Chromium.
     let pw_dir = home.join(".consensflow4/browser/runtime/node_modules/playwright-core");
     let pw_entry = pw_dir.join("index.mjs");
     std::fs::create_dir_all(&pw_dir).unwrap();
     std::fs::write(&pw_entry, "export default {};\n").unwrap();
-    std::fs::write(pw_dir.join("package.json"), r#"{"name":"playwright-core","version":"1.50.0"}"#).unwrap();
+    std::fs::write(pw_dir.join("package.json"), r#"{"name":"playwright-core","version":"1.66.0"}"#).unwrap();
+    std::fs::write(pw_dir.join("browsers.json"), r#"{"browsers":[{"name":"chromium","revision":"1259"}]}"#).unwrap();
     let probe_no_browser = engine.probe_in_env(&env);
     assert!(!probe_no_browser.available);
-    assert!(probe_no_browser.detail.as_deref().unwrap_or("").contains("personal Chrome is intentionally not used"));
+    assert!(
+        probe_no_browser
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("personal Chrome profiles are intentionally never used"),
+        "{probe_no_browser:?}"
+    );
 
     // Zero-byte CF4-managed Chromium binary MUST ALSO be rejected!
     let fake_chrome = home.join(".consensflow4/browser/browsers/chromium-1259/chrome-test-bin");
@@ -2127,6 +2141,103 @@ fn concurrent_authenticated_starts_and_in_flight_close_prevent_dual_profile_laun
     assert_eq!(ctrl_starts(), 3);
 }
 
+#[test]
+fn windows_npm_discovery_prefers_npm_cli_js_falls_back_to_npm_cmd_and_never_picks_ps1() {
+    use std::ffi::OsString;
+
+    use super::playwright::{build_npm_invocation, find_npm_runner_for_platform, DiscoveredNpm};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ps1_only_dir = tmp.path().join("ps1-first");
+    let node_dir = tmp.path().join("nodejs");
+    std::fs::create_dir_all(&ps1_only_dir).unwrap();
+    std::fs::create_dir_all(&node_dir).unwrap();
+
+    let node_exe = node_dir.join("node.exe");
+    std::fs::write(&node_exe, "fake-node-exe").unwrap();
+
+    // 1. Only `npm.ps1` and bare POSIX `npm` exist (even with PATHEXT prioritizing .PS1 and
+    //    even if CF4_BROWSER_NPM points to npm.ps1) -> MUST return None (NEVER pick npm.ps1!).
+    let ps1_first = ps1_only_dir.join("npm.ps1");
+    std::fs::write(&ps1_first, "Write-Output 'ps1'").unwrap();
+    let ps1_sibling = node_dir.join("npm.ps1");
+    std::fs::write(&ps1_sibling, "Write-Output 'ps1'").unwrap();
+    let posix_npm = node_dir.join("npm");
+    std::fs::write(&posix_npm, "#!/bin/sh\nexit 0\n").unwrap();
+
+    let path_joined = std::env::join_paths([&ps1_only_dir, &node_dir]).unwrap();
+    let env_ps1_only = Env::from_pairs([
+        ("PATH", path_joined.to_string_lossy().as_ref()),
+        ("PATHEXT", ".PS1;.CMD;.BAT;.EXE"),
+        ("CF4_BROWSER_NPM", ps1_first.to_string_lossy().as_ref()),
+    ]);
+    assert_eq!(
+        find_npm_runner_for_platform(Some(&ps1_sibling), Some(&node_exe), &env_ps1_only, true),
+        None,
+        "Windows npm discovery must NEVER select npm.ps1 or bare POSIX npm"
+    );
+
+    // 2. Add `npm.cmd` alongside `npm.ps1` -> selects WindowsCmd(npm.cmd), ignoring `npm.ps1`,
+    //    and builds a CreateProcess-safe `cmd.exe /D /C <npm.cmd> ...` invocation.
+    let npm_cmd = node_dir.join("npm.cmd");
+    std::fs::write(&npm_cmd, "@echo off\r\n").unwrap();
+    let env_with_cmd = Env::from_pairs([
+        ("PATH", path_joined.to_string_lossy().as_ref()),
+        ("PATHEXT", ".PS1;.CMD;.BAT;.EXE"),
+        ("ComSpec", r"C:\Windows\System32\cmd.exe"),
+    ]);
+    let found_cmd = find_npm_runner_for_platform(None, Some(&node_exe), &env_with_cmd, true);
+    assert_eq!(found_cmd, Some(DiscoveredNpm::WindowsCmd(npm_cmd.clone())));
+    let (cmd_prog, cmd_args) = build_npm_invocation(
+        &node_exe,
+        found_cmd.as_ref().unwrap(),
+        vec![OsString::from("install"), OsString::from("playwright-core@1.66.0")],
+        &env_with_cmd,
+    );
+    assert_eq!(cmd_prog, PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+    assert_eq!(
+        cmd_args,
+        vec![
+            OsString::from("/D"),
+            OsString::from("/C"),
+            npm_cmd.as_os_str().to_os_string(),
+            OsString::from("install"),
+            OsString::from("playwright-core@1.66.0"),
+        ]
+    );
+
+    // 3. Add `<node_dir>/node_modules/npm/bin/npm-cli.js` -> PREFERS NodeCliScript(npm-cli.js)
+    //    over `npm.cmd` and invokes `<node.exe> <npm-cli.js> ...` directly (zero cmd.exe / PowerShell!).
+    let npm_cli_js = node_dir.join("node_modules/npm/bin/npm-cli.js");
+    std::fs::create_dir_all(npm_cli_js.parent().unwrap()).unwrap();
+    std::fs::write(&npm_cli_js, "console.log('npm-cli');\n").unwrap();
+    let found_cli = find_npm_runner_for_platform(None, Some(&node_exe), &env_with_cmd, true);
+    assert_eq!(found_cli, Some(DiscoveredNpm::NodeCliScript(npm_cli_js.clone())));
+    let (cli_prog, cli_args) = build_npm_invocation(
+        &node_exe,
+        found_cli.as_ref().unwrap(),
+        vec![OsString::from("install"), OsString::from("playwright-core@1.66.0")],
+        &env_with_cmd,
+    );
+    assert_eq!(cli_prog, node_exe);
+    assert_eq!(
+        cli_args,
+        vec![
+            npm_cli_js.as_os_str().to_os_string(),
+            OsString::from("install"),
+            OsString::from("playwright-core@1.66.0"),
+        ]
+    );
+
+    // 4. Even when `node_bin` has no adjacent npm-cli.js, a `PATH` dir with `npm-cli.js` behind a
+    //    `ps1-first` dir still skips `npm.ps1` and prefers `npm-cli.js`.
+    let other_node = tmp.path().join("other/node.exe");
+    std::fs::create_dir_all(other_node.parent().unwrap()).unwrap();
+    std::fs::write(&other_node, "fake-node").unwrap();
+    let found_via_path = find_npm_runner_for_platform(None, Some(&other_node), &env_with_cmd, true);
+    assert_eq!(found_via_path, Some(DiscoveredNpm::NodeCliScript(npm_cli_js)));
+}
+
 // ---------------------------------------------------------------------------
 // Unix-only integration tests (pipes, symlinks, Unix sockets, real subprocesses)
 // ---------------------------------------------------------------------------
@@ -2400,9 +2511,7 @@ done
             browser_root_override: Some(browser_root.clone()),
             node_override: Some(PathBuf::from("/bin/sh")),
             adapter_script_override: Some(mock_script),
-            executable_override: None,
-            playwright_module_override: None,
-            allow_no_sandbox: false,
+            ..PlaywrightEngineConfig::default()
         });
         assert!(engine.probe_in_env(&env).available);
 
@@ -3635,9 +3744,13 @@ done
             "persisted handover-interrupted marker must survive host restart: {resume_after_restart:?}"
         );
 
-        // Case C: Normal exit 0 -> Resume succeeds and grants Authenticated!
+        // Case C: Normal exit 0 with initialized Chromium profile metadata -> Resume succeeds and grants Authenticated!
         let clean_script = tmp.path().join("manual-exit-zero.sh");
-        std::fs::write(&clean_script, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(
+            &clean_script,
+            "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    --user-data-dir=*) d=\"${a#--user-data-dir=}\"; mkdir -p \"$d\"; printf '{\"os_crypt\":{\"encrypted_key\":\"mock\"}}\\n' > \"$d/Local State\" ;;\n  esac\ndone\nexit 0\n",
+        )
+        .unwrap();
         std::fs::set_permissions(&clean_script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let engine_clean = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
@@ -4275,7 +4388,8 @@ export default {{ chromium }};
             adapter_script_override: None, // Exercise the REAL embedded `assets/browser-adapter.mjs`!
             executable_override: Some(fake_chromium),
             playwright_module_override: Some(stub_playwright),
-            allow_no_sandbox: false,
+            skip_revision_check_for_tests: true,
+            ..PlaywrightEngineConfig::default()
         });
 
         let session = engine
@@ -5482,7 +5596,8 @@ export default {{ chromium }};
             adapter_script_override: None,
             executable_override: Some(fake_chromium),
             playwright_module_override: Some(stub_playwright),
-            allow_no_sandbox: false,
+            skip_revision_check_for_tests: true,
+            ..PlaywrightEngineConfig::default()
         });
 
         let session = engine
@@ -5512,5 +5627,2345 @@ export default {{ chromium }};
         assert!(calls.iter().any(|c| c["op"] == "newPage" && c["id"] == "fresh-1"), "{calls:?}");
         assert!(calls.iter().any(|c| c["op"] == "closePage" && c["id"] == "restored-1"), "{calls:?}");
         assert!(calls.iter().any(|c| c["op"] == "closePage" && c["id"] == "restored-2"), "{calls:?}");
+    }
+
+    fn platform_cft_rel_parts() -> &'static [&'static str] {
+        if cfg!(target_os = "macos") {
+            &["chrome-mac-arm64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"]
+        } else if cfg!(target_os = "linux") {
+            &["chrome-linux64", "chrome"]
+        } else {
+            &["chrome-win64", "chrome.exe"]
+        }
+    }
+
+    fn create_fake_cft_revision(browsers_dir: &Path, rev: &str) -> PathBuf {
+        let mut path = browsers_dir.join(format!("chromium-{rev}"));
+        for part in platform_cft_rel_parts() {
+            path = path.join(part);
+        }
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    --user-data-dir=*) d=\"${a#--user-data-dir=}\"; mkdir -p \"$d\"; printf '{\"os_crypt\":{\"encrypted_key\":\"mock\"}}\\n' > \"$d/Local State\" ;;\n  esac\ndone\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn controlled_persistent_safe_labels_distinguish_save_vs_delete_both_dom_orders_with_zero_secret_leak() {
+        let Some(node_bin) = crate::found::program(&Env::from_process(), "node") else {
+            eprintln!("node is not installed: controlledPersistent safe labels test skipped");
+            return;
+        };
+
+        for reversed_order in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let browser_root = tmp.path().join("browser");
+            let log_path = tmp.path().join("calls.jsonl");
+            let fake_manual = tmp.path().join("fake-manual-browser.sh");
+            std::fs::write(
+                &fake_manual,
+                "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    --user-data-dir=*) d=\"${a#--user-data-dir=}\"; mkdir -p \"$d\"; printf '{\"os_crypt\":{\"encrypted_key\":\"mock\"}}\\n' > \"$d/Local State\" ;;\n  esac\ndone\nexit 0\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_manual, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            // Stub Playwright module that ACTUALLY executes browser-adapter.mjs's `page.evaluate`
+            // callback against a realistic mock DOM (zero live Chromium launched!) in both normal
+            // (`Save` before `Delete`) and reversed (`Delete` before `Save`) DOM order, alongside
+            // filled text/password/OTP/API-token inputs and leaky button labels.
+            let stub_playwright = tmp.path().join("stub-playwright-dom.mjs");
+            std::fs::write(
+                &stub_playwright,
+                format!(
+                    r##"import fs from "node:fs";
+const LOG = {log_path};
+const REVERSED = {reversed};
+function record(entry) {{
+  fs.appendFileSync(LOG, JSON.stringify(entry) + "\n");
+}}
+function mkTextNode(v) {{ return {{ nodeType: 3, nodeValue: v }}; }}
+function mkEl(spec) {{
+  const attrs = spec.attrs || {{}};
+  const childNodes = spec.childNodes || (spec.innerText ? [mkTextNode(spec.innerText)] : []);
+  const el = {{
+    nodeType: 1,
+    tagName: spec.tag.toUpperCase(),
+    id: spec.id || "",
+    value: spec.value || "",
+    innerText: spec.innerText || "",
+    textContent: spec.textContent ?? spec.innerText ?? "",
+    isContentEditable: Boolean(spec.isContentEditable),
+    childNodes,
+    labels: spec.labels || [],
+    parentElement: null,
+    previousElementSibling: null,
+    getAttribute(k) {{
+      if (k === "id") return this.id || null;
+      return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null;
+    }},
+    getBoundingClientRect() {{ return {{ width: 100, height: 30 }}; }},
+    closest() {{ return null; }},
+  }};
+  for (const ch of childNodes) {{
+    if (ch && typeof ch === "object") {{
+      ch.parentElement = el;
+      ch.parentNode = el;
+    }}
+  }}
+  return el;
+}}
+function buildMockDocument() {{
+  const displayNameLabel = mkEl({{ tag: "label", attrs: {{ for: "display-name" }}, innerText: "Display Name" }});
+  const saveBtn = mkEl({{ tag: "button", id: "save-btn", innerText: "  Save  " }});
+  const deleteBtn = mkEl({{ tag: "button", id: "delete-btn", innerText: "Delete" }});
+  const applySubmit = mkEl({{ tag: "input", id: "apply-submit", attrs: {{ type: "submit", value: "Apply" }} }});
+  const settingsLink = mkEl({{ tag: "a", id: "settings-link", attrs: {{ href: "/settings" }}, innerText: "Settings" }});
+  const continueRole = mkEl({{ tag: "div", id: "continue-role", attrs: {{ role: "button" }}, innerText: "Continue" }});
+  const displayNameInput = mkEl({{
+    tag: "input",
+    id: "display-name",
+    attrs: {{ type: "text", name: "display_name" }},
+    value: "CANARY_TEXT_VAL_ALICE",
+    labels: [displayNameLabel],
+  }});
+  const bioTextarea = mkEl({{
+    tag: "textarea",
+    id: "bio-field",
+    attrs: {{ name: "bio", placeholder: "Bio" }},
+    value: "CANARY_BIO_TEXT",
+    innerText: "CANARY_BIO_TEXT",
+  }});
+  const passwordInput = mkEl({{
+    tag: "input",
+    id: "pwd-field",
+    attrs: {{ type: "password", name: "password", placeholder: "Password" }},
+    value: "CANARY_PASS_HUNTER2",
+  }});
+  const otpInput = mkEl({{
+    tag: "input",
+    id: "otp-field",
+    attrs: {{ type: "text", name: "otp", placeholder: "6-digit code", autocomplete: "one-time-code" }},
+    value: "847291",
+  }});
+  const apiTokenInput = mkEl({{
+    tag: "input",
+    id: "api-token-field",
+    attrs: {{ type: "text", name: "api_token", "aria-label": "API Token" }},
+    value: "sk-live-CANARYTOKEN999999999",
+  }});
+  const emailLeakBtn = mkEl({{ tag: "button", id: "email-btn", innerText: "Continue as bob@example.com" }});
+  const jwtLeakBtn = mkEl({{
+    tag: "button",
+    id: "jwt-btn",
+    innerText: "Copy Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdef123456",
+  }});
+  const otpLabelBtn = mkEl({{ tag: "button", id: "otp-label-btn", innerText: "Code 654321" }});
+  const plainSpacedOtpBtn = mkEl({{ tag: "button", id: "plain-spaced-otp-btn", innerText: "123 456" }});
+  const plainHyphenOtpBtn = mkEl({{ tag: "button", id: "plain-hyphen-otp-btn", innerText: "789-012" }});
+  const sixDigitSpanOtpBtn = mkEl({{
+    tag: "button",
+    id: "six-span-otp-btn",
+    childNodes: ["1", "2", "3", "4", "5", "6"].map((d) => mkEl({{ tag: "span", innerText: d }})),
+  }});
+  const pwdKvBtn = mkEl({{ tag: "button", id: "pwd-kv-btn", innerText: "pwd=CANARY_KV_PWD_SECRET" }});
+  const plainTokenBtn = mkEl({{ tag: "button", id: "plain-token-btn", innerText: "ghp_1234567890abcdef1234567890" }});
+  const contentEditableDraft = mkEl({{
+    tag: "div",
+    id: "ce-draft",
+    isContentEditable: true,
+    attrs: {{ contenteditable: "true", role: "textbox" }},
+    innerText: "CANARY_CE_DRAFT_MESSAGE",
+  }});
+  const draftLabelledBtn = mkEl({{
+    tag: "button",
+    id: "draft-labelled-btn",
+    attrs: {{ "aria-labelledby": "ce-draft" }},
+  }});
+  const queryUrlBtn = mkEl({{ tag: "button", id: "query-btn", innerText: "Open ?token=SECRET_QVAL" }});
+  const ghpTokenBtn = mkEl({{ tag: "button", id: "ghp-btn", innerText: "Key ghp_1234567890abcdef1234567890" }});
+  const hexSecretBtn = mkEl({{ tag: "button", id: "hex-btn", innerText: "Hash 0123456789abcdef0123456789abcdef" }});
+  const revealKeyBtn = mkEl({{ tag: "button", id: "reveal-key-btn", innerText: "Reveal API Key" }});
+  const spacedDashOtpBtn = mkEl({{ tag: "button", id: "spaced-dash-otp-btn", innerText: "123 - 456" }});
+  const threeSpanDashOtpBtn = mkEl({{
+    tag: "button",
+    id: "three-span-dash-otp-btn",
+    childNodes: [
+      mkEl({{ tag: "span", innerText: "123" }}),
+      mkEl({{ tag: "span", innerText: "-" }}),
+      mkEl({{ tag: "span", innerText: "456" }}),
+    ],
+  }});
+  const threeSpanSpacedDashOtpBtn = mkEl({{
+    tag: "button",
+    id: "three-span-spaced-dash-otp-btn",
+    childNodes: [
+      mkEl({{ tag: "span", innerText: "123" }}),
+      mkTextNode(" "),
+      mkEl({{ tag: "span", innerText: "-" }}),
+      mkTextNode(" "),
+      mkEl({{ tag: "span", innerText: "456" }}),
+    ],
+  }});
+  const spacedQuadOtpBtn = mkEl({{ tag: "button", id: "spaced-quad-otp-btn", innerText: "1 2 - 3 4" }});
+  const splitSkTokenBtn = mkEl({{
+    tag: "button",
+    id: "split-sk-token-btn",
+    childNodes: [
+      mkEl({{ tag: "span", innerText: "sk-" }}),
+      mkEl({{ tag: "span", innerText: "live-99887766aabbccddeeff1122" }}),
+    ],
+  }});
+  const spacedSkTokenBtn = mkEl({{
+    tag: "button",
+    id: "spaced-sk-token-btn",
+    childNodes: [
+      mkEl({{ tag: "span", innerText: "sk-" }}),
+      mkTextNode(" "),
+      mkEl({{ tag: "span", innerText: "live-11223344556677889900aabb" }}),
+    ],
+  }});
+  const copyGroupedGhpBtn = mkEl({{
+    tag: "button",
+    id: "copy-grouped-ghp-btn",
+    childNodes: [
+      mkEl({{ tag: "span", innerText: "Copy " }}),
+      mkEl({{ tag: "span", innerText: "ghp_ABCD " }}),
+      mkEl({{ tag: "span", innerText: "EFGH " }}),
+      mkEl({{ tag: "span", innerText: "IJKL " }}),
+      mkEl({{ tag: "span", innerText: "MNOP " }}),
+      mkEl({{ tag: "span", innerText: "QRST " }}),
+      mkEl({{ tag: "span", innerText: "UVWX " }}),
+      mkEl({{ tag: "span", innerText: "YZab " }}),
+      mkEl({{ tag: "span", innerText: "cdef " }}),
+      mkEl({{ tag: "span", innerText: "ghij" }}),
+    ],
+  }});
+  const multiRoleTextboxSpan = mkEl({{
+    tag: "span",
+    id: "multi-role-textbox-span",
+    innerText: "CANARY_MULTI_ROLE_DRAFT",
+  }});
+  const _multiRoleTextboxHost = mkEl({{
+    tag: "div",
+    id: "multi-role-textbox-host",
+    attrs: {{ role: "textbox searchbox" }},
+    childNodes: [multiRoleTextboxSpan],
+  }});
+  const multiRoleLabelledBtn = mkEl({{
+    tag: "button",
+    id: "multi-role-labelled-btn",
+    attrs: {{ "aria-labelledby": "multi-role-textbox-span" }},
+  }});
+  const nestedTextboxSpan = mkEl({{
+    tag: "span",
+    id: "nested-textbox-span",
+    innerText: "CANARY_NESTED_TEXTBOX_DRAFT",
+  }});
+  const _roleTextboxHost = mkEl({{
+    tag: "div",
+    id: "role-textbox-host",
+    attrs: {{ role: "textbox" }},
+    childNodes: [nestedTextboxSpan],
+  }});
+  const nestedTextboxLabelledBtn = mkEl({{
+    tag: "button",
+    id: "nested-textbox-labelled-btn",
+    attrs: {{ "aria-labelledby": "nested-textbox-span" }},
+  }});
+  const nestedCeSpan = mkEl({{
+    tag: "span",
+    id: "nested-ce-span",
+    innerText: "CANARY_NESTED_CE_DRAFT",
+  }});
+  const _ceDivHost = mkEl({{
+    tag: "div",
+    id: "ce-div-host",
+    attrs: {{ contenteditable: "true" }},
+    childNodes: [nestedCeSpan],
+  }});
+  const nestedCeLabelledBtn = mkEl({{
+    tag: "button",
+    id: "nested-ce-labelled-btn",
+    attrs: {{ "aria-labelledby": "nested-ce-span" }},
+  }});
+  const updateProfileBtn = mkEl({{
+    tag: "button",
+    id: "update-profile-btn",
+    innerText: "Update profile settings",
+  }});
+  const skipTutorialBtn = mkEl({{
+    tag: "button",
+    id: "skip-tutorial-btn",
+    innerText: "Skip tutorial",
+  }});
+
+  const actionPair = REVERSED ? [deleteBtn, saveBtn] : [saveBtn, deleteBtn];
+  const allNodes = [
+    ...actionPair,
+    applySubmit,
+    settingsLink,
+    continueRole,
+    displayNameInput,
+    bioTextarea,
+    passwordInput,
+    otpInput,
+    apiTokenInput,
+    emailLeakBtn,
+    jwtLeakBtn,
+    otpLabelBtn,
+    plainSpacedOtpBtn,
+    plainHyphenOtpBtn,
+    sixDigitSpanOtpBtn,
+    pwdKvBtn,
+    plainTokenBtn,
+    draftLabelledBtn,
+    queryUrlBtn,
+    ghpTokenBtn,
+    hexSecretBtn,
+    revealKeyBtn,
+    spacedDashOtpBtn,
+    threeSpanDashOtpBtn,
+    threeSpanSpacedDashOtpBtn,
+    spacedQuadOtpBtn,
+    splitSkTokenBtn,
+    spacedSkTokenBtn,
+    copyGroupedGhpBtn,
+    multiRoleLabelledBtn,
+    nestedTextboxLabelledBtn,
+    nestedCeLabelledBtn,
+    updateProfileBtn,
+    skipTutorialBtn,
+  ];
+  return {{
+    title: "Account Settings",
+    body: {{ innerText: "CANARY_BODY_PRIVATE_BALANCE_99999" }},
+    querySelectorAll() {{ return allNodes; }},
+    querySelector(sel) {{
+      if (sel === 'label[for="display-name"]') return displayNameLabel;
+      return null;
+    }},
+    getElementById(id) {{
+      if (id === "ce-draft") return contentEditableDraft;
+      if (id === "nested-textbox-span") return nestedTextboxSpan;
+      if (id === "nested-ce-span") return nestedCeSpan;
+      if (id === "multi-role-textbox-span") return multiRoleTextboxSpan;
+      return null;
+    }},
+  }};
+}}
+function makePage() {{
+  let currentUrl = "about:blank";
+  let closed = false;
+  const listeners = new Map();
+  return {{
+    on(evt, fn) {{
+      const list = listeners.get(evt) || [];
+      list.push(fn);
+      listeners.set(evt, list);
+    }},
+    isClosed() {{ return closed; }},
+    url() {{ return currentUrl; }},
+    async title() {{ return "Account Settings"; }},
+    async goto(url) {{ currentUrl = url; record({{ op: "goto", url }}); }},
+    async close() {{
+      closed = true;
+      for (const fn of listeners.get("close") || []) fn();
+    }},
+    locator(selector) {{
+      return {{
+        first() {{
+          return {{
+            async click() {{ record({{ op: "click", selector }}); }},
+          }};
+        }},
+      }};
+    }},
+    async evaluate(fn, arg) {{
+      const prevDoc = globalThis.document;
+      const prevCss = globalThis.CSS;
+      globalThis.document = buildMockDocument();
+      globalThis.CSS = {{ escape: (s) => String(s) }};
+      try {{
+        return fn(arg);
+      }} finally {{
+        globalThis.document = prevDoc;
+        globalThis.CSS = prevCss;
+      }}
+    }},
+  }};
+}}
+export const chromium = {{
+  async launchPersistentContext(userDataDir, opts) {{
+    record({{ op: "launchPersistentContext", userDataDir, opts }});
+    const pages = [];
+    return {{
+      pages() {{ return pages.filter((p) => !p.isClosed()); }},
+      async newPage() {{
+        const p = makePage();
+        pages.push(p);
+        return p;
+      }},
+      async close() {{ record({{ op: "closeContext" }}); }},
+    }};
+  }},
+}};
+export default {{ chromium }};
+"##,
+                    log_path = serde_json::to_string(&log_path.to_string_lossy().into_owned()).unwrap(),
+                    reversed = if reversed_order { "true" } else { "false" },
+                ),
+            )
+            .unwrap();
+
+            let env = Env::from_pairs([
+                ("HOME", tmp.path().to_string_lossy().as_ref()),
+                ("PATH", "/usr/bin:/bin"),
+                ("TERM_PROGRAM", "iTerm.app"),
+            ]);
+            let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
+                env_override: Some(env.clone()),
+                browser_root_override: Some(browser_root.clone()),
+                node_override: Some(node_bin.clone()),
+                executable_override: Some(fake_manual),
+                playwright_module_override: Some(stub_playwright),
+                disable_vendor_discovery: true,
+                skip_revision_check_for_tests: true,
+                ..PlaywrightEngineConfig::default()
+            });
+            let svc =
+                BrowserService::with_engine(Arc::new(engine)).with_env(env.clone()).with_browser_root(browser_root);
+            let identity = test_identity("macos");
+            let proj = test_project(1, "safe-labels");
+            let worker = test_worker(10, 1, "w1", Some(1));
+
+            // 1. Open manual sign-in (`AwaitingLogin`) -> agent Authenticated call MUST be suspended.
+            let opened = svc.handle_host_request(HostRequest::BrowserAuthOpen { url: None }, &identity, &env, None);
+            assert!(
+                matches!(opened, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
+                "{opened:?}"
+            );
+            let suspended = svc.handle_board_call(
+                &worker,
+                &proj,
+                BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
+            );
+            assert!(suspended.is_err(), "Authenticated automation must stay suspended during AwaitingLogin");
+
+            // 2. Manual browser exited 0 -> Resume grants Authenticated.
+            let resumed = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
+            assert!(
+                matches!(resumed, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated),
+                "{resumed:?}"
+            );
+
+            // 3. Agent opens account page and inspects safe control labels.
+            let BoardReply::BrowserAction { result: open_res } = svc
+                .handle_board_call(
+                    &worker,
+                    &proj,
+                    BoardCall::BrowserRun {
+                        target: BrowserTarget::Authenticated,
+                        action: BrowserAction::Open {
+                            url: "https://app.example.test/account".to_owned(),
+                            viewport: None,
+                            color_scheme: None,
+                        },
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected BrowserAction");
+            };
+            assert!(open_res.ok, "{open_res:?}");
+            let obs = &open_res.observation;
+
+            // Safe labels present on non-sensitive interactive controls & structural form fields:
+            assert!(obs.contains("button \"Save\""), "reversed={reversed_order}: {obs}");
+            assert!(obs.contains("button \"Delete\""), "reversed={reversed_order}: {obs}");
+            assert!(obs.contains("input[submit] \"Apply\""), "reversed={reversed_order}: {obs}");
+            assert!(obs.contains("a \"Settings\""), "reversed={reversed_order}: {obs}");
+            assert!(obs.contains("div role=button \"Continue\""), "reversed={reversed_order}: {obs}");
+            assert!(obs.contains("input[text] \"Display Name\""), "reversed={reversed_order}: {obs}");
+            assert!(obs.contains("textarea \"Bio\""), "reversed={reversed_order}: {obs}");
+            assert!(obs.contains("button \"Update profile settings\""), "reversed={reversed_order}: {obs}");
+            assert!(obs.contains("button \"Skip tutorial\""), "reversed={reversed_order}: {obs}");
+
+            // Sensitive controls stay `[sensitive-redacted]` with empty label, INCLUDING plain OTP/token/KV labels,
+            // spaced-dash OTPs, 3-span OTPs, and split `sk-` tokens across spans:
+            assert!(obs.contains("input[password] [sensitive-redacted]"), "{obs}");
+            assert!(obs.contains("input[text] [sensitive-redacted]"), "{obs}");
+            assert!(obs.contains("button [sensitive-redacted]"), "{obs}");
+            assert!(!obs.contains("Reveal API Key"), "sensitive-looking button label must be redacted: {obs}");
+            // Indexes in allNodes (1-based):
+            // 14=plainSpacedOtpBtn, 15=plainHyphenOtpBtn, 16=sixDigitSpanOtpBtn, 17=pwdKvBtn, 18=plainTokenBtn,
+            // 24=spacedDashOtpBtn, 25=threeSpanDashOtpBtn, 26=threeSpanSpacedDashOtpBtn, 27=spacedQuadOtpBtn,
+            // 28=splitSkTokenBtn, 29=spacedSkTokenBtn, 30=copyGroupedGhpBtn.
+            for idx in [14, 15, 16, 17, 18, 24, 25, 26, 27, 28, 29, 30] {
+                let prefix = format!("[el-1-{idx}] button [sensitive-redacted]");
+                assert!(obs.contains(&prefix), "expected {prefix:?} in observation:\n{obs}");
+            }
+
+            // Hard privacy invariants: ZERO leakage of form values, passwords, OTPs, grouped/span OTPs,
+            // split `sk-`/`ghp_` tokens (neutral canaries without `SECRET`), multi-role/nested textbox
+            // drafts, tokens, emails, query URLs, or body text!
+            for forbidden in [
+                "CANARY_TEXT_VAL_ALICE",
+                "CANARY_PASS_HUNTER2",
+                "847291",
+                "sk-live-CANARYTOKEN999999999",
+                "CANARY_BIO_TEXT",
+                "bob@example.com",
+                "eyJhbGci",
+                "654321",
+                "123 456",
+                "789-012",
+                "1 2 3 4 5 6",
+                "123 - 456",
+                "123-456",
+                "1 2 - 3 4",
+                "99887766aabbccddeeff1122",
+                "11223344556677889900aabb",
+                "ghp_ABCD",
+                "MNOP",
+                "CANARY_MULTI_ROLE_DRAFT",
+                "CANARY_KV_PWD_SECRET",
+                "CANARY_CE_DRAFT_MESSAGE",
+                "CANARY_NESTED_TEXTBOX_DRAFT",
+                "CANARY_NESTED_CE_DRAFT",
+                "SECRET_QVAL",
+                "ghp_1234567890",
+                "0123456789abcdef",
+                "CANARY_BODY_PRIVATE_BALANCE",
+            ] {
+                assert!(
+                    !obs.contains(forbidden),
+                    "reversed={reversed_order}: forbidden canary {forbidden:?} leaked into observation:\n{obs}"
+                );
+            }
+
+            // 4. Agent locates the ref for `button "Save"` strictly from the label (NOT index!)
+            //    and clicks it; verify `#save-btn` was clicked and NEVER `#delete-btn`!
+            let save_ref = obs
+                .lines()
+                .find(|line| line.contains("button \"Save\""))
+                .and_then(|line| line.strip_prefix('['))
+                .and_then(|rest| rest.split(']').next())
+                .expect("observation must include ref for button \"Save\"")
+                .to_owned();
+            if reversed_order {
+                assert!(
+                    save_ref.ends_with("-2"),
+                    "in reversed DOM order Save must be second element (ref={save_ref}):\n{obs}"
+                );
+            } else {
+                assert!(
+                    save_ref.ends_with("-1"),
+                    "in normal DOM order Save must be first element (ref={save_ref}):\n{obs}"
+                );
+            }
+
+            let BoardReply::BrowserAction { result: click_res } = svc
+                .handle_board_call(
+                    &worker,
+                    &proj,
+                    BoardCall::BrowserRun {
+                        target: BrowserTarget::Authenticated,
+                        action: BrowserAction::Click { element_ref: save_ref },
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected BrowserAction");
+            };
+            assert!(click_res.ok, "{click_res:?}");
+
+            let _ = svc.stop_all_sessions();
+
+            let calls: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let clicks: Vec<&str> =
+                calls.iter().filter(|c| c["op"] == "click").filter_map(|c| c["selector"].as_str()).collect();
+            assert_eq!(
+                clicks,
+                vec!["#save-btn"],
+                "reversed={reversed_order}: agent must click #save-btn and never #delete-btn: {calls:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn disposable_only_mock_keychain_flag_enforced_across_all_three_launch_modes() {
+        let Some(node_bin) = crate::found::program(&Env::from_process(), "node") else {
+            eprintln!("node is not installed: disposable mock keychain test skipped");
+            return;
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let browser_root = tmp.path().join("browser");
+        let profile_dir = browser_root.join("host-profile");
+        let log_path = tmp.path().join("launch-opts.jsonl");
+        let manual_args_log = tmp.path().join("manual-args.txt");
+        let fake_chromium = tmp.path().join("fake-chromium.sh");
+        std::fs::write(
+            &fake_chromium,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n", manual_args_log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_chromium, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stub_playwright = tmp.path().join("stub-pw-flags.mjs");
+        std::fs::write(
+            &stub_playwright,
+            format!(
+                r##"import fs from "node:fs";
+const LOG = {log_path};
+function record(entry) {{
+  fs.appendFileSync(LOG, JSON.stringify(entry) + "\n");
+}}
+function makePage() {{
+  return {{
+    on() {{}},
+    isClosed() {{ return false; }},
+    url() {{ return "about:blank"; }},
+    async title() {{ return ""; }},
+    async close() {{}},
+    async evaluate() {{ return {{ items: [], textPreview: "" }}; }},
+  }};
+}}
+export const chromium = {{
+  async launch(opts) {{
+    record({{ op: "launch", opts }});
+    return {{
+      async newContext() {{
+        return {{
+          async newPage() {{ return makePage(); }},
+          async close() {{}},
+        }};
+      }},
+      async close() {{}},
+    }};
+  }},
+  async launchPersistentContext(userDataDir, opts) {{
+    record({{ op: "launchPersistentContext", userDataDir, opts }});
+    return {{
+      pages() {{ return []; }},
+      async newPage() {{ return makePage(); }},
+      async close() {{}},
+    }};
+  }},
+}};
+export default {{ chromium }};
+"##,
+                log_path = serde_json::to_string(&log_path.to_string_lossy().into_owned()).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref()), ("PATH", "/usr/bin:/bin")]);
+        let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
+            env_override: Some(env.clone()),
+            browser_root_override: Some(browser_root),
+            node_override: Some(node_bin),
+            executable_override: Some(fake_chromium),
+            playwright_module_override: Some(stub_playwright),
+            disable_vendor_discovery: true,
+            skip_revision_check_for_tests: true,
+            ..PlaywrightEngineConfig::default()
+        });
+
+        // 1. Disposable session MUST pass `--use-mock-keychain`, keep sandbox ON, and strip `--no-sandbox` & `--password-store=basic`.
+        let disp = engine
+            .start_in_env(
+                BrowserLaunchRequest {
+                    mode: BrowserLaunchMode::Disposable,
+                    session_key: "disp-keychain-1".to_owned(),
+                    profile_dir: None,
+                    url: None,
+                },
+                &env,
+                None,
+            )
+            .unwrap();
+        let _ = disp.close(2_000);
+
+        // 2. ControlledPersistent session MUST strip `--use-mock-keychain`, `--password-store=basic`, and `--no-sandbox`.
+        let ctrl = engine
+            .start_in_env(
+                BrowserLaunchRequest {
+                    mode: BrowserLaunchMode::ControlledPersistent,
+                    session_key: "ctrl-keychain-1".to_owned(),
+                    profile_dir: Some(profile_dir.clone()),
+                    url: None,
+                },
+                &env,
+                None,
+            )
+            .unwrap();
+        let _ = ctrl.close(2_000);
+
+        // 3. ManualOnly session MUST NEVER pass `--use-mock-keychain`, `--password-store=basic`, or `--no-sandbox`.
+        let manual = engine
+            .start_in_env(
+                BrowserLaunchRequest {
+                    mode: BrowserLaunchMode::ManualOnly,
+                    session_key: "manual-keychain-1".to_owned(),
+                    profile_dir: Some(profile_dir),
+                    url: Some("https://example.test/login".to_owned()),
+                },
+                &env,
+                None,
+            )
+            .unwrap();
+        assert_eq!(manual.wait_clean_exit(2_000).unwrap(), CleanExitStatus::CleanZero);
+        let _ = manual.close(2_000);
+
+        let calls: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let disp_opts = calls.iter().find(|c| c["op"] == "launch").expect("disposable launch recorded");
+        assert_eq!(disp_opts["opts"]["chromiumSandbox"], true);
+        let disp_args: Vec<&str> =
+            disp_opts["opts"]["args"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        let disp_ignore: Vec<&str> =
+            disp_opts["opts"]["ignoreDefaultArgs"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert!(disp_args.contains(&"--use-mock-keychain"), "disposable must pass --use-mock-keychain: {disp_args:?}");
+        assert!(!disp_args.contains(&"--no-sandbox"), "disposable must keep sandbox ON: {disp_args:?}");
+        assert!(!disp_args.contains(&"--password-store=basic"), "{disp_args:?}");
+        assert!(
+            !disp_ignore.contains(&"--use-mock-keychain"),
+            "disposable must allow --use-mock-keychain: {disp_ignore:?}"
+        );
+        assert!(disp_ignore.contains(&"--password-store=basic"), "{disp_ignore:?}");
+        assert!(disp_ignore.contains(&"--no-sandbox"), "{disp_ignore:?}");
+
+        let ctrl_opts =
+            calls.iter().find(|c| c["op"] == "launchPersistentContext").expect("controlledPersistent launch recorded");
+        assert_eq!(ctrl_opts["opts"]["chromiumSandbox"], true);
+        let ctrl_args: Vec<&str> =
+            ctrl_opts["opts"]["args"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        let ctrl_ignore: Vec<&str> =
+            ctrl_opts["opts"]["ignoreDefaultArgs"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        for forbidden in ["--use-mock-keychain", "--password-store=basic", "--no-sandbox"] {
+            assert!(!ctrl_args.contains(&forbidden), "controlledPersistent args leaked {forbidden}: {ctrl_args:?}");
+            assert!(ctrl_ignore.contains(&forbidden), "controlledPersistent must strip {forbidden}: {ctrl_ignore:?}");
+        }
+
+        let manual_argv = std::fs::read_to_string(&manual_args_log).unwrap();
+        for forbidden in ["--use-mock-keychain", "--password-store=basic", "--no-sandbox"] {
+            assert!(!manual_argv.contains(forbidden), "ManualOnly argv leaked {forbidden}: {manual_argv}");
+        }
+    }
+
+    #[test]
+    fn node_version_ge_20_npm_discovery_and_exact_browsers_json_revision_matching() {
+        use cf_proto::{BrowserRuntimeState, PersistentBrowserKind};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let bin_dir = tmp.path().join("bin");
+        let node_only_dir = tmp.path().join("node-only");
+        let browser_root = home.join(".consensflow4/browser");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&node_only_dir).unwrap();
+
+        let fake_node = node_only_dir.join("node");
+        std::fs::write(&fake_node, "#!/bin/sh\necho v18.19.0\n").unwrap();
+        std::fs::set_permissions(&fake_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = Env::from_pairs([
+            ("HOME", home.to_string_lossy().as_ref()),
+            ("PATH", bin_dir.to_string_lossy().as_ref()),
+            ("CF4_BROWSER_NODE", fake_node.to_string_lossy().as_ref()),
+            ("CF4_BROWSER_DISABLE_VENDOR_DISCOVERY", "1"),
+        ]);
+        let engine = PlaywrightLibraryEngine::new();
+
+        // 1. Node < 20 MUST be rejected!
+        let probe_old = engine.probe_in_env(&env);
+        assert!(!probe_old.available, "Node 18 must be rejected: {probe_old:?}");
+        let st_old = engine.runtime_status_in_env(&env, false);
+        assert_eq!(st_old.state, BrowserRuntimeState::MissingNode, "{st_old:?}");
+        assert!(!st_old.can_auto_provision);
+        assert_eq!(st_old.pinned_playwright_version, PINNED_PLAYWRIGHT_VERSION);
+        assert!(st_old.manual_prerequisite.as_deref().unwrap_or("").contains("20"), "{st_old:?}");
+        assert!(
+            !st_old.detail.as_deref().unwrap_or("").contains("npm install playwright-core")
+                && !st_old.manual_prerequisite.as_deref().unwrap_or("").contains("npm install playwright-core"),
+            "must never emit raw npm install playwright-core command: {st_old:?}"
+        );
+
+        // 2. Upgrade fake node to v20.11.0 (different byte length -> cache refreshes!) without npm -> MissingNpm.
+        std::fs::write(&fake_node, "#!/bin/sh\n# upgraded to Node 20\necho v20.11.0\n").unwrap();
+        std::fs::set_permissions(&fake_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let st_no_npm = engine.runtime_status_in_env(&env, false);
+        assert_eq!(st_no_npm.state, BrowserRuntimeState::MissingNpm, "{st_no_npm:?}");
+        assert!(!st_no_npm.can_auto_provision);
+        assert!(st_no_npm.manual_prerequisite.as_deref().unwrap_or("").contains("npm"), "{st_no_npm:?}");
+        assert!(!st_no_npm.manual_prerequisite.as_deref().unwrap_or("").contains("npm install playwright-core"));
+
+        // 3. Add `npm` as sibling of `node` (not on PATH!) -> discovered -> MissingRuntime with can_auto_provision = true.
+        let sibling_npm = node_only_dir.join("npm");
+        std::fs::write(&sibling_npm, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&sibling_npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let st_missing_rt = engine.runtime_status_in_env(&env, false);
+        assert_eq!(st_missing_rt.state, BrowserRuntimeState::MissingRuntime, "{st_missing_rt:?}");
+        assert!(st_missing_rt.can_auto_provision);
+        assert!(st_missing_rt.manual_prerequisite.is_none());
+
+        // 4. Add `playwright-core` with `package.json` 1.66.0 & `browsers.json` requiring chromium rev 1259.
+        let pw_dir = browser_root.join("runtime/node_modules/playwright-core");
+        std::fs::create_dir_all(&pw_dir).unwrap();
+        std::fs::write(pw_dir.join("index.mjs"), "export default {};\n").unwrap();
+        std::fs::write(pw_dir.join("package.json"), r#"{"name":"playwright-core","version":"1.66.0"}"#).unwrap();
+        std::fs::write(
+            pw_dir.join("browsers.json"),
+            r#"{"browsers":[{"name":"chromium","revision":"1259"},{"name":"chromium-headless-shell","revision":"1259"}]}"#,
+        )
+        .unwrap();
+        let st_missing_browser = engine.runtime_status_in_env(&env, false);
+        assert_eq!(st_missing_browser.state, BrowserRuntimeState::MissingBrowser, "{st_missing_browser:?}");
+        assert!(st_missing_browser.can_auto_provision);
+        assert_eq!(st_missing_browser.installed_playwright_version.as_deref(), Some("1.66.0"));
+        assert_eq!(st_missing_browser.expected_chromium_revision.as_deref(), Some("1259"));
+        assert_eq!(st_missing_browser.installed_chromium_revision, None);
+        assert_eq!(st_missing_browser.persistent_browser_kind, PersistentBrowserKind::Unavailable);
+
+        // 5. Install ONLY an incompatible newer revision `chromium-1300` -> RevisionMismatch (MUST NOT accept!).
+        let _incompatible = create_fake_cft_revision(&browser_root.join("browsers"), "1300");
+        let probe_mismatch = engine.probe_in_env(&env);
+        assert!(!probe_mismatch.available, "incompatible revision must fail probe: {probe_mismatch:?}");
+        let st_mismatch = engine.runtime_status_in_env(&env, false);
+        assert_eq!(st_mismatch.state, BrowserRuntimeState::RevisionMismatch, "{st_mismatch:?}");
+        assert!(st_mismatch.can_auto_provision);
+        assert_eq!(st_mismatch.expected_chromium_revision.as_deref(), Some("1259"));
+        assert_eq!(st_mismatch.installed_chromium_revision.as_deref(), Some("1300"));
+
+        // 6. Add exact matching revision `chromium-1259` alongside `chromium-1300` -> matches 1259 (NOT 1300)!
+        let _exact = create_fake_cft_revision(&browser_root.join("browsers"), "1259");
+        let probe_exact = engine.probe_in_env(&env);
+        assert!(probe_exact.available, "{probe_exact:?}");
+        assert_eq!(probe_exact.browser_version.as_deref(), Some("chromium-rev-1259"));
+        let st_ready = engine.runtime_status_in_env(&env, true);
+        assert_eq!(st_ready.state, BrowserRuntimeState::Ready, "{st_ready:?}");
+        assert!(!st_ready.can_auto_provision);
+        assert!(st_ready.disposable_verified);
+        assert_eq!(st_ready.installed_playwright_version.as_deref(), Some("1.66.0"));
+        assert_eq!(st_ready.expected_chromium_revision.as_deref(), Some("1259"));
+        assert_eq!(st_ready.installed_chromium_revision.as_deref(), Some("1259"));
+        assert_eq!(st_ready.persistent_browser_kind, PersistentBrowserKind::CftTrustedOnly);
+    }
+
+    #[test]
+    fn g1_vendor_signed_selection_binding_pairing_and_missing_bound_binary_refusal() {
+        use cf_proto::PersistentBrowserKind;
+
+        let Some(node_bin) = crate::found::program(&Env::from_process(), "node") else {
+            eprintln!("node is not installed: G1 vendor-signed selection test skipped");
+            return;
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let browser_root = tmp.path().join("browser");
+        let pw_dir = browser_root.join("runtime/node_modules/playwright-core");
+        std::fs::create_dir_all(&pw_dir).unwrap();
+        let log_path = tmp.path().join("g1-pw-calls.jsonl");
+        let vendor_args_log = tmp.path().join("vendor-manual-args.txt");
+
+        // Install stub playwright-core (recording exact executablePath on Disposable & ControlledPersistent).
+        std::fs::write(pw_dir.join("package.json"), r#"{"name":"playwright-core","version":"1.66.0"}"#).unwrap();
+        std::fs::write(pw_dir.join("browsers.json"), r#"{"browsers":[{"name":"chromium","revision":"1259"}]}"#)
+            .unwrap();
+        std::fs::write(
+            pw_dir.join("index.mjs"),
+            format!(
+                r##"import fs from "node:fs";
+const LOG = {log_path};
+function record(entry) {{ fs.appendFileSync(LOG, JSON.stringify(entry) + "\n"); }}
+function makePage() {{
+  return {{
+    on() {{}}, isClosed() {{ return false; }}, url() {{ return "about:blank"; }},
+    async title() {{ return ""; }}, async close() {{}},
+    async evaluate() {{ return {{ items: [], textPreview: "" }}; }},
+  }};
+}}
+export const chromium = {{
+  async launch(opts) {{
+    record({{ op: "launch", executablePath: opts.executablePath }});
+    return {{
+      async newContext() {{ return {{ async newPage() {{ return makePage(); }}, async close() {{}} }}; }},
+      async close() {{}},
+    }};
+  }},
+  async launchPersistentContext(userDataDir, opts) {{
+    record({{ op: "launchPersistentContext", userDataDir, executablePath: opts.executablePath }});
+    return {{
+      pages() {{ return []; }},
+      async newPage() {{ return makePage(); }},
+      async close() {{}},
+    }};
+  }},
+}};
+export default {{ chromium }};
+"##,
+                log_path = serde_json::to_string(&log_path.to_string_lossy().into_owned()).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let cft_bin = create_fake_cft_revision(&browser_root.join("browsers"), "1259");
+        let vendor_bin = tmp.path().join("mock-google-chrome");
+        std::fs::write(
+            &vendor_bin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nfor a in \"$@\"; do\n  case \"$a\" in\n    --user-data-dir=*) d=\"${{a#--user-data-dir=}}\"; mkdir -p \"$d\"; printf '{{\"os_crypt\":{{\"encrypted_key\":\"mock\"}}}}\\n' > \"$d/Local State\" ;;\n  esac\ndone\nexit 0\n",
+                vendor_args_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&vendor_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = Env::from_pairs([
+            ("HOME", tmp.path().to_string_lossy().as_ref()),
+            ("PATH", "/usr/bin:/bin"),
+            ("TERM_PROGRAM", "iTerm.app"),
+        ]);
+        let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
+            env_override: Some(env.clone()),
+            browser_root_override: Some(browser_root.clone()),
+            node_override: Some(node_bin),
+            vendor_browser_override: Some(vendor_bin.clone()),
+            trust_vendor_override_for_tests: true,
+            ..PlaywrightEngineConfig::default()
+        });
+        let svc =
+            BrowserService::with_engine(Arc::new(engine)).with_env(env.clone()).with_browser_root(browser_root.clone());
+        let identity = test_identity("macos");
+        let proj = test_project(1, "g1-vendor");
+        let worker = test_worker(11, 1, "w1", Some(1));
+
+        // 1. Both BrowserRuntimeStatusView and BrowserAuthSessionView surface VendorSigned + Google Chrome + isolated profile notice!
+        let rt_status = svc.runtime_status_in_env(&env, false);
+        assert_eq!(rt_status.persistent_browser_kind, PersistentBrowserKind::VendorSigned, "{rt_status:?}");
+        assert_eq!(rt_status.persistent_browser_label.as_deref(), Some("Google Chrome"));
+        assert!(
+            rt_status.persistent_browser_notice.as_deref().unwrap_or("").contains("isolated host profile"),
+            "{rt_status:?}"
+        );
+        let HostResponse::BrowserAuth { session: auth_status } =
+            svc.handle_host_request(HostRequest::BrowserAuthStatus, &identity, &env, None)
+        else {
+            panic!("expected BrowserAuth");
+        };
+        assert_eq!(auth_status.persistent_browser_kind, Some(PersistentBrowserKind::VendorSigned));
+        assert_eq!(auth_status.persistent_browser_label.as_deref(), Some("Google Chrome"));
+        assert!(auth_status.persistent_browser_notice.as_deref().unwrap_or("").contains("isolated host profile"));
+
+        // 2. Disposable (`Isolated`) MUST STILL use CF4-managed CfT (NOT vendor Chrome!).
+        let _ = svc
+            .handle_board_call(
+                &worker,
+                &proj,
+                BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::Inspect },
+            )
+            .unwrap();
+
+        // 3. ManualOnly -> Resume -> ControlledPersistent MUST pair strictly on `vendor_bin` via `.cf4-browser-binding.json`!
+        let opened = svc.handle_host_request(HostRequest::BrowserAuthOpen { url: None }, &identity, &env, None);
+        assert!(
+            matches!(opened, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
+            "{opened:?}"
+        );
+        let resumed = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
+        assert!(
+            matches!(resumed, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated),
+            "{resumed:?}"
+        );
+
+        let binding_path = browser_root.join("host-profile/.cf4-browser-binding.json");
+        assert!(binding_path.is_file(), "binding metadata file must exist after ManualOnly");
+        let binding_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&binding_path).unwrap()).unwrap();
+        assert_eq!(binding_json["kind"], "vendorSigned");
+        assert_eq!(binding_json["executablePath"], vendor_bin.to_string_lossy().as_ref());
+        assert_eq!(binding_json["productLabel"], "Google Chrome");
+
+        let vendor_manual_argv = std::fs::read_to_string(&vendor_args_log).unwrap();
+        assert!(
+            vendor_manual_argv.contains(&format!("--user-data-dir={}", browser_root.join("host-profile").display())),
+            "{vendor_manual_argv}"
+        );
+
+        let _ = svc
+            .handle_board_call(
+                &worker,
+                &proj,
+                BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
+            )
+            .unwrap();
+        let _ = svc.stop_all_sessions();
+
+        let calls: Vec<serde_json::Value> =
+            std::fs::read_to_string(&log_path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let disp_call = calls.iter().find(|c| c["op"] == "launch").expect("disposable launch");
+        assert_eq!(
+            disp_call["executablePath"].as_str(),
+            Some(cft_bin.to_string_lossy().as_ref()),
+            "Disposable must always use CfT: {disp_call:?}"
+        );
+        let ctrl_call = calls.iter().find(|c| c["op"] == "launchPersistentContext").expect("controlled launch");
+        assert_eq!(
+            ctrl_call["executablePath"].as_str(),
+            Some(vendor_bin.to_string_lossy().as_ref()),
+            "ControlledPersistent must reuse the exact ManualOnly vendor binary: {ctrl_call:?}"
+        );
+
+        // 4. Delete the previously bound vendor binary -> MUST refuse without silently mixing incompatible CfT profile!
+        std::fs::remove_file(&vendor_bin).unwrap();
+        let HostResponse::BrowserAuth { session: missing_bin_status } =
+            svc.handle_host_request(HostRequest::BrowserAuthStatus, &identity, &env, None)
+        else {
+            panic!("expected BrowserAuth");
+        };
+        assert_eq!(missing_bin_status.persistent_browser_kind, Some(PersistentBrowserKind::Unavailable));
+        let resume_missing_bin = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
+        assert!(
+            matches!(resume_missing_bin, HostResponse::Error { ref code, .. } if code == "browser-unavailable"),
+            "missing bound binary must refuse Resume cleanly: {resume_missing_bin:?}"
+        );
+
+        // 5. BrowserAuthClear cleans up host-profile + `.cf4-browser-binding.json` -> recovers cleanly to CftTrustedOnly!
+        let cleared = svc.handle_host_request(HostRequest::BrowserAuthClear, &identity, &env, None);
+        assert!(
+            matches!(cleared, HostResponse::BrowserAuth { ref session }
+                if session.state == BrowserAuthState::Idle
+                && session.persistent_browser_kind == Some(PersistentBrowserKind::CftTrustedOnly)
+                && session.persistent_browser_label.as_deref() == Some("Chrome for Testing")
+            ),
+            "after Clear without vendor binary, status must cleanly fall back to CftTrustedOnly: {cleared:?}"
+        );
+        assert!(!binding_path.exists());
+    }
+
+    #[test]
+    fn g1_host_without_vendor_browser_falls_back_to_cft_trusted_only_with_disclosure() {
+        use cf_proto::PersistentBrowserKind;
+
+        let Some(node_bin) = crate::found::program(&Env::from_process(), "node") else {
+            eprintln!("node is not installed: G1 CftTrustedOnly fallback test skipped");
+            return;
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let browser_root = tmp.path().join("browser");
+        let pw_dir = browser_root.join("runtime/node_modules/playwright-core");
+        std::fs::create_dir_all(&pw_dir).unwrap();
+        let log_path = tmp.path().join("cft-fallback-calls.jsonl");
+        std::fs::write(pw_dir.join("package.json"), r#"{"name":"playwright-core","version":"1.66.0"}"#).unwrap();
+        std::fs::write(pw_dir.join("browsers.json"), r#"{"browsers":[{"name":"chromium","revision":"1259"}]}"#)
+            .unwrap();
+        std::fs::write(
+            pw_dir.join("index.mjs"),
+            format!(
+                r##"import fs from "node:fs";
+const LOG = {log_path};
+function makePage() {{
+  return {{
+    on() {{}}, isClosed() {{ return false; }}, url() {{ return "about:blank"; }},
+    async title() {{ return ""; }}, async close() {{}},
+    async evaluate() {{ return {{ items: [], textPreview: "" }}; }},
+  }};
+}}
+export const chromium = {{
+  async launchPersistentContext(userDataDir, opts) {{
+    fs.appendFileSync(LOG, JSON.stringify({{ op: "launchPersistentContext", userDataDir, executablePath: opts.executablePath }}) + "\n");
+    return {{ pages() {{ return []; }}, async newPage() {{ return makePage(); }}, async close() {{}} }};
+  }},
+}};
+export default {{ chromium }};
+"##,
+                log_path = serde_json::to_string(&log_path.to_string_lossy().into_owned()).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let cft_bin = create_fake_cft_revision(&browser_root.join("browsers"), "1259");
+        let env = Env::from_pairs([
+            ("HOME", tmp.path().to_string_lossy().as_ref()),
+            ("PATH", "/usr/bin:/bin"),
+            ("TERM_PROGRAM", "iTerm.app"),
+            ("CF4_BROWSER_DISABLE_VENDOR_DISCOVERY", "1"),
+        ]);
+        let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
+            env_override: Some(env.clone()),
+            browser_root_override: Some(browser_root.clone()),
+            node_override: Some(node_bin),
+            ..PlaywrightEngineConfig::default()
+        });
+        let svc =
+            BrowserService::with_engine(Arc::new(engine)).with_env(env.clone()).with_browser_root(browser_root.clone());
+        let identity = test_identity("macos");
+        let proj = test_project(1, "cft-fallback");
+        let worker = test_worker(12, 1, "w1", Some(1));
+
+        let expected_notice = "Using Chrome for Testing (trusted content only; no vendor auto-updates). Install a signed production browser (Chrome, Edge, or Brave) on this host for general real-account browsing.";
+        let rt_status = svc.runtime_status_in_env(&env, false);
+        assert_eq!(rt_status.persistent_browser_kind, PersistentBrowserKind::CftTrustedOnly);
+        assert_eq!(rt_status.persistent_browser_label.as_deref(), Some("Chrome for Testing"));
+        assert_eq!(rt_status.persistent_browser_notice.as_deref(), Some(expected_notice));
+
+        let HostResponse::BrowserAuth { session: auth_status } =
+            svc.handle_host_request(HostRequest::BrowserAuthStatus, &identity, &env, None)
+        else {
+            panic!("expected BrowserAuth");
+        };
+        assert_eq!(auth_status.persistent_browser_kind, Some(PersistentBrowserKind::CftTrustedOnly));
+        assert_eq!(auth_status.persistent_browser_label.as_deref(), Some("Chrome for Testing"));
+        assert_eq!(auth_status.persistent_browser_notice.as_deref(), Some(expected_notice));
+
+        let _ = svc.handle_host_request(HostRequest::BrowserAuthOpen { url: None }, &identity, &env, None);
+        let resumed = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
+        assert!(
+            matches!(resumed, HostResponse::BrowserAuth { ref session }
+                if session.state == BrowserAuthState::Authenticated
+                && session.persistent_browser_kind == Some(PersistentBrowserKind::CftTrustedOnly)
+            ),
+            "{resumed:?}"
+        );
+        let _ = svc
+            .handle_board_call(
+                &worker,
+                &proj,
+                BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
+            )
+            .unwrap();
+        let _ = svc.stop_all_sessions();
+
+        let binding: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(browser_root.join("host-profile/.cf4-browser-binding.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(binding["kind"], "cftTrustedOnly");
+        assert_eq!(binding["executablePath"], cft_bin.to_string_lossy().as_ref());
+
+        let call: serde_json::Value =
+            serde_json::from_str(std::fs::read_to_string(&log_path).unwrap().lines().next().unwrap()).unwrap();
+        assert_eq!(call["executablePath"].as_str(), Some(cft_bin.to_string_lossy().as_ref()));
+    }
+
+    #[test]
+    fn manual_browser_stderr_credential_store_failure_refuses_resume_with_browser_storage_unavailable() {
+        use crate::browser::playwright::stderr_line_indicates_credential_store_failure;
+
+        // Pattern matcher precision: catches known Chromium credential-store failures, spares benign lines.
+        for bad in [
+            "[123:456:ERROR:os_crypt_mac.mm(100)] Encryption is not available.",
+            "ERROR: Keychain Not Found while opening login keychain",
+            "Failed to connect to Secret Service (org.freedesktop.secrets)",
+            "gnome-keyring error: unable to unlock default keyring",
+            "KWallet error: could not open wallet",
+            "password-store failed to initialize",
+            "DPAPI CryptProtectData failed with error 5",
+        ] {
+            assert!(stderr_line_indicates_credential_store_failure(bad), "expected failure match: {bad}");
+        }
+        for benign in [
+            "DevTools listening on ws://127.0.0.1:9222",
+            "INFO: Using kwallet5 backend",
+            "INFO: os_crypt initialized successfully",
+        ] {
+            assert!(!stderr_line_indicates_credential_store_failure(benign), "unexpected false positive: {benign}");
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let browser_root = tmp.path().join("browser");
+        let identity = test_identity("macos");
+        let env = Env::from_pairs([
+            ("HOME", tmp.path().to_string_lossy().as_ref()),
+            ("PATH", "/usr/bin:/bin"),
+            ("TERM_PROGRAM", "iTerm.app"),
+        ]);
+
+        // Fake manual browser prints an OSCrypt failure line containing a secret URL canary and exits 0!
+        let fake_manual = tmp.path().join("manual-oscrypt-fail.sh");
+        std::fs::write(
+            &fake_manual,
+            "#!/bin/sh\necho '[1:2:ERROR:os_crypt_mac.mm(88)] Encryption is not available (CANARY_STDERR_SECRET https://vault.test/?token=CANARY999)' >&2\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_manual, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dummy_adapter = tmp.path().join("dummy-adapter.sh");
+        std::fs::write(&dummy_adapter, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&dummy_adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
+            env_override: Some(env.clone()),
+            browser_root_override: Some(browser_root.clone()),
+            node_override: Some(PathBuf::from("/bin/sh")),
+            adapter_script_override: Some(dummy_adapter.clone()),
+            executable_override: Some(fake_manual),
+            disable_vendor_discovery: true,
+            ..PlaywrightEngineConfig::default()
+        });
+        let svc =
+            BrowserService::with_engine(Arc::new(engine)).with_env(env.clone()).with_browser_root(browser_root.clone());
+
+        let opened = svc.handle_host_request(HostRequest::BrowserAuthOpen { url: None }, &identity, &env, None);
+        assert!(
+            matches!(opened, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
+            "{opened:?}"
+        );
+
+        let resume = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
+        match &resume {
+            HostResponse::Error { code, message } => {
+                assert_eq!(code, "browser-storage-unavailable", "{resume:?}");
+                assert!(!message.contains("CANARY_STDERR_SECRET"), "raw stderr leaked: {message}");
+                assert!(!message.contains("CANARY999"), "raw stderr token leaked: {message}");
+            }
+            other => panic!("expected browser-storage-unavailable error, got {other:?}"),
+        }
+
+        // State MUST be Stopped (NEVER Authenticated!), and retrying Resume MUST STILL fail!
+        let status = svc.handle_host_request(HostRequest::BrowserAuthStatus, &identity, &env, None);
+        assert!(
+            matches!(status, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Stopped),
+            "{status:?}"
+        );
+        let retry_resume = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
+        assert!(
+            matches!(retry_resume, HostResponse::Error { ref code, .. } if code == "browser-handover-interrupted"),
+            "retry after credential-store failure must stay refused: {retry_resume:?}"
+        );
+
+        // Also prove unwritable persistent profile directory fails Resume with `browser-storage-unavailable`!
+        let browser_root_ro = tmp.path().join("browser-ro");
+        let clean_manual = tmp.path().join("manual-clean.sh");
+        std::fs::write(
+            &clean_manual,
+            "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    --user-data-dir=*) d=\"${a#--user-data-dir=}\"; mkdir -p \"$d\"; printf '{\"os_crypt\":{\"encrypted_key\":\"mock\"}}\\n' > \"$d/Local State\" ;;\n  esac\ndone\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&clean_manual, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let engine_ro = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
+            env_override: Some(env.clone()),
+            browser_root_override: Some(browser_root_ro.clone()),
+            node_override: Some(PathBuf::from("/bin/sh")),
+            adapter_script_override: Some(dummy_adapter),
+            executable_override: Some(clean_manual),
+            disable_vendor_discovery: true,
+            ..PlaywrightEngineConfig::default()
+        });
+        let svc_ro = BrowserService::with_engine(Arc::new(engine_ro))
+            .with_env(env.clone())
+            .with_browser_root(browser_root_ro.clone());
+        let _ = svc_ro.handle_host_request(HostRequest::BrowserAuthOpen { url: None }, &identity, &env, None);
+        // Wait for clean_manual to exit, then make host-profile read-only (`0500`) to simulate storage failure.
+        std::thread::sleep(Duration::from_millis(60));
+        let profile_ro = browser_root_ro.join("host-profile");
+        std::fs::set_permissions(&profile_ro, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let ro_resume = svc_ro.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
+        std::fs::set_permissions(&profile_ro, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            matches!(ro_resume, HostResponse::Error { ref code, .. } if code == "browser-storage-unavailable"),
+            "read-only profile storage must refuse Resume with browser-storage-unavailable: {ro_resume:?}"
+        );
+        let ro_status = svc_ro.handle_host_request(HostRequest::BrowserAuthStatus, &identity, &env, None);
+        assert!(
+            matches!(ro_status, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Stopped),
+            "{ro_status:?}"
+        );
+    }
+
+    #[test]
+    fn choice_b_offline_provisioning_success_busy_refusal_prerequisite_refusal_and_failure_state() {
+        use cf_proto::BrowserRuntimeState;
+
+        let Some(real_node) = crate::found::program(&Env::from_process(), "node") else {
+            eprintln!("node is not installed: Choice B provisioning test skipped");
+            return;
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let empty_bin = tmp.path().join("empty-bin");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&empty_bin).unwrap();
+
+        // 1. Prerequisite refusal: missing Node / Node < 20, and missing npm.
+        let env_no_node = Env::from_pairs([
+            ("HOME", home.to_string_lossy().as_ref()),
+            ("PATH", empty_bin.to_string_lossy().as_ref()),
+            ("CF4_BROWSER_DISABLE_VENDOR_DISCOVERY", "1"),
+        ]);
+        let svc_prereq =
+            BrowserService::with_engine(Arc::new(PlaywrightLibraryEngine::new())).with_env(env_no_node.clone());
+        let err_no_node = svc_prereq.provision_in_env(&env_no_node).unwrap_err();
+        assert!(
+            matches!(err_no_node, BrowserProvisionError::PrerequisiteMissing(ref m) if m.contains("Node.js 20") && !m.contains("npm install playwright-core")),
+            "{err_no_node:?}"
+        );
+
+        let node_only_dir = tmp.path().join("node-only");
+        std::fs::create_dir_all(&node_only_dir).unwrap();
+        let node_wrapper = node_only_dir.join("node");
+        std::fs::write(&node_wrapper, format!("#!/bin/sh\nexec '{}' \"$@\"\n", real_node.display())).unwrap();
+        std::fs::set_permissions(&node_wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env_no_npm = Env::from_pairs([
+            ("HOME", home.to_string_lossy().as_ref()),
+            ("PATH", empty_bin.to_string_lossy().as_ref()),
+            ("CF4_BROWSER_NODE", node_wrapper.to_string_lossy().as_ref()),
+            ("CF4_BROWSER_DISABLE_VENDOR_DISCOVERY", "1"),
+        ]);
+        let err_no_npm = svc_prereq.provision_in_env(&env_no_npm).unwrap_err();
+        assert!(
+            matches!(err_no_npm, BrowserProvisionError::PrerequisiteMissing(ref m) if m.contains("npm") && !m.contains("npm install playwright-core")),
+            "{err_no_npm:?}"
+        );
+
+        // 2. Full offline Choice B provisioning success via fake `npm` + real `node` + stub `playwright-core`:
+        let browser_root = tmp.path().join("prov-success-root");
+        let npm_args_log = tmp.path().join("fake-npm-args.txt");
+        let cli_args_log = tmp.path().join("fake-cli-args.txt");
+        let cft_rel = platform_cft_rel_parts().join("/");
+        let fake_npm = tmp.path().join("fake-npm-ok.sh");
+        std::fs::write(
+            &fake_npm,
+            format!(
+                r##"#!/bin/sh
+set -eu
+printf '%s\n' "$@" > '{npm_args_log}'
+prefix=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--prefix" ]; then
+    prefix="$a"
+  fi
+  prev="$a"
+done
+pw_dir="$prefix/node_modules/playwright-core"
+mkdir -p "$pw_dir"
+cat > "$pw_dir/package.json" <<'EOF'
+{{"name":"playwright-core","version":"1.66.0"}}
+EOF
+cat > "$pw_dir/browsers.json" <<'EOF'
+{{"browsers":[{{"name":"chromium","revision":"1259"}}]}}
+EOF
+cat > "$pw_dir/index.mjs" <<'EOF'
+function makePage() {{
+  return {{
+    on() {{}}, isClosed() {{ return false; }}, url() {{ return "about:blank"; }},
+    async title() {{ return ""; }}, async close() {{}},
+    async evaluate() {{ return {{ items: [], textPreview: "" }}; }},
+  }};
+}}
+export const chromium = {{
+  async launch() {{
+    return {{
+      async newContext() {{ return {{ async newPage() {{ return makePage(); }}, async close() {{}} }}; }},
+      async close() {{}},
+    }};
+  }},
+}};
+export default {{ chromium }};
+EOF
+cat > "$pw_dir/cli.js" <<'EOF'
+const fs = require("node:fs");
+const path = require("node:path");
+fs.writeFileSync({cli_args_log}, JSON.stringify({{ argv: process.argv.slice(2), browsersPath: process.env.PLAYWRIGHT_BROWSERS_PATH }}) + "\n");
+const target = path.join(process.env.PLAYWRIGHT_BROWSERS_PATH, "chromium-1259", {cft_rel});
+fs.mkdirSync(path.dirname(target), {{ recursive: true }});
+fs.writeFileSync(target, "#!/bin/sh\nexit 0\n");
+fs.chmodSync(target, 0o755);
+EOF
+"##,
+                npm_args_log = npm_args_log.display(),
+                cli_args_log = serde_json::to_string(&cli_args_log.to_string_lossy().into_owned()).unwrap(),
+                cft_rel = serde_json::to_string(&cft_rel).unwrap(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env_ok = Env::from_pairs([
+            ("HOME", home.to_string_lossy().as_ref()),
+            ("PATH", "/usr/bin:/bin"),
+            ("CF4_BROWSER_DISABLE_VENDOR_DISCOVERY", "1"),
+        ]);
+        let engine_ok = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
+            env_override: Some(env_ok.clone()),
+            browser_root_override: Some(browser_root.clone()),
+            node_override: Some(real_node.clone()),
+            npm_override: Some(fake_npm),
+            disable_vendor_discovery: true,
+            ..PlaywrightEngineConfig::default()
+        });
+        let svc_ok = BrowserService::with_engine(Arc::new(engine_ok))
+            .with_env(env_ok.clone())
+            .with_browser_root(browser_root.clone());
+
+        let pre = svc_ok.runtime_status_in_env(&env_ok, false);
+        assert_eq!(pre.state, BrowserRuntimeState::MissingRuntime, "{pre:?}");
+        assert!(pre.can_auto_provision);
+
+        let prov_probe = svc_ok.provision_in_env(&env_ok).expect("offline provisioning must succeed");
+        assert!(prov_probe.available, "{prov_probe:?}");
+        assert_eq!(prov_probe.browser_version.as_deref(), Some("chromium-rev-1259"));
+
+        let npm_args: Vec<String> =
+            std::fs::read_to_string(&npm_args_log).unwrap().lines().map(str::to_owned).collect();
+        assert_eq!(
+            npm_args,
+            vec![
+                "install".to_owned(),
+                "--prefix".to_owned(),
+                browser_root.join("runtime").to_string_lossy().into_owned(),
+                "--no-audit".to_owned(),
+                "--no-fund".to_owned(),
+                "--no-save".to_owned(),
+                "--ignore-scripts".to_owned(),
+                format!("playwright-core@{PINNED_PLAYWRIGHT_VERSION}"),
+            ]
+        );
+        let cli_log: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cli_args_log).unwrap()).unwrap();
+        assert_eq!(cli_log["argv"], serde_json::json!(["install", "chromium", "--no-shell"]));
+        assert_eq!(cli_log["browsersPath"].as_str(), Some(browser_root.join("browsers").to_string_lossy().as_ref()));
+
+        // Recovery manifest MUST be clean after tracked provisioning children exit!
+        let manifest_path = browser_root.join(super::process::OWNED_PROCESSES_FILE);
+        if manifest_path.is_file() {
+            let manifest: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+            assert_eq!(
+                manifest["records"].as_array().map(Vec::len),
+                Some(0),
+                "leftover provisioner records: {manifest}"
+            );
+        }
+
+        let post = svc_ok.runtime_status_in_env(&env_ok, true);
+        assert_eq!(post.state, BrowserRuntimeState::Ready, "{post:?}");
+        assert!(!post.can_auto_provision);
+        assert!(post.disposable_verified);
+        assert_eq!(post.installed_playwright_version.as_deref(), Some("1.66.0"));
+        assert_eq!(post.expected_chromium_revision.as_deref(), Some("1259"));
+        assert_eq!(post.installed_chromium_revision.as_deref(), Some("1259"));
+
+        // 3. Concurrent busy refusal + live `Provisioning` state + failure state on exit 1!
+        let busy_root = tmp.path().join("prov-busy-root");
+        let ready_flag = tmp.path().join("npm-started.flag");
+        let release_flag = tmp.path().join("npm-release.flag");
+        let fake_npm_blocking = tmp.path().join("fake-npm-blocking.sh");
+        std::fs::write(
+            &fake_npm_blocking,
+            format!(
+                "#!/bin/sh\n: > '{}'\nwhile [ ! -f '{}' ]; do sleep 0.02; done\necho 'simulated offline failure' >&2\nexit 1\n",
+                ready_flag.display(),
+                release_flag.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_npm_blocking, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let engine_busy = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
+            env_override: Some(env_ok.clone()),
+            browser_root_override: Some(busy_root.clone()),
+            node_override: Some(real_node),
+            npm_override: Some(fake_npm_blocking),
+            disable_vendor_discovery: true,
+            ..PlaywrightEngineConfig::default()
+        });
+        let svc_busy = Arc::new(
+            BrowserService::with_engine(Arc::new(engine_busy)).with_env(env_ok.clone()).with_browser_root(busy_root),
+        );
+
+        let svc_t1 = Arc::clone(&svc_busy);
+        let env_t1 = env_ok.clone();
+        let t1 = std::thread::spawn(move || svc_t1.provision_in_env(&env_t1));
+
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !ready_flag.is_file() {
+            assert!(std::time::Instant::now() < wait_deadline, "blocking fake npm did not start");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        // While active: status reports `Provisioning` (`can_auto_provision = false`) and concurrent call returns `Busy`!
+        let mid_status = svc_busy.runtime_status_in_env(&env_ok, false);
+        assert_eq!(mid_status.state, BrowserRuntimeState::Provisioning, "{mid_status:?}");
+        assert!(!mid_status.can_auto_provision);
+        let busy_err = svc_busy.provision_in_env(&env_ok).unwrap_err();
+        assert!(matches!(busy_err, BrowserProvisionError::Busy(_)), "{busy_err:?}");
+
+        // Release -> exits 1 -> returns `Failed` and `runtime_status_in_env` reports `BrowserRuntimeState::Failed`!
+        std::fs::write(&release_flag, "go\n").unwrap();
+        let fail_err = t1.join().unwrap().unwrap_err();
+        assert!(matches!(fail_err, BrowserProvisionError::Failed(_)), "{fail_err:?}");
+
+        let fail_status = svc_busy.runtime_status_in_env(&env_ok, false);
+        assert_eq!(fail_status.state, BrowserRuntimeState::Failed, "{fail_status:?}");
+        assert!(fail_status.can_auto_provision, "Failed with Node+npm present should allow retry: {fail_status:?}");
+        assert!(fail_status.detail.is_some());
+        assert!(!fail_status.detail.as_deref().unwrap_or("").contains("npm install playwright-core"));
+    }
+
+    #[test]
+    fn windows_headless_session0_allows_disposable_verify_isolated_and_npm_cli_js_provisioning() {
+        use cf_proto::BrowserRuntimeState;
+
+        let Some(real_node) = crate::found::program(&Env::from_process(), "node") else {
+            eprintln!("node is not installed: Windows Session 0 disposable test skipped");
+            return;
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let browser_root = tmp.path().join("win-session0-browser");
+        let cft_rel = platform_cft_rel_parts().join("/");
+
+        // Fake `npm-cli.js` executed directly via `<real_node> <npm-cli.js> install ...` (identical
+        // to Windows `DiscoveredNpm::NodeCliScript`, zero cmd.exe / PowerShell!).
+        let fake_npm_cli_js = tmp.path().join("npm-cli.js");
+        std::fs::write(
+            &fake_npm_cli_js,
+            format!(
+                r##"const fs = require("node:fs");
+const path = require("node:path");
+const argv = process.argv.slice(2);
+const prefixIdx = argv.indexOf("--prefix");
+if (prefixIdx < 0 || !argv[prefixIdx + 1]) process.exit(2);
+const pwDir = path.join(argv[prefixIdx + 1], "node_modules", "playwright-core");
+fs.mkdirSync(pwDir, {{ recursive: true }});
+fs.writeFileSync(path.join(pwDir, "package.json"), JSON.stringify({{ name: "playwright-core", version: "1.66.0" }}));
+fs.writeFileSync(path.join(pwDir, "browsers.json"), JSON.stringify({{ browsers: [{{ name: "chromium", revision: "1259" }}] }}));
+fs.writeFileSync(
+  path.join(pwDir, "index.mjs"),
+  `function makePage() {{
+    return {{
+      on() {{}}, isClosed() {{ return false; }}, url() {{ return "about:blank"; }},
+      async title() {{ return "Session 0 OK"; }}, async close() {{}},
+      async evaluate() {{ return {{ items: [], textPreview: "" }}; }},
+    }};
+  }}
+  export const chromium = {{
+    async launch() {{
+      return {{
+        async newContext() {{ return {{ async newPage() {{ return makePage(); }}, async close() {{}} }}; }},
+        async close() {{}},
+      }};
+    }},
+  }};
+  export default {{ chromium }};`
+);
+fs.writeFileSync(
+  path.join(pwDir, "cli.js"),
+  `const fs = require("node:fs");
+   const path = require("node:path");
+   const target = path.join(process.env.PLAYWRIGHT_BROWSERS_PATH, "chromium-1259", {cft_rel});
+   fs.mkdirSync(path.dirname(target), {{ recursive: true }});
+   fs.writeFileSync(target, "#!/bin/sh\\nexit 0\\n");
+   fs.chmodSync(target, 0o755);`
+);
+"##,
+                cft_rel = serde_json::to_string(&cft_rel).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        // Simulate headless Windows Session 0 (`CF4_RUN_MODE=boot`, no `SESSIONNAME`).
+        let win_session0_env = Env::from_pairs([
+            ("HOME", tmp.path().to_string_lossy().as_ref()),
+            ("USERPROFILE", tmp.path().to_string_lossy().as_ref()),
+            ("PATH", "/usr/bin:/bin"),
+            ("CF4_RUN_MODE", "boot"),
+            ("CF4_BROWSER_DISABLE_VENDOR_DISCOVERY", "1"),
+        ]);
+        assert!(crate::capabilities::is_headless("windows", &win_session0_env));
+        assert!(!crate::capabilities::auth_browser_supported("windows", true));
+
+        let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
+            env_override: Some(win_session0_env.clone()),
+            browser_root_override: Some(browser_root.clone()),
+            node_override: Some(real_node),
+            npm_override: Some(fake_npm_cli_js),
+            disable_vendor_discovery: true,
+            ..PlaywrightEngineConfig::default()
+        });
+        let svc = BrowserService::with_engine(Arc::new(engine))
+            .with_env(win_session0_env.clone())
+            .with_browser_root(browser_root);
+        let win_identity = test_identity("windows");
+
+        // 1. Choice B provisioning via `npm-cli.js` + disposable self-test works in headless Session 0!
+        let prov = svc.provision_in_env(&win_session0_env).expect("Session 0 provisioning via npm-cli.js must succeed");
+        assert!(prov.available, "{prov:?}");
+        let self_test = svc.self_test_in_env(&win_session0_env);
+        assert!(self_test.available, "Session 0 disposable self-test must succeed: {self_test:?}");
+        let status = svc.runtime_status_in_env(&win_session0_env, true);
+        assert_eq!(status.state, BrowserRuntimeState::Ready, "{status:?}");
+        assert!(status.disposable_verified);
+
+        // 2. Disposable `Isolated` browser automation succeeds cleanly in Windows Session 0!
+        let proj = test_project(1, "win-s0");
+        let worker = test_worker(20, 1, "w1", Some(1));
+        let BoardReply::BrowserAction { result: iso } = svc
+            .handle_board_call(
+                &worker,
+                &proj,
+                BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::Inspect },
+            )
+            .expect("Disposable Isolated session must work on headless Windows Session 0")
+        else {
+            panic!("expected BrowserAction");
+        };
+        assert!(iso.ok, "{iso:?}");
+        let _ = svc.stop_all_sessions();
+
+        // 3. Interactive manual sign-in (`BrowserAuthOpen`) stays properly gated on headless Windows Session 0.
+        let manual_open =
+            svc.handle_host_request(HostRequest::BrowserAuthOpen { url: None }, &win_identity, &win_session0_env, None);
+        assert!(
+            matches!(manual_open, HostResponse::Error { ref code, .. } if code == "browser-unavailable"),
+            "Manual interactive sign-in must still require an interactive desktop on Windows: {manual_open:?}"
+        );
+    }
+
+    #[test]
+    fn manual_stderr_stream_catches_os_crypt_after_overlong_lines_and_fails_closed_on_incomplete_scan() {
+        use crate::browser::playwright::{scan_manual_stderr_stream, ManualBrowserSession};
+
+        // 1. Overlong line followed by failure on the next line.
+        for prefix_len in [4095usize, 4096, 4200] {
+            let mut payload = vec![b'x'; prefix_len];
+            payload.push(b'\n');
+            payload.extend_from_slice(b"[1:2:ERROR:os_crypt_mac.mm(100)] Encryption is not available.\n");
+            let failed = AtomicBool::new(false);
+            let reached_eof = scan_manual_stderr_stream(payload.as_slice(), &failed);
+            assert!(reached_eof, "prefix_len={prefix_len}: clean stream should reach EOF");
+            assert!(
+                failed.load(Ordering::SeqCst),
+                "prefix_len={prefix_len}: must catch Encryption is not available after overlong line"
+            );
+        }
+
+        // 2. Failure phrase on the SAME overlong line at offsets 4075, 4095, 4096, and 4200
+        //    (including split right across the 4096-byte chunk boundary!).
+        for offset in [4075usize, 4095, 4096, 4200] {
+            let mut payload = vec![b'a'; offset];
+            payload.extend_from_slice(b"Encryption is not available.");
+            payload.extend_from_slice(&[b'b'; 200]);
+            payload.push(b'\n');
+            let failed = AtomicBool::new(false);
+            let reached_eof = scan_manual_stderr_stream(payload.as_slice(), &failed);
+            assert!(reached_eof, "same-line offset={offset}: clean stream should reach EOF");
+            assert!(
+                failed.load(Ordering::SeqCst),
+                "same-line offset={offset}: must catch Encryption is not available on the same line"
+            );
+        }
+
+        // 3. Phrase split across arbitrary small reads (13-byte chunks).
+        struct SmallChunkReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            step: usize,
+        }
+        impl std::io::Read for SmallChunkReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let take = (self.data.len() - self.pos).min(self.step).min(buf.len());
+                buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                Ok(take)
+            }
+        }
+        let mut split_payload = vec![b'z'; 4090];
+        split_payload.extend_from_slice(b"Encryption is not available\n");
+        let failed_split = AtomicBool::new(false);
+        assert!(scan_manual_stderr_stream(SmallChunkReader { data: &split_payload, pos: 0, step: 13 }, &failed_split));
+        assert!(failed_split.load(Ordering::SeqCst), "small-chunk boundary split must still match");
+
+        // 4. Subsystem at byte 10 + failure word at byte 5000 on the SAME line -> caught!
+        let mut same_line_pair = vec![b' '; 10];
+        same_line_pair.extend_from_slice(b"os_crypt");
+        same_line_pair.resize(5000, b'x');
+        same_line_pair.extend_from_slice(b" failed\n");
+        let failed_pair = AtomicBool::new(false);
+        assert!(scan_manual_stderr_stream(same_line_pair.as_slice(), &failed_pair));
+        assert!(
+            failed_pair.load(Ordering::SeqCst),
+            "subsystem at byte 10 + failure word at byte 5000 on same line must match"
+        );
+
+        // 5. Subsystem on line 1 + unrelated failure word on line 2 -> per-line flags reset on '\n'.
+        let cross_line = b"initialized os_crypt ok\nnetwork request failed\n";
+        let failed_cross = AtomicBool::new(false);
+        assert!(scan_manual_stderr_stream(cross_line.as_slice(), &failed_cross));
+        assert!(!failed_cross.load(Ordering::SeqCst), "per-line flags must reset at newline");
+
+        // 6. I/O error mid-stream must report reached_eof = false so ManualBrowserSession fails closed.
+        struct FailingReader;
+        impl std::io::Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("simulated broken stderr pipe"))
+            }
+        }
+        let failed_io = AtomicBool::new(false);
+        assert!(!scan_manual_stderr_stream(FailingReader, &failed_io));
+
+        // 7. Fail-closed contract on ManualBrowserSession::credential_store_failed().
+        assert!(!ManualBrowserSession::for_scan_state_test(false, false, true).credential_store_failed());
+        assert!(ManualBrowserSession::for_scan_state_test(true, false, true).credential_store_failed());
+        assert!(ManualBrowserSession::for_scan_state_test(false, true, true).credential_store_failed());
+        assert!(ManualBrowserSession::for_scan_state_test(false, false, false).credential_store_failed());
+    }
+
+    #[test]
+    fn real_engine_manual_signin_empty_profile_refuses_resume_and_retry_stays_stopped() {
+        use std::os::unix::fs::symlink;
+
+        use crate::browser::auth::verify_profile_storage_initialized;
+
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Direct checks on `verify_profile_storage_initialized`: empty, zero-byte, and symlinked artifacts fail.
+        let p_empty = tmp.path().join("p-empty");
+        std::fs::create_dir_all(&p_empty).unwrap();
+        assert!(verify_profile_storage_initialized(&p_empty).is_err());
+
+        std::fs::write(p_empty.join("Local State"), "").unwrap();
+        assert!(verify_profile_storage_initialized(&p_empty).is_err(), "zero-byte Local State must fail");
+        std::fs::remove_file(p_empty.join("Local State")).unwrap();
+
+        let outside = tmp.path().join("outside-local-state");
+        std::fs::write(&outside, r#"{"os_crypt":{}}"#).unwrap();
+        symlink(&outside, p_empty.join("Local State")).unwrap();
+        assert!(verify_profile_storage_initialized(&p_empty).is_err(), "symlinked Local State must fail");
+        std::fs::remove_file(p_empty.join("Local State")).unwrap();
+
+        // Non-empty `Default/Local Storage/leveldb/CURRENT` qualifies.
+        std::fs::create_dir_all(p_empty.join("Default/Local Storage/leveldb")).unwrap();
+        std::fs::write(p_empty.join("Default/Local Storage/leveldb/CURRENT"), "MANIFEST-000001\n").unwrap();
+        assert!(verify_profile_storage_initialized(&p_empty).is_ok());
+
+        // End-to-end: real PlaywrightLibraryEngine manual sign-in exiting 0 with an empty profile!
+        let browser_root = tmp.path().join("browser");
+        let empty_manual = tmp.path().join("manual-empty-exit-zero.sh");
+        std::fs::write(&empty_manual, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&empty_manual, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dummy_adapter = tmp.path().join("dummy-adapter.sh");
+        std::fs::write(&dummy_adapter, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&dummy_adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = Env::from_pairs([
+            ("HOME", tmp.path().to_string_lossy().as_ref()),
+            ("PATH", "/usr/bin:/bin"),
+            ("TERM_PROGRAM", "iTerm.app"),
+        ]);
+        let identity = test_identity("macos");
+        let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
+            env_override: Some(env.clone()),
+            browser_root_override: Some(browser_root.clone()),
+            node_override: Some(PathBuf::from("/bin/sh")),
+            adapter_script_override: Some(dummy_adapter),
+            executable_override: Some(empty_manual),
+            disable_vendor_discovery: true,
+            ..PlaywrightEngineConfig::default()
+        });
+        let svc = BrowserService::with_engine(Arc::new(engine)).with_env(env.clone()).with_browser_root(browser_root);
+
+        let opened = svc.handle_host_request(HostRequest::BrowserAuthOpen { url: None }, &identity, &env, None);
+        assert!(
+            matches!(opened, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
+            "{opened:?}"
+        );
+
+        let resumed = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
+        assert!(
+            matches!(resumed, HostResponse::Error { ref code, .. } if code == "browser-storage-unavailable"),
+            "empty profile on real engine must refuse Resume with browser-storage-unavailable: {resumed:?}"
+        );
+        let status1 = svc.handle_host_request(HostRequest::BrowserAuthStatus, &identity, &env, None);
+        assert!(
+            matches!(status1, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Stopped),
+            "{status1:?}"
+        );
+
+        // Retrying Resume MUST stay Stopped (NEVER Authenticated)!
+        let retry = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
+        assert!(
+            matches!(retry, HostResponse::Error { ref code, .. } if code == "browser-handover-interrupted"),
+            "retry Resume after empty-profile failure must stay refused: {retry:?}"
+        );
+        let status2 = svc.handle_host_request(HostRequest::BrowserAuthStatus, &identity, &env, None);
+        assert!(
+            matches!(status2, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Stopped),
+            "{status2:?}"
+        );
+    }
+
+    #[test]
+    fn missing_or_corrupt_browsers_json_and_mismatched_executable_override_report_revision_mismatch() {
+        use cf_proto::BrowserRuntimeState;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let bin_dir = tmp.path().join("bin");
+        let browser_root = home.join(".consensflow4/browser");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let fake_node = bin_dir.join("node");
+        std::fs::write(&fake_node, "#!/bin/sh\necho v20.11.0\n").unwrap();
+        std::fs::set_permissions(&fake_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_npm = bin_dir.join("npm");
+        std::fs::write(&fake_npm, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let pw_dir = browser_root.join("runtime/node_modules/playwright-core");
+        std::fs::create_dir_all(&pw_dir).unwrap();
+        std::fs::write(pw_dir.join("index.mjs"), "export default {};\n").unwrap();
+        std::fs::write(pw_dir.join("package.json"), r#"{"name":"playwright-core","version":"1.66.0"}"#).unwrap();
+
+        // Install chromium-1300 WITHOUT browsers.json!
+        let rev_1300 = create_fake_cft_revision(&browser_root.join("browsers"), "1300");
+
+        let env = Env::from_pairs([
+            ("HOME", home.to_string_lossy().as_ref()),
+            ("PATH", bin_dir.to_string_lossy().as_ref()),
+            ("CF4_BROWSER_NODE", fake_node.to_string_lossy().as_ref()),
+            ("CF4_BROWSER_DISABLE_VENDOR_DISCOVERY", "1"),
+        ]);
+        let engine = PlaywrightLibraryEngine::new();
+
+        // 1. Missing browsers.json -> MUST NOT fall back to chromium-1300 or report Ready!
+        let probe_missing_json = engine.probe_in_env(&env);
+        assert!(!probe_missing_json.available, "missing browsers.json must fail probe: {probe_missing_json:?}");
+        let st_missing_json = engine.runtime_status_in_env(&env, false);
+        assert_eq!(st_missing_json.state, BrowserRuntimeState::RevisionMismatch, "{st_missing_json:?}");
+        assert!(st_missing_json.can_auto_provision, "should offer Repair runtime with node+npm: {st_missing_json:?}");
+        assert_eq!(st_missing_json.expected_chromium_revision, None);
+        assert_eq!(st_missing_json.installed_chromium_revision.as_deref(), Some("1300"));
+        assert!(
+            st_missing_json.detail.as_deref().unwrap_or("").contains("Repair runtime"),
+            "missing browsers.json must offer Repair runtime: {st_missing_json:?}"
+        );
+
+        // 2. Corrupt browsers.json -> STILL RevisionMismatch (NOT Ready)!
+        std::fs::write(pw_dir.join("browsers.json"), "{corrupt json").unwrap();
+        let probe_corrupt = engine.probe_in_env(&env);
+        assert!(!probe_corrupt.available, "corrupt browsers.json must fail probe: {probe_corrupt:?}");
+        let st_corrupt = engine.runtime_status_in_env(&env, false);
+        assert_eq!(st_corrupt.state, BrowserRuntimeState::RevisionMismatch, "{st_corrupt:?}");
+        assert!(st_corrupt.can_auto_provision);
+        assert!(st_corrupt.detail.as_deref().unwrap_or("").contains("Repair runtime"));
+
+        // 3. Valid browsers.json requiring rev 1259 + CF4_BROWSER_EXECUTABLE pointing at chromium-1300 -> RevisionMismatch!
+        std::fs::write(pw_dir.join("browsers.json"), r#"{"browsers":[{"name":"chromium","revision":"1259"}]}"#)
+            .unwrap();
+        let mut env_override_1300 = env.clone();
+        env_override_1300.set("CF4_BROWSER_EXECUTABLE", rev_1300.as_os_str().to_os_string());
+        let probe_override_mismatch = engine.probe_in_env(&env_override_1300);
+        assert!(
+            !probe_override_mismatch.available,
+            "mismatched CF4_BROWSER_EXECUTABLE must fail probe: {probe_override_mismatch:?}"
+        );
+        let st_override_mismatch = engine.runtime_status_in_env(&env_override_1300, false);
+        assert_eq!(st_override_mismatch.state, BrowserRuntimeState::RevisionMismatch, "{st_override_mismatch:?}");
+        assert!(st_override_mismatch.can_auto_provision);
+        assert_eq!(st_override_mismatch.expected_chromium_revision.as_deref(), Some("1259"));
+        assert_eq!(st_override_mismatch.installed_chromium_revision.as_deref(), Some("1300"));
+        assert!(st_override_mismatch.detail.as_deref().unwrap_or("").contains("Repair runtime"));
+
+        // 4. Without npm, RevisionMismatch still reports RevisionMismatch with can_auto_provision = false.
+        std::fs::remove_file(&fake_npm).unwrap();
+        let st_no_npm_mismatch = engine.runtime_status_in_env(&env_override_1300, false);
+        assert_eq!(st_no_npm_mismatch.state, BrowserRuntimeState::RevisionMismatch, "{st_no_npm_mismatch:?}");
+        assert!(!st_no_npm_mismatch.can_auto_provision);
+    }
+
+    #[test]
+    fn unverified_vendor_bin_falls_back_to_cft_tampered_binding_and_lost_binding_refused() {
+        use cf_proto::PersistentBrowserKind;
+
+        use crate::browser::playwright::{
+            classify_linux_vendor_elf_path, has_existing_profile_state, parse_macos_codesign_output,
+            parse_windows_authenticode_output, verify_profile_binding_available, verify_vendor_signed_browser,
+            VerifiedVendorBrowser, BROWSER_BINDING_FILE, CFT_PERSISTENT_LABEL, CFT_PERSISTENT_NOTICE,
+        };
+
+        // 1. macOS codesign provenance parser: requires exact paired (TeamIdentifier, Identifier).
+        for (team, ident, expected_label) in [
+            ("EQHXZ8M8AV", "com.google.Chrome", "Google Chrome"),
+            ("UBF8T346G9", "com.microsoft.edgemac", "Microsoft Edge"),
+            ("KL8N8XSYF4", "com.brave.Browser", "Brave Browser"),
+        ] {
+            let valid_cs = format!(
+                "Identifier={ident}\nAuthority=Developer ID Application: Vendor ({team})\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTeamIdentifier={team}\n"
+            );
+            assert_eq!(
+                parse_macos_codesign_output(&valid_cs),
+                Some(VerifiedVendorBrowser { label: expected_label }),
+                "valid ({team}, {ident}) must return exact browser label"
+            );
+        }
+        // Signed Microsoft Teams MUST be rejected (never VendorSigned / "Google Chrome")!
+        assert_eq!(
+            parse_macos_codesign_output(
+                "Identifier=com.microsoft.teams2\nAuthority=Developer ID Application: Microsoft Corporation (UBF8T346G9)\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTeamIdentifier=UBF8T346G9\n"
+            ),
+            None,
+            "signed Microsoft Teams must be rejected"
+        );
+        // Missing Identifier, cross-paired team/identifier, adhoc, wrong team, or missing root CA must fail!
+        assert_eq!(
+            parse_macos_codesign_output(
+                "Authority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTeamIdentifier=EQHXZ8M8AV\n"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_macos_codesign_output(
+                "Identifier=com.microsoft.edgemac\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTeamIdentifier=EQHXZ8M8AV\n"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_macos_codesign_output(
+                "Identifier=com.google.Chrome\nSignature=adhoc\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTeamIdentifier=EQHXZ8M8AV\n"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_macos_codesign_output(
+                "Identifier=com.google.Chrome\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTeamIdentifier=WRONGTEAM1\n"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_macos_codesign_output(
+                "Identifier=com.google.Chrome\nAuthority=Developer ID Certification Authority\nTeamIdentifier=EQHXZ8M8AV\n"
+            ),
+            None
+        );
+
+        // 2. Windows Authenticode + VersionInfo parser: requires Valid + exact allowlisted (CN, OriginalFilename, ProductName).
+        assert_eq!(
+            parse_windows_authenticode_output(
+                "Status=Valid\nSubject=CN=Google LLC, O=Google LLC, L=Mountain View, C=US\nOriginalFilename=chrome.exe\nProductName=Google Chrome\n"
+            ),
+            Some(VerifiedVendorBrowser { label: "Google Chrome" })
+        );
+        assert_eq!(
+            parse_windows_authenticode_output(
+                "Status=Valid\nSubject=CN=Microsoft Corporation, O=Microsoft Corporation, C=US\nOriginalFilename=msedge.exe\nProductName=Microsoft Edge\n"
+            ),
+            Some(VerifiedVendorBrowser { label: "Microsoft Edge" })
+        );
+        assert_eq!(
+            parse_windows_authenticode_output(
+                "Status=Valid\nSubject=CN=\"Brave Software, Inc.\", O=\"Brave Software, Inc.\"\nOriginalFilename=brave.exe\nProductName=Brave\n"
+            ),
+            Some(VerifiedVendorBrowser { label: "Brave Browser" })
+        );
+        // Signed non-browsers, CfT, WebView2 Runtime, spoofed CN substrings, and renamed binaries MUST be rejected!
+        for rejected_win in [
+            "Status=Valid\nSubject=CN=Microsoft Corporation, O=Microsoft Corporation, C=US\nOriginalFilename=ms-teams.exe\nProductName=Microsoft Teams\n",
+            "Status=Valid\nSubject=CN=Microsoft Corporation, O=Microsoft Corporation, C=US\nOriginalFilename=msedge.exe\nProductName=Microsoft Teams\n",
+            "Status=Valid\nSubject=CN=Google LLC, O=Google LLC, L=Mountain View, C=US\nOriginalFilename=chrome.exe\nProductName=Google Chrome for Testing\n",
+            "Status=Valid\nSubject=CN=Microsoft Corporation, O=Microsoft Corporation, C=US\nOriginalFilename=msedge.exe\nProductName=Microsoft Edge WebView2 Runtime\n",
+            "Status=Valid\nSubject=CN=Fake Org, O=Google LLC\nOriginalFilename=chrome.exe\nProductName=Google Chrome\n",
+            "Status=NotSigned\nSubject=CN=Google LLC, O=Google LLC\nOriginalFilename=chrome.exe\nProductName=Google Chrome\n",
+            "Status=Valid\nSubject=CN=Untrusted Local Cert, O=Nobody\nOriginalFilename=chrome.exe\nProductName=Google Chrome\n",
+        ] {
+            assert_eq!(
+                parse_windows_authenticode_output(rejected_win),
+                None,
+                "Windows non-browser/CfT/WebView2/spoofed metadata must be rejected: {rejected_win}"
+            );
+        }
+
+        // 3. Linux ELF verification: binds and launches ONLY the three exact canonical vendor ELFs
+        //    (rejects arbitrary `/usr/bin/*` ELFs, `/opt/...` helpers, and shell wrapper scripts).
+        assert_eq!(
+            classify_linux_vendor_elf_path(Path::new("/opt/google/chrome/chrome")),
+            Some(VerifiedVendorBrowser { label: "Google Chrome" })
+        );
+        assert_eq!(
+            classify_linux_vendor_elf_path(Path::new("/opt/microsoft/msedge/msedge")),
+            Some(VerifiedVendorBrowser { label: "Microsoft Edge" })
+        );
+        assert_eq!(
+            classify_linux_vendor_elf_path(Path::new("/opt/brave.com/brave/brave")),
+            Some(VerifiedVendorBrowser { label: "Brave Browser" })
+        );
+        for rejected in [
+            "/usr/bin/env",
+            "/usr/bin/python3",
+            "/usr/bin/chromium",
+            "/usr/bin/teams",
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/microsoft-edge-stable",
+            "/usr/bin/brave-browser",
+            "/opt/google/chrome/google-chrome",
+            "/opt/google/chrome/chrome_crashpad_handler",
+            "/opt/google/chrome/nacl_helper",
+            "/opt/microsoft/msedge/msedge_crashpad_handler",
+            "/opt/brave.com/brave/chrome_sandbox",
+            "/tmp/chrome",
+        ] {
+            assert_eq!(
+                classify_linux_vendor_elf_path(Path::new(rejected)),
+                None,
+                "Linux non-ELF/helper/wrapper path {rejected} must be rejected"
+            );
+        }
+
+        // Real non-browser system binary (`/bin/sh`) must NEVER verify as a vendor browser.
+        assert_eq!(verify_vendor_signed_browser(Path::new("/bin/sh")), None);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let bin_dir = tmp.path().join("bin");
+        let browser_root = home.join(".consensflow4/browser");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let fake_node = bin_dir.join("node");
+        std::fs::write(&fake_node, "#!/bin/sh\necho v20.11.0\n").unwrap();
+        std::fs::set_permissions(&fake_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let pw_dir = browser_root.join("runtime/node_modules/playwright-core");
+        std::fs::create_dir_all(&pw_dir).unwrap();
+        std::fs::write(pw_dir.join("index.mjs"), "export default {};\n").unwrap();
+        std::fs::write(pw_dir.join("package.json"), r#"{"name":"playwright-core","version":"1.66.0"}"#).unwrap();
+        std::fs::write(pw_dir.join("browsers.json"), r#"{"browsers":[{"name":"chromium","revision":"1259"}]}"#)
+            .unwrap();
+        let _cft_bin = create_fake_cft_revision(&browser_root.join("browsers"), "1259");
+
+        // Unsigned script passed via production `CF4_BROWSER_VENDOR_BIN` -> MUST fail provenance
+        // verification and fall back cleanly to `CftTrustedOnly` (NEVER claim `VendorSigned`!).
+        let unsigned_vendor = tmp.path().join("unsigned-google-chrome.sh");
+        std::fs::write(&unsigned_vendor, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&unsigned_vendor, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = Env::from_pairs([
+            ("HOME", home.to_string_lossy().as_ref()),
+            ("PATH", bin_dir.to_string_lossy().as_ref()),
+            ("TERM_PROGRAM", "iTerm.app"),
+            ("CF4_BROWSER_NODE", fake_node.to_string_lossy().as_ref()),
+            ("CF4_BROWSER_VENDOR_BIN", unsigned_vendor.to_string_lossy().as_ref()),
+            ("CF4_BROWSER_DISABLE_VENDOR_DISCOVERY", "1"),
+        ]);
+        let engine = Arc::new(PlaywrightLibraryEngine::new());
+        let svc = BrowserService::with_engine(Arc::clone(&engine) as Arc<dyn BrowserEngine>)
+            .with_env(env.clone())
+            .with_browser_root(browser_root.clone());
+        let identity = test_identity("macos");
+
+        let rt_status = svc.runtime_status_in_env(&env, false);
+        assert_eq!(
+            rt_status.persistent_browser_kind,
+            PersistentBrowserKind::CftTrustedOnly,
+            "unsigned CF4_BROWSER_VENDOR_BIN must fall back to CftTrustedOnly: {rt_status:?}"
+        );
+        assert_eq!(rt_status.persistent_browser_label.as_deref(), Some(CFT_PERSISTENT_LABEL));
+        assert_eq!(rt_status.persistent_browser_notice.as_deref(), Some(CFT_PERSISTENT_NOTICE));
+
+        let HostResponse::BrowserAuth { session: auth_status } =
+            svc.handle_host_request(HostRequest::BrowserAuthStatus, &identity, &env, None)
+        else {
+            panic!("expected BrowserAuth");
+        };
+        assert_eq!(auth_status.persistent_browser_kind, Some(PersistentBrowserKind::CftTrustedOnly));
+
+        // Part B: Tampered saved `VendorSigned` binding pointing to an unsigned binary -> REFUSED!
+        let profile_dir = browser_root.join("host-profile");
+        std::fs::create_dir_all(&profile_dir).unwrap();
+        std::fs::write(profile_dir.join("Local State"), r#"{"os_crypt":{"encrypted_key":"mock"}}"#).unwrap();
+        let binding_path = profile_dir.join(BROWSER_BINDING_FILE);
+        std::fs::write(
+            &binding_path,
+            serde_json::json!({
+                "version": 1,
+                "kind": "vendorSigned",
+                "executablePath": unsigned_vendor.to_string_lossy(),
+                "productLabel": "Google Chrome",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert!(
+            verify_profile_binding_available(&browser_root, &profile_dir).is_err(),
+            "tampered VendorSigned binding must be rejected"
+        );
+        let tampered_status = svc.runtime_status_in_env(&env, false);
+        assert_eq!(tampered_status.persistent_browser_kind, PersistentBrowserKind::Unavailable, "{tampered_status:?}");
+        assert!(
+            tampered_status
+                .persistent_browser_notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("Clear the saved CF4 browser profile"),
+            "{tampered_status:?}"
+        );
+        let tampered_resume = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
+        assert!(
+            matches!(tampered_resume, HostResponse::Error { ref code, .. } if code == "browser-unavailable"),
+            "tampered VendorSigned binding must refuse Resume: {tampered_resume:?}"
+        );
+        let tampered_launch = engine.start_in_env(
+            BrowserLaunchRequest {
+                mode: BrowserLaunchMode::ControlledPersistent,
+                session_key: "tampered-1".to_owned(),
+                profile_dir: Some(profile_dir.clone()),
+                url: None,
+            },
+            &env,
+            None,
+        );
+        assert!(
+            matches!(tampered_launch, Err(BrowserEngineError::Unavailable(_))),
+            "tampered VendorSigned binding must refuse launch reuse"
+        );
+
+        // Part C: Lost `.cf4-browser-binding.json` on an existing profile -> REFUSED (NEVER silently rebound)!
+        std::fs::remove_file(&binding_path).unwrap();
+        assert!(has_existing_profile_state(&profile_dir), "Local State counts as existing profile state");
+        let missing_binding_err = verify_profile_binding_available(&browser_root, &profile_dir).unwrap_err();
+        assert!(missing_binding_err.contains("missing its browser binding metadata"), "{missing_binding_err}");
+
+        let lost_status = svc.runtime_status_in_env(&env, false);
+        assert_eq!(lost_status.persistent_browser_kind, PersistentBrowserKind::Unavailable, "{lost_status:?}");
+        assert!(
+            lost_status
+                .persistent_browser_notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("missing its browser binding metadata"),
+            "{lost_status:?}"
+        );
+        let lost_resume = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
+        assert!(
+            matches!(lost_resume, HostResponse::Error { ref code, .. } if code == "browser-unavailable"),
+            "lost binding metadata must refuse Resume: {lost_resume:?}"
+        );
+        let lost_launch = engine.start_in_env(
+            BrowserLaunchRequest {
+                mode: BrowserLaunchMode::ManualOnly,
+                session_key: "lost-binding-1".to_owned(),
+                profile_dir: Some(profile_dir.clone()),
+                url: None,
+            },
+            &env,
+            None,
+        );
+        assert!(
+            matches!(lost_launch, Err(BrowserEngineError::Unavailable(ref msg)) if msg.contains("missing its browser binding metadata")),
+            "lost binding metadata must refuse ManualOnly launch without silently rebinding"
+        );
+        assert!(!binding_path.exists(), "refused launch must NEVER silently re-create .cf4-browser-binding.json");
+
+        // Part D: Saved VendorSigned binding whose productLabel mismatches the verified browser identity
+        // (e.g. verified Google Chrome binary paired with a tampered "Microsoft Edge" binding label) -> REFUSED!
+        let trusted_chrome = tmp.path().join("mock-google-chrome");
+        std::fs::write(&trusted_chrome, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&trusted_chrome, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            &binding_path,
+            serde_json::json!({
+                "version": 1,
+                "kind": "vendorSigned",
+                "executablePath": trusted_chrome.to_string_lossy(),
+                "productLabel": "Microsoft Edge",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mismatch_engine = Arc::new(PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
+            env_override: Some(env.clone()),
+            browser_root_override: Some(browser_root.clone()),
+            node_override: Some(fake_node),
+            vendor_browser_override: Some(trusted_chrome),
+            trust_vendor_override_for_tests: true,
+            ..PlaywrightEngineConfig::default()
+        }));
+        let mismatch_svc = BrowserService::with_engine(Arc::clone(&mismatch_engine) as Arc<dyn BrowserEngine>)
+            .with_env(env.clone())
+            .with_browser_root(browser_root);
+        let mismatch_status = mismatch_svc.runtime_status_in_env(&env, false);
+        assert_eq!(mismatch_status.persistent_browser_kind, PersistentBrowserKind::Unavailable, "{mismatch_status:?}");
+        let mismatch_resume = mismatch_svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
+        assert!(
+            matches!(mismatch_resume, HostResponse::Error { ref code, .. } if code == "browser-unavailable"),
+            "mismatched productLabel in saved VendorSigned binding must refuse Resume: {mismatch_resume:?}"
+        );
+        let mismatch_launch = mismatch_engine.start_in_env(
+            BrowserLaunchRequest {
+                mode: BrowserLaunchMode::ControlledPersistent,
+                session_key: "mismatched-label-1".to_owned(),
+                profile_dir: Some(profile_dir),
+                url: None,
+            },
+            &env,
+            None,
+        );
+        assert!(
+            matches!(mismatch_launch, Err(BrowserEngineError::Unavailable(_))),
+            "mismatched productLabel in saved VendorSigned binding must refuse launch reuse"
+        );
+    }
+
+    #[test]
+    fn provision_lock_guard_serializes_beyond_install_and_cleanup_pending_fails_provisioning_step() {
+        use cf_proto::BrowserRuntimeState;
+
+        let Some(real_node) = crate::found::program(&Env::from_process(), "node") else {
+            eprintln!("node is not installed: provision lock guard test skipped");
+            return;
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let browser_root = tmp.path().join("prov-lock-root");
+        let cft_rel = platform_cft_rel_parts().join("/");
+
+        let fake_npm = tmp.path().join("fake-npm-lock.sh");
+        std::fs::write(
+            &fake_npm,
+            format!(
+                r##"#!/bin/sh
+set -eu
+prefix=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--prefix" ]; then prefix="$a"; fi
+  prev="$a"
+done
+pw_dir="$prefix/node_modules/playwright-core"
+mkdir -p "$pw_dir"
+printf '{{"name":"playwright-core","version":"1.66.0"}}\n' > "$pw_dir/package.json"
+printf '{{"browsers":[{{"name":"chromium","revision":"1259"}}]}}\n' > "$pw_dir/browsers.json"
+cat > "$pw_dir/index.mjs" <<'EOF'
+export const chromium = {{
+  async launch() {{
+    return {{
+      async newContext() {{ return {{ async newPage() {{ return {{ on() {{}}, isClosed() {{ return false; }}, url() {{ return "about:blank"; }}, async title() {{ return ""; }}, async close() {{}}, async evaluate() {{ return {{ items: [], textPreview: "" }}; }} }}; }}, async close() {{}} }}; }},
+      async close() {{}},
+    }};
+  }},
+}};
+export default {{ chromium }};
+EOF
+cat > "$pw_dir/cli.js" <<'EOF'
+const fs = require("node:fs");
+const path = require("node:path");
+const target = path.join(process.env.PLAYWRIGHT_BROWSERS_PATH, "chromium-1259", {cft_rel});
+fs.mkdirSync(path.dirname(target), {{ recursive: true }});
+fs.writeFileSync(target, "#!/bin/sh\nexit 0\n");
+fs.chmodSync(target, 0o755);
+EOF
+"##,
+                cft_rel = serde_json::to_string(&cft_rel).unwrap(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = Env::from_pairs([
+            ("HOME", home.to_string_lossy().as_ref()),
+            ("PATH", "/usr/bin:/bin"),
+            ("CF4_BROWSER_DISABLE_VENDOR_DISCOVERY", "1"),
+        ]);
+        let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
+            env_override: Some(env.clone()),
+            browser_root_override: Some(browser_root.clone()),
+            node_override: Some(real_node.clone()),
+            npm_override: Some(fake_npm),
+            disable_vendor_discovery: true,
+            ..PlaywrightEngineConfig::default()
+        });
+        let svc = BrowserService::with_engine(Arc::new(engine)).with_env(env.clone()).with_browser_root(browser_root);
+
+        // 1. Acquire RAII ProvisionLockGuard and prove lock stays held AFTER provision_in_env_locked returns.
+        let guard = svc.acquire_provision_lock().expect("first provision lock must succeed");
+        assert_eq!(svc.runtime_status_in_env(&env, false).state, BrowserRuntimeState::Provisioning);
+        assert!(matches!(svc.acquire_provision_lock(), Err(BrowserProvisionError::Busy(_))));
+        assert!(matches!(svc.provision_in_env(&env), Err(BrowserProvisionError::Busy(_))));
+
+        let probe = svc.provision_in_env_locked(&env, &guard).expect("locked provision must succeed");
+        assert!(probe.available, "{probe:?}");
+
+        // While guard is still held (e.g. before capabilities.rs finishes cache publish):
+        // external observers still see Provisioning and concurrent calls get Busy, while the lock
+        // holder can inspect settled Ready status via runtime_status_after_provision!
+        assert_eq!(svc.runtime_status_in_env(&env, false).state, BrowserRuntimeState::Provisioning);
+        assert!(matches!(svc.acquire_provision_lock(), Err(BrowserProvisionError::Busy(_))));
+        let settled = svc.runtime_status_after_provision(&env, true, &guard);
+        assert_eq!(settled.state, BrowserRuntimeState::Ready, "{settled:?}");
+        assert!(settled.disposable_verified);
+
+        // Dropping guard immediately releases the provisioning lock.
+        drop(guard);
+        let after_drop = svc.runtime_status_in_env(&env, true);
+        assert_eq!(after_drop.state, BrowserRuntimeState::Ready, "{after_drop:?}");
+        let guard2 = svc.acquire_provision_lock().expect("lock must be re-acquirable after drop");
+        drop(guard2);
+
+        // 2. CleanupPending on a provisioning step that exited 0 MUST return Err("...cleanup is still pending...")!
+        if rustix::process::geteuid().as_raw() != 0 {
+            let cleanup_root = tmp.path().join("prov-cleanup-pending");
+            let fake_npm_stuck_temp = tmp.path().join("fake-npm-cleanup-pending.sh");
+            std::fs::write(
+                &fake_npm_stuck_temp,
+                "#!/bin/sh\nmkdir -p locked-sub\nprintf 'hold\\n' > locked-sub/file\nchmod 0500 locked-sub\nexit 0\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_npm_stuck_temp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let engine_cp = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
+                env_override: Some(env.clone()),
+                browser_root_override: Some(cleanup_root.clone()),
+                node_override: Some(real_node),
+                npm_override: Some(fake_npm_stuck_temp),
+                disable_vendor_discovery: true,
+                ..PlaywrightEngineConfig::default()
+            });
+            let svc_cp = BrowserService::with_engine(Arc::new(engine_cp))
+                .with_env(env.clone())
+                .with_browser_root(cleanup_root.clone());
+
+            let cp_err = svc_cp
+                .provision_in_env(&env)
+                .expect_err("exit-0 provisioning step with CleanupPending must fail instead of returning Ok");
+            assert!(
+                matches!(cp_err, BrowserProvisionError::Failed(ref msg) if msg.contains("cleanup is still pending")),
+                "expected cleanup-pending error, got {cp_err:?}"
+            );
+
+            // Restore permissions so TempDir removes the test fixture cleanly.
+            if let Ok(entries) = std::fs::read_dir(cleanup_root.join("tmp")) {
+                for entry in entries.flatten() {
+                    let locked = entry.path().join("locked-sub");
+                    if locked.exists() {
+                        let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700));
+                    }
+                }
+            }
+        }
     }
 }

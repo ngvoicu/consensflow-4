@@ -1,4 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
+import type { BrowserRuntimeState } from "../../bindings/BrowserRuntimeState";
+import type { BrowserRuntimeStatusView } from "../../bindings/BrowserRuntimeStatusView";
 import type { CapabilityKind } from "../../bindings/CapabilityKind";
 import type { CapabilityMode } from "../../bindings/CapabilityMode";
 import type { HarnessCapabilityRow } from "../../bindings/HarnessCapabilityRow";
@@ -7,6 +9,7 @@ import type { HarnessEffectiveIntegration } from "../../bindings/HarnessEffectiv
 import type { HostCapabilitiesView } from "../../bindings/HostCapabilitiesView";
 import type { HostRequest } from "../../bindings/HostRequest";
 import type { Bridge } from "../../host/bridge";
+import { PersistentBrowserNotice } from "../browser/BrowserAuthPanel";
 import { harnessName } from "../words";
 import type { SaveState } from "./SpecsDefaultsSection";
 import "../../styles/capabilities.css";
@@ -73,9 +76,54 @@ const REASONS: Record<string, string> = {
   probePending: "The host has no local probe for this yet.",
 };
 
-type CapabilitiesRequest = Extract<HostRequest, { op: "hostCapabilitiesGet" | "hostCapabilitiesSet" | "hostCapabilitiesVerify" }>;
+/** The states of ConsensFlow's browser runtime on a host, in a word or two each. */
+const RUNTIME_STATES: Record<BrowserRuntimeState, string> = {
+  ready: "Ready",
+  provisioning: "Installing",
+  missingRuntime: "Not installed",
+  missingBrowser: "Browser not installed",
+  revisionMismatch: "Out of date",
+  failed: "Install failed",
+  missingNode: "Needs Node.js",
+  missingNpm: "Needs npm",
+};
 
-/** One capability request: the view the host answers all three with, or why there is none. */
+/** What each state means on a host, in a plain sentence. */
+const runtimeMeans = (state: BrowserRuntimeState, hostLabel: string): string =>
+  ({
+    ready: `Installed on ${hostLabel}.`,
+    provisioning: `Being installed on ${hostLabel}.`,
+    missingRuntime: `Not installed on ${hostLabel} yet.`,
+    missingBrowser: `Its browser is not installed on ${hostLabel} yet.`,
+    revisionMismatch: `The browser installed on ${hostLabel} is not the revision this runtime is pinned to.`,
+    failed: `The last install on ${hostLabel} did not finish.`,
+    missingNode: `Node.js is missing or too old on ${hostLabel}.`,
+    missingNpm: `npm is missing on ${hostLabel}.`,
+  })[state] ?? state;
+
+/** The states the host can put right by itself, and what the button that asks it to is called. */
+const RUNTIME_ACTS: Partial<Record<BrowserRuntimeState, string>> = {
+  missingRuntime: "Install runtime",
+  missingBrowser: "Install runtime",
+  revisionMismatch: "Repair runtime",
+  failed: "Repair runtime",
+};
+
+/**
+ * What would put the runtime right, where the host can do that by itself. Nothing while it is
+ * ready or being installed, and nothing while something is to be installed by hand first.
+ */
+const runtimeAct = (runtime: BrowserRuntimeStatusView | undefined): string | undefined =>
+  runtime?.canAutoProvision && runtime.manualPrerequisite === undefined ? RUNTIME_ACTS[runtime.state] : undefined;
+
+const installingSaid = (hostLabel: string) => `Installing ConsensFlow browser runtime on ${hostLabel}…`;
+
+/** While the host installs the runtime for someone else (another window, or this one before it was closed), it is read again this often. */
+const INSTALL_REREAD_MS = 3000;
+
+type CapabilitiesRequest = Extract<HostRequest, { op: "hostCapabilitiesGet" | "hostCapabilitiesSet" | "hostCapabilitiesVerify" | "hostBrowserProvision" }>;
+
+/** One capability request: the view the host answers all four with, or why there is none. */
 async function tell(bridge: Bridge, request: CapabilitiesRequest): Promise<{ ok: true; view: HostCapabilitiesView } | { ok: false; why: string }> {
   try {
     const answer = await bridge.request(request);
@@ -160,6 +208,102 @@ function CapabilityChoice({
   );
 }
 
+/** What the runtime is pinned to, and what is installed where that differs. */
+function pinnedTo(runtime: BrowserRuntimeStatusView): string {
+  const other = (installed: string | undefined, pinned: string) => (installed !== undefined && installed !== pinned ? ` (${installed} installed)` : "");
+  const playwright = `Playwright ${runtime.pinnedPlaywrightVersion}${other(runtime.installedPlaywrightVersion, runtime.pinnedPlaywrightVersion)}`;
+  const chromium =
+    runtime.expectedChromiumRevision === undefined ? "" : ` · Chromium ${runtime.expectedChromiumRevision}${other(runtime.installedChromiumRevision, runtime.expectedChromiumRevision)}`;
+  return `Pinned to ${playwright}${chromium}`;
+}
+
+/**
+ * ConsensFlow's browser on this host, in three lines that are kept apart: the automation runtime
+ * the host installs by itself, the disposable sessions Verify checks, and the browser signed-in
+ * sessions run in, which Verify does not touch. Where the runtime can be put right from here, the
+ * one button that asks the host to.
+ */
+function BrowserRuntimeSummary({
+  runtime,
+  chosen,
+  installing,
+  idle,
+  hostLabel,
+  onInstall,
+}: {
+  runtime: BrowserRuntimeStatusView;
+  /** Whether Browser Use is set to ConsensFlow: only then does a runtime that is not ready stand in the way. */
+  chosen: boolean;
+  /** The runtime is being installed now, for this window or another. */
+  installing: boolean;
+  /** Whether anything can be asked of the host now. */
+  idle: boolean;
+  hostLabel: string;
+  onInstall: () => void;
+}) {
+  const titleId = useId();
+  const state = installing ? "provisioning" : runtime.state;
+  // The window's words where it offers to put the state right itself, or has just asked the host to. The host's own
+  // where they tell what the window cannot: why an install failed, what it found of Node.js, why nothing can be done from here.
+  const offered = runtimeAct(runtime) !== undefined && runtime.state !== "failed";
+  const means = (state === runtime.state && !offered ? runtime.detail : undefined) ?? runtimeMeans(state, hostLabel);
+  const act = chosen ? runtimeAct(runtime) : undefined;
+  const tone = state === "ready" ? "ok" : state === "provisioning" ? "busy" : !chosen ? undefined : state === "failed" ? "danger" : "warn";
+  return (
+    <section className="capability-runtime" aria-labelledby={titleId}>
+      <div className="capability-runtime-head">
+        <h4 id={titleId}>ConsensFlow browser</h4>
+        {act ? (
+          <button type="button" className="quiet-button" disabled={!idle} onClick={onInstall}>
+            {installing ? "Installing…" : act}
+          </button>
+        ) : null}
+      </div>
+      <dl className="capability-runtime-facts">
+        <div>
+          <dt>Automation runtime</dt>
+          <dd>
+            <p>
+              <span className="capability-runtime-state" data-state={state} data-tone={tone}>
+                {RUNTIME_STATES[state] ?? state}
+              </span>{" "}
+              <span className="capability-runtime-means">{means}</span>
+              {!chosen && !installing && runtimeAct(runtime) ? " ConsensFlow installs what is needed when you choose ConsensFlow for Browser Use." : null}
+            </p>
+            {installing ? <span className="capability-progress" aria-hidden="true" /> : null}
+            {runtime.manualPrerequisite !== undefined ? (
+              <p className="capability-prerequisite">
+                <b>What to do on {hostLabel}:</b> {runtime.manualPrerequisite}
+              </p>
+            ) : null}
+            <p className="capability-runtime-pinned">{pinnedTo(runtime)}</p>
+          </dd>
+        </div>
+        <div>
+          <dt>Disposable sessions</dt>
+          <dd>
+            <p>
+              <span className="capability-runtime-state" data-tone={runtime.disposableVerified ? "ok" : undefined}>
+                {runtime.disposableVerified ? "Verified" : "Not verified"}
+              </span>{" "}
+              Isolated browsers ConsensFlow starts and throws away. Checked by Verify.
+            </p>
+          </dd>
+        </div>
+        <div>
+          <dt>Signed-in browsing</dt>
+          <dd>
+            <PersistentBrowserNotice kind={runtime.persistentBrowserKind} label={runtime.persistentBrowserLabel} notice={runtime.persistentBrowserNotice} hostLabel={hostLabel} />
+            <p className="capability-runtime-note">
+              Not checked by Verify: signed-in browsing relies on this browser and on {hostLabel}'s OS credential storage (Keychain / secret service).
+            </p>
+          </dd>
+        </div>
+      </dl>
+    </section>
+  );
+}
+
 function StatusTable({ rows }: { rows: readonly HarnessCapabilityRow[] }) {
   return (
     // Reached by keyboard, to be scrolled sideways where the dialog is narrow.
@@ -228,6 +372,11 @@ function StatusTable({ rows }: { rows: readonly HarnessCapabilityRow[] }) {
  * six harnesses. Picking one saves it: the save carries that one choice, and the host answers
  * with the table as it now is, so the choice shown and the table under it never disagree.
  *
+ * Choosing ConsensFlow for Browser Use also has the host install ConsensFlow's browser runtime,
+ * where it is not there and the host can install it by itself: asked for at once, said while it
+ * runs, and offered again as Install or Repair where it is still not right. What must be
+ * installed by hand first is said in the host's words, and nothing is started.
+ *
  * Under the choices, the host's own account of each harness and capability: which integration
  * a terminal started now gets, on which machine, whether it is usable and why, and what to do
  * where it is not. One Verify runs the host's local probes and brings the table up to date.
@@ -260,8 +409,8 @@ export function CapabilitiesSection({
   const [problem, setProblem] = useState<string | null>(null);
   const [asked, setAsked] = useState(0);
   /** What is sent and not answered. One at a time, so the host's answers are shown in the order it gave them. */
-  const [busy, setBusy] = useState<{ act: "save"; capability: CapabilityKind; mode: CapabilityMode } | { act: "verify" } | null>(null);
-  /** What the last save or Verify came to. */
+  const [busy, setBusy] = useState<{ act: "save"; capability: CapabilityKind; mode: CapabilityMode } | { act: "verify" } | { act: "install" } | null>(null);
+  /** What the last save, install or Verify came to. */
   const [outcome, setOutcome] = useState<{ ok: boolean; words: string } | null>(null);
   const probesId = useId();
   const here = useRef(true);
@@ -292,6 +441,17 @@ export function CapabilitiesSection({
       alive = false;
     };
   }, [bridge, supported, asked]);
+
+  // An install this window is not waiting for: read again until the host says what it came to.
+  const hostInstalling = view?.browserRuntime?.state === "provisioning";
+  const resting = busy === null;
+  useEffect(() => {
+    if (!hostInstalling || !resting || !connected) {
+      return;
+    }
+    const timer = setInterval(() => setAsked((n) => n + 1), INSTALL_REREAD_MS);
+    return () => clearInterval(timer);
+  }, [hostInstalling, resting, connected]);
 
   if (!supported) {
     return (
@@ -334,6 +494,35 @@ export function CapabilitiesSection({
     );
   }
 
+  /** Has the host install, or repair, ConsensFlow's browser runtime, and shows what it then holds. */
+  const install = async () => {
+    setBusy({ act: "install" });
+    setOutcome(null);
+    const answer = await tell(bridge, { op: "hostBrowserProvision" });
+    if (!here.current) {
+      return;
+    }
+    // Refused, or not answered: the host is read for what it now holds. The install may have got
+    // part of the way, have ended all the same, or go on without this window.
+    const now = answer.ok ? answer : await tell(bridge, { op: "hostCapabilitiesGet" });
+    if (!here.current) {
+      return;
+    }
+    setBusy(null);
+    if (now.ok) {
+      setView(now.view);
+    }
+    const state = now.ok ? now.view.browserRuntime?.state : undefined;
+    if (state === "ready") {
+      const words = `ConsensFlow browser runtime is ready on ${hostLabel}.`;
+      setOutcome({ ok: true, words });
+      onSaid?.(words);
+    } else if (state !== "provisioning") {
+      // One still going on is said as that, and read again until it has ended: it has not failed.
+      setOutcome({ ok: false, words: `Not installed: ${answer.ok ? `the browser runtime on ${hostLabel} is not ready.` : answer.why}` });
+    }
+  };
+
   const choose = async (capability: CapabilityKind, mode: CapabilityMode) => {
     if (busy !== null || !connected || view.settings[capability] === mode) {
       return;
@@ -357,6 +546,10 @@ export function CapabilitiesSection({
     const words = `${titleOf(capability)} on ${hostLabel} is now ${INTEGRATIONS[answer.view.settings[capability]]}.`;
     setOutcome({ ok: true, words: `Saved. ${words}` });
     onSaid?.(words);
+    // The choice is saved, and Settings may be closed: the runtime it needs is installed by the host meanwhile.
+    if (capability === "browserUse" && answer.view.settings.browserUse === "consensflow" && runtimeAct(answer.view.browserRuntime)) {
+      await install();
+    }
   };
 
   const verify = async () => {
@@ -380,6 +573,7 @@ export function CapabilitiesSection({
   };
 
   const idle = busy === null && connected;
+  const installing = busy?.act === "install" || hostInstalling;
   const relaunching = [...new Set(view.rows.filter((row) => row.needsRelaunch).map((row) => harnessName(row.harness)))];
   const verifiedAt = view.verifiedAtMs === undefined ? null : new Date(view.verifiedAtMs);
 
@@ -424,6 +618,17 @@ export function CapabilitiesSection({
             })}
           </div>
 
+          {view.browserRuntime ? (
+            <BrowserRuntimeSummary
+              runtime={view.browserRuntime}
+              chosen={view.settings.browserUse === "consensflow"}
+              installing={installing}
+              idle={idle}
+              hostLabel={hostLabel}
+              onInstall={() => void install()}
+            />
+          ) : null}
+
           {relaunching.length > 0 ? (
             <p className="capability-relaunch-note" role="status">
               <strong>Relaunch needed.</strong> Running terminals keep the integration they started with. Relaunch the {listed(relaunching)} terminals
@@ -458,13 +663,13 @@ export function CapabilitiesSection({
               {outcome.words}
             </p>
           ) : null}
-          {/* There before a save or a Verify, to be heard when one fills it. */}
-          <p className="dialog-note" role="status">
-            {outcome?.ok ? outcome.words : null}
+          {/* There before a save, an install or a Verify, to be heard when one fills it. */}
+          <p className="dialog-note" role="status" data-tone={installing ? "pending" : undefined}>
+            {installing ? installingSaid(hostLabel) : outcome?.ok ? outcome.words : null}
           </p>
           {!connected ? <p className="dialog-note">Not connected to the host. Nothing can be saved or verified until it is back.</p> : null}
           <p className="dialog-note capability-verified">
-            <span id={probesId}>Local probes only — no model calls, no tab inspection.</span>{" "}
+            <span id={probesId}>Verify checks disposable browser automation and harness launch surfaces. Local probes only — no model calls, no tab inspection.</span>{" "}
             {verifiedAt ? (
               <span>
                 Last verified <time dateTime={verifiedAt.toISOString()}>{verifiedAt.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "medium" })}</time>.
@@ -475,7 +680,7 @@ export function CapabilitiesSection({
           </p>
         </div>
         <div className="settings-foot-actions">
-          <button type="button" className="primary-button" aria-describedby={probesId} disabled={!idle} onClick={() => void verify()}>
+          <button type="button" className="primary-button" aria-describedby={probesId} disabled={!idle || installing} onClick={() => void verify()}>
             {busy?.act === "verify" ? "Verifying…" : "Verify"}
           </button>
         </div>
