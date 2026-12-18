@@ -27,10 +27,31 @@ const MAX_SCAN_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// Standard notice attached to `Native` rows (`eval-bcu-06.md` §3.5).
 pub const NATIVE_STOP_NOTICE: &str = "Stop ends the terminal; it does not coordinate a harness's own tool.";
 
-/// Canonical Codex bundled plugins disabled when Codex follows `ConsensFlow` (`eval-bcu-06.md` §2.3).
-/// These `-c plugins.<id>.enabled=false` overrides are safe even when the plugin is absent.
-pub const CODEX_BUNDLED_PLUGINS: [&str; 4] =
-    ["unified-computer-use@openai-bundled", "computer-use", "chrome", "browser"];
+/// Canonical Codex plugin IDs that drive the browser (`codex 0.178.0`, `T-1810`).
+const CODEX_BROWSER_PLUGINS: [&str; 5] = [
+    "browser@openai-bundled",
+    "browser@openai-curated-remote",
+    "chrome@openai-bundled",
+    "chrome-dev@openai-bundled",
+    "chrome-internal@openai-bundled",
+];
+
+/// Canonical Codex plugin IDs that drive the desktop.
+const CODEX_COMPUTER_PLUGINS: [&str; 1] = ["computer-use@openai-bundled"];
+
+/// Canonical Codex plugin IDs that drive both, so Codex can switch them off only together (Rule 6).
+const CODEX_COUPLED_PLUGINS: [&str; 1] = ["unified-computer-use@openai-bundled"];
+
+/// Codex plugin families by the native surface they drive.
+///
+/// A Codex launch that follows `ConsensFlow` disables each canonical ID of a family, its bare
+/// legacy name (the text before `@`) and every matching key found in `config.toml` with
+/// `-c plugins.<id>.enabled=false`, which is safe even when the plugin is absent.
+const CODEX_PLUGIN_FAMILIES: [(CompetingServerKind, &[&str]); 3] = [
+    (CompetingServerKind::Browser, &CODEX_BROWSER_PLUGINS),
+    (CompetingServerKind::ComputerUse, &CODEX_COMPUTER_PLUGINS),
+    (CompetingServerKind::Both, &CODEX_COUPLED_PLUGINS),
+];
 
 /// Default Claude Code browser plugin MCP server IDs suppressed when Browser Use is `ConsensFlow`.
 pub const CLAUDE_KNOWN_BROWSER_PLUGINS: [&str; 2] =
@@ -101,8 +122,9 @@ pub struct HarnessConfigScan {
     pub claude_in_chrome_enabled: bool,
     /// Claude Code: `computer-use` listed in project `enabledMcpServers` (and not disabled).
     pub claude_computer_use_enabled: bool,
-    /// Codex: ChatGPT app bundled plugins (`unified-computer-use@openai-bundled`, `cua_repl`, etc.) present.
-    pub codex_has_app_plugins: bool,
+    /// Codex: enabled `[plugins]` entries that drive the browser or desktop, keyed by their exact
+    /// `config.toml` key and classified by base name (`unified-computer-use` drives both).
+    pub codex_plugins: BTreeMap<String, CompetingServerKind>,
     /// Codex: exact `[mcp_servers.*]` names present in `config.toml` (prevents missing-server crash).
     pub codex_present_mcp_servers: Vec<String>,
     /// Codex: pre-classified non-secret `[mcp_servers.*]` flags from `config.toml` (INCLUDING
@@ -139,7 +161,7 @@ impl HarnessConfigScan {
             unclassified_server_count: 0,
             claude_in_chrome_enabled: false,
             claude_computer_use_enabled: false,
-            codex_has_app_plugins: false,
+            codex_plugins: BTreeMap::new(),
             codex_present_mcp_servers: Vec::new(),
             codex_mcp_servers: BTreeMap::new(),
             codex_node_repl_present: false,
@@ -193,7 +215,8 @@ impl HarnessConfigScan {
                 && self.codex_node_repl_services.iter().any(|s| s == "sky"))
                 || self.codex_node_repl_services.iter().any(|s| s == "custom"));
         let competing_both = self.competing_servers.iter().any(|s| s.kind == CompetingServerKind::Both);
-        self.codex_has_app_plugins || node_repl_both || competing_both
+        let coupled_plugin = self.codex_plugins.values().any(|kind| *kind == CompetingServerKind::Both);
+        coupled_plugin || node_repl_both || competing_both
     }
 
     /// Whether Muse Code's native browser and computer-use surfaces are coupled on this host.
@@ -1022,7 +1045,7 @@ pub fn scan_harness_config(harness_id: &str, env: &HostEnv<'_>, project_dir: Opt
         unclassified_server_count: 0,
         claude_in_chrome_enabled: false,
         claude_computer_use_enabled: false,
-        codex_has_app_plugins: false,
+        codex_plugins: BTreeMap::new(),
         codex_present_mcp_servers: Vec::new(),
         codex_mcp_servers: BTreeMap::new(),
         codex_node_repl_present: false,
@@ -1339,13 +1362,13 @@ fn scan_codex(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, hasher: &mut Sha2
         return;
     };
 
-    // 1. Inspect `[plugins]`.
+    // 1. Record every enabled `[plugins]` entry that drives the browser or desktop.
     if let Some(plugins) = table.get("plugins").and_then(toml::Value::as_table) {
         let mut keys: Vec<&String> = plugins.keys().collect();
         keys.sort();
         for key in keys {
-            let Some(val) = plugins.get(key) else { continue };
-            let enabled = match val {
+            let Some(kind) = classify_codex_plugin(key) else { continue };
+            let enabled = match &plugins[key] {
                 toml::Value::Boolean(b) => *b,
                 toml::Value::Table(t) => t.get("enabled").and_then(toml::Value::as_bool).unwrap_or(true),
                 _ => true,
@@ -1353,18 +1376,13 @@ fn scan_codex(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, hasher: &mut Sha2
             if !enabled {
                 continue;
             }
-            let lower = key.to_ascii_lowercase();
-            if lower == "unified-computer-use@openai-bundled" || lower.contains("unified-computer-use") {
-                scan.codex_has_app_plugins = true;
-                scan.push_browser_path(format!("plugin:{key}"));
-                scan.push_computer_path(format!("plugin:{key}"));
-            } else if lower == "computer-use" {
-                scan.codex_has_app_plugins = true;
-                scan.push_computer_path(format!("plugin:{key}"));
-            } else if lower == "chrome" || lower == "browser" {
-                scan.codex_has_app_plugins = true;
+            if kind.matches(CapabilityKind::BrowserUse) {
                 scan.push_browser_path(format!("plugin:{key}"));
             }
+            if kind.matches(CapabilityKind::ComputerUse) {
+                scan.push_computer_path(format!("plugin:{key}"));
+            }
+            scan.codex_plugins.insert(key.clone(), kind);
         }
     }
 
@@ -1413,7 +1431,6 @@ fn scan_codex(scan: &mut HarnessConfigScan, env: &HostEnv<'_>, hasher: &mut Sha2
                 continue;
             }
             if name == "cua_repl" {
-                scan.codex_has_app_plugins = true;
                 scan.push_browser_path("mcp:cua_repl");
                 scan.push_computer_path("mcp:cua_repl");
                 scan.push_competing(DetectedServer {
@@ -1742,6 +1759,31 @@ fn codex_server_key_safe(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+/// The text before `@` in a Codex plugin ID (`chrome@openai-bundled` → `chrome`).
+fn codex_plugin_base(id: &str) -> &str {
+    id.split_once('@').map_or(id, |(base, _)| base)
+}
+
+/// Classifies a Codex `[plugins]` key by its base name, so a bare legacy key, a canonical ID and
+/// a custom marketplace key (`chrome`, `chrome@openai-bundled`, `chrome@my-market`) match alike.
+fn classify_codex_plugin(key: &str) -> Option<CompetingServerKind> {
+    let base = codex_plugin_base(key).to_ascii_lowercase();
+    CODEX_PLUGIN_FAMILIES
+        .into_iter()
+        .find(|(_, ids)| ids.iter().any(|id| codex_plugin_base(id) == base))
+        .map(|(kind, _)| kind)
+}
+
+/// Whether a plugin ID can be written as the dotted path in `-c plugins.<id>.enabled=false`.
+/// Codex splits that path on every `.`: `codex 0.178.0` reads `chrome@my.market` from
+/// `config.toml`, but `-c plugins.chrome@my.market.enabled=false` stops it at startup.
+fn codex_plugin_key_safe(id: &str) -> bool {
+    match id.split_once('@') {
+        Some((name, marketplace)) => codex_server_key_safe(name) && codex_server_key_safe(marketplace),
+        None => codex_server_key_safe(id),
+    }
+}
+
 fn has_native_integration(harness_id: &str, capability: CapabilityKind, scan: &HarnessConfigScan) -> bool {
     match (harness_id, capability) {
         // Claude Code ships built-in `claude-in-chrome` and `computer-use`.
@@ -1771,7 +1813,8 @@ fn active_native_paths(harness_id: &str, capability: CapabilityKind, scan: &Harn
     }
 }
 
-/// Competing personal servers that cannot be cleanly disabled per launch on this harness.
+/// Competing personal servers, and Codex plugins, that cannot be cleanly disabled per launch on
+/// this harness.
 fn non_disableable_servers(harness_id: &str, capability: CapabilityKind, scan: &HarnessConfigScan) -> Vec<String> {
     let mut blocked = Vec::new();
     for server in &scan.competing_servers {
@@ -1793,6 +1836,12 @@ fn non_disableable_servers(harness_id: &str, capability: CapabilityKind, scan: &
         };
         if un_suppressible && !blocked.contains(&server.name) {
             blocked.push(server.name.clone());
+        }
+    }
+    // Codex plugins whose ID cannot be written as a `-c` dotted path.
+    for (id, kind) in &scan.codex_plugins {
+        if kind.matches(capability) && !codex_plugin_key_safe(id) && !blocked.contains(id) {
+            blocked.push(id.clone());
         }
     }
     blocked
@@ -2215,7 +2264,7 @@ pub fn plan_harness_capabilities(
     let mut browser_row = evaluate(CapabilityKind::BrowserUse, settings.browser_use);
     let mut computer_row = evaluate(CapabilityKind::ComputerUse, settings.computer_use);
 
-    // Rule 6: a coupled harness (Codex with a bundled ChatGPT plugin, Muse with its CUA gate) can
+    // Rule 6: a coupled harness (Codex with `unified-computer-use`, Muse with its CUA gate) can
     // switch its own Browser Use and Computer Use off only together, so it follows ConsensFlow
     // only when BOTH are selected and BOTH replacements are ready. Otherwise the one row that would
     // have followed stays on the harness's own integration and says why; a row that failed on its
@@ -2921,22 +2970,29 @@ fn populate_codex_launch(
     computer_cf: bool,
     strip_failed: bool,
 ) {
-    let coupled = scan.is_codex_coupled();
-
-    // 1. Plugin disables (safe everywhere even when plugins are not installed).
-    if coupled || (browser_cf && computer_cf) {
-        for plugin in CODEX_BUNDLED_PLUGINS {
-            push_unique(&mut codex.config_overrides, format!("plugins.{plugin}.enabled=false"));
+    // 1. Plugin disables, safe even when a plugin is absent. Rule 6 lets a coupled Codex reach
+    //    here only with both following ConsensFlow, so the coupled family goes off only then.
+    for (kind, canonical_ids) in CODEX_PLUGIN_FAMILIES {
+        let disable = match kind {
+            CompetingServerKind::Browser => browser_cf,
+            CompetingServerKind::ComputerUse => computer_cf,
+            CompetingServerKind::Both => browser_cf && computer_cf,
+        };
+        if !disable {
+            continue;
         }
-    } else if browser_cf {
-        for plugin in ["unified-computer-use@openai-bundled", "chrome", "browser"] {
-            push_unique(&mut codex.config_overrides, format!("plugins.{plugin}.enabled=false"));
-        }
-    } else if computer_cf {
-        for plugin in ["unified-computer-use@openai-bundled", "computer-use"] {
+        let bare_ids = canonical_ids.iter().map(|id| codex_plugin_base(id));
+        let config_ids = scan
+            .codex_plugins
+            .iter()
+            .filter(|(id, found)| **found == kind && codex_plugin_key_safe(id))
+            .map(|(id, _)| id.as_str());
+        for plugin in canonical_ids.iter().copied().chain(bare_ids).chain(config_ids) {
             push_unique(&mut codex.config_overrides, format!("plugins.{plugin}.enabled=false"));
         }
     }
+
+    let coupled = scan.is_codex_coupled();
 
     // 2. Server overrides ONLY for servers actually present in `config.toml` (avoids Codex's
     //    `"invalid transport"` startup crash on missing servers).
@@ -3231,7 +3287,10 @@ args = ["some-other-mcp"]
 
         let env = HostEnv::empty(tmp.path()).with_windows(false);
         let scan = scan_harness_config("codex", &env, None);
-        assert!(scan.codex_has_app_plugins);
+        assert_eq!(
+            scan.codex_plugins,
+            BTreeMap::from([("unified-computer-use@openai-bundled".to_owned(), CompetingServerKind::Both)])
+        );
         assert!(scan.codex_node_repl_present);
         assert!(scan.codex_node_repl_has_trusted_services);
         assert!(scan.is_codex_coupled());
@@ -3362,7 +3421,7 @@ NODE_REPL_TRUSTED_SERVICES = "{}"
         );
     }
 
-    /// Coupled Codex host: the bundled ChatGPT plugin plus `node_repl` serving browser + sky.
+    /// Coupled Codex host: `unified-computer-use@openai-bundled` plus `node_repl` serving browser + sky.
     const CODEX_COUPLED_CONFIG: &str = r#"
 [plugins."unified-computer-use@openai-bundled"]
 enabled = true
@@ -3609,11 +3668,11 @@ NODE_REPL_TRUSTED_SERVICES = '{"browser":{"pipe":"/tmp/p"},"sky":{"pipe":"/tmp/s
 
     #[test]
     fn coupled_codex_held_row_without_its_own_integration_reports_none() {
-        // A lone `chrome` plugin couples Codex but gives it no Computer Use of its own: the held
-        // Computer row falls back like any other row instead of claiming a Native integration.
-        let scan = scan_codex_config("[plugins.chrome]\nenabled = true\n");
+        // A coupled Codex with no Computer Use of its own: the held Computer row falls back like
+        // any other row instead of claiming a Native integration.
+        let mut scan = scan_codex_config(CODEX_COUPLED_CONFIG);
+        scan.native_computer_paths.clear();
         assert!(scan.is_codex_coupled());
-        assert!(scan.native_computer_paths.is_empty());
 
         let plan = plan_harness_capabilities(
             "codex",
@@ -3627,6 +3686,278 @@ NODE_REPL_TRUSTED_SERVICES = '{"browser":{"pipe":"/tmp/p"},"sky":{"pipe":"/tmp/s
         assert_eq!(plan.computer_row.effective_integration, HarnessEffectiveIntegration::None);
         assert_eq!(plan.computer_row.reason, "nativeCoupled");
         assert_eq!(plan.launch.codex, CodexLaunchCapabilities::default());
+    }
+
+    /// What each Codex plugin family switches off: canonical IDs first, then bare legacy names.
+    const CODEX_BROWSER_OFF: [&str; 9] = [
+        "browser@openai-bundled",
+        "browser@openai-curated-remote",
+        "chrome@openai-bundled",
+        "chrome-dev@openai-bundled",
+        "chrome-internal@openai-bundled",
+        "browser",
+        "chrome",
+        "chrome-dev",
+        "chrome-internal",
+    ];
+    const CODEX_COMPUTER_OFF: [&str; 2] = ["computer-use@openai-bundled", "computer-use"];
+    const CODEX_COUPLED_OFF: [&str; 2] = ["unified-computer-use@openai-bundled", "unified-computer-use"];
+
+    /// Unrelated plugins, web search and a generic `node_repl` that no choice may touch.
+    const CODEX_UNRELATED_CONFIG: &str = r#"
+web_search = "live"
+
+[plugins."plan@openai-bundled"]
+enabled = true
+[plugins."visualize@openai-bundled"]
+enabled = true
+[plugins."codex-app-tools@openai-bundled"]
+enabled = true
+
+[mcp_servers.node_repl]
+command = "/usr/local/bin/node_repl"
+"#;
+
+    fn plugin_disables<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+        ids.into_iter().map(|id| format!("plugins.{id}.enabled=false")).collect()
+    }
+
+    fn codex_plan(
+        scan: &HarnessConfigScan,
+        browser: CapabilityMode,
+        computer: CapabilityMode,
+    ) -> HarnessCapabilityPlan {
+        let plan = plan_harness_capabilities(
+            "codex",
+            settings(browser, computer),
+            scan,
+            &mac_machine(true),
+            &EngineReadiness::all_ready(),
+            None,
+        );
+        for untouched in ["web_search", "node_repl", "plan@", "visualize@", "codex-app-tools@"] {
+            assert!(
+                !plan.launch.codex.config_overrides.iter().any(|o| o.contains(untouched)),
+                "{browser:?}/{computer:?} touched {untouched}: {:?}",
+                plan.launch.codex.config_overrides
+            );
+        }
+        plan
+    }
+
+    #[test]
+    fn codex_plugins_are_classified_by_base_name() {
+        use CompetingServerKind::{Both, Browser, ComputerUse};
+        for (id, expected) in [
+            ("browser@openai-bundled", Some(Browser)),
+            ("browser@openai-curated-remote", Some(Browser)),
+            ("chrome@openai-bundled", Some(Browser)),
+            ("chrome-dev@openai-bundled", Some(Browser)),
+            ("chrome-internal@openai-bundled", Some(Browser)),
+            ("computer-use@openai-bundled", Some(ComputerUse)),
+            ("unified-computer-use@openai-bundled", Some(Both)),
+            ("browser", Some(Browser)),
+            ("chrome", Some(Browser)),
+            ("chrome-dev", Some(Browser)),
+            ("chrome-internal", Some(Browser)),
+            ("computer-use", Some(ComputerUse)),
+            ("unified-computer-use", Some(Both)),
+            ("Chrome@My-Market", Some(Browser)),
+            ("computer-use@foo", Some(ComputerUse)),
+            ("unified-computer-use@foo", Some(Both)),
+            ("plan@openai-bundled", None),
+            ("visualize@openai-bundled", None),
+            ("codex-app-tools@openai-bundled", None),
+            ("browser-tools@foo", None),
+            ("my-chrome@foo", None),
+            ("unified", None),
+        ] {
+            assert_eq!(classify_codex_plugin(id), expected, "{id}");
+        }
+    }
+
+    #[test]
+    fn codex_browser_plugins_without_unified_follow_each_choice_on_their_own() {
+        use CapabilityMode::{ConsensFlow, Native};
+        use HarnessEffectiveIntegration as Effective;
+
+        // `T-1810`: qualified browser plugins without `unified-computer-use`, plus custom marketplaces.
+        let scan = scan_codex_config(&format!(
+            "{CODEX_UNRELATED_CONFIG}
+[plugins.\"browser@openai-bundled\"]
+enabled = true
+[plugins.\"chrome@openai-bundled\"]
+enabled = true
+[plugins.\"chrome-dev@my-market\"]
+enabled = true
+[plugins.\"computer-use@my-market\"]
+enabled = true
+[plugins.\"chrome-internal@openai-bundled\"]
+enabled = false
+"
+        ));
+        assert!(!scan.is_codex_coupled());
+        assert_eq!(
+            scan.codex_plugins,
+            BTreeMap::from([
+                ("browser@openai-bundled".to_owned(), CompetingServerKind::Browser),
+                ("chrome-dev@my-market".to_owned(), CompetingServerKind::Browser),
+                ("chrome@openai-bundled".to_owned(), CompetingServerKind::Browser),
+                ("computer-use@my-market".to_owned(), CompetingServerKind::ComputerUse),
+            ])
+        );
+        assert_eq!(
+            scan.native_browser_paths,
+            ["plugin:browser@openai-bundled", "plugin:chrome-dev@my-market", "plugin:chrome@openai-bundled"]
+        );
+        assert_eq!(scan.native_computer_paths, ["plugin:computer-use@my-market"]);
+
+        // CF/N: the browser family goes off; Computer Use and `computer-use@*` stay on.
+        let browser_only = codex_plan(&scan, ConsensFlow, Native);
+        assert_eq!(browser_only.launch.browser_effective, Effective::ConsensFlow);
+        assert_eq!(browser_only.launch.computer_effective, Effective::Native);
+        assert_eq!(
+            browser_only.launch.codex.config_overrides,
+            plugin_disables(CODEX_BROWSER_OFF.into_iter().chain(["chrome-dev@my-market"]))
+        );
+
+        // N/CF: the computer family goes off; Browser Use and the browser plugins stay on.
+        let computer_only = codex_plan(&scan, Native, ConsensFlow);
+        assert_eq!(computer_only.launch.browser_effective, Effective::Native);
+        assert_eq!(computer_only.launch.computer_effective, Effective::ConsensFlow);
+        assert_eq!(
+            computer_only.launch.codex.config_overrides,
+            plugin_disables(CODEX_COMPUTER_OFF.into_iter().chain(["computer-use@my-market"]))
+        );
+
+        // CF/CF: every family goes off, including the coupled one Codex might enable elsewhere.
+        let both = codex_plan(&scan, ConsensFlow, ConsensFlow);
+        assert_eq!(
+            both.launch.codex.config_overrides,
+            plugin_disables(
+                CODEX_BROWSER_OFF
+                    .into_iter()
+                    .chain(["chrome-dev@my-market"])
+                    .chain(CODEX_COMPUTER_OFF)
+                    .chain(["computer-use@my-market"])
+                    .chain(CODEX_COUPLED_OFF)
+            )
+        );
+    }
+
+    #[test]
+    fn codex_unified_plugin_holds_mixed_choices_and_both_disable_every_plugin_id() {
+        use CapabilityMode::{ConsensFlow, Native};
+
+        let scan = scan_codex_config(&format!(
+            "{CODEX_UNRELATED_CONFIG}
+[plugins.\"browser@openai-bundled\"]
+enabled = true
+[plugins.\"browser@openai-curated-remote\"]
+enabled = true
+[plugins.\"chrome@openai-bundled\"]
+enabled = true
+[plugins.\"chrome-dev@openai-bundled\"]
+enabled = true
+[plugins.\"chrome-internal@openai-bundled\"]
+enabled = true
+[plugins.\"computer-use@openai-bundled\"]
+enabled = true
+[plugins.\"unified-computer-use@openai-bundled\"]
+enabled = true
+[plugins.\"browser@my-market\"]
+enabled = true
+[plugins.\"unified-computer-use@my-market\"]
+enabled = true
+"
+        ));
+        assert!(scan.is_codex_coupled());
+        let browser = CompetingServerKind::Browser;
+        assert_eq!(
+            scan.codex_plugins,
+            BTreeMap::from([
+                ("browser@my-market".to_owned(), browser),
+                ("browser@openai-bundled".to_owned(), browser),
+                ("browser@openai-curated-remote".to_owned(), browser),
+                ("chrome-dev@openai-bundled".to_owned(), browser),
+                ("chrome-internal@openai-bundled".to_owned(), browser),
+                ("chrome@openai-bundled".to_owned(), browser),
+                ("computer-use@openai-bundled".to_owned(), CompetingServerKind::ComputerUse),
+                ("unified-computer-use@my-market".to_owned(), CompetingServerKind::Both),
+                ("unified-computer-use@openai-bundled".to_owned(), CompetingServerKind::Both),
+            ])
+        );
+
+        // m-5611: mixed choices keep both rows Native with zero overrides.
+        assert_codex_stays_native(&codex_plan(&scan, ConsensFlow, Native), "CF/N");
+        assert_codex_stays_native(&codex_plan(&scan, Native, ConsensFlow), "N/CF");
+
+        let both = codex_plan(&scan, ConsensFlow, ConsensFlow);
+        assert_eq!(
+            both.launch.codex.config_overrides,
+            plugin_disables(
+                CODEX_BROWSER_OFF
+                    .into_iter()
+                    .chain(["browser@my-market"])
+                    .chain(CODEX_COMPUTER_OFF)
+                    .chain(CODEX_COUPLED_OFF)
+                    .chain(["unified-computer-use@my-market"])
+            )
+        );
+    }
+
+    #[test]
+    fn codex_bare_legacy_plugin_keys_are_scanned_like_qualified_ones() {
+        use CapabilityMode::{ConsensFlow, Native};
+
+        let scan = scan_codex_config("[plugins.chrome]\nenabled = true\n[plugins.computer-use]\nenabled = true\n");
+        assert!(!scan.is_codex_coupled());
+        assert_eq!(
+            scan.codex_plugins,
+            BTreeMap::from([
+                ("chrome".to_owned(), CompetingServerKind::Browser),
+                ("computer-use".to_owned(), CompetingServerKind::ComputerUse),
+            ])
+        );
+        assert_eq!(
+            codex_plan(&scan, ConsensFlow, Native).launch.codex.config_overrides,
+            plugin_disables(CODEX_BROWSER_OFF)
+        );
+        assert_eq!(
+            codex_plan(&scan, Native, ConsensFlow).launch.codex.config_overrides,
+            plugin_disables(CODEX_COMPUTER_OFF)
+        );
+
+        let unified = scan_codex_config("[plugins.unified-computer-use]\nenabled = true\n");
+        assert!(unified.is_codex_coupled());
+        assert_codex_stays_native(&codex_plan(&unified, ConsensFlow, Native), "CF/N");
+        assert_codex_stays_native(&codex_plan(&unified, Native, ConsensFlow), "N/CF");
+        assert_eq!(
+            codex_plan(&unified, ConsensFlow, ConsensFlow).launch.codex.config_overrides,
+            plugin_disables(CODEX_BROWSER_OFF.into_iter().chain(CODEX_COMPUTER_OFF).chain(CODEX_COUPLED_OFF))
+        );
+    }
+
+    #[test]
+    fn codex_plugin_ids_that_dash_c_cannot_address_block_only_their_own_capability() {
+        use CapabilityMode::{ConsensFlow, Native};
+
+        // `codex 0.178.0` reads this key from `config.toml`, but stops at startup when `-c` names it.
+        let scan = scan_codex_config("[plugins.\"chrome@my.market\"]\nenabled = true\n");
+        assert_eq!(scan.codex_plugins.get("chrome@my.market"), Some(&CompetingServerKind::Browser));
+
+        let browser_only = codex_plan(&scan, ConsensFlow, Native);
+        assert_eq!(browser_only.browser_row.effective_integration, HarnessEffectiveIntegration::Native);
+        assert_eq!(browser_only.browser_row.reason, "personalServerNotDisableable");
+        assert_eq!(
+            browser_only.browser_row.remediation.as_deref(),
+            Some("Remove chrome@my.market from Codex's own settings, or keep Native.")
+        );
+        assert_eq!(browser_only.launch.codex, CodexLaunchCapabilities::default());
+
+        let computer_only = codex_plan(&scan, Native, ConsensFlow);
+        assert_eq!(computer_only.launch.computer_effective, HarnessEffectiveIntegration::ConsensFlow);
+        assert_eq!(computer_only.launch.codex.config_overrides, plugin_disables(CODEX_COMPUTER_OFF));
     }
 
     #[test]
