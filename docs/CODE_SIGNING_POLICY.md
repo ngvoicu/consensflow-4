@@ -4,13 +4,13 @@ This document is the public **code signing policy** for ConsensFlow 4. It define
 
 ## Current Status
 
-**Status on 2026-12-07:**
+**Status on 2026-12-18:**
 
-- **macOS:** Developer ID signing, Apple notarization, and stapling are active for official `.dmg` and `.app.tar.gz` releases (performed in `.github/workflows/release.yml` via `scripts/sign-macos.sh`).
-- **Windows direct downloads:** currently published GitHub alpha `.exe` artifacts are **not Authenticode-signed**. They must not be described as SignPath-signed.
-- **Windows Authenticode target:** the intended arrangement is: “Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)”. SignPath Foundation application/onboarding is pending. This status must be updated before any release is represented as signed by SignPath Foundation.
-- **Microsoft Store MSIX:** Store distribution is planned but not yet active. If accepted, Microsoft signs the submitted MSIX package as part of Store distribution; that is separate from SignPath Authenticode signing of direct-download executables.
-- **Standalone host archives:** official host-only archives use the project's Ed25519 release-manifest signature system. That cryptographic verification is independent of Windows Authenticode and does not make a Windows `.exe` Authenticode-signed.
+- **macOS:** Developer ID signing, Apple notarization, and stapling are active for official `.dmg` and `.app.tar.gz` releases (performed in `.github/workflows/release.yml` via `scripts/sign-macos.sh`). Standalone macOS remote host archives (`consensflow4-host-darwin-{arm64,x64}.tar.gz`) reuse the Developer ID–signed `cf-host` and `cf4` binaries from the notarized `.app` bundle.
+- **Windows direct downloads:** currently published GitHub alpha Windows `.exe` artifacts (including inner executables inside `consensflow4-host-windows-x64.zip`) are **not Authenticode-signed**. They must not be described as SignPath-signed.
+- **Windows Authenticode target:** the intended arrangement is: “Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)”. SignPath Foundation application/onboarding is pending (`REL-25`–`REL-28`). This status must be updated before any release is represented as signed by SignPath Foundation.
+- **Microsoft Store MSIX:** live and certified on the Microsoft Store (product ID `9PN2QM9955QW`, package identity `ngvoicu.ConsensFlow4`). CI builds an outer-unsigned `.msix` for Partner Center upload, where Microsoft signs the Store package at distribution time; that Store package signature is separate from SignPath Authenticode signing of direct-download executables. Once SignPath Foundation onboarding (`REL-25`–`REL-28`) is active, `.github/workflows/release.yml` also re-packs the outer-unsigned Store `.msix` around SignPath-signed, RFC 3161–timestamped inner ConsensFlow executables (`cf-desktop.exe`, `cf-host.exe`, `cf4.exe`) so runtime copies staged under `<cf_home>\runtime\` carry embedded Authenticode signatures alongside Microsoft's Store package signature.
+- **Standalone host archives:** official host-only archives use the project's Ed25519 release-manifest signature system (`manifest.json` + `manifest.sig`). That cryptographic verification is independent of Windows Authenticode and does not make a Windows `.exe` Authenticode-signed.
 
 ## Scope
 
@@ -18,15 +18,15 @@ This policy covers Windows Authenticode signing of official ConsensFlow 4 releas
 
 <https://github.com/ngvoicu/consensflow-4>
 
-The intended signing scope includes ConsensFlow-authored Windows executables and installers such as `cf-desktop.exe`, `cf-host.exe`, `cf4.exe`, `ConsensFlow4-<version>-x64-setup.exe`, and `ConsensFlow4-<version>-x64-portable.exe`, once SignPath Foundation onboarding is approved and repository credentials are configured (the optional, off-by-default workflow integration is already present in `.github/workflows/release.yml`).
+The intended signing scope includes ConsensFlow-authored Windows executables and installers such as `cf-desktop.exe`, `cf-host.exe`, `cf4.exe`, `ConsensFlow4-<version>-x64-setup.exe`, and `ConsensFlow4-<version>-x64-portable.exe`, once SignPath Foundation onboarding (`REL-25`–`REL-28`) is approved and repository credentials are configured (the optional, off-by-default workflow integration is already present in `.github/workflows/release.yml`). Any future bundled third-party open-source helper binary (such as a pinned Apache-2.0 helper compiled from source inside this repository's GitHub Actions release workflow) is not currently bundled or submitted and will require explicit SignPath Foundation scope approval and an update to this policy before inclusion.
 
 This policy does not cover:
 
 - private, local, experimental, or developer-machine builds;
 - pull-request artifacts or untagged builds;
-- Microsoft Store signing, which Microsoft performs for accepted MSIX packages;
+- Microsoft Store package signing, which Microsoft performs for certified MSIX packages (`9PN2QM9955QW`);
 - macOS Developer ID signing, which is executed via `scripts/sign-macos.sh` using Apple Developer ID Application certificates and `notarytool`;
-- upstream or operating-system components as ConsensFlow-authored software. Required third-party/runtime components may be included in packages under their own licenses, but they must not be misrepresented as project-authored binaries.
+- prebuilt upstream or operating-system components as ConsensFlow-authored software. Required third-party/runtime components may be included in packages under their own licenses, must not be misrepresented as project-authored binaries, and any future third-party Apache-2.0 helper compiled from source in CI requires explicit SignPath Foundation scope approval before being added to a SignPath signing configuration.
 
 ## Build Provenance Requirements
 
@@ -75,7 +75,7 @@ The SignPath artifact configuration must enforce consistent file metadata before
 - Product version: the same release version across all artifacts in one signing request
 - Publisher/certificate expectation once active: `SignPath Foundation`
 
-Only artifact types and paths needed for official Windows releases may be admitted by the artifact configuration. Upstream binaries that are already signed by their own publisher must remain under that publisher's signature. Unsigned upstream/runtime binaries may be shipped inside a signed installer when permitted by SignPath Foundation rules, but they must not be signed as if ConsensFlow 4 authored them.
+Only artifact types and paths needed for official Windows releases may be admitted by the artifact configuration, and CI verifies both Authenticode validity and an RFC 3161 timestamp on every signed artifact returned by SignPath. Upstream binaries that are already signed by their own publisher must remain under that publisher's signature. Unsigned upstream/runtime binaries may be shipped inside a signed installer only when permitted by SignPath Foundation rules, and must never be submitted as prebuilt ConsensFlow-authored binaries; any future bundled Apache-2.0 helper binary compiled from source in CI requires explicit SignPath Foundation scope approval before inclusion in the `binaries` artifact configuration.
 
 ## Open-Source Integrity
 
@@ -98,7 +98,7 @@ Signed releases must not introduce hidden telemetry, credential collection, or u
 
 ## User Verification
 
-Until SignPath onboarding is complete and a release announcement explicitly says otherwise, users should expect GitHub-distributed Windows `.exe` artifacts to be unsigned. Windows SmartScreen or installer warnings can appear for unsigned alpha artifacts.
+Until SignPath Foundation onboarding (`REL-25`–`REL-28`) is complete and a release announcement explicitly says otherwise, users should expect GitHub-distributed Windows `.exe` artifacts (including `consensflow4-host-windows-x64.zip` inner executables) to be unsigned. Windows SmartScreen or installer warnings can appear for unsigned alpha artifacts.
 
 After SignPath signing is active, users can verify a Windows artifact with a command such as:
 
@@ -106,6 +106,6 @@ After SignPath signing is active, users can verify a Windows artifact with a com
 signtool verify /pa /v .\ConsensFlow4-<version>-x64-setup.exe
 ```
 
-The expected Authenticode publisher for release artifacts signed through this program is `SignPath Foundation`. Users should also compare the artifact with the `SHA256SUMS.txt` published in the same GitHub Release and prefer the Microsoft Store MSIX package when they want Store-managed signing and updates.
+The expected Authenticode publisher for release artifacts signed through this program is `SignPath Foundation`. Users should also compare the artifact with the `SHA256SUMS.txt` published in the same GitHub Release and may install the certified Microsoft Store package (`9PN2QM9955QW`) when they want Store-managed signing and updates.
 
 Suspected abuse of a SignPath Foundation signature can be reported to `support@signpath.io`. Project-specific signing concerns can be reported through the public [GitHub Issues](https://github.com/ngvoicu/consensflow-4/issues) tracker without including secrets or private data.

@@ -179,6 +179,7 @@ if [ "$ADHOC" -eq 1 ]; then
     for bin in cf-host cf4; do
         if [ -f "$APP/Contents/MacOS/$bin" ]; then
             codesign --force --timestamp=none --identifier "${BUNDLE_ID}.${bin}" --sign - "$APP/Contents/MacOS/$bin"
+            codesign --verify --strict "$APP/Contents/MacOS/$bin"
         fi
     done
     codesign --force --timestamp=none --entitlements "$ENTITLEMENTS" --sign - "$APP"
@@ -265,6 +266,7 @@ for bin in cf-host cf4; do
             --identifier "${BUNDLE_ID}.${bin}" \
             --sign "$IDENTITY" --keychain "$KEYCHAIN" \
             "$APP/Contents/MacOS/$bin"
+        codesign --verify --strict "$APP/Contents/MacOS/$bin"
     fi
 done
 

@@ -40,12 +40,13 @@ Install scripts are available at **[consensflow.ngvoicu.dev](https://consensflow
   - `ConsensFlow4-<version>-macos-arm64.dmg`, `ConsensFlow4-<version>-macos-x64.dmg`
   - `ConsensFlow4-<version>-macos-arm64.app.tar.gz`, `ConsensFlow4-<version>-macos-x64.app.tar.gz` *(signed in-app updater archives)*
 - **Windows x64:**
+  - **Microsoft Store** *(certified live, product ID `9PN2QM9955QW` — Microsoft-signed MSIX with Store-managed updates)*
   - `ConsensFlow4-<version>-x64-setup.exe` *(per-user NSIS installer with signed in-app update checks)*
   - `ConsensFlow4-<version>-x64-portable.exe` *(single-file self-extracting portable launcher)*
   - `ConsensFlow4-<version>-x64-portable.zip` *(unpacked portable folder)*
-  - `ConsensFlow4-<version>-x64.msix` *(unsigned build intended only for Microsoft Partner Center upload, where Microsoft re-signs it for the Microsoft Store — not for direct install)*
+  - `ConsensFlow4-<version>-x64.msix` *(outer-unsigned build intended only for Microsoft Partner Center upload, where Microsoft re-signs it for the Microsoft Store — not for direct install)*
 - **Standalone headless host archives** *(Ed25519 signed; auto-installed over SSH by Remote Machines)*:
-  - `consensflow4-host-darwin-arm64.tar.gz`, `consensflow4-host-darwin-x64.tar.gz`
+  - `consensflow4-host-darwin-arm64.tar.gz`, `consensflow4-host-darwin-x64.tar.gz` *(Developer ID signed binaries)*
   - `consensflow4-host-linux-x64.tar.gz`, `consensflow4-host-linux-arm64.tar.gz` *(static musl)*
   - `consensflow4-host-windows-x64.zip` *(bundles SHA-256-verified ConPTY `1.25.260930003`)*
 
@@ -54,9 +55,9 @@ Install scripts are available at **[consensflow.ngvoicu.dev](https://consensflow
 To keep unattended background panes from stalling on hidden confirmation prompts, ConsensFlow launches harnesses in act-without-asking / trusted-workspace mode under your OS user, inheriting each harness's own tools, skills, and MCP servers. Use version control on your projects, and run untrusted repositories on an isolated host or VM over SSH Remote Machines.
 
 - [Privacy Policy](docs/PRIVACY.md) — zero app telemetry, local-first storage, and user-directed network activity.
-- [Code Signing Policy](docs/CODE_SIGNING_POLICY.md) — build provenance, verification keys, current macOS notarization status, and pending SignPath Foundation Windows onboarding.
+- [Code Signing Policy](docs/CODE_SIGNING_POLICY.md) — build provenance, verification keys, live macOS notarization and Microsoft Store (`9PN2QM9955QW`) status, and pending SignPath Foundation Windows onboarding (`REL-25`–`REL-28`).
 
-Current GitHub alpha Windows `.exe` artifacts are not Authenticode-signed; verify downloads against `SHA256SUMS.txt` attached to each release.
+Current GitHub alpha Windows `.exe` artifacts (including `consensflow4-host-windows-x64.zip` inner executables) are not Authenticode-signed while SignPath Foundation onboarding is pending; verify downloads against `SHA256SUMS.txt` attached to each release, or use the Microsoft Store (`9PN2QM9955QW`) for Store-managed signing and updates.
 
 ## Optional Companion Tools for Pi (MIT, same author)
 

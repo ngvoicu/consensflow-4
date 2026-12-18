@@ -4,9 +4,11 @@
 #   - ConsensFlow4-<version>-x64.msix.sha256   "<sha256>  <file name>\n", LF, ASCII
 #
 # Usage:
-#   pwsh -File scripts/package-windows-msix.ps1 -StageDir target/windows-native-stage/ConsensFlow4
+#   pwsh -File scripts/package-windows-msix.ps1 -StageDir target/windows-native-stage/ConsensFlow4 [-RequireSignedBinaries]
 #       Packages a folder staged by `package-windows-native.ps1 -Mode BuildOnly` (or PackageOnly, after
-#       signing): nothing is compiled. This is what release CI runs.
+#       SignPath Pass 1 signing): nothing is compiled. Pass -RequireSignedBinaries to assert every
+#       ConsensFlow executable inside the stage carries a Valid, RFC 3161-timestamped Authenticode
+#       signature while leaving the outer .msix unsigned for Partner Center. This is what release CI runs.
 #   pwsh -File scripts/package-windows-msix.ps1
 #       Runs `package-windows-native.ps1 -Mode BuildOnly` first, then packages its stage. -SkipBuild
 #       packages that stage as it is, and stops if it lacks a program.
@@ -46,6 +48,7 @@ param(
     [string]$CertThumbprint = "",
     [string]$DryRunManifestOnly = "",
     [switch]$RequireStoreIdentity,
+    [switch]$RequireSignedBinaries,
     [switch]$SelfTest
 )
 
@@ -61,6 +64,9 @@ $RequiredPayload = @(
     "cf-desktop.exe", "cf-host.exe", "cf4.exe", "WebView2Loader.dll",
     "conpty.dll", "OpenConsole.exe", "OpenConsole-LICENSE.txt"
 )
+# ConsensFlow-authored executables verified when -RequireSignedBinaries is passed (Microsoft
+# runtime components keep their own signatures and are never re-signed by ConsensFlow).
+$SignedPayloadBinaries = @("cf-desktop.exe", "cf-host.exe", "cf4.exe")
 # HiDPI scaled and targetsize tile images indexed into resources.pri by makepri.exe (`REL-08`).
 $RequiredAssets = @(
     "StoreLogo.scale-100.png", "StoreLogo.scale-125.png", "StoreLogo.scale-150.png", "StoreLogo.scale-200.png", "StoreLogo.scale-400.png",
@@ -80,6 +86,17 @@ $DevPublisherDisplayName = "Gabriel Voicu"
 # --------------------------------------------------------------------------------------------------
 # Pure helpers (checked by -SelfTest)
 # --------------------------------------------------------------------------------------------------
+
+# Pure validation for Get-AuthenticodeSignature results: requires Valid status AND an RFC 3161
+# timestamp certificate ($null -ne $sig.TimeStamperCertificate).
+function Assert-AuthenticodeCheck([string]$Name, [string]$Status, [string]$StatusMessage, [bool]$HasTimestamp) {
+    if ($Status -ne "Valid") {
+        throw "${Name}: Authenticode status ${Status}: ${StatusMessage}"
+    }
+    if (-not $HasTimestamp) {
+        throw "${Name}: Authenticode signature is missing an RFC 3161 timestamp"
+    }
+}
 
 # The value of a parameter, else of an environment variable, else the default.
 function Resolve-Setting([string]$Given, [string]$EnvName, [string]$Default) {
@@ -395,6 +412,12 @@ function Invoke-SelfTest {
         $out = ConvertTo-SinglePriConfig $sample
         ($out -notmatch 'packaging') -and ($out -match 'en-US')
     }
+    Check "Assert-AuthenticodeCheck requires both Valid status and an RFC 3161 timestamp" {
+        $ok = -not (Throws { Assert-AuthenticodeCheck "cf-host.exe" "Valid" "" $true })
+        $badStatus = Throws { Assert-AuthenticodeCheck "cf-host.exe" "NotSigned" "unsigned" $true }
+        $missingTs = Throws { Assert-AuthenticodeCheck "cf-host.exe" "Valid" "" $false }
+        $ok -and $badStatus -and $missingTs
+    }
 
     if ($failures.Count -gt 0) {
         throw "self-test: $($failures.Count) failed: $($failures -join '; ')"
@@ -440,6 +463,14 @@ if (-not $DryRunManifestOnly) {
     $missing = @($RequiredPayload | Where-Object { -not (Test-Path -LiteralPath (Join-Path $AppDir $_) -PathType Leaf) })
     if ($missing.Count -gt 0) {
         throw "the staged folder $AppDir lacks $($missing -join ', ')$(if ($SkipBuild) { ' (-SkipBuild packages the stage as it is)' })"
+    }
+    if ($RequireSignedBinaries) {
+        foreach ($bin in $SignedPayloadBinaries) {
+            $binPath = Join-Path $AppDir $bin
+            $sig = Get-AuthenticodeSignature -LiteralPath $binPath
+            Assert-AuthenticodeCheck $bin ([string]$sig.Status) ([string]$sig.StatusMessage) ($null -ne $sig.TimeStamperCertificate)
+            Write-Host "verified signed inner binary ${bin}: $($sig.SignerCertificate.Subject) (timestamped by $($sig.TimeStamperCertificate.Subject))"
+        }
     }
 }
 
@@ -562,4 +593,11 @@ if ($SignSelfSigned -or $CertThumbprint) {
 
 $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $MsixPath).Hash.ToLowerInvariant()
 [System.IO.File]::WriteAllText("$MsixPath.sha256", "$sha  $(Split-Path -Leaf $MsixPath)`n", [System.Text.Encoding]::ASCII)
-Write-Host "Built: $MsixPath (sha256=$sha, $IdentityName $MsixVersion$(if ($SignSelfSigned -or $CertThumbprint) { ', signed for testing' } else { ', unsigned' }))"
+$sigSummary = if ($SignSelfSigned -or $CertThumbprint) {
+    "signed for testing"
+} elseif ($RequireSignedBinaries) {
+    "outer unsigned, inner binaries signed"
+} else {
+    "unsigned"
+}
+Write-Host "Built: $MsixPath (sha256=$sha, $IdentityName $MsixVersion, $sigSummary)"

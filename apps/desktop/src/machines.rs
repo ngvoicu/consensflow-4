@@ -171,10 +171,14 @@ pub fn record_machine_seen(cf_home: &Path, machine_id: &str, hello: &HostHelloIn
     let _ = reg.save(cf_home);
 }
 
-/// Names of the files staged next to the host: the host itself first, then the siblings it
-/// needs at run time (absent siblings are skipped).
-fn runtime_file_names(host_file_name: &str) -> [String; 5] {
-    [
+/// Names of all required files staged next to the host: the host itself first, then every
+/// sibling payload it needs at run time.
+///
+/// Adding a future bundled binary (such as a signed `agent-desktop.exe` helper and its manifest)
+/// requires only adding its filename here: slot key derivation, staging, and slot usability
+/// verification all follow this list.
+fn runtime_file_names(host_file_name: &str) -> Vec<String> {
+    vec![
         host_file_name.to_owned(),
         format!("cf4{}", std::env::consts::EXE_SUFFIX),
         "conpty.dll".to_owned(),
@@ -183,7 +187,15 @@ fn runtime_file_names(host_file_name: &str) -> [String; 5] {
     ]
 }
 
-/// Sentinel written into a runtime slot only once every file in it was copied.
+/// Verified source-side metadata for one required file in the staged runtime payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RuntimePayloadEntry {
+    name: String,
+    len: u64,
+    sha256: String,
+}
+
+/// Sentinel written into a runtime slot only once every required payload file in it was copied.
 const RUNTIME_COMPLETE: &str = ".complete";
 /// Prefix of a slot being filled; renamed onto the slot when complete.
 const RUNTIME_STAGING_PREFIX: &str = ".staging-";
@@ -194,12 +206,38 @@ const RUNTIME_STALE_STAGING: std::time::Duration = std::time::Duration::from_sec
 
 static RUNTIME_STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// The runtime slot for `program` at `version`: `<sanitized-version>-<first 12 hex of the
-/// program's SHA-256>`, so that two builds of one version never share a folder.
-pub fn runtime_slot_name(version: &str, program: &Path) -> Result<String, String> {
-    let digest = cf_host::release::sha256_file(program)
-        .map_err(|why| format!("could not read the host program {}: {why}", program.display()))?;
-    let rev = digest.get(..12).ok_or_else(|| format!("short SHA-256 of {}", program.display()))?;
+fn collect_runtime_payload(program: &Path) -> Result<(PathBuf, String, Vec<RuntimePayloadEntry>), String> {
+    let src_dir = program.parent().ok_or_else(|| format!("the host program {} has no folder", program.display()))?;
+    let host_file_name = program
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("the host program {} has no file name", program.display()))?
+        .to_owned();
+    let names = runtime_file_names(&host_file_name);
+    let mut entries = Vec::with_capacity(names.len());
+    for name in names {
+        let src = src_dir.join(&name);
+        let meta = std::fs::metadata(&src)
+            .map_err(|why| format!("could not read required runtime file {}: {why}", src.display()))?;
+        if !meta.is_file() {
+            return Err(format!("required runtime file {} is not a regular file", src.display()));
+        }
+        let sha256 = cf_host::release::sha256_file(&src)
+            .map_err(|why| format!("could not hash required runtime file {}: {why}", src.display()))?;
+        entries.push(RuntimePayloadEntry { name, len: meta.len(), sha256 });
+    }
+    Ok((src_dir.to_path_buf(), host_file_name, entries))
+}
+
+fn format_runtime_slot_name(version: &str, payload: &[RuntimePayloadEntry]) -> Result<String, String> {
+    use std::fmt::Write as _;
+
+    let mut manifest = String::new();
+    for entry in payload {
+        let _ = writeln!(&mut manifest, "{}\0{}\0{}", entry.name, entry.len, entry.sha256);
+    }
+    let digest = cf_host::release::sha256_hex(manifest.as_bytes());
+    let rev = digest.get(..12).ok_or_else(|| "short SHA-256 of runtime payload".to_owned())?;
     let mut clean: String = version
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' { c } else { '_' })
@@ -209,42 +247,64 @@ pub fn runtime_slot_name(version: &str, program: &Path) -> Result<String, String
     Ok(format!("{clean}-{rev}"))
 }
 
-/// Copies the local `cf-host` and its siblings into `<runtime_root>/<version>-<rev>/`, so that an
-/// installer overwriting the install folder on Windows never meets a running `cf-host.exe`, and
-/// one launch never mixes binaries of two builds (`RM-13`, `UPD-15`).
+/// The runtime slot for `program` and all required sibling runtime payload files at `version`:
+/// `<sanitized-version>-<first 12 hex of the combined payload SHA-256>`, so that any change to
+/// the host or any required sibling file produces a fresh slot and never mixes builds.
+#[cfg(test)]
+pub fn runtime_slot_name(version: &str, program: &Path) -> Result<String, String> {
+    let (_src_dir, _host_file_name, payload) = collect_runtime_payload(program)?;
+    format_runtime_slot_name(version, &payload)
+}
+
+/// Copies the local `cf-host` and all required sibling runtime files into
+/// `<runtime_root>/<version>-<rev>/`, so that an installer overwriting the install folder on
+/// Windows never meets a running `cf-host.exe`, and one launch never mixes binaries of two builds
+/// (`RM-13`, `UPD-15`).
 ///
 /// The slot is filled in a sibling `.staging-*` folder, marked with `.complete`, and renamed into
-/// place; a slot already complete is used as it is. Every copy error is returned.
+/// place; an existing slot is reused only when `.complete` and every required payload file match
+/// expected presence, byte length, and SHA-256 integrity. Damaged or tampered slots are replaced
+/// cleanly. Every missing-file or copy error is returned.
 pub fn stage_versioned_runtime_copy(program: &Path, runtime_root: &Path, version: &str) -> Result<PathBuf, String> {
-    let src_dir = program.parent().ok_or_else(|| format!("the host program {} has no folder", program.display()))?;
-    let file_name = program
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| format!("the host program {} has no file name", program.display()))?;
-    let slot = runtime_slot_name(version, program)?;
+    let (src_dir, file_name, payload) = collect_runtime_payload(program)?;
+    let slot = format_runtime_slot_name(version, &payload)?;
     let slot_dir = runtime_root.join(&slot);
-    let staged_host = slot_dir.join(file_name);
-    if slot_is_usable(&slot_dir, &staged_host, program) {
+    let staged_host = slot_dir.join(&file_name);
+    if slot_is_usable(&slot_dir, &payload) {
         return Ok(staged_host);
     }
     std::fs::create_dir_all(runtime_root)
         .map_err(|why| format!("could not create {}: {why}", runtime_root.display()))?;
     let seq = RUNTIME_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
     let temp = runtime_root.join(format!("{RUNTIME_STAGING_PREFIX}{slot}-{}-{seq}", std::process::id()));
-    let filled = fill_runtime_slot(src_dir, &temp, file_name);
+    let filled = fill_runtime_slot(&src_dir, &temp, &payload);
     if let Err(why) = filled {
         let _ = std::fs::remove_dir_all(&temp);
         return Err(why);
     }
-    if slot_dir.exists() && !slot_dir.join(RUNTIME_COMPLETE).is_file() {
-        // An incomplete slot (from a build before the sentinel, or a damaged one): replace it.
-        let _ = std::fs::remove_dir_all(&slot_dir);
+    if let Ok(existing_meta) = std::fs::symlink_metadata(&slot_dir) {
+        if !slot_is_usable(&slot_dir, &payload) {
+            // An incomplete, truncated, missing-file, or tampered slot: move aside and remove it
+            // so the freshly staged directory can take its place cleanly.
+            let doomed = runtime_root.join(format!("{slot}-{}-{seq}{RUNTIME_PRUNING_SUFFIX}", std::process::id()));
+            if std::fs::rename(&slot_dir, &doomed).is_ok() {
+                if existing_meta.file_type().is_dir() {
+                    let _ = std::fs::remove_dir_all(&doomed);
+                } else {
+                    let _ = std::fs::remove_file(&doomed);
+                }
+            } else if existing_meta.file_type().is_dir() {
+                let _ = std::fs::remove_dir_all(&slot_dir);
+            } else {
+                let _ = std::fs::remove_file(&slot_dir);
+            }
+        }
     }
     match std::fs::rename(&temp, &slot_dir) {
         Ok(()) => Ok(staged_host),
         Err(why) => {
             let _ = std::fs::remove_dir_all(&temp);
-            if slot_is_usable(&slot_dir, &staged_host, program) {
+            if slot_is_usable(&slot_dir, &payload) {
                 // Another launch completed the same slot first.
                 Ok(staged_host)
             } else {
@@ -254,24 +314,30 @@ pub fn stage_versioned_runtime_copy(program: &Path, runtime_root: &Path, version
     }
 }
 
-fn slot_is_usable(slot_dir: &Path, staged_host: &Path, program: &Path) -> bool {
-    if !slot_dir.join(RUNTIME_COMPLETE).is_file() {
+fn slot_is_usable(slot_dir: &Path, payload: &[RuntimePayloadEntry]) -> bool {
+    if !std::fs::symlink_metadata(slot_dir).is_ok_and(|meta| meta.file_type().is_dir()) {
         return false;
     }
-    match (std::fs::metadata(staged_host), std::fs::metadata(program)) {
-        (Ok(staged), Ok(source)) => staged.is_file() && staged.len() == source.len(),
-        _ => false,
+    if !std::fs::symlink_metadata(slot_dir.join(RUNTIME_COMPLETE)).is_ok_and(|meta| meta.file_type().is_file()) {
+        return false;
     }
+    payload.iter().all(|entry| {
+        let staged = slot_dir.join(&entry.name);
+        let Ok(meta) = std::fs::symlink_metadata(&staged) else {
+            return false;
+        };
+        if !meta.file_type().is_file() || meta.len() != entry.len {
+            return false;
+        }
+        cf_host::release::sha256_file(&staged).ok().as_deref() == Some(entry.sha256.as_str())
+    })
 }
 
-fn fill_runtime_slot(src_dir: &Path, temp: &Path, host_file_name: &str) -> Result<(), String> {
+fn fill_runtime_slot(src_dir: &Path, temp: &Path, payload: &[RuntimePayloadEntry]) -> Result<(), String> {
     std::fs::create_dir(temp).map_err(|why| format!("could not create {}: {why}", temp.display()))?;
-    for (index, name) in runtime_file_names(host_file_name).iter().enumerate() {
-        let src = src_dir.join(name);
-        if index > 0 && !src.is_file() {
-            continue;
-        }
-        let dst = temp.join(name);
+    for entry in payload {
+        let src = src_dir.join(&entry.name);
+        let dst = temp.join(&entry.name);
         std::fs::copy(&src, &dst)
             .map_err(|why| format!("could not copy {} to {}: {why}", src.display(), dst.display()))?;
     }
@@ -746,6 +812,98 @@ mod tests {
         assert!(slot.join(".complete").is_file());
         assert_eq!(std::fs::read(slot.join("conpty.dll")).unwrap(), b"dll");
         assert_eq!(std::fs::read(&staged).unwrap(), b"host-bin");
+    }
+
+    #[test]
+    fn runtime_slot_name_changes_when_any_secondary_payload_file_changes() {
+        let tmp = TempRoot::new();
+        let host = fake_install(tmp.path(), b"host-bin");
+        let runtime = tmp.path().join("runtime");
+        let initial_slot = runtime_slot_name("4.0.0", &host).unwrap();
+        let first = stage_versioned_runtime_copy(&host, &runtime, "4.0.0").unwrap();
+
+        // Replacing cf4 with different bytes of the exact same length must change the slot ID
+        // and stage into a fresh slot without mutating the earlier slot.
+        let cf4_name = format!("cf4{}", std::env::consts::EXE_SUFFIX);
+        std::fs::write(host.with_file_name(&cf4_name), b"cf4-NEW").unwrap();
+        let cf4_slot = runtime_slot_name("4.0.0", &host).unwrap();
+        assert_ne!(cf4_slot, initial_slot, "changing cf4 must produce a distinct slot ID");
+        let second = stage_versioned_runtime_copy(&host, &runtime, "4.0.0").unwrap();
+        assert_ne!(second.parent().unwrap(), first.parent().unwrap());
+        assert_eq!(std::fs::read(first.with_file_name(&cf4_name)).unwrap(), b"cf4-bin");
+        assert_eq!(std::fs::read(second.with_file_name(&cf4_name)).unwrap(), b"cf4-NEW");
+
+        // Changing ConPTY payload files must also change the slot ID.
+        std::fs::write(host.with_file_name("conpty.dll"), b"DLL").unwrap();
+        let conpty_slot = runtime_slot_name("4.0.0", &host).unwrap();
+        assert_ne!(conpty_slot, cf4_slot, "changing conpty.dll must produce a distinct slot ID");
+
+        std::fs::write(host.with_file_name("OpenConsole.exe"), b"OC").unwrap();
+        let oc_slot = runtime_slot_name("4.0.0", &host).unwrap();
+        assert_ne!(oc_slot, conpty_slot, "changing OpenConsole.exe must produce a distinct slot ID");
+
+        std::fs::write(host.with_file_name("OpenConsole-LICENSE.txt"), b"LIC").unwrap();
+        let lic_slot = runtime_slot_name("4.0.0", &host).unwrap();
+        assert_ne!(lic_slot, oc_slot, "changing OpenConsole-LICENSE.txt must produce a distinct slot ID");
+    }
+
+    #[test]
+    fn stage_versioned_runtime_copy_fails_closed_when_required_secondary_file_is_missing() {
+        let tmp = TempRoot::new();
+        let host = fake_install(tmp.path(), b"host-bin");
+        let runtime = tmp.path().join("runtime");
+        let cf4_name = format!("cf4{}", std::env::consts::EXE_SUFFIX);
+        std::fs::remove_file(host.with_file_name(&cf4_name)).unwrap();
+
+        let slot_err = runtime_slot_name("4.0.0", &host).unwrap_err();
+        assert!(slot_err.contains(&cf4_name), "{slot_err}");
+        let stage_err = stage_versioned_runtime_copy(&host, &runtime, "4.0.0").unwrap_err();
+        assert!(stage_err.contains(&cf4_name), "{stage_err}");
+        assert!(!runtime.exists(), "missing required payload must not create a runtime slot");
+    }
+
+    #[test]
+    fn stage_versioned_runtime_copy_restages_when_secondary_staged_file_is_deleted_truncated_or_tampered() {
+        let tmp = TempRoot::new();
+        let host = fake_install(tmp.path(), b"host-bin");
+        let runtime = tmp.path().join("runtime");
+        let cf4_name = format!("cf4{}", std::env::consts::EXE_SUFFIX);
+
+        let staged = stage_versioned_runtime_copy(&host, &runtime, "4.0.0").unwrap();
+        let slot = staged.parent().unwrap().to_path_buf();
+        let slot_name = slot.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(slot.join(".complete").is_file());
+
+        // 1. Delete secondary staged file (`cf4`) while `.complete` stays intact.
+        std::fs::write(slot.join("stale-marker"), b"old").unwrap();
+        std::fs::remove_file(slot.join(&cf4_name)).unwrap();
+        let restaged = stage_versioned_runtime_copy(&host, &runtime, "4.0.0").unwrap();
+        assert_eq!(restaged, staged);
+        assert_eq!(std::fs::read(slot.join(&cf4_name)).unwrap(), b"cf4-bin");
+        assert!(!slot.join("stale-marker").exists(), "damaged slot must be replaced cleanly");
+        assert_eq!(dir_names(&runtime), vec![slot_name.clone()], "no staging or pruning leftovers");
+
+        // 2. Truncate secondary staged file (`conpty.dll`) while `.complete` stays intact.
+        std::fs::write(slot.join("conpty.dll"), b"d").unwrap();
+        let restaged = stage_versioned_runtime_copy(&host, &runtime, "4.0.0").unwrap();
+        assert_eq!(restaged, staged);
+        assert_eq!(std::fs::read(slot.join("conpty.dll")).unwrap(), b"dll");
+        assert_eq!(dir_names(&runtime), vec![slot_name.clone()]);
+
+        // 3. Same-length byte tampering of secondary staged file (`cf4`) while `.complete` stays intact.
+        std::fs::write(slot.join(&cf4_name), b"BAD-BIN").unwrap();
+        assert_eq!(std::fs::metadata(slot.join(&cf4_name)).unwrap().len(), b"cf4-bin".len() as u64);
+        let restaged = stage_versioned_runtime_copy(&host, &runtime, "4.0.0").unwrap();
+        assert_eq!(restaged, staged);
+        assert_eq!(std::fs::read(slot.join(&cf4_name)).unwrap(), b"cf4-bin");
+        assert_eq!(dir_names(&runtime), vec![slot_name.clone()]);
+
+        // 4. Same-length byte tampering of `OpenConsole-LICENSE.txt` while `.complete` stays intact.
+        std::fs::write(slot.join("OpenConsole-LICENSE.txt"), b"XXX").unwrap();
+        let restaged = stage_versioned_runtime_copy(&host, &runtime, "4.0.0").unwrap();
+        assert_eq!(restaged, staged);
+        assert_eq!(std::fs::read(slot.join("OpenConsole-LICENSE.txt")).unwrap(), b"lic");
+        assert_eq!(dir_names(&runtime), vec![slot_name]);
     }
 
     #[cfg(unix)]

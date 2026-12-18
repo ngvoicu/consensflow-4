@@ -4,6 +4,14 @@
 #
 # Usage:
 #   scripts/package-host.sh [--target <target>] [--out <dir>] [--key <pkcs8> | --unsigned]
+#                           [--prebuilt-dir <dir>] [--verify-codesign] [--require-developer-id]
+#
+# --prebuilt-dir <dir>: reuse already-built (and, on macOS, already Developer ID-signed) cf-host
+# and cf4 binaries from <dir> instead of recompiling them.
+# --verify-codesign: verify macOS Mach-O signatures (`codesign --verify --strict`) before and after
+# archiving (enabled automatically on macOS when --prebuilt-dir is used).
+# --require-developer-id: on macOS, also require a timestamped Hardened Runtime Developer ID
+# Application signature and stable TeamIdentifier on both archived binaries.
 #
 # Output layout (compatible with both GitHub Releases and CF4_HOST_RELEASES_DIR):
 #   <out>/<version>/<target>/consensflow4-host-<target>.(tar.gz|zip)
@@ -23,12 +31,24 @@ TARGET=""
 OUT_DIR="${CF4_HOST_RELEASES_DIR:-$ROOT/target/host-releases}"
 SIGNING_KEY="${CF4_RELEASE_SIGNING_KEY:-}"
 UNSIGNED=false
+PREBUILT_DIR=""
+VERIFY_CODESIGN=false
+REQUIRE_DEVELOPER_ID=false
+
+need_value() {
+    case "${2-}" in
+        ""|--*) echo "package-host.sh: $1 needs a value" >&2; exit 2 ;;
+    esac
+}
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --target) TARGET="$2"; shift 2 ;;
-        --out) OUT_DIR="$2"; shift 2 ;;
-        --key) SIGNING_KEY="$2"; shift 2 ;;
+        --target) need_value "$1" "${2-}"; TARGET="$2"; shift 2 ;;
+        --out) need_value "$1" "${2-}"; OUT_DIR="$2"; shift 2 ;;
+        --key) need_value "$1" "${2-}"; SIGNING_KEY="$2"; shift 2 ;;
+        --prebuilt-dir) need_value "$1" "${2-}"; PREBUILT_DIR="$2"; shift 2 ;;
+        --verify-codesign) VERIFY_CODESIGN=true; shift ;;
+        --require-developer-id) REQUIRE_DEVELOPER_ID=true; VERIFY_CODESIGN=true; shift ;;
         --unsigned) UNSIGNED=true; shift ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
@@ -69,8 +89,8 @@ if ! python3 -c "import sys" >/dev/null 2>&1; then
     PYTHON=python
 fi
 
-echo "── building host-only binaries for $TARGET ($RUST_TARGET)"
 HOST_NATIVE=$(detect_host_target)
+HOST_OS=$(uname -s | tr '[:upper:]' '[:lower:]')
 native_path() {
     if [ "$HOST_NATIVE" = "windows-x64" ] && command -v cygpath >/dev/null 2>&1; then
         cygpath -w "$1"
@@ -79,34 +99,140 @@ native_path() {
     fi
 }
 
-if [ "$TARGET" = "$HOST_NATIVE" ] && [ "$TARGET" != "linux-x64" ] && [ "$TARGET" != "linux-arm64" ]; then
-    cargo build --locked --release -p cf-host -p cf4 --bin cf-host --bin cf4
-    BIN_DIR="$ROOT/target/release"
-elif [ "$TARGET" = "windows-x64" ]; then
-    CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER:-x86_64-w64-mingw32-gcc}" \
-    CC_x86_64_pc_windows_gnu="${CC_x86_64_pc_windows_gnu:-x86_64-w64-mingw32-gcc}" \
-    AR_x86_64_pc_windows_gnu="${AR_x86_64_pc_windows_gnu:-x86_64-w64-mingw32-ar}" \
-        cargo build --locked --release --target "$RUST_TARGET" -p cf-host -p cf4 --bin cf-host --bin cf4
-    BIN_DIR="$ROOT/target/$RUST_TARGET/release"
+sha256_of() {
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        sha256sum "$1" | awk '{print $1}'
+    fi
+}
+
+MACOS_ARCH=""
+case "$TARGET" in
+    darwin-arm64) MACOS_ARCH="arm64" ;;
+    darwin-x64)   MACOS_ARCH="x86_64" ;;
+esac
+
+if [ -n "$PREBUILT_DIR" ] && [ -n "$MACOS_ARCH" ] && [ "$HOST_OS" = "darwin" ]; then
+    VERIFY_CODESIGN=true
+fi
+
+if [ "$VERIFY_CODESIGN" = true ]; then
+    if [ -z "$MACOS_ARCH" ] || [ "$HOST_OS" != "darwin" ]; then
+        echo "package-host.sh: --verify-codesign / --require-developer-id require a darwin-* target on macOS" >&2
+        exit 2
+    fi
+fi
+
+verify_macos_binary() {
+    _path="$1"
+    _name="$2"
+    if command -v lipo >/dev/null 2>&1; then
+        _archs=$(lipo -archs "$_path")
+        case " $_archs " in
+            *" $MACOS_ARCH "*) ;;
+            *)
+                echo "package-host.sh: $_name has Mach-O arch '$_archs', expected '$MACOS_ARCH'" >&2
+                exit 1
+                ;;
+        esac
+    fi
+    codesign --verify --strict --verbose=2 "$_path"
+    if [ "$REQUIRE_DEVELOPER_ID" = true ]; then
+        _info=$(codesign -dv --verbose=4 "$_path" 2>&1)
+        printf '%s\n' "$_info" | grep -q '^Authority=Developer ID Application:' || {
+            echo "package-host.sh: $_name is not signed with a Developer ID Application certificate" >&2
+            printf '%s\n' "$_info" >&2
+            exit 1
+        }
+        printf '%s\n' "$_info" | grep -q '^Timestamp=' || {
+            echo "package-host.sh: $_name is missing a secure signing timestamp" >&2
+            printf '%s\n' "$_info" >&2
+            exit 1
+        }
+        printf '%s\n' "$_info" | grep -Eq '^CodeDirectory .*flags=[^ ]*\(([^)]*,)?runtime(,[^)]*)?\)' || {
+            echo "package-host.sh: $_name is not signed with Hardened Runtime (--options runtime)" >&2
+            printf '%s\n' "$_info" >&2
+            exit 1
+        }
+        _team=$(printf '%s\n' "$_info" | sed -n 's/^TeamIdentifier=//p' | head -n 1)
+        if [ -z "$_team" ] || [ "$_team" = "not set" ]; then
+            echo "package-host.sh: $_name has no TeamIdentifier" >&2
+            printf '%s\n' "$_info" >&2
+            exit 1
+        fi
+        _ident=$(printf '%s\n' "$_info" | sed -n 's/^Identifier=//p' | head -n 1)
+        case "$_ident" in
+            *."$_name") ;;
+            *)
+                echo "package-host.sh: $_name has unexpected codesign Identifier '$_ident' (expected '*.$_name')" >&2
+                printf '%s\n' "$_info" >&2
+                exit 1
+                ;;
+        esac
+        echo "── verified Developer ID signature on $_name (identifier=$_ident, team=$_team)"
+    fi
+}
+
+if [ -n "$PREBUILT_DIR" ]; then
+    if [ ! -d "$PREBUILT_DIR" ]; then
+        echo "package-host.sh: --prebuilt-dir not found: $PREBUILT_DIR" >&2
+        exit 2
+    fi
+    BIN_DIR=$(cd "$PREBUILT_DIR" && pwd)
+    for _bin in "cf-host$EXT" "cf4$EXT"; do
+        if [ ! -f "$BIN_DIR/$_bin" ]; then
+            echo "package-host.sh: missing $_bin in --prebuilt-dir $BIN_DIR" >&2
+            exit 1
+        fi
+        if [ "$TARGET" != "windows-x64" ] && [ ! -x "$BIN_DIR/$_bin" ]; then
+            echo "package-host.sh: $_bin in --prebuilt-dir $BIN_DIR is not executable" >&2
+            exit 1
+        fi
+    done
+    echo "── reusing prebuilt host-only binaries for $TARGET from $BIN_DIR"
 else
-    cargo build --locked --release --target "$RUST_TARGET" -p cf-host -p cf4 --bin cf-host --bin cf4
-    BIN_DIR="$ROOT/target/$RUST_TARGET/release"
+    echo "── building host-only binaries for $TARGET ($RUST_TARGET)"
+    if [ "$TARGET" = "$HOST_NATIVE" ] && [ "$TARGET" != "linux-x64" ] && [ "$TARGET" != "linux-arm64" ]; then
+        cargo build --locked --release -p cf-host -p cf4 --bin cf-host --bin cf4
+        BIN_DIR="$ROOT/target/release"
+    elif [ "$TARGET" = "windows-x64" ]; then
+        CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER:-x86_64-w64-mingw32-gcc}" \
+        CC_x86_64_pc_windows_gnu="${CC_x86_64_pc_windows_gnu:-x86_64-w64-mingw32-gcc}" \
+        AR_x86_64_pc_windows_gnu="${AR_x86_64_pc_windows_gnu:-x86_64-w64-mingw32-ar}" \
+            cargo build --locked --release --target "$RUST_TARGET" -p cf-host -p cf4 --bin cf-host --bin cf4
+        BIN_DIR="$ROOT/target/$RUST_TARGET/release"
+    else
+        cargo build --locked --release --target "$RUST_TARGET" -p cf-host -p cf4 --bin cf-host --bin cf4
+        BIN_DIR="$ROOT/target/$RUST_TARGET/release"
+    fi
 fi
 
 # Unless --unsigned, ensure native cf-host exists for Ed25519 signing/keygen.
 if [ "$UNSIGNED" != true ]; then
-    cargo build -q --locked --release -p cf-host --bin cf-host
-    if [ "$HOST_NATIVE" = "windows-x64" ]; then
-        SIGNER="$ROOT/target/release/cf-host.exe"
+    if [ -n "$PREBUILT_DIR" ] && [ "$TARGET" = "$HOST_NATIVE" ]; then
+        SIGNER="$BIN_DIR/cf-host$EXT"
     else
-        SIGNER="$ROOT/target/release/cf-host"
+        cargo build -q --locked --release -p cf-host --bin cf-host
+        if [ "$HOST_NATIVE" = "windows-x64" ]; then
+            SIGNER="$ROOT/target/release/cf-host.exe"
+        else
+            SIGNER="$ROOT/target/release/cf-host"
+        fi
     fi
 fi
 
-STAGE=$(mktemp -d)
-trap 'rm -rf "$STAGE"' EXIT
-cp "$BIN_DIR/cf-host$EXT" "$STAGE/cf-host$EXT"
-cp "$BIN_DIR/cf4$EXT" "$STAGE/cf4$EXT"
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+STAGE="$WORK/stage"
+mkdir -p "$STAGE"
+cp -p "$BIN_DIR/cf-host$EXT" "$STAGE/cf-host$EXT"
+cp -p "$BIN_DIR/cf4$EXT" "$STAGE/cf4$EXT"
+
+if [ "$VERIFY_CODESIGN" = true ]; then
+    verify_macos_binary "$STAGE/cf-host" "cf-host"
+    verify_macos_binary "$STAGE/cf4" "cf4"
+fi
 
 if [ "$TARGET" = "windows-x64" ]; then
     echo "── bundling pinned ConPTY beside Windows host binaries"
@@ -140,17 +266,36 @@ with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.write(full, os.path.relpath(full, stage))
 PY
     fi
+elif [ "$HOST_OS" = "darwin" ]; then
+    COPYFILE_DISABLE=1 tar --format ustar --no-mac-metadata --no-xattrs --no-acls --no-fflags \
+        -czf "$DEST/$ARCHIVE" -C "$STAGE" .
 else
     tar -czf "$DEST/$ARCHIVE" -C "$STAGE" .
 fi
 
-sha256_of() {
-    if command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$1" | awk '{print $1}'
-    else
-        sha256sum "$1" | awk '{print $1}'
+if [ "$VERIFY_CODESIGN" = true ]; then
+    VERIFY_DIR="$WORK/verify"
+    mkdir -p "$VERIFY_DIR"
+    tar -xzf "$DEST/$ARCHIVE" -C "$VERIFY_DIR"
+    EXTRA_ENTRIES=$(find "$VERIFY_DIR" -mindepth 1 \( ! -type f -o \( ! -name cf-host -a ! -name cf4 \) \))
+    if [ -n "$EXTRA_ENTRIES" ]; then
+        echo "package-host.sh: unexpected entries unpacked from $ARCHIVE: $EXTRA_ENTRIES" >&2
+        exit 1
     fi
-}
+    for _bin in cf-host cf4; do
+        if [ ! -f "$VERIFY_DIR/$_bin" ]; then
+            echo "package-host.sh: unpacked $ARCHIVE is missing $_bin" >&2
+            exit 1
+        fi
+        _want_sha=$(sha256_of "$STAGE/$_bin")
+        _got_sha=$(sha256_of "$VERIFY_DIR/$_bin")
+        if [ "$_got_sha" != "$_want_sha" ]; then
+            echo "package-host.sh: unpacked $_bin SHA-256 ($_got_sha) differs from staged ($_want_sha)" >&2
+            exit 1
+        fi
+        verify_macos_binary "$VERIFY_DIR/$_bin" "$_bin"
+    done
+fi
 
 ARCHIVE_SHA=$(sha256_of "$DEST/$ARCHIVE")
 

@@ -217,6 +217,7 @@ jobs:
       - name: Build unsigned macOS .app (${{ matrix.arch }}, zero signing secrets)
         run: sh scripts/package-macos-release.sh --arch "${{ matrix.arch }}" --out "$RUNNER_TEMP/out" --unsigned-only
       - name: Sign, smoke-test & notarize macOS .app + .dmg, pack .app.tar.gz (${{ matrix.arch }})
+        id: sign_macos
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -236,8 +237,10 @@ jobs:
               --expect-version "${{ needs.verify-tag.outputs.version }}"
           fi
           # Publishing tag pushes NEVER fall back to ad-hoc signing (`#20`).
+          DEVELOPER_ID=true
           if [ "${{ github.event_name }}" != "push" ] && [ -z "${APPLE_CERTIFICATE:-}" ]; then
             set -- "$@" --adhoc
+            DEVELOPER_ID=false
           fi
           sh scripts/sign-macos.sh \
             --app "$APP" \
@@ -245,10 +248,17 @@ jobs:
             --tar "$TAR" \
             --entitlements apps/desktop/Entitlements.plist \
             "$@"
-      - name: Build unsigned host-only archive (${{ matrix.host_target }}, no signing key)
+          echo "developer_id=$DEVELOPER_ID" >> "$GITHUB_OUTPUT"
+      - name: Package host-only archive from signed macOS .app (${{ matrix.host_target }}, no manifest signing key)
         run: |
           set -eu
-          sh scripts/package-host.sh --target "${{ matrix.host_target }}" --out "$RUNNER_TEMP/hosts" --unsigned
+          APP="target/macos-release-build-${{ matrix.arch }}/ConsensFlow 4.app"
+          set -- --target "${{ matrix.host_target }}" --out "$RUNNER_TEMP/hosts" \
+            --prebuilt-dir "$APP/Contents/MacOS" --verify-codesign --unsigned
+          if [ "${{ github.event_name }}" = "push" ] || [ "${{ steps.sign_macos.outputs.developer_id }}" = "true" ]; then
+            set -- "$@" --require-developer-id
+          fi
+          sh scripts/package-host.sh "$@"
           cp "$RUNNER_TEMP/hosts/${{ needs.verify-tag.outputs.version }}/${{ matrix.host_target }}/consensflow4-host-${{ matrix.host_target }}.tar.gz" "$RUNNER_TEMP/out/"
           cp "$RUNNER_TEMP/hosts/${{ needs.verify-tag.outputs.version }}/${{ matrix.host_target }}/consensflow4-host-${{ matrix.host_target }}-manifest.json" "$RUNNER_TEMP/out/"
       - name: Record SHA-256 of every file this leg hands to publish
@@ -397,11 +407,12 @@ jobs:
   # are set (a job-level `if:` cannot read `secrets.*`, so its first step checks the API token secret).
   # Skipped, publish takes `release-windows-x64` exactly as before. Running, it compiles nothing and never
   # holds the release manifest/feed signing key: it signs the `windows` job's cf-desktop.exe, cf-host.exe and cf4.exe,
-  # repackages the portable zip, portable exe, setup exe and host archive around them, signs both
+  # checks both Authenticode validity and RFC 3161 timestamps, repackages the portable zip, portable exe, setup exe,
+  # outer-unsigned Store MSIX (still outer-unsigned for Partner Center, now bundling signed inner EXEs so staged
+  # `<cf_home>\runtime\` copies carry Authenticode signatures under SAC-On) and host archive around them, signs both
   # installers, and only then writes the .sha256 files, smoke-tests and hands publish
   # `release-windows-x64-signed`. Microsoft's own conpty.dll, OpenConsole.exe and WebView2Loader.dll keep
-  # their own signatures and are never submitted. The unsigned MSIX (.msix + .msix.sha256) is carried
-  # forward unchanged because Microsoft Partner Center signs Store packages itself (`UPD-27`).
+  # their own signatures and are never submitted.
   # Optional variables: SIGNPATH_SIGNING_POLICY (default release-signing), SIGNPATH_BINARIES_ARTIFACT_CONFIG
   # (default binaries) and SIGNPATH_INSTALLERS_ARTIFACT_CONFIG (default installers).
   windows-sign:
@@ -504,7 +515,7 @@ jobs:
           wait-for-completion: true
           wait-for-completion-timeout-in-seconds: 3600
           output-artifact-directory: ${{ runner.temp }}/signed-binaries
-      - name: Put the signed binaries into the staged folder (Authenticode must be Valid)
+      - name: Put the signed binaries into the staged folder (Authenticode must be Valid & timestamped)
         shell: pwsh
         env:
           SIGNED_DIR: ${{ runner.temp }}/signed-binaries
@@ -523,7 +534,8 @@ jobs:
             Copy-Item -LiteralPath $hits[0].FullName -Destination $dest -Force
             $sig = Get-AuthenticodeSignature -LiteralPath $dest
             if ($sig.Status -ne "Valid") { throw "${name}: Authenticode status $($sig.Status): $($sig.StatusMessage)" }
-            Write-Host "signed ${name}: $($sig.SignerCertificate.Subject)"
+            if (-not ($null -ne $sig.TimeStamperCertificate)) { throw "${name}: Authenticode signature is missing an RFC 3161 timestamp" }
+            Write-Host "signed ${name}: $($sig.SignerCertificate.Subject) (timestamped by $($sig.TimeStamperCertificate.Subject))"
           }
       - name: Repackage the portable zip, portable exe and setup exe around the signed binaries
         shell: pwsh
@@ -545,6 +557,65 @@ jobs:
             if (($o.name -in $signed) -ne $changed) { throw "$($o.name): unexpected change state after signing (changed=$changed)" }
           }
           Write-Host "RELEASE-INFO.json: only the three signed binaries changed"
+      - name: Repack outer-unsigned Microsoft Store MSIX around the signed binaries (Partner Center re-signs outer package)
+        shell: pwsh
+        env:
+          MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
+          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+          MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.MSIX_PUBLISHER_DISPLAY_NAME }}
+          IS_STABLE_PUSH: ${{ github.event_name == 'push' && needs.verify-tag.outputs.prerelease == 'false' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Stage = Join-Path $env:RUNNER_TEMP "stage\ConsensFlow4"
+          $Out = Join-Path $env:RUNNER_TEMP "out"
+          $extra = @()
+          if ($env:IS_STABLE_PUSH -eq "true") {
+            $extra += "-RequireStoreIdentity"
+          }
+          pwsh -File scripts/package-windows-msix.ps1 -StageDir $Stage -OutDir $Out -RequireSignedBinaries @extra
+          if ($LASTEXITCODE -ne 0) { throw "package-windows-msix.ps1 failed ($LASTEXITCODE)" }
+          $name = "ConsensFlow4-$env:VERSION-x64.msix"
+          $dst = Join-Path $Out $name
+          $dstSha = "$dst.sha256"
+          $unsignedSrc = Join-Path $env:RUNNER_TEMP "unsigned\$name"
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $dst).Hash.ToLowerInvariant()
+          $recorded = [System.IO.File]::ReadAllText($dstSha, [System.Text.Encoding]::ASCII)
+          if ($recorded -ne "$actual  $name`n") {
+            throw "${name}.sha256 mismatch or non-LF ending: got $($recorded.Trim()) vs $actual"
+          }
+          $unsignedHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $unsignedSrc).Hash.ToLowerInvariant()
+          if ($actual -eq $unsignedHash) {
+            throw "repacked $name has the same SHA-256 as the unsigned MSIX ($actual)"
+          }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($dst)
+          try {
+            if (@($zip.Entries | Where-Object { $_.FullName -ieq "AppxSignature.p7x" }).Count -gt 0) {
+              throw "repacked $name must remain outer-unsigned for Partner Center (found AppxSignature.p7x)"
+            }
+            $sha256 = [System.Security.Cryptography.SHA256]::Create()
+            try {
+              foreach ($exe in @("cf-desktop.exe", "cf-host.exe", "cf4.exe")) {
+                $entry = $zip.Entries | Where-Object { $_.FullName -ieq $exe } | Select-Object -First 1
+                if ($null -eq $entry) { throw "repacked $name is missing $exe" }
+                $stream = $entry.Open()
+                try {
+                  $entryHash = ([BitConverter]::ToString($sha256.ComputeHash($stream))).Replace("-", "").ToLowerInvariant()
+                } finally {
+                  $stream.Dispose()
+                }
+                $wantHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Stage $exe)).Hash.ToLowerInvariant()
+                if ($entryHash -ne $wantHash) {
+                  throw "repacked $name entry $exe ($entryHash) differs from signed stage ($wantHash)"
+                }
+              }
+            } finally {
+              $sha256.Dispose()
+            }
+          } finally {
+            $zip.Dispose()
+          }
+          Write-Host "repacked outer-unsigned $name with Pass-1 signed inner binaries (sha256=$actual)"
       - name: Repackage the Windows host archive and manifest around the signed cf-host.exe and cf4.exe
         shell: bash
         run: |
@@ -632,7 +703,7 @@ jobs:
           wait-for-completion: true
           wait-for-completion-timeout-in-seconds: 3600
           output-artifact-directory: ${{ runner.temp }}/signed-installers
-      - name: Put the signed installers in place (Authenticode must be Valid)
+      - name: Put the signed installers in place (Authenticode must be Valid & timestamped)
         shell: pwsh
         env:
           SIGNED_DIR: ${{ runner.temp }}/signed-installers
@@ -651,28 +722,12 @@ jobs:
             Copy-Item -LiteralPath $hits[0].FullName -Destination $dest -Force
             $sig = Get-AuthenticodeSignature -LiteralPath $dest
             if ($sig.Status -ne "Valid") { throw "${name}: Authenticode status $($sig.Status): $($sig.StatusMessage)" }
-            Write-Host "signed ${name}: $($sig.SignerCertificate.Subject)"
+            if (-not ($null -ne $sig.TimeStamperCertificate)) { throw "${name}: Authenticode signature is missing an RFC 3161 timestamp" }
+            Write-Host "signed ${name}: $($sig.SignerCertificate.Subject) (timestamped by $($sig.TimeStamperCertificate.Subject))"
           }
       - name: Write the .sha256 files of the final signed bytes and smoke-test the signed portable exe
         shell: pwsh
         run: pwsh -File scripts/package-windows-native.ps1 -Mode ChecksumsAndSmoke -OutDir "$env:RUNNER_TEMP\out"
-      - name: Carry forward the unsigned MSIX package (Partner Center signs it on upload)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $name = "ConsensFlow4-$env:VERSION-x64.msix"
-          $src = Join-Path $env:RUNNER_TEMP "unsigned\$name"
-          $srcSha = "$src.sha256"
-          $dst = Join-Path $env:RUNNER_TEMP "out\$name"
-          $dstSha = "$dst.sha256"
-          Copy-Item -LiteralPath $src -Destination $dst -Force
-          Copy-Item -LiteralPath $srcSha -Destination $dstSha -Force
-          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $dst).Hash.ToLowerInvariant()
-          $recorded = [System.IO.File]::ReadAllText($dstSha, [System.Text.Encoding]::ASCII)
-          if ($recorded -ne "$actual  $name`n") {
-            throw "${name}.sha256 mismatch or non-LF ending: got $($recorded.Trim()) vs $actual"
-          }
-          Write-Host "carried forward unsigned $name (sha256=$actual)"
       - name: Record SHA-256 of every file this job hands to publish
         id: digest
         shell: bash
@@ -1115,11 +1170,15 @@ jobs:
           if [ "$WINDOWS_SIGNED" = "true" ]; then
             WIN_SIGN_NOTE="Authenticode-signed via SignPath Foundation"
             WIN_ZIP_NOTE="unpacked portable folder; inner ConsensFlow executables Authenticode-signed via SignPath Foundation"
+            WIN_MSIX_NOTE="outer-unsigned package for Microsoft Partner Center upload, where Microsoft re-signs the MSIX for free; inner ConsensFlow executables Authenticode-signed via SignPath Foundation"
+            WIN_HOST_NOTE="includes SHA-256-verified ConPTY 1.25.260930003; inner ConsensFlow executables Authenticode-signed via SignPath Foundation"
             WIN_ATTRIBUTION="Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)."
           else
             WIN_SIGN_NOTE="unsigned — direct GitHub Windows executables in this release are not Authenticode-signed"
             WIN_ZIP_NOTE="unpacked portable folder, unsigned"
-            WIN_ATTRIBUTION="Direct GitHub Windows \`.exe\` artifacts in this release are **not Authenticode-signed**. See \`docs/CODE_SIGNING_POLICY.md\`."
+            WIN_MSIX_NOTE="unsigned package for Microsoft Partner Center upload, where Microsoft re-signs it for free"
+            WIN_HOST_NOTE="includes SHA-256-verified ConPTY 1.25.260930003; inner Windows executables not Authenticode-signed"
+            WIN_ATTRIBUTION="Direct GitHub Windows \`.exe\` artifacts (including \`consensflow4-host-windows-x64.zip\` inner executables) in this release are **not Authenticode-signed**. See \`docs/CODE_SIGNING_POLICY.md\`."
           fi
           NOTES="$RUNNER_TEMP/release-notes.md"
           cat > "$NOTES" <<EOF
@@ -1131,7 +1190,7 @@ jobs:
 
           - **macOS (Apple Silicon):** \`ConsensFlow4-$VERSION-macos-arm64.dmg\` *(Developer ID signed & Apple notarized)*
           - **macOS (Intel):** \`ConsensFlow4-$VERSION-macos-x64.dmg\` *(Developer ID signed & Apple notarized)*
-          - **Windows x64 — Microsoft Store MSIX (unsigned):** \`ConsensFlow4-$VERSION-x64.msix\` *(unsigned package for Microsoft Partner Center upload, where Microsoft re-signs it for free)*
+          - **Windows x64 — Microsoft Store MSIX (unsigned):** \`ConsensFlow4-$VERSION-x64.msix\` *($WIN_MSIX_NOTE)*
           - **Windows x64 — Setup Installer:** \`ConsensFlow4-$VERSION-x64-setup.exe\` *(per-user NSIS installer, Start Menu & Desktop shortcuts; $WIN_SIGN_NOTE)*
           - **Windows x64 — Single-File Portable:** \`ConsensFlow4-$VERSION-x64-portable.exe\` *(self-extracting launcher, no installer; $WIN_SIGN_NOTE)*
           - **Windows x64 — Portable ZIP:** \`ConsensFlow4-$VERSION-x64-portable.zip\` *($WIN_ZIP_NOTE)*
@@ -1142,11 +1201,11 @@ jobs:
 
           Signed with Ed25519 (\`manifest.json\` + \`manifest.sig\`) and automatically verified by the desktop app:
 
-          - \`consensflow4-host-darwin-arm64.tar.gz\`
-          - \`consensflow4-host-darwin-x64.tar.gz\`
+          - \`consensflow4-host-darwin-arm64.tar.gz\` *(Developer ID signed binaries)*
+          - \`consensflow4-host-darwin-x64.tar.gz\` *(Developer ID signed binaries)*
           - \`consensflow4-host-linux-x64.tar.gz\` *(static musl)*
           - \`consensflow4-host-linux-arm64.tar.gz\` *(static musl)*
-          - \`consensflow4-host-windows-x64.zip\` *(includes SHA-256-verified ConPTY 1.25.260930003)*
+          - \`consensflow4-host-windows-x64.zip\` *($WIN_HOST_NOTE)*
 
           ## macOS Update Archives (in-app updater)
 
