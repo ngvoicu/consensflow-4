@@ -570,9 +570,8 @@ dialog.dialog-wide > .dialog-form > .dialog-actions {
 /* What the board refused, said under what the person typed. */
 .dialog-refusal { margin: 0; font-size: 12px; color: var(--danger); overflow-wrap: anywhere; }
 .dialog-note { margin: 0; font-size: 12px; color: var(--muted); }
-/* Projects in one folder: said where the folder is named, and in amber where a specs folder is shared. */
-.dialog-note.shared-folder-note,
-.specs-shared-warning {
+/* Projects in one folder: said where the folder is named. */
+.dialog-note.shared-folder-note {
   max-width: 96ch;
   padding: 8px 12px;
   border: 1px solid var(--line-soft);
@@ -581,10 +580,7 @@ dialog.dialog-wide > .dialog-form > .dialog-actions {
   background: var(--ink);
   line-height: 1.5;
 }
-/* What is shared, then the way out of it on a line of its own. */
-.specs-shared-warning { display: grid; gap: 4px; justify-items: start; border-left-color: var(--amber); }
-.specs-shared-warning strong { color: var(--amber); }
-:is(.shared-folder-note, .specs-shared-warning) code { font: 11.5px var(--mono); }
+.shared-folder-note code { font: 11.5px var(--mono); }
 
 .icon-button { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; padding: 0; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: var(--muted); cursor: pointer; }
 .icon-button:hover:not(:disabled) { color: var(--text); border-color: var(--muted); }
@@ -710,7 +706,7 @@ dialog.dialog-wide > .dialog-form > .dialog-actions {
 .machine-facts dt { color: var(--muted); }
 .machine-facts dd { margin: 0; overflow-wrap: anywhere; }
 
-/* Specmint settings, variant chooser cards, and Specs viewer dialog. */
+/* Inline link-styled action buttons and Specs viewer pills. */
 .link-button {
   padding: 0;
   border: 0;
@@ -722,69 +718,6 @@ dialog.dialog-wide > .dialog-form > .dialog-actions {
   cursor: pointer;
 }
 .link-button:hover { color: var(--text); }
-.specs-head-ver {
-  margin-left: 10px;
-  padding: 2px 8px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  font: 600 11px/1.4 var(--mono);
-  color: var(--muted);
-  vertical-align: middle;
-}
-.specs-toggle {
-  display: flex !important;
-  flex-direction: row;
-  align-items: center;
-  gap: 8px !important;
-  color: var(--text) !important;
-  font-size: 13px !important;
-  cursor: pointer;
-}
-.specs-toggle input[type="checkbox"] { width: 15px; height: 15px; margin: 0; accent-color: var(--violet); }
-.specs-controls {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, .9fr) minmax(0, 1.35fr);
-  gap: 12px;
-}
-.specs-controls input:disabled, .specs-controls select:disabled { opacity: .5; cursor: not-allowed; }
-.specs-variant-summary {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 10px;
-  padding: 9px 12px;
-  border: 1px solid var(--line-soft);
-  border-radius: 8px;
-  background: var(--ink);
-  font-size: 12px;
-  color: var(--muted);
-}
-.specs-variant-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-}
-.specs-variant-card {
-  position: relative;
-  display: grid !important;
-  align-content: start;
-  gap: 6px !important;
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--ink);
-  cursor: pointer;
-  transition: border-color .12s, background .12s;
-}
-.specs-variant-card input[type="radio"] { position: absolute; opacity: 0; pointer-events: none; }
-.specs-variant-card:hover { border-color: var(--muted); }
-.specs-variant-card[data-selected="true"] {
-  border-color: var(--violet);
-  background: rgba(167, 139, 250, .09);
-}
-.specs-variant-card:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 1px; }
-.specs-variant-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.specs-variant-name { font: 700 12px/1.2 var(--mono); color: var(--text); }
 .specs-pill {
   padding: 1px 6px;
   border: 1px solid var(--line);
@@ -792,10 +725,6 @@ dialog.dialog-wide > .dialog-form > .dialog-actions {
   font: 600 10px/1.4 var(--mono);
   color: var(--muted);
 }
-.specs-pill[data-tdd="true"] { color: var(--ok); border-color: rgba(110, 231, 183, .4); }
-.specs-version { font: 11px/1.3 var(--mono); color: var(--muted); margin-left: auto; }
-.specs-variant-desc { font-size: 11.5px; line-height: 1.45; color: var(--muted); }
-.specs-save-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .name-edit-row { display: flex; align-items: center; gap: 6px; }
 .name-edit-row input { flex: 1; min-width: 140px; font: 12px var(--mono); }
 .name-suggest-btn { padding: 5px 8px; font-size: 11px; }
@@ -821,11 +750,6 @@ dialog.dialog-wide > .dialog-form > .dialog-actions {
   border-radius: 999px;
   font: 600 10.5px/1.4 var(--mono);
   color: var(--muted);
-}
-.specs-status-badge[data-on="true"] {
-  color: var(--ok);
-  border-color: rgba(110, 231, 183, .4);
-  background: rgba(110, 231, 183, .08);
 }
 .specs-viewer-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .specs-cut {
@@ -1063,7 +987,7 @@ button.registry-row:hover:not(:disabled) { border-color: rgba(167, 139, 250, .5)
   dialog.dialog-wide > .dialog-form > .dialog-actions { margin: 2px -16px -20px; padding: 12px 16px 16px; }
   .project-basics { grid-template-columns: 1fr; }
   .staff-add-actions { margin-left: 0; width: 100%; justify-content: flex-end; }
-  .specs-controls, .specs-variant-grid, .specs-body { grid-template-columns: 1fr; }
+  .specs-body { grid-template-columns: 1fr; }
   .specs-tree { max-height: 180px; border-right: 0; border-bottom: 1px solid var(--line-soft); }
   .registry-row { grid-template-columns: minmax(0, 1fr) auto; gap: 6px 10px; }
   .registry-head { display: none; }
@@ -1347,7 +1271,6 @@ dialog.app-settings[open] { display: flex; flex-direction: column; }
 .settings-panel { margin: 0; }
 .settings-panel-body { flex: 1; min-height: 0; overflow: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
 .settings-panel-title { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -.01em; line-height: 1.3; }
-.settings-specs { max-width: 760px; padding: 18px 24px 22px; }
 /* A section with nothing to edit: the host is too old, is still read, or could not be. */
 .settings-state {
   flex: 1;
@@ -1602,7 +1525,6 @@ dialog.app-settings[open] { display: flex; flex-direction: column; }
   dialog.app-settings { width: calc(100vw - 24px); height: calc(100vh - 24px); }
   .settings-head, .settings-foot, .settings-leave { padding-left: 16px; padding-right: 16px; }
   .settings-tabs { padding: 0 8px; }
-  .settings-specs { padding: 16px; }
   /* The press beside the heading, the words under both at the window's full width. */
   .rules-recommend { grid-template-areas: "title use" "help help" "state state"; gap: 4px 12px; padding: 9px 16px; }
   .rules-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }

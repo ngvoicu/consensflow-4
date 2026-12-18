@@ -352,7 +352,7 @@ export function GlobalRulesSection({
         <div className="settings-state">
           <h3>This host is too old for global rules</h3>
           <p className="dialog-help">
-            The host on {hostLabel} does not know global rules yet. Update it, then open Settings again. Specs defaults work as before.
+            The host on {hostLabel} does not know global rules yet. Update it, then open Settings again.
           </p>
           {onOpenMachineSettings ? (
             <button type="button" className="quiet-button" onClick={onOpenMachineSettings}>

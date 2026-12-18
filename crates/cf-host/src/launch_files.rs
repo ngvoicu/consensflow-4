@@ -132,24 +132,15 @@ mod tests {
         ]
     }
 
-    /// Every role's brief at its longest, in both channels: every role held on the team, its
-    /// project's specs where it has them (the longest skill), and `rules` filling both
-    /// global-rules blocks.
+    /// Every role's brief at its longest, in both channels: every role held on the team, and
+    /// `rules` filling both global-rules blocks.
     fn worst_briefs(rules: &str) -> Vec<(cf_proto::MemberRole, cf_engine::text::Channel, String)> {
         use cf_engine::text::{self, Channel};
         use cf_proto::MemberRole;
-        let skill = "/Users/example-user/Library/Application Support/ConsensFlow4/skills/specmint/SKILL.md";
         let mut briefs = Vec::new();
         for role in MemberRole::ALL {
             for channel in [Channel::Cli, Channel::Mcp] {
-                let mut brief = text::role_brief(role.word(), role, &MemberRole::ALL, channel);
-                if text::receives_project_specs(role) {
-                    brief = cf_proto::SpecVariant::ALL
-                        .iter()
-                        .map(|variant| text::with_project_specs(brief.clone(), role, *variant, ".specs", skill))
-                        .max_by_key(String::len)
-                        .unwrap();
-                }
+                let brief = text::role_brief(role.word(), role, &MemberRole::ALL, channel);
                 briefs.push((role, channel, text::with_global_rules(brief, role, rules, rules)));
             }
         }
@@ -205,7 +196,6 @@ mod tests {
             global_settings: cf_harness::OwnSettings::None,
             conversation: Some(cf_harness::Conversation::New { name: "0b9e6c1e-7d2f-4a8b-9c3d-5e6f7a8b9c0d" }),
             via_batch_shim: false,
-            specmint: None,
             pre_turn: false,
         }
     }

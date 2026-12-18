@@ -282,8 +282,6 @@ pub struct MemberLaunch<'a> {
     /// `role_brief` safely on first inbox read. Claude Code is handed its role in a file, whose
     /// path alone is on the command line, and is briefed either way.
     pub via_batch_shim: bool,
-    /// Resolved Specmint skill for this launch (present only for a coordinator when specs are on).
-    pub specmint: Option<&'a specmint::PlacedSpecmint>,
     /// A Chief's, a lead's or a Counsel's own terminal: where its harness has a hook that runs as
     /// each turn starts, the launch adds one that hands the turn what changed of the team since
     /// it was last told (`cf4 session-role --turn`, `BCC-05`), and a word to read its role brief
@@ -519,11 +517,6 @@ pub trait Harness: Send + Sync {
             login_args: &[],
         }
     }
-    /// The folders the harness itself finds the person's own skills in, first to last: a
-    /// Specmint skill installed there is used as it is (read only, never written).
-    fn skill_roots(&self, _env: &HostEnv<'_>) -> Vec<PathBuf> {
-        Vec::new()
-    }
     /// How the host finds, read-only, the session an unnamed terminal of this harness is in
     /// ([`Named::FromTheAgent`] before the agent's first call, or where no hook says it). None
     /// where the adapter knows no such way.
@@ -723,7 +716,6 @@ mod tests {
             own_settings: OwnSettings::None,
             global_settings: OwnSettings::None,
             via_batch_shim: false,
-            specmint: None,
             pre_turn: false,
         }
     }
@@ -804,7 +796,6 @@ mod tests {
                 own_settings: crate::OwnSettings::None,
                 global_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
-                specmint: None,
                 pre_turn: false,
             })
         };
@@ -931,7 +922,6 @@ mod tests {
                     own_settings: crate::OwnSettings::None,
                     global_settings: crate::OwnSettings::None,
                     via_batch_shim: false,
-                    specmint: None,
                     pre_turn: true,
                 });
                 // Only Codex's first turn may take minutes to begin (`T-417`).
@@ -1054,7 +1044,6 @@ mod tests {
                 own_settings: crate::OwnSettings::None,
                 global_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
-                specmint: None,
                 pre_turn: false,
             });
             let once = |option: &str| spec.args.iter().filter(|arg| arg.as_str() == option).count() <= 1;
@@ -1192,26 +1181,5 @@ mod tests {
             assert_eq!(meta.login_args, login, "{}", meta.id);
             assert_eq!(harness.board_link(), meta.id == "codex", "{}", meta.id);
         }
-    }
-
-    #[test]
-    fn each_harness_says_where_it_finds_the_persons_own_skills() {
-        let home = Path::new("/made/up/home");
-        let env = HostEnv::empty(home).with_windows(false);
-        let roots = |id: &str| by_id(id).map(|h| h.skill_roots(&env)).unwrap_or_default();
-        let at = |parts: &[&str]| parts.iter().fold(home.to_path_buf(), |path, part| path.join(part));
-        assert_eq!(roots("claude"), [at(&[".claude", "skills"])]);
-        assert_eq!(roots("codex"), [at(&[".codex", "skills"]), at(&[".agents", "skills"])]);
-        assert_eq!(roots("pi"), [at(&[".pi", "agent", "skills"]), at(&[".agents", "skills"])]);
-        // As `devin skills paths` lists them.
-        assert_eq!(
-            roots("devin"),
-            [at(&[".config", "devin", "skills"]), at(&[".config", "cognition", "skills"]), at(&[".agents", "skills"])]
-        );
-        assert_eq!(
-            roots("muse"),
-            [at(&[".config", "muse", "skills"]), at(&[".muse", "skills"]), at(&[".agents", "skills"])]
-        );
-        assert_eq!(roots("agy"), [at(&[".gemini", "config", "skills"]), at(&[".agents", "skills"])]);
     }
 }

@@ -25,7 +25,7 @@ fn standing_seat(
     told: bool,
 ) -> PaneKey {
     rt.board.ledger().run_grant_issue(grant, member.id, None, 1, 10_000).unwrap();
-    let (brief, _) = rt.role_brief_for(p, member, member.role, &rt.roles_held(p.id), text::Channel::Cli, false);
+    let brief = rt.role_brief_for(member, member.role, &rt.roles_held(p.id), text::Channel::Cli);
     let mut live = dummy_live_pane(grant, grant, Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     live.has_read = true;
     live.brief_revision = fnv1a_64(brief.as_bytes());
@@ -610,7 +610,7 @@ async fn two_lead_same_role_edit_and_addition_on_idle_chief_without_inbox_read()
     live_of(&rt, key, |live| live.had_person_input = true);
 
     let brief_now = || {
-        let (brief, _) = rt.role_brief_for(&p, &chief, chief.role, &rt.roles_held(p.id), text::Channel::Cli, false);
+        let brief = rt.role_brief_for(&chief, chief.role, &rt.roles_held(p.id), text::Channel::Cli);
         fnv1a_64(brief.as_bytes())
     };
     let staffed = (rt.roles_held(p.id), brief_now());

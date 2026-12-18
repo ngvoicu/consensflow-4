@@ -242,16 +242,6 @@ impl Harness for Devin {
         }
     }
 
-    /// As `devin skills paths` lists them: its own, Cognition's, and the one agents share.
-    fn skill_roots(&self, env: &crate::HostEnv<'_>) -> Vec<std::path::PathBuf> {
-        let home = env.profile_or_home();
-        vec![
-            env.config_home().join("devin").join("skills"),
-            env.config_home().join("cognition").join("skills"),
-            home.join(".agents").join("skills"),
-        ]
-    }
-
     fn flags(&self) -> &'static [Flag] {
         FLAGS
     }
@@ -464,7 +454,6 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
-            specmint: None,
             pre_turn: false,
         })
     }
@@ -580,7 +569,6 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
-            specmint: None,
             pre_turn: false,
         })
     }
@@ -684,7 +672,6 @@ mod tests {
             own_settings,
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
-            specmint: None,
             pre_turn: false,
         })
     }

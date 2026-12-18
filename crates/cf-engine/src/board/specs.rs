@@ -1,6 +1,6 @@
-//! Project-scoped Native Specs domain rules, derived progress, portable Markdown export,
-//! transactional Lead feature-scope & archive enforcement, and strictly allowlisted `--blind`
-//! projection (`[NS-01]..[NS-04]`).
+//! Project-scoped Native Specs domain rules, derived progress, portable Markdown export and
+//! previewed import, transactional Lead feature-scope & archive enforcement, and strictly
+//! allowlisted `--blind` projection (`[NS-01]..[NS-05]`).
 //!
 //! Stream B owns this module cleanly without touching `cf-host/src/server.rs` or Stream A modules.
 
@@ -22,10 +22,21 @@ use cf_proto::{
 use super::{refused, Board, BoardError, Caller};
 use crate::text;
 
+#[path = "specs_import.rs"]
+mod import;
+use import::{close_open_fence, split_related_markdown, Fences};
+pub use import::{
+    import_path_problem, unimported_kind, SpecImportFiles, MAX_IMPORT_DEPTH, MAX_IMPORT_FILES, MAX_IMPORT_FILE_BYTES,
+    MAX_IMPORT_TOTAL_BYTES,
+};
+
 /// Uniform content-free refusal used for all blind-task Native Spec denials so callers gain zero
 /// slug-existence or task-link oracle (`B2`, `m-4662` #3).
 const BLIND_SPEC_DENIED: &str =
     "blind tasks are isolated to their own task and cannot access other tasks, memory, or history";
+
+/// Why a Lead holding no open or reopened feature may not write a spec.
+const LEAD_WITHOUT_FEATURE: &str = "a Lead must hold an open or reopened feature to modify project specs";
 
 /// Input for [`Board::native_spec_create`].
 #[derive(Debug, Clone)]
@@ -88,24 +99,27 @@ pub fn project_spec_blind(spec: NativeSpecView) -> NativeSpecView {
     }
 }
 
-fn require_spec_writer(caller: &Caller) -> Result<(), BoardError> {
+/// The person, the Chief or a Lead may `what` (modify, export, import) project specs; nobody else.
+fn require_spec_coordinator(caller: &Caller, what: &str) -> Result<(), BoardError> {
     match caller {
         Caller::Person => Ok(()),
         Caller::Member(member) if matches!(member.role, MemberRole::Chief | MemberRole::Lead) => Ok(()),
         Caller::Member(_) => {
-            Err(BoardError::NotAllowed("only the user, the Chief, or a Lead may modify project specs".to_owned()))
+            Err(BoardError::NotAllowed(format!("only the user, the Chief, or a Lead may {what} project specs")))
         }
     }
 }
 
+fn require_spec_writer(caller: &Caller) -> Result<(), BoardError> {
+    require_spec_coordinator(caller, "modify")
+}
+
 fn require_spec_exporter(caller: &Caller) -> Result<(), BoardError> {
-    match caller {
-        Caller::Person => Ok(()),
-        Caller::Member(member) if matches!(member.role, MemberRole::Chief | MemberRole::Lead) => Ok(()),
-        Caller::Member(_) => {
-            Err(BoardError::NotAllowed("only the user, the Chief, or a Lead may export project specs".to_owned()))
-        }
-    }
+    require_spec_coordinator(caller, "export")
+}
+
+fn require_spec_importer(caller: &Caller) -> Result<(), BoardError> {
+    require_spec_coordinator(caller, "import")
 }
 
 fn require_same_project(caller: &Caller, project: &Project) -> Result<(), BoardError> {
@@ -154,7 +168,9 @@ fn compute_progress(criteria: &[SpecCriterion], linked_tasks: &[SpecLinkedTaskVi
     progress
 }
 
-fn render_portable_spec_md(spec: &ProjectSpec, criteria: &[SpecCriterion]) -> String {
+/// `spec` as its portable `SPEC.md`, its body `body` (without the related Markdown an import
+/// appended to it). A code fence the body leaves open is closed, so the sections after it read.
+fn render_portable_spec_md(spec: &ProjectSpec, body: &str, criteria: &[SpecCriterion]) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "---");
     let _ = writeln!(out, "id: {}", spec.slug);
@@ -166,8 +182,10 @@ fn render_portable_spec_md(spec: &ProjectSpec, criteria: &[SpecCriterion]) -> St
     if !spec.objective.trim().is_empty() {
         let _ = writeln!(out, "## Objective\n\n{}\n", spec.objective.trim());
     }
-    if !spec.body_md.trim().is_empty() {
-        let _ = writeln!(out, "{}\n", spec.body_md.trim());
+    if !body.trim().is_empty() {
+        let mut body = body.trim().to_owned();
+        close_open_fence(&mut body);
+        let _ = writeln!(out, "{body}\n");
     }
     let milestones = parse_milestones(&spec.milestones_json);
     if !milestones.is_empty() {
@@ -241,19 +259,12 @@ enum MarkdownRef {
 /// Every reference in `markdown` outside code blocks and code spans, in reading order.
 fn markdown_refs(markdown: &str) -> Vec<MarkdownRef> {
     let mut refs = Vec::new();
-    let mut fence: Option<&str> = None;
+    let mut fences = Fences::default();
     for line in markdown.lines() {
-        let trimmed = line.trim_start();
-        let marker = ["```", "~~~"].into_iter().find(|marker| trimmed.starts_with(marker));
-        match (fence, marker) {
-            (None, Some(opened)) => fence = Some(opened),
-            (Some(open), Some(closed)) if open == closed => fence = None,
-            _ => {}
-        }
-        if fence.is_some() || marker.is_some() {
+        if fences.in_code(line) {
             continue;
         }
-        if let Some(target) = reference_definition(trimmed) {
+        if let Some(target) = reference_definition(line.trim_start()) {
             refs.push(MarkdownRef::Link(target.to_owned()));
             continue;
         }
@@ -342,9 +353,9 @@ fn is_autolink(body: &str) -> bool {
     url_scheme(body).is_some() && !body.contains(char::is_whitespace)
 }
 
-/// Why a reference from `<from_dir>/SPEC.md` does not travel with a bundle holding `bundle`'s
-/// paths, or `None` when it does: a web or mail link, an anchor, or a relative link to a file
-/// in the bundle.
+/// Why a reference from a file in the bundle folder `from_dir` does not travel with a bundle
+/// holding `bundle`'s paths, or `None` when it does: a web or mail link, an anchor, or a
+/// relative link to a file in the bundle.
 fn unportable_reason(target: &str, from_dir: &str, bundle: &HashSet<String>) -> Option<&'static str> {
     let target = target.trim();
     if target.is_empty() || target.starts_with('#') {
@@ -392,34 +403,70 @@ fn unportable_reason(target: &str, from_dir: &str, bundle: &HashSet<String>) -> 
     })
 }
 
-/// Explicit warnings for every reference of `spec` that does not travel with the bundle, in
-/// the order its `SPEC.md` reads (objective, body, milestones, criteria), each said once.
-fn portable_warnings(spec: &ProjectSpec, criteria: &[SpecCriterion], bundle: &HashSet<String>) -> Vec<String> {
-    let file = spec_bundle_path(&spec.slug);
-    let mut fields = vec![("objective".to_owned(), spec.objective.clone()), ("body".to_owned(), spec.body_md.clone())];
-    for ms in parse_milestones(&spec.milestones_json) {
-        let text = format!("{}\n{}", ms.title, ms.summary.unwrap_or_default());
-        fields.push((format!("milestone {}", ms.id), text));
+/// One spec as a portable bundle carries it: its `SPEC.md` body and criteria, and the related
+/// Markdown an import appended to its body, each as a file of its own.
+struct PortableSpec<'a> {
+    spec: &'a ProjectSpec,
+    body: &'a str,
+    criteria: Vec<SpecCriterion>,
+    related: Vec<SpecExportFile>,
+}
+
+impl<'a> PortableSpec<'a> {
+    fn new(spec: &'a ProjectSpec, criteria: Vec<SpecCriterion>) -> Self {
+        let (body, related) = split_related_markdown(&spec.body_md).unwrap_or((&spec.body_md, Vec::new()));
+        let mut related: Vec<SpecExportFile> = related
+            .into_iter()
+            .map(|(path, content)| SpecExportFile { path: format!("{}/{path}", spec.slug), content: content + "\n" })
+            .collect();
+        related.sort_by(|a, b| a.path.cmp(&b.path));
+        Self { spec, body, criteria, related }
     }
-    fields.extend(criteria.iter().map(|c| (format!("criterion {}", c.seq), c.text.clone())));
-    let mut warnings: Vec<String> = Vec::new();
-    for (field, markdown) in &fields {
-        for reference in markdown_refs(markdown) {
-            let warning = match reference {
-                MarkdownRef::HtmlImage(src) => {
-                    format!("{file}: {field} uses an HTML <img> tag, which portable Markdown does not carry: {src}")
-                }
-                MarkdownRef::Link(target) => match unportable_reason(&target, &spec.slug, bundle) {
-                    Some(reason) => format!("{file}: {field} {reason}: {target}"),
-                    None => continue,
-                },
-            };
-            if !warnings.contains(&warning) {
-                warnings.push(warning);
-            }
+
+    /// Explicit warnings for every reference of the spec that does not travel with the bundle
+    /// holding `bundle`'s paths, in the order its files read: its `SPEC.md` (objective, body,
+    /// milestones, criteria), then each related file.
+    fn add_warnings(&self, bundle: &HashSet<String>, warnings: &mut Vec<String>) {
+        let file = spec_bundle_path(&self.spec.slug);
+        add_portable_warnings(&file, "objective", &self.spec.objective, bundle, warnings);
+        add_portable_warnings(&file, "body", self.body, bundle, warnings);
+        for ms in parse_milestones(&self.spec.milestones_json) {
+            let text = format!("{}\n{}", ms.title, ms.summary.unwrap_or_default());
+            add_portable_warnings(&file, &format!("milestone {}", ms.id), &text, bundle, warnings);
+        }
+        for c in &self.criteria {
+            add_portable_warnings(&file, &format!("criterion {}", c.seq), &c.text, bundle, warnings);
+        }
+        for related in &self.related {
+            add_portable_warnings(&related.path, "text", &related.content, bundle, warnings);
         }
     }
-    warnings
+}
+
+/// Adds to `warnings` each reference in `markdown`, the `field` of the bundle file `file`, that
+/// does not travel with the bundle holding `bundle`'s paths, each said once.
+fn add_portable_warnings(
+    file: &str,
+    field: &str,
+    markdown: &str,
+    bundle: &HashSet<String>,
+    warnings: &mut Vec<String>,
+) {
+    let from_dir = file.rsplit_once('/').map_or("", |(dir, _)| dir);
+    for reference in markdown_refs(markdown) {
+        let warning = match reference {
+            MarkdownRef::HtmlImage(src) => {
+                format!("{file}: {field} uses an HTML <img> tag, which portable Markdown does not carry: {src}")
+            }
+            MarkdownRef::Link(target) => match unportable_reason(&target, from_dir, bundle) {
+                Some(reason) => format!("{file}: {field} {reason}: {target}"),
+                None => continue,
+            },
+        };
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
 }
 
 impl Board {
@@ -475,12 +522,29 @@ impl Board {
         require_spec_writer(&live_caller)?;
         if let Caller::Member(lead) = &live_caller {
             if lead.role == MemberRole::Lead && self.lead_open_features(lead, &live_project)?.is_empty() {
-                return Err(BoardError::NotAllowed(
-                    "a Lead must hold an open or reopened feature to modify project specs".to_owned(),
-                ));
+                return Err(BoardError::NotAllowed(LEAD_WITHOUT_FEATURE.to_owned()));
             }
         }
         Ok((live_project, live_caller))
+    }
+
+    /// The feature a new spec is linked to: a Lead's one open or reopened feature, so the spec is
+    /// in its scope from the start; none for the person or the Chief. A Lead holding none or
+    /// several is refused, as the spec would belong to none of them.
+    fn lead_feature_for_new_spec(&self, caller: &Caller, project: &Project) -> Result<Option<i64>, BoardError> {
+        let Caller::Member(lead) = caller else { return Ok(None) };
+        if lead.role != MemberRole::Lead {
+            return Ok(None);
+        }
+        match self.lead_open_features(lead, project)?.as_slice() {
+            [] => Err(BoardError::NotAllowed(LEAD_WITHOUT_FEATURE.to_owned())),
+            [feature] => Ok(Some(feature.id)),
+            _ => Err(BoardError::NotAllowed(
+                "a Lead holding several open features cannot create a spec: ask the Chief to create it and link it \
+                 to the intended feature"
+                    .to_owned(),
+            )),
+        }
     }
 
     /// Returns all open (`in_hand`) or `Reopened` features currently assigned to `lead` in
@@ -841,21 +905,7 @@ impl Board {
         }
         self.ledger.atomic(|| {
             let (live_project, live_caller) = self.begin_spec_write(caller, project)?;
-            let lead_feature = match &live_caller {
-                Caller::Member(lead) if lead.role == MemberRole::Lead => {
-                    match self.lead_open_features(lead, &live_project)?.as_slice() {
-                        [feature] => Some(feature.id),
-                        _ => {
-                            return Err(BoardError::NotAllowed(
-                                "a Lead holding several open features cannot create a spec: ask the Chief to \
-                                 create it and link it to the intended feature"
-                                    .to_owned(),
-                            ))
-                        }
-                    }
-                }
-                _ => None,
-            };
+            let lead_feature = self.lead_feature_for_new_spec(&live_caller, &live_project)?;
             let created = self
                 .ledger
                 .spec_create(&NewProjectSpec {
@@ -1153,9 +1203,11 @@ impl Board {
     }
 
     /// Exports one or all host-stored Native Specs of `project` as a portable Markdown bundle,
-    /// in slug order: `<slug>/SPEC.md` for each, and for a whole-project export an `INDEX.md`
-    /// first. Carries no private Board tasks and no CF4 Memory. Each reference that does not
-    /// travel with the bundle (a local path or file, an attachment, Markdown outside it, an HTML
+    /// in slug order: `<slug>/SPEC.md` for each, followed by the related Markdown an import
+    /// appended to its body, each back at `<slug>/<path>`; and for a whole-project export an
+    /// `INDEX.md` first. Carries no private Board tasks and no CF4 Memory. Each reference, from
+    /// any file, that does not travel with the bundle (a local path or file, an attachment,
+    /// Markdown outside it, an HTML
     /// image, a `data:` URI) is kept as written and named in `warnings`. Permitted for `Person`
     /// (even on archived projects), `Chief`, and `Lead`; hard-refused for `Counsel` and taking
     /// roles.
@@ -1181,22 +1233,30 @@ impl Board {
             };
             specs.sort_by(|a, b| a.slug.cmp(&b.slug));
             let with_index = slug.is_none() && !specs.is_empty();
-            let mut bundle: HashSet<String> = specs.iter().map(|spec| spec_bundle_path(&spec.slug)).collect();
+            let mut portable = Vec::with_capacity(specs.len());
+            for spec in &specs {
+                portable.push(PortableSpec::new(spec, self.ledger.spec_criteria_list(live_project.id, spec.id)?));
+            }
+            let mut bundle: HashSet<String> = HashSet::new();
             if with_index {
                 bundle.insert(INDEX_MD.to_owned());
             }
+            for spec in &portable {
+                bundle.insert(spec_bundle_path(&spec.spec.slug));
+                bundle.extend(spec.related.iter().map(|file| file.path.clone()));
+            }
 
-            let mut files = Vec::with_capacity(specs.len() + 1);
+            let mut files = Vec::with_capacity(bundle.len());
             let mut warnings = Vec::new();
             let mut index = Vec::with_capacity(specs.len());
-            for spec in &specs {
-                let criteria = self.ledger.spec_criteria_list(live_project.id, spec.id)?;
-                warnings.extend(portable_warnings(spec, &criteria, &bundle));
+            for spec in portable {
+                spec.add_warnings(&bundle, &mut warnings);
                 files.push(SpecExportFile {
-                    path: spec_bundle_path(&spec.slug),
-                    content: render_portable_spec_md(spec, &criteria),
+                    path: spec_bundle_path(&spec.spec.slug),
+                    content: render_portable_spec_md(spec.spec, spec.body, &spec.criteria),
                 });
-                index.push((spec, compute_progress(&criteria, &[])));
+                files.extend(spec.related);
+                index.push((spec.spec, compute_progress(&spec.criteria, &[])));
             }
             if with_index {
                 files.insert(
@@ -1226,7 +1286,7 @@ mod tests {
     use cf_ledger::{Ledger, NewMember};
     use cf_proto::{
         MemoryBasis, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryScope, MemoryTopic, MemoryVerdict,
-        SpecMilestoneView,
+        SpecImportCollisionPolicy, SpecImportUnsupportedFile, SpecMilestoneView,
     };
 
     use super::*;
@@ -2218,5 +2278,493 @@ graph TD; A[\"x\"] --> B; click A \"/in/fence\"
                 "checked/SPEC.md: criterion 2 links to a local absolute path: /tmp/a.png",
             ]
         );
+    }
+
+    fn import_file(path: &str, content: &str) -> SpecExportFile {
+        SpecExportFile { path: path.to_owned(), content: content.to_owned() }
+    }
+
+    /// Previews `files` as a portable bundle into `project`.
+    fn preview_import(
+        board: &Board,
+        caller: &Caller,
+        project: &Project,
+        files: &[SpecExportFile],
+        collision: SpecImportCollisionPolicy,
+        slugs: &[&str],
+    ) -> Result<cf_proto::SpecImportPreview, BoardError> {
+        let slugs: Vec<String> = slugs.iter().map(|slug| (*slug).to_owned()).collect();
+        let load = |_: &Project| Ok(SpecImportFiles::portable(files.to_vec()));
+        board.native_spec_import_preview(caller, project, load, collision, &slugs)
+    }
+
+    /// Applies `files` as a portable bundle into `project`.
+    fn apply_import(
+        board: &Board,
+        caller: &Caller,
+        project: &Project,
+        files: &[SpecExportFile],
+        collision: SpecImportCollisionPolicy,
+        slugs: &[&str],
+    ) -> Result<cf_proto::SpecImportResult, BoardError> {
+        let slugs: Vec<String> = slugs.iter().map(|slug| (*slug).to_owned()).collect();
+        let load = |_: &Project| Ok(SpecImportFiles::portable(files.to_vec()));
+        board.native_spec_import_apply(caller, project, load, collision, &slugs)
+    }
+
+    #[test]
+    fn a_portable_export_imports_into_another_project_whole_and_unaccepted() {
+        let t = team();
+        let milestones = [SpecMilestoneView {
+            id: "m1".into(),
+            title: "Plan".into(),
+            status: "done".into(),
+            summary: Some("Agreed.".into()),
+        }];
+        let criteria =
+            ["Tokens rotate.", "Old tokens fail."].map(|text| SpecCriterionInput { seq: None, text: text.into() });
+        let body = "Body text first, see [notes](./notes.md).\n\n## Design\n\n![shot](../shared/a.png)";
+        let input = NativeSpecCreateInput {
+            slug: "auth",
+            title: "Auth \"v2\"",
+            priority: NativeSpecPriority::High,
+            objective: "Rotate tokens.",
+            body_md: body,
+            milestones: &milestones,
+            criteria: &criteria,
+        };
+        t.board.native_spec_create(&t.chief, &t.project, &input).unwrap();
+        for seq in [1, 2] {
+            t.board.native_spec_criterion_accept(&t.chief, &t.project, "auth", seq, true).unwrap();
+        }
+        let changed = [
+            SpecCriterionInput { seq: Some(1), text: "Tokens rotate.".into() },
+            SpecCriterionInput { seq: Some(2), text: "Old tokens fail at once.".into() },
+        ];
+        let update = NativeSpecUpdateInput { criteria: Some(&changed), ..NativeSpecUpdateInput::default() };
+        t.board.native_spec_update(&t.chief, &t.project, "auth", &update).unwrap();
+        let task = t.given("Build", "w1");
+        t.link("auth", &task);
+        let original = t.set_status("auth", NativeSpecStatus::Paused);
+        let bundle = t.board.native_spec_export(&Caller::Person, &t.project, None).unwrap();
+
+        // A second project in the same folder.
+        let other = t.board.ledger().project_add("other", "Other", &t.project.dir, 1).unwrap();
+        let skip = SpecImportCollisionPolicy::SkipExisting;
+        let preview = preview_import(&t.board, &Caller::Person, &other, &bundle.files, skip, &[]).unwrap();
+        assert!(preview.valid && preview.skipped_private_history);
+        assert!(preview.unsupported_files.is_empty() && preview.warnings.is_empty(), "{preview:?}");
+        assert_eq!(preview.total_files_scanned, 2);
+        let item = &preview.specs[0];
+        assert_eq!((item.slug.as_str(), item.source_path.as_str()), ("auth", "auth/SPEC.md"));
+        assert_eq!(
+            (item.criteria_count, item.milestones_count, item.already_exists, item.will_import),
+            (2, 1, false, true)
+        );
+        assert_eq!(item.warnings.len(), 1);
+        assert!(
+            item.warnings[0].starts_with("1 acceptance criterion was checked in the source"),
+            "{:?}",
+            item.warnings
+        );
+
+        let result = apply_import(&t.board, &Caller::Person, &other, &bundle.files, skip, &[]).unwrap();
+        assert_eq!(
+            (result.imported_slugs, result.skipped_slugs, result.overwritten_slugs),
+            (vec!["auth".to_owned()], vec![], vec![])
+        );
+        let imported = t.board.native_spec_get(&Caller::Person, &other, "auth").unwrap();
+        assert_eq!(
+            (&imported.title, imported.status, imported.priority, &imported.objective, &imported.body_md),
+            (&original.title, original.status, original.priority, &original.objective, &original.body_md)
+        );
+        assert_eq!(imported.milestones, original.milestones);
+        let texts = |view: &NativeSpecView| view.criteria.iter().map(|c| (c.seq, c.text.clone())).collect::<Vec<_>>();
+        assert_eq!(texts(&imported), texts(&original));
+        assert!(original.criteria[0].accepted && original.criteria[1].needs_recheck);
+        assert!(imported.criteria.iter().all(|c| !c.accepted && c.accepted_by.is_none() && !c.needs_recheck));
+        assert!(imported.linked_tasks.is_empty() && imported.linked_memory.is_empty());
+
+        // The source project is as it was.
+        assert_eq!(t.board.native_spec_get(&Caller::Person, &t.project, "auth").unwrap(), original);
+    }
+
+    #[test]
+    fn skip_keeps_an_existing_spec_and_overwrite_replaces_it_in_place_holding_or_releasing_its_tasks() {
+        let t = team();
+        t.spec("held");
+        let first = [SpecCriterionInput { seq: None, text: "Old criterion.".into() }];
+        let update = NativeSpecUpdateInput { criteria: Some(&first), ..NativeSpecUpdateInput::default() };
+        t.board.native_spec_update(&t.chief, &t.project, "held", &update).unwrap();
+        t.board.native_spec_criterion_accept(&t.chief, &t.project, "held", 1, true).unwrap();
+        let task = t.given("Build", "w1");
+        t.link("held", &task);
+        let before = t.board.ledger().spec_get_by_slug(t.project.id, "held").unwrap().unwrap();
+        let paused = [
+            import_file(
+                "held/SPEC.md",
+                "---\nstatus: paused\n---\n# Held anew\n\n## Acceptance Criteria\n\n- [x] (3) New.\n",
+            ),
+            import_file("fresh/SPEC.md", "# Fresh"),
+        ];
+        let (skip, overwrite) = (SpecImportCollisionPolicy::SkipExisting, SpecImportCollisionPolicy::OverwriteExisting);
+
+        let preview = preview_import(&t.board, &t.chief, &t.project, &paused, skip, &[]).unwrap();
+        let rows: Vec<_> = preview.specs.iter().map(|s| (s.slug.as_str(), s.already_exists, s.will_import)).collect();
+        assert_eq!(rows, [("fresh", false, true), ("held", true, false)]);
+        let skipped = apply_import(&t.board, &t.chief, &t.project, &paused, skip, &[]).unwrap();
+        assert_eq!(
+            (skipped.imported_slugs, skipped.skipped_slugs),
+            (vec!["fresh".to_owned()], vec!["held".to_owned()])
+        );
+        assert_eq!(t.board.ledger().spec_get_by_slug(t.project.id, "held").unwrap().unwrap(), before);
+        assert_eq!(t.state(&task), TaskState::Queued);
+
+        let preview = preview_import(&t.board, &t.chief, &t.project, &paused, overwrite, &["held"]).unwrap();
+        let rows: Vec<_> = preview.specs.iter().map(|s| (s.slug.as_str(), s.already_exists, s.will_import)).collect();
+        assert_eq!(rows, [("held", true, true)]);
+        let replaced = apply_import(&t.board, &t.chief, &t.project, &paused, overwrite, &["held"]).unwrap();
+        assert_eq!((replaced.overwritten_slugs, replaced.imported_slugs), (vec!["held".to_owned()], vec![]));
+        assert!(replaced.warnings.iter().any(|w| w.starts_with("held: 1 acceptance criterion was checked")));
+        let view = t.board.native_spec_get(&t.chief, &t.project, "held").unwrap();
+        assert_eq!(t.board.ledger().spec_get_by_slug(t.project.id, "held").unwrap().unwrap().id, before.id);
+        assert_eq!((view.title.as_str(), view.status), ("Held anew", NativeSpecStatus::Paused));
+        assert_eq!(
+            view.criteria.iter().map(|c| (c.seq, c.text.as_str(), c.accepted)).collect::<Vec<_>>(),
+            [(3, "New.", false)]
+        );
+        assert_eq!(view.linked_tasks.iter().map(|l| l.id.clone()).collect::<Vec<_>>(), [task_label(task.id)]);
+        assert_eq!(t.state(&task), TaskState::Lined, "the paused spec holds its given, unread task");
+
+        let active = [import_file("held/SPEC.md", "# Held again")];
+        apply_import(&t.board, &t.chief, &t.project, &active, overwrite, &[]).unwrap();
+        assert_eq!(t.state(&task), TaskState::Queued, "overwritten active, the spec releases it as a resume does");
+    }
+
+    #[test]
+    fn only_the_person_the_chief_or_a_lead_imports_and_never_from_a_blind_task() {
+        let t = team();
+        let chief = match &t.chief {
+            Caller::Member(chief) => chief.clone(),
+            Caller::Person => unreachable!(),
+        };
+        let files = [import_file("lead-spec/SPEC.md", "# Lead spec")];
+        let skip = SpecImportCollisionPolicy::SkipExisting;
+        let preview = |caller: &Caller| preview_import(&t.board, caller, &t.project, &files, skip, &[]);
+        let apply = |caller: &Caller, files: &[SpecExportFile], collision, slugs: &[&str]| {
+            apply_import(&t.board, caller, &t.project, files, collision, slugs)
+        };
+
+        let counsel = Caller::Member(add_member(&t.board, t.project.id, "counsel", MemberRole::Counsel));
+        for caller in [&counsel, &t.w2] {
+            assert!(matches!(preview(caller), Err(BoardError::NotAllowed(why)) if why.contains("may import")));
+            assert!(matches!(apply(caller, &files, skip, &[]), Err(BoardError::NotAllowed(_))));
+        }
+        let blind = t.board.ledger().task_add_with_blind(t.project.id, "Blind", "b", true, 10).unwrap();
+        t.board.ledger().task_set_assignee(blind.id, Some(Team::id_of(&t.w1)), 10).unwrap();
+        t.board.ledger().task_set_state(blind.id, TaskState::Working, 10).unwrap();
+        assert!(matches!(preview(&t.w1), Err(BoardError::NotAllowed(why)) if why == BLIND_SPEC_DENIED));
+        assert!(
+            matches!(apply(&t.w1, &files, skip, &[]), Err(BoardError::NotAllowed(why)) if why == BLIND_SPEC_DENIED)
+        );
+
+        // A Lead previews at any time, and imports while it holds one feature, which a new spec joins.
+        let lead_member = add_member(&t.board, t.project.id, "lead1", MemberRole::Lead);
+        let lead = Caller::Member(lead_member.clone());
+        assert!(preview(&lead).unwrap().valid);
+        assert!(
+            matches!(apply(&lead, &files, skip, &[]), Err(BoardError::NotAllowed(why)) if why.contains("open or reopened feature"))
+        );
+        let feature = task_held(&t.board, &t.project, "Feature", &lead_member, TaskState::Working, &chief, None);
+        assert_eq!(apply(&lead, &files, skip, &[]).unwrap().imported_slugs, ["lead-spec"]);
+        let view = t.board.native_spec_get(&lead, &t.project, "lead-spec").unwrap();
+        assert_eq!(view.linked_tasks.iter().map(|l| l.id.clone()).collect::<Vec<_>>(), [task_label(feature.id)]);
+        t.spec("chief-spec");
+        let chiefs = [import_file("chief-spec/SPEC.md", "# Taken")];
+        let overwrite = SpecImportCollisionPolicy::OverwriteExisting;
+        assert!(matches!(apply(&lead, &chiefs, overwrite, &[]), Err(BoardError::NotAllowed(_))));
+        assert_eq!(t.board.native_spec_get(&t.chief, &t.project, "chief-spec").unwrap().title, "chief-spec");
+
+        // Nothing to import, or a slug the source lacks, is refused; a preview writes nothing.
+        let refused_with = |result: Result<cf_proto::SpecImportResult, BoardError>, text: &str| matches!(result, Err(BoardError::Refused(why)) if why.contains(text));
+        assert!(refused_with(apply(&Caller::Person, &[], skip, &[]), "nothing to import"));
+        assert!(refused_with(apply(&Caller::Person, &files, skip, &["missing"]), "no spec \"missing\""));
+        let stored = t.board.ledger().specs_list(t.project.id, None).unwrap();
+        let fresh = [import_file("fresh/SPEC.md", "# Fresh")];
+        preview_import(&t.board, &t.chief, &t.project, &fresh, overwrite, &[]).unwrap();
+        assert_eq!(t.board.ledger().specs_list(t.project.id, None).unwrap(), stored);
+
+        // An archived project is previewed by the person alone, and imported into by nobody.
+        t.board.ledger().project_set_archived(t.project.id, Some(20)).unwrap();
+        assert!(preview_import(&t.board, &Caller::Person, &t.project, &fresh, skip, &[]).unwrap().valid);
+        assert!(matches!(preview(&t.chief), Err(BoardError::NotAllowed(_))));
+        assert!(refused_with(apply(&Caller::Person, &fresh, skip, &[]), "archived"));
+    }
+
+    /// `T-1746` / `T-1751` #1: fenced code, inline/multi-line HTML comments, commented-out
+    /// criteria sections, and indented subordinate bullets stay in the body, which a linked
+    /// `--blind` task never sees; none of them become criteria.
+    #[test]
+    fn a_fenced_block_under_acceptance_criteria_never_reaches_a_blind_task() {
+        let t = team();
+        let reviewer = add_member(&t.board, t.project.id, "r1", MemberRole::Reviewer);
+        let legacy = SpecImportFiles {
+            label: "legacy folder .specs".into(),
+            files: vec![
+                import_file(
+                    "registry.md",
+                    "| ID | Title | Status | Priority |\n|---|---|---|---|\n| regspec | Reg <!-- REGISTRY_PRIVATE_TITLE --> | active | high |\n",
+                ),
+                import_file(
+                    "auth/SPEC.md",
+                    "---\nid: auth\ntitle: \"Auth <!-- PRIVATE_TITLE -->\"\n---\n\n\
+                     # Auth\n\n## Objective <!-- internal\nPRIOR_VERDICT_FAILED\n-->\n\n\
+                     Rotate tokens. <!-- OBJECTIVE_PRIVATE -->\n\n\
+                     <!--\n## Acceptance Criteria\n- [ ] HIDDEN_VERDICT\n-->\n\n\
+                     ## Acceptance Criteria <!-- old checklist\n- [x] PRIOR_REVIEW_FAILED\n-->\n\n\
+                     - [ ] Tokens rotate.\n\
+                     - [ ] A <!-- PRIOR_VERDICT_FAILED -->\n\
+                     - [ ] Safe\n  - Prior verdict: FAILED\n  - [x] SUB_VERDICT\n\n\
+                     ```text\n- [x] PRIOR_VERDICT_FAILED\n```\n\n```md\n    ```\n- [x] PRIOR_VERDICT_FAILED deep\n```\n",
+                ),
+                import_file("regspec/SPEC.md", "## Objective\n\nUse registry title.\n\n## Acceptance Criteria\n\n- [ ] OK\n"),
+            ],
+            ..SpecImportFiles::default()
+        };
+        let skip = SpecImportCollisionPolicy::SkipExisting;
+        t.board.native_spec_import_apply(&Caller::Person, &t.project, |_| Ok(legacy), skip, &[]).unwrap();
+        let blind = t.board.ledger().task_add_with_blind(t.project.id, "Blind review", "b", true, 20).unwrap();
+        t.board.ledger().task_set_assignee(blind.id, Some(reviewer.id), 20).unwrap();
+        t.board.ledger().task_set_state(blind.id, TaskState::Working, 20).unwrap();
+        t.link("auth", &blind);
+        t.link("regspec", &blind);
+        let mut scoped = reviewer;
+        scoped.scope = Some(blind.id);
+
+        let view = t.board.native_spec_get(&Caller::Member(scoped.clone()), &t.project, "auth").unwrap();
+        assert!(view.blind_projected);
+        assert_eq!(view.title, "Auth");
+        assert_eq!(view.objective, "Rotate tokens.");
+        assert_eq!(view.criteria.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["Tokens rotate.", "A", "Safe"]);
+        let rendered = format!("{view:?}");
+        for leaked in [
+            "PRIVATE_TITLE",
+            "OBJECTIVE_PRIVATE",
+            "PRIOR_VERDICT_FAILED",
+            "PRIOR_REVIEW_FAILED",
+            "Prior verdict",
+            "FAILED",
+            "SUB_VERDICT",
+            "HIDDEN_VERDICT",
+        ] {
+            assert!(!rendered.contains(leaked), "blind view leaked {leaked:?}: {rendered}");
+        }
+        let reg_view = t.board.native_spec_get(&Caller::Member(scoped), &t.project, "regspec").unwrap();
+        assert_eq!(reg_view.title, "Reg");
+        assert!(!format!("{reg_view:?}").contains("REGISTRY_PRIVATE_TITLE"), "{reg_view:?}");
+
+        let full = t.board.native_spec_get(&Caller::Person, &t.project, "auth").unwrap();
+        assert!(full.body_md.contains("<!-- PRIVATE_TITLE -->"));
+        assert!(full.body_md.contains("<!-- OBJECTIVE_PRIVATE -->"));
+        assert!(full.body_md.contains("## Acceptance Criteria Notes"));
+        assert!(full.body_md.contains("```text\n- [x] PRIOR_VERDICT_FAILED\n```"));
+        assert!(full.body_md.contains("<!-- PRIOR_VERDICT_FAILED -->"));
+        assert!(full.body_md.contains("  - Prior verdict: FAILED"));
+    }
+
+    /// `T-1746` #2: `Linked Tasks` and `Linked Memory` sections, at any level and in any file of a
+    /// spec's folder, are neither stored nor exported; what surrounds them is.
+    #[test]
+    fn private_sections_of_every_file_of_a_spec_are_never_stored_or_exported() {
+        let t = team();
+        let files = [
+            import_file(
+                "auth/SPEC.md",
+                "# Auth\n\nSafe spec body.\n\n### Linked Memory <!-- synced -->\n\n- M-1 PRIVATE_SPEC_MEMORY\n\n## Design\n\nSafe design.\n",
+            ),
+            import_file(
+                "auth/notes.md",
+                "\u{feff}## Linked Memory\r\nM-77 PRIVATE_BOM\r\n\r\n# Notes\n\nSafe notes.\n\n\
+                 ## Linked Tasks <!-- auto -->\n\n- T-33 PRIVATE_NOTES_TASK\n\n### Linked Memory\n\n\
+                 - M-2 PRIVATE_NOTES_MEMORY\n\n## Findings\n\nSafe findings.\n",
+            ),
+            import_file(
+                "auth/archive/2026-12-01.md",
+                "# Archive\n\n#### Linked Tasks\n\nT-10 PRIVATE_ARCHIVE_TASK\n\n## Kept\n\nSafe archive.\n",
+            ),
+        ];
+        let skip = SpecImportCollisionPolicy::SkipExisting;
+        let preview = preview_import(&t.board, &Caller::Person, &t.project, &files, skip, &[]).unwrap();
+        assert!(preview.valid && preview.skipped_private_history);
+        let warnings = preview.specs[0].warnings.join("\n");
+        for expected in [
+            "\"### Linked Memory <!-- synced -->\" section is not imported",
+            "\"## Linked Tasks <!-- auto -->\" section in notes.md is not imported",
+            "\"#### Linked Tasks\" section in archive/2026-12-01.md is not imported",
+        ] {
+            assert!(warnings.contains(expected), "{expected:?} in {warnings}");
+        }
+        apply_import(&t.board, &Caller::Person, &t.project, &files, skip, &[]).unwrap();
+
+        let stored = t.board.ledger().spec_get_by_slug(t.project.id, "auth").unwrap().unwrap().body_md;
+        let bundle = t.board.native_spec_export(&Caller::Person, &t.project, Some("auth")).unwrap();
+        let paths: Vec<&str> = bundle.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, ["auth/SPEC.md", "auth/archive/2026-12-01.md", "auth/notes.md"]);
+        let texts = std::iter::once(("stored body", stored.as_str()))
+            .chain(bundle.files.iter().map(|file| (file.path.as_str(), file.content.as_str())));
+        for (place, text) in texts {
+            for private in ["PRIVATE_", "Linked Tasks", "Linked Memory"] {
+                assert!(!text.contains(private), "{place} carries {private:?}: {text}");
+            }
+        }
+        for safe in ["Safe spec body.", "## Design\n\nSafe design.", "Safe notes.", "Safe findings.", "Safe archive."] {
+            assert!(stored.contains(safe), "{safe:?} in {stored}");
+        }
+        assert_eq!(bundle.files[2].content, "# Notes\n\nSafe notes.\n\n## Findings\n\nSafe findings.\n");
+    }
+
+    /// `T-1746` #3: an empty `SPEC.md` is no spec, so it never overwrites one; a Markdown file
+    /// holding NUL bytes is named and never imported.
+    #[test]
+    fn an_empty_spec_file_never_replaces_a_spec_and_binary_markdown_is_never_imported() {
+        let t = team();
+        t.spec("auth");
+        let criteria = [SpecCriterionInput { seq: None, text: "Tokens rotate.".into() }];
+        let update = NativeSpecUpdateInput { criteria: Some(&criteria), ..NativeSpecUpdateInput::default() };
+        t.board.native_spec_update(&t.chief, &t.project, "auth", &update).unwrap();
+        t.board.native_spec_criterion_accept(&t.chief, &t.project, "auth", 1, true).unwrap();
+        let task = t.given("Build", "w1");
+        t.link("auth", &task);
+        let memory = seed_memory(&t.board, t.project.id, "Verified.");
+        t.board.native_spec_link_memory(&t.chief, &t.project, "auth", memory.seq).unwrap();
+        t.set_status("auth", NativeSpecStatus::Paused);
+        let before = t.board.native_spec_get(&t.chief, &t.project, "auth").unwrap();
+        assert!(before.criteria[0].accepted && before.linked_tasks.len() == 1 && before.linked_memory.len() == 1);
+        let stored = t.board.ledger().spec_get_by_slug(t.project.id, "auth").unwrap().unwrap();
+
+        let overwrite = SpecImportCollisionPolicy::OverwriteExisting;
+        for blank in ["", " \n\t\n", "\u{feff}\n"] {
+            let files = [import_file("auth/SPEC.md", blank), import_file("auth/notes.md", "# Notes")];
+            let preview = preview_import(&t.board, &t.chief, &t.project, &files, overwrite, &[]).unwrap();
+            assert!(!preview.valid && preview.specs.is_empty(), "{preview:?}");
+            let unsupported: Vec<_> =
+                preview.unsupported_files.iter().map(|f| (f.path.as_str(), f.reason.as_str())).collect();
+            assert_eq!(
+                unsupported,
+                [("auth/SPEC.md", "spec file is empty"), ("auth/notes.md", "its folder's SPEC.md is empty")]
+            );
+            let applied = apply_import(&t.board, &t.chief, &t.project, &files, overwrite, &[]);
+            assert!(matches!(applied, Err(BoardError::Refused(why)) if why.starts_with("nothing to import")));
+            let named = apply_import(&t.board, &t.chief, &t.project, &files, overwrite, &["auth"]);
+            assert!(matches!(named, Err(BoardError::Refused(why)) if why.contains("no spec \"auth\"")));
+            assert_eq!(t.board.native_spec_get(&t.chief, &t.project, "auth").unwrap(), before);
+            assert_eq!(t.board.ledger().spec_get_by_slug(t.project.id, "auth").unwrap().unwrap(), stored);
+        }
+
+        let files = [import_file("bin/SPEC.md", "# Bin"), import_file("bin/binary.md", "PK\0\0BINARY")];
+        let skip = SpecImportCollisionPolicy::SkipExisting;
+        let preview = preview_import(&t.board, &t.chief, &t.project, &files, skip, &[]).unwrap();
+        assert!(preview.specs[0].related_files.is_empty());
+        let nul = SpecImportUnsupportedFile {
+            path: "bin/binary.md".into(),
+            reason: "Markdown file contains binary NUL bytes".into(),
+        };
+        assert_eq!(preview.unsupported_files, std::slice::from_ref(&nul));
+        let result = apply_import(&t.board, &t.chief, &t.project, &files, skip, &[]).unwrap();
+        assert_eq!((result.imported_slugs, result.unsupported_files), (vec!["bin".to_owned()], vec![nul]));
+        let bin = t.board.ledger().spec_get_by_slug(t.project.id, "bin").unwrap().unwrap();
+        assert!(!bin.body_md.contains("BINARY") && !bin.body_md.contains('\0'));
+    }
+
+    /// `T-1746` #4: related Markdown leaves as files of its own, so its links and the spec's
+    /// links to it resolve within the bundle, and another project imports it back as it was.
+    #[test]
+    fn related_markdown_is_exported_as_its_own_files_and_round_trips_with_no_broken_link() {
+        let t = team();
+        let files = [
+            import_file(
+                "auth/SPEC.md",
+                "# Auth\n\n## Objective\n\nRotate tokens.\n\nSee [notes](./notes.md) and \
+                 [the archive](./archive/2026-12-01.md).\n\n## Acceptance Criteria\n\n- [ ] Tokens rotate.\n",
+            ),
+            import_file("auth/notes.md", "# Notes\n\nBack to [the spec](./SPEC.md).\n\n## Findings\n\n#### Deep\n"),
+            import_file(
+                "auth/archive/2026-12-01.md",
+                "# Old notes\n\nBack to [the spec](../SPEC.md) and [notes](../notes.md#findings).\n",
+            ),
+        ];
+        let skip = SpecImportCollisionPolicy::SkipExisting;
+        apply_import(&t.board, &Caller::Person, &t.project, &files, skip, &[]).unwrap();
+        let body = t.board.native_spec_get(&Caller::Person, &t.project, "auth").unwrap().body_md;
+        assert!(body.contains("## Related Markdown\n\n### archive/2026-12-01.md\n\n#### Old notes"), "{body}");
+
+        let bundle = t.board.native_spec_export(&Caller::Person, &t.project, Some("auth")).unwrap();
+        let paths: Vec<&str> = bundle.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, ["auth/SPEC.md", "auth/archive/2026-12-01.md", "auth/notes.md"]);
+        assert!(bundle.warnings.is_empty(), "{:?}", bundle.warnings);
+        let spec_md = &bundle.files[0].content;
+        assert!(!spec_md.contains("Related Markdown") && spec_md.contains("See [notes](./notes.md)"), "{spec_md}");
+        assert_eq!(bundle.files[1].content, files[2].content, "a file with headings of level 1 to 3 is as it was");
+        assert_eq!(
+            bundle.files[2].content, "# Notes\n\nBack to [the spec](./SPEC.md).\n\n## Findings\n\n### Deep\n",
+            "a heading below level 3 comes back as level 3"
+        );
+        let whole = t.board.native_spec_export(&Caller::Person, &t.project, None).unwrap();
+        let whole_paths: Vec<&str> = whole.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(whole_paths, ["INDEX.md", "auth/SPEC.md", "auth/archive/2026-12-01.md", "auth/notes.md"]);
+        assert!(whole.warnings.is_empty(), "{:?}", whole.warnings);
+
+        // Another project imports the bundle back to the same spec, and exports it the same.
+        let other = t.board.ledger().project_add("other", "Other", &t.project.dir, 1).unwrap();
+        let preview = preview_import(&t.board, &Caller::Person, &other, &bundle.files, skip, &[]).unwrap();
+        assert!(preview.valid && preview.unsupported_files.is_empty() && preview.warnings.is_empty(), "{preview:?}");
+        assert_eq!(preview.specs[0].related_files, ["auth/archive/2026-12-01.md", "auth/notes.md"]);
+        apply_import(&t.board, &Caller::Person, &other, &bundle.files, skip, &[]).unwrap();
+        assert_eq!(t.board.native_spec_get(&Caller::Person, &other, "auth").unwrap().body_md, body);
+        let again = t.board.native_spec_export(&Caller::Person, &other, Some("auth")).unwrap();
+        assert_eq!((again.files, again.warnings), (bundle.files, bundle.warnings));
+
+        // Each related file's links resolve from its own folder; one to a file not exported is named.
+        let linked = [
+            import_file("links/SPEC.md", "# Links"),
+            import_file("links/sub/x.md", "[up](../SPEC.md) [gone](./gone.md) [sibling](../sub/x.md)"),
+        ];
+        apply_import(&t.board, &Caller::Person, &t.project, &linked, skip, &[]).unwrap();
+        let exported = t.board.native_spec_export(&Caller::Person, &t.project, Some("links")).unwrap();
+        assert_eq!(
+            exported.warnings,
+            ["links/sub/x.md: text links to Markdown this export does not include: ./gone.md"]
+        );
+    }
+
+    /// `T-1746` #7: a Lead's preview of a new spec says apply will refuse it unless the Lead
+    /// holds exactly one open feature, as apply does.
+    #[test]
+    fn a_lead_preview_says_a_new_spec_will_be_refused_without_exactly_one_open_feature() {
+        let t = team();
+        let chief = match &t.chief {
+            Caller::Member(chief) => chief.clone(),
+            Caller::Person => unreachable!(),
+        };
+        let lead_member = add_member(&t.board, t.project.id, "lead1", MemberRole::Lead);
+        let lead = Caller::Member(lead_member.clone());
+        let fresh = [import_file("fresh/SPEC.md", "# Fresh")];
+        let skip = SpecImportCollisionPolicy::SkipExisting;
+        let preview = || preview_import(&t.board, &lead, &t.project, &fresh, skip, &[]).unwrap();
+        let refused_on_apply = |why: &str| {
+            let item = &preview().specs[0];
+            assert!(!item.already_exists && !item.will_import, "{item:?}");
+            let warning = format!("creating this new spec will be refused on apply: {why}");
+            assert!(item.warnings.iter().any(|w| w.starts_with(&warning)), "{warning:?} in {:?}", item.warnings);
+            let applied = apply_import(&t.board, &lead, &t.project, &fresh, skip, &[]);
+            assert!(matches!(applied, Err(BoardError::NotAllowed(refusal)) if refusal.starts_with(why)));
+        };
+
+        refused_on_apply(LEAD_WITHOUT_FEATURE);
+        task_held(&t.board, &t.project, "First", &lead_member, TaskState::Working, &chief, None);
+        assert!(preview().specs[0].will_import, "one open feature: the new spec joins it");
+        task_held(&t.board, &t.project, "Second", &lead_member, TaskState::Working, &chief, None);
+        refused_on_apply("a Lead holding several open features cannot create a spec");
+        assert!(t.board.ledger().specs_list(t.project.id, None).unwrap().is_empty());
     }
 }

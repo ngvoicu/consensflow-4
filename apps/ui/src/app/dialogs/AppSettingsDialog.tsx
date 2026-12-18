@@ -4,14 +4,13 @@ import type { HostIdentityInfo } from "../../host/link";
 import { Dialog } from "../parts";
 import { CapabilitiesSection } from "./CapabilitiesSection";
 import { GlobalRulesSection, useGlobalRules } from "./GlobalRulesSection";
-import { type SaveState, SpecsDefaultsSection } from "./SpecsDefaultsSection";
+import type { SaveState } from "./SpecsDefaultsSection";
 
 /** A section of the app's settings. */
-export type SettingsSection = "rules" | "specs" | "capabilities";
+export type SettingsSection = "rules" | "capabilities";
 
 const SECTIONS: ReadonlyArray<{ id: SettingsSection; title: string }> = [
   { id: "rules", title: "Global rules" },
-  { id: "specs", title: "Specs defaults" },
   { id: "capabilities", title: "Capabilities" },
 ];
 
@@ -33,14 +32,12 @@ function useHostCan(host: HostIdentityInfo | undefined, connected: boolean, capa
 
 /**
  * Settings (the gear): what the person sets once for a whole host, whatever project is open
- * or none. Three sections, all kept on the host named in the head: Global rules, Specs
- * defaults and Capabilities. The window keys it by machine and connection, so another host
- * starts it afresh.
+ * or none. Two sections, both kept on the host named in the head: Global rules and Capabilities.
+ * The window keys it by machine and connection, so another host starts it afresh.
  *
  * A section stays mounted once it has been shown, and the rules' drafts are held here, so
- * nothing typed is lost by looking at another. Specs defaults and Capabilities are not drawn,
- * and so not read, before they are first shown: what a save sends was read when the person
- * looked.
+ * nothing typed is lost by looking at another. Capabilities is not drawn, and so not read,
+ * before it is first shown.
  *
  * Closing asks first, in the dialog itself. A save already sent is waited for, never offered
  * for discarding: it closes when the host has saved, and stays, on that section with the
@@ -82,11 +79,9 @@ export function AppSettingsDialog({
 
   const rules = useGlobalRules(bridge, supported);
   const unsaved = rules.dirty.length;
-  const [specsSave, setSpecsSave] = useState<SaveState>("idle");
   const [capabilitiesSave, setCapabilitiesSave] = useState<SaveState>("idle");
   const saves: Record<SettingsSection, SaveState> = {
     rules: rules.busy ? "saving" : rules.refusal !== null ? "refused" : "idle",
-    specs: specsSave,
     capabilities: capabilitiesSave,
   };
   const saveOf = (id: SettingsSection) => saves[id];
@@ -153,12 +148,17 @@ export function AppSettingsDialog({
     tabs.current?.querySelector<HTMLButtonElement>('[aria-selected="true"]')?.focus();
   }, []);
   const tabKey = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home" && event.key !== "End") {
       return;
     }
     event.preventDefault();
     const at = SECTIONS.findIndex((one) => one.id === section);
-    const to = SECTIONS[(at + (event.key === "ArrowRight" ? 1 : SECTIONS.length - 1)) % SECTIONS.length];
+    const to =
+      event.key === "Home"
+        ? SECTIONS[0]
+        : event.key === "End"
+          ? SECTIONS[SECTIONS.length - 1]
+          : SECTIONS[(at + (event.key === "ArrowRight" ? 1 : SECTIONS.length - 1)) % SECTIONS.length];
     if (to) {
       setSection(to.id);
       tabs.current?.querySelector<HTMLButtonElement>(`#settings-tab-${to.id}`)?.focus();
@@ -251,9 +251,6 @@ export function AppSettingsDialog({
 
       <div className="settings-tabpanel" role="tabpanel" id="settings-panel-rules" aria-labelledby="settings-tab-rules" hidden={section !== "rules"}>
         <GlobalRulesSection model={rules} supported={supported} connected={connected} hostLabel={hostLabel} onOpenMachineSettings={openMachineSettings} />
-      </div>
-      <div className="settings-tabpanel" role="tabpanel" id="settings-panel-specs" aria-labelledby="settings-tab-specs" hidden={section !== "specs"}>
-        {shown.has("specs") ? <SpecsDefaultsSection bridge={bridge} onSaid={onSaid} onSaveState={setSpecsSave} /> : null}
       </div>
       <div
         className="settings-tabpanel"

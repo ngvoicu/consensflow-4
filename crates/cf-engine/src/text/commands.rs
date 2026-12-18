@@ -312,12 +312,12 @@ pub fn commands_for_capabilities(
             },
             Command {
                 op: "spec_import_preview",
-                cli: "cf4 spec import --preview [--from <p>|--folder <p>] [--collision skip|overwrite] [--slug <s>]",
+                cli: "cf4 spec import --preview [--from <p>|--folder <p>] [--overwrite|--collision skip|overwrite] [--slug <s>]",
                 what: "Preview spec import from legacy folder or portable export.",
             },
             Command {
                 op: "spec_import_apply",
-                cli: "cf4 spec import --apply [--from <p>|--folder <p>] [--collision skip|overwrite] [--slug <s>]",
+                cli: "cf4 spec import --apply [--from <p>|--folder <p>] [--overwrite|--collision skip|overwrite] [--slug <s>]",
                 what: "Import validated specs (skips existing by default).",
             },
         ]);

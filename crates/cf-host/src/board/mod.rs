@@ -1297,7 +1297,6 @@ pub(crate) struct LaunchedCapabilities {
 pub(super) struct BriefOptions {
     pub(super) role: MemberRole,
     pub(super) channel: text::Channel,
-    pub(super) place: bool,
     pub(super) browser_enabled: bool,
     pub(super) computer_enabled: bool,
 }
@@ -1680,7 +1679,7 @@ impl BoardRuntime {
         };
         let runtime = Arc::new(runtime);
         runtime.browser.seed_host_env(&runtime.cfg.env);
-        let browser_reconcile_dir = runtime.cfg.env.path("CF4_BROWSER_ROOT").unwrap_or_else(|| runtime.specmint_home());
+        let browser_reconcile_dir = runtime.cfg.env.path("CF4_BROWSER_ROOT").unwrap_or_else(|| runtime.cf_home());
         let _ = runtime.browser.reconcile_orphans(&browser_reconcile_dir);
         // A Switch that waited for a turn to end, kept across the host that ended: no terminal
         // runs now, so it is done before anything else (with synchronous off-turn transcript copy
@@ -2357,11 +2356,10 @@ impl BoardRuntime {
         let role = self.role_in(member, Some(key));
         let browser_enabled = self.pane_browser_enabled(role, key);
         let computer_enabled = self.pane_computer_enabled(role, key);
-        let (brief, _, _) = self.role_brief_read_with(
-            project,
+        let (brief, _) = self.role_brief_read_with(
             member,
             &held,
-            BriefOptions { role, channel: channel_of(supports_mcp), place: false, browser_enabled, computer_enabled },
+            BriefOptions { role, channel: channel_of(supports_mcp), browser_enabled, computer_enabled },
         );
         let now = fnv1a_64(brief.as_bytes());
         let roles = brief_revision.is_some_and(|given| given != now).then_some(held.as_slice());
@@ -2388,10 +2386,10 @@ impl BoardRuntime {
         }
     }
 
-    /// Root folder under which ConsensFlow writes shared `integrations/specmint/<harness>/...`
-    /// copies: the parent of `launches_root` (which is `<cf_home>` in production and the test's
-    /// temp dir in unit tests, never touching `~/.consensflow4` during tests).
-    fn specmint_home(&self) -> PathBuf {
+    /// ConsensFlow's own home folder: the parent of `launches_root` (which is `<cf_home>` in
+    /// production and the test's temp dir in unit tests, never touching `~/.consensflow4` during
+    /// tests).
+    fn cf_home(&self) -> PathBuf {
         self.cfg.launches_root.parent().map_or_else(|| self.cfg.launches_root.clone(), Path::to_path_buf)
     }
 
@@ -2408,52 +2406,6 @@ impl BoardRuntime {
         let app = ledger.app_specs().ok()?;
         let effective = project.effective_specs(&app);
         crate::specs::read_active_specs_summary(Path::new(&project.dir), &effective)
-    }
-
-    /// Resolves (and when `place` is true, atomically materializes) the Specmint skill for one
-    /// member if the project has specs enabled and `role` is a coordinator receiving specs.
-    pub(super) fn resolve_member_specs(
-        &self,
-        project: &Project,
-        member: &Member,
-        role: MemberRole,
-        place: bool,
-    ) -> Option<cf_harness::specmint::PlacedSpecmint> {
-        if !member.standing() || !text::receives_project_specs(role) {
-            return None;
-        }
-        let app = self.board.ledger().app_specs().ok()?;
-        let effective = project.effective_specs(&app);
-        if !effective.on {
-            return None;
-        }
-        let home = self.specmint_home();
-        let folders = crate::history::Folders::of(&self.cfg.env);
-        let host_env = folders.as_ref().map(crate::history::Folders::host_env);
-        let result = if place {
-            cf_harness::specmint::resolve_and_place(
-                &home,
-                host_env.as_ref(),
-                &member.harness,
-                effective.variant,
-                &effective.folder,
-            )
-        } else {
-            cf_harness::specmint::resolve(
-                &home,
-                host_env.as_ref(),
-                &member.harness,
-                effective.variant,
-                &effective.folder,
-            )
-        };
-        match result {
-            Ok(placed) => Some(placed),
-            Err(why) => {
-                warn_err("specmint", Err::<(), _>(why));
-                None
-            }
-        }
     }
 
     /// Whether `harness` hands its agent `cf-board` over MCP.
@@ -2479,44 +2431,36 @@ impl BoardRuntime {
                 == Some(cf_proto::HarnessEffectiveIntegration::ConsensFlow)
     }
 
-    /// Builds a member's full standing role brief for its terminal's `channel`, appending
-    /// `## This project's specs` when Specmint is enabled for this coordinator, and last the
-    /// person's global rules for `role` (`## User's global rules`). With no rules for `role`, the
-    /// brief is byte for byte what it was before there were global rules.
+    /// Builds a member's full standing role brief for its terminal's `channel`, with the
+    /// person's global rules for `role` last (`## User's global rules`). With no rules for `role`,
+    /// the brief is byte for byte what it was before there were global rules.
     ///
     /// The caller says the channel (from the running terminal's `supports_mcp`, or the launch's):
-    /// this never locks `self.slots()`, which several callers hold already. With `place`, the
-    /// Specmint files are written: call it so outside `self.slots()`.
+    /// this never locks `self.slots()`, which several callers hold already.
     #[cfg(test)]
     pub(super) fn role_brief_for(
         &self,
-        project: &Project,
         member: &Member,
         role: MemberRole,
         held: &[MemberRole],
         channel: text::Channel,
-        place: bool,
-    ) -> (String, Option<cf_harness::specmint::PlacedSpecmint>) {
-        let (brief, placed, _) = self.role_brief_read(project, member, role, held, channel, place);
-        (brief, placed)
+    ) -> String {
+        self.role_brief_read(member, role, held, channel).0
     }
 
     /// [`Self::role_brief_for`], and whether the global rules could be read for it.
     #[cfg(test)]
     fn role_brief_read(
         &self,
-        project: &Project,
         member: &Member,
         role: MemberRole,
         held: &[MemberRole],
         channel: text::Channel,
-        place: bool,
-    ) -> (String, Option<cf_harness::specmint::PlacedSpecmint>, bool) {
+    ) -> (String, bool) {
         self.role_brief_read_with(
-            project,
             member,
             held,
-            BriefOptions { role, channel, place, browser_enabled: false, computer_enabled: false },
+            BriefOptions { role, channel, browser_enabled: false, computer_enabled: false },
         )
     }
 
@@ -2524,11 +2468,10 @@ impl BoardRuntime {
     /// Browser Use / Computer Use are enabled for this terminal).
     pub(super) fn role_brief_read_with(
         &self,
-        project: &Project,
         member: &Member,
         held: &[MemberRole],
         opts: BriefOptions,
-    ) -> (String, Option<cf_harness::specmint::PlacedSpecmint>, bool) {
+    ) -> (String, bool) {
         let canonical = opts.role.effective();
         let base = text::role_brief_for_capabilities(
             &member.name,
@@ -2538,14 +2481,6 @@ impl BoardRuntime {
             opts.browser_enabled,
             opts.computer_enabled,
         );
-        let placed = self.resolve_member_specs(project, member, canonical, opts.place);
-        let brief = match &placed {
-            Some(specs) => {
-                let skill_path = specs.skill_file.to_string_lossy();
-                text::with_project_specs(base, canonical, specs.variant, &specs.folder, &skill_path)
-            }
-            None => base,
-        };
         // A row that cannot be read leaves the rules out: a member is never kept from starting.
         let (rules, rules_read) = match self.board.ledger().global_rules() {
             Ok(rules) => (rules, true),
@@ -2555,7 +2490,7 @@ impl BoardRuntime {
             }
         };
         let (all, own) = rules.for_role(canonical);
-        (text::with_global_rules(brief, canonical, all, own), placed, rules_read)
+        (text::with_global_rules(base, canonical, all, own), rules_read)
     }
 
     /// The role brief given to `member`'s terminal `key`, with its read or as it asks for it, in that
@@ -2563,7 +2498,7 @@ impl BoardRuntime {
     /// its session may hold an older one, the brief is said first to replace it, which the revision
     /// leaves out; never where the global rules could not be read, or rules that still stand would
     /// be taken for removed. Last, whether the rules could be read. Never with `slots()` held.
-    fn brief_given(&self, project: &Project, member: &Member, key: PaneKey) -> (String, u64, bool) {
+    fn brief_given(&self, member: &Member, key: PaneKey) -> (String, u64, bool) {
         let supports_mcp = self
             .slots()
             .get(&key)
@@ -2574,11 +2509,10 @@ impl BoardRuntime {
         let held = self.roles_held(member.project_id);
         let browser_enabled = self.pane_browser_enabled(role, key);
         let computer_enabled = self.pane_computer_enabled(role, key);
-        let (brief, _, rules_read) = self.role_brief_read_with(
-            project,
+        let (brief, rules_read) = self.role_brief_read_with(
             member,
             &held,
-            BriefOptions { role, channel: channel_of(supports_mcp), place: true, browser_enabled, computer_enabled },
+            BriefOptions { role, channel: channel_of(supports_mcp), browser_enabled, computer_enabled },
         );
         let revision = fnv1a_64(brief.as_bytes());
         let replaces = rules_read
@@ -2589,21 +2523,6 @@ impl BoardRuntime {
                 .is_some_and(|live| live.may_hold_an_older_brief(revision));
         let given = if replaces { format!("{}\n\n{brief}", text::BRIEF_REPLACES_EARLIER) } else { brief };
         (given, revision, rules_read)
-    }
-
-    /// Materializes any newly enabled Specmint skill files and tells running coordinators whose
-    /// effective specs setting changed (deduplicating unread specs notes). What it does to their
-    /// terminals is written to `changes`, for [`Self::briefs_changed`] once committed.
-    pub(super) fn notify_specs_changed(
-        &self,
-        project: &Project,
-        effective: &cf_proto::EffectiveSpecs,
-        changes: &mut BriefChanges,
-    ) -> Result<Vec<String>, BoardError> {
-        self.notify_brief_changed(project, text::receives_project_specs, true, changes, |placed| {
-            let skill_file = placed.map(|p| p.skill_file.display().to_string());
-            text::specs_changed_body(effective, skill_file.as_deref())
-        })
     }
 
     /// Tells the standing members of every project whose role brief the person's global rules
@@ -2619,9 +2538,7 @@ impl BoardRuntime {
         let changed = |role: MemberRole| role.outlives_tasks() && before.for_role(role) != after.for_role(role);
         let mut notified = Vec::new();
         for project in &self.board.ledger().projects()? {
-            let told = self.notify_brief_changed(project, changed, false, changes, |_| {
-                text::global_rules_changed_body().to_owned()
-            })?;
+            let told = self.notify_brief_changed(project, changed, text::global_rules_changed_body(), changes)?;
             notified.extend(told.into_iter().map(|name| format!("{}/@{name}", project.slug)));
         }
         Ok(notified)
@@ -2629,10 +2546,9 @@ impl BoardRuntime {
 
     /// Tells each running standing seat of `project` that `seat_filter` takes (by its role) that
     /// its role brief changed, once its brief really did (`brief_revision`): with a board note
-    /// whose body `body_of` writes, when it has read or the person typed to it, and not again
-    /// while one the same waits unread; else it is given its brief anew with its first read.
-    /// With `place`, Specmint files are written as the brief is built. Gives the name of each
-    /// seat a note was written to now. The notes are written in the caller's change, and fail
+    /// whose body is `body`, when it has read or the person typed to it, and not again while one
+    /// the same waits unread; else it is given its brief anew with its first read. Gives the name
+    /// of each seat a note was written to now. The notes are written in the caller's change, and fail
     /// it; what this does to the terminals is only written to `changes`, done by
     /// [`Self::briefs_changed`] once the change is committed: one rolled back leaves them as
     /// they were, for it to be made again whole.
@@ -2640,16 +2556,15 @@ impl BoardRuntime {
         &self,
         project: &Project,
         seat_filter: impl Fn(MemberRole) -> bool,
-        place: bool,
+        body: &str,
         changes: &mut BriefChanges,
-        body_of: impl Fn(Option<&cf_harness::specmint::PlacedSpecmint>) -> String,
     ) -> Result<Vec<String>, BoardError> {
         let members = self.board.ledger().members(project.id)?;
         let held = self.roles_held(project.id);
-        let mut to_notify: Vec<(i64, String, String)> = Vec::new();
+        let mut to_notify: Vec<(i64, String)> = Vec::new();
         for coord in members.iter().filter(|m| m.standing() && !m.stopped && seat_filter(m.role)) {
             let key = PaneKey::own(coord.id);
-            // Its running terminal as it stands, read and let go before the files are placed.
+            // Its running terminal as it stands, read and let go before its brief is built.
             let Some((supports_mcp, revision, noted)) = self
                 .slots()
                 .get(&key)
@@ -2660,17 +2575,10 @@ impl BoardRuntime {
             };
             let browser_enabled = self.pane_browser_enabled(coord.role, key);
             let computer_enabled = self.pane_computer_enabled(coord.role, key);
-            let (brief, placed, _) = self.role_brief_read_with(
-                project,
+            let (brief, _) = self.role_brief_read_with(
                 coord,
                 &held,
-                BriefOptions {
-                    role: coord.role,
-                    channel: channel_of(supports_mcp),
-                    place,
-                    browser_enabled,
-                    computer_enabled,
-                },
+                BriefOptions { role: coord.role, channel: channel_of(supports_mcp), browser_enabled, computer_enabled },
             );
             let brief_rev = fnv1a_64(brief.as_bytes());
             if revision == brief_rev {
@@ -2678,12 +2586,12 @@ impl BoardRuntime {
             }
             changes.panes.push((key, brief_rev, !noted));
             if noted {
-                to_notify.push((coord.id, coord.name.clone(), body_of(placed.as_ref())));
+                to_notify.push((coord.id, coord.name.clone()));
             }
         }
         let now = self.board.now();
         let mut notified = Vec::new();
-        for (coord_id, coord_name, body) in to_notify {
+        for (coord_id, coord_name) in to_notify {
             let already_waiting = self
                 .board
                 .ledger()
@@ -2699,7 +2607,7 @@ impl BoardRuntime {
                 from: Party::Board,
                 task_id: None,
                 kind: cf_proto::MessageKind::Note,
-                body: &body,
+                body,
                 reply_to: None,
                 subject_member_id: Some(coord_id),
             };

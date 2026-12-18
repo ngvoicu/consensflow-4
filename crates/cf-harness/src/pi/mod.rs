@@ -94,15 +94,6 @@ impl Harness for Pi {
         }
     }
 
-    /// Its agent folder's skills, and the one agents share.
-    fn skill_roots(&self, env: &crate::HostEnv<'_>) -> Vec<std::path::PathBuf> {
-        let home = env.profile_or_home();
-        vec![
-            env.path("PI_CODING_AGENT_DIR").unwrap_or_else(|| home.join(".pi").join("agent")).join("skills"),
-            home.join(".agents").join("skills"),
-        ]
-    }
-
     fn flags(&self) -> &'static [Flag] {
         FLAGS
     }
@@ -202,9 +193,6 @@ impl Harness for Pi {
             }
             None => Named::NotKept,
         };
-        if let Some(placed) = member.specmint.filter(|s| s.own_root.is_some()) {
-            args.extend(["--skill".to_owned(), placed.skill_file.to_string_lossy().into_owned()]);
-        }
         if caps.pi.exclude_tools.is_empty() {
             args.extend(own_args);
         } else {
@@ -320,7 +308,6 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
-            specmint: None,
             pre_turn: false,
         })
     }
@@ -654,7 +641,6 @@ console.log('done')
                 own_settings: crate::OwnSettings::None,
                 global_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
-                specmint: None,
                 pre_turn: false,
             })
         };
@@ -824,7 +810,6 @@ console.log(JSON.stringify({ said: said ?? null, waited: Date.now() - started })
             own_settings: crate::OwnSettings::None,
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
-            specmint: None,
             pre_turn: false,
         });
         let listed = |what: &str| Pi.flags().iter().any(|flag| flag.flag.starts_with(what));

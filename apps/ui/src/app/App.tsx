@@ -996,7 +996,6 @@ export function App({
           projects={projects ?? []}
           onChanged={refresh}
           onRemove={() => setDialog({ kind: "remove", slug: board.project.slug, fromMenu: false })}
-          onOpenSpecsDefaults={() => setDialog({ kind: "appSettings", section: "specs" })}
           onRenamed={(from, to) => {
             const slug = board.project.slug;
             setShownIn((was) => {
@@ -1129,7 +1128,6 @@ export function App({
           projectName={board.project.name}
           archived={Boolean(board.project.archived)}
           onChanged={refresh}
-          onOpenProjectSettings={() => setDialog({ kind: "settings", slug: board.project.slug, fromMenu: false })}
           onClose={() => setDialog(null)}
         />
       ) : null}

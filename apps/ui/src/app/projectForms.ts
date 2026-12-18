@@ -215,55 +215,6 @@ export function projectsNamed(projects: readonly ProjectView[]): string {
   return said.length <= 2 ? said.join(" and ") : `${said.slice(0, -1).join(", ")} and ${said.at(-1)}`;
 }
 
-/** The specs folder a project has when it names none and the app names none. */
-export const DEFAULT_SPECS_FOLDER = ".specs";
-
-/** A specs folder as it is compared: `raw`, else `fallback`, with `./.specs/` and `.specs` one folder. */
-export function normalizeSpecsFolder(raw: string | null | undefined, fallback: string): string {
-  const written = raw?.trim() || fallback.trim() || DEFAULT_SPECS_FOLDER;
-  const cleaned = written
-    .replace(/\\/g, "/")
-    .replace(/\/{2,}/g, "/")
-    .replace(/^(\.\/)+/, "")
-    .replace(/\/+$/, "");
-  return cleaned || DEFAULT_SPECS_FOLDER;
-}
-
-/** The specs folder `project` has, whether or not its specs are on. */
-const specsFolderOf = (project: ProjectView, appFolder: string) => normalizeSpecsFolder(project.specs?.folder, appFolder);
-
-/**
- * Those of `sameFolderPeers` whose specs are on in the very folder this project's are: their
- * boards and this one read and write the same specs. None while this project's specs are off.
- */
-export function peersSharingSpecsFolder(
-  sameFolderPeers: readonly ProjectView[],
-  effectiveOn: boolean,
-  effectiveFolder: string,
-  appOn: boolean,
-  appFolder: string,
-): ProjectView[] {
-  if (!effectiveOn) {
-    return [];
-  }
-  const folder = normalizeSpecsFolder(effectiveFolder, appFolder);
-  return sameFolderPeers.filter((peer) => (peer.specs?.on ?? appOn) && specsFolderOf(peer, appFolder) === folder);
-}
-
-/**
- * A specs folder of this project's own, `.specs-<hint>`, that none of `sameFolderPeers` has, on
- * or off: taking it ends one sharing without starting another.
- */
-export function distinctSpecsFolder(hint: string, sameFolderPeers: readonly ProjectView[], appFolder: string): string {
-  const taken = new Set(sameFolderPeers.map((peer) => specsFolderOf(peer, appFolder)));
-  const stem = `${DEFAULT_SPECS_FOLDER}-${sanitizeMemberHandle(hint) || "project"}`;
-  let folder = stem;
-  for (let n = 2; taken.has(folder); n += 1) {
-    folder = `${stem}-${n}`;
-  }
-  return folder;
-}
-
 /** The room a menu keeps between itself and the window's edge. */
 const EDGE = 8;
 

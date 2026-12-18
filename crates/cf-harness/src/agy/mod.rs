@@ -168,12 +168,6 @@ impl Harness for Agy {
         }
     }
 
-    /// Its config folder's skills (it reads no `antigravity/skills`), and the one agents share.
-    fn skill_roots(&self, env: &crate::HostEnv<'_>) -> Vec<std::path::PathBuf> {
-        let home = env.profile_or_home();
-        vec![home.join(".gemini").join("config").join("skills"), home.join(".agents").join("skills")]
-    }
-
     fn flags(&self) -> &'static [Flag] {
         FLAGS
     }
@@ -302,12 +296,7 @@ impl Harness for Agy {
         let role = member.launch_dir.join("role");
         let rule = role.join(".agents").join("rules").join("consensflow-role.md");
         args.extend(["--add-dir".to_owned(), role.to_string_lossy().into_owned()]);
-        let mut trusted_dirs = vec![member.cwd.to_string_lossy().into_owned(), role.to_string_lossy().into_owned()];
-        if let Some(root) = member.specmint.and_then(|s| s.own_root.as_deref()) {
-            let root_str = root.to_string_lossy().into_owned();
-            args.extend(["--add-dir".to_owned(), root_str.clone()]);
-            trusted_dirs.push(root_str);
-        }
+        let trusted_dirs = vec![member.cwd.to_string_lossy().into_owned(), role.to_string_lossy().into_owned()];
         // Without asking first, in the project's folder trusted for this launch, always: a
         // member's own mode is dropped before the launch (`pick_flags`), and its own settings
         // are merged with the launch's (`settings_with`), in a file of the launch's own: what a
@@ -1009,7 +998,6 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
-            specmint: None,
             pre_turn: false,
         })
     }
@@ -1044,7 +1032,6 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
-            specmint: None,
             pre_turn: false,
         })
     }
@@ -1282,7 +1269,6 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
-            specmint: None,
             pre_turn: false,
         })
     }

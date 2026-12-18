@@ -51,9 +51,7 @@ const FLAGS: &[Flag] = &[
         flag: "--settings <launch folder>/settings.json",
         why: "settings for this launch, in a file of the launch's own, which Claude Code merges with \
               the person's own user and project settings: bypassPermissions without its one-time \
-              acceptance dialog; ConsensFlow's own Specmint copy, where the launch has one, among \
-              the folders it may read (`permissions.additionalDirectories`, beside the person's \
-              own; `--add-dir` would ask about it at each start); a PreToolUse hook on the board's \
+              acceptance dialog; a PreToolUse hook on the board's \
               own tools alone (`cf4 session-role --guard`), which denies them to Claude Code's \
               sub-agents: they would otherwise read and write the board as the team member; where the conversation is kept, \
               a quiet SessionStart hook (`cf4 session-role --quiet`; each hook in Claude Code's exec form on Windows, \
@@ -205,10 +203,7 @@ impl crate::models::Exchange for ModelsAsked {
 }
 
 /// The settings a launch adds (`--settings <launch folder>/settings.json`): bypassPermissions
-/// without its one-time acceptance dialog, and ConsensFlow's own Specmint copy, where a launch
-/// has one, among the folders it may read (`permissions.additionalDirectories`, beside the
-/// person's own): `--add-dir` would stop each start on Claude Code 2.1.346's "Adding a new
-/// directory" question, which these settings do not ask. A `PreToolUse` hook keeps the board's
+/// without its one-time acceptance dialog. A `PreToolUse` hook keeps the board's
 /// tools from Claude Code's sub-agents, which share this terminal's MCP servers (their events
 /// alone name an `agent_id`; 2.1.347). A kept conversation gets a quiet
 /// SessionStart hook that tells the host the session each start, resume and `/clear` is in
@@ -244,17 +239,6 @@ fn settings_json(
             }
         }
         permissions.insert("deny".to_owned(), deny.into());
-    }
-    if let Some(root) = member.specmint.and_then(|specmint| specmint.own_root.as_deref()) {
-        let root = serde_json::Value::from(root.to_string_lossy());
-        let mut folders = match permissions.remove("additionalDirectories") {
-            Some(serde_json::Value::Array(folders)) => folders,
-            _ => Vec::new(),
-        };
-        if !folders.contains(&root) {
-            folders.push(root);
-        }
-        permissions.insert("additionalDirectories".to_owned(), folders.into());
     }
     settings.insert("permissions".to_owned(), permissions.into());
     if !claude_caps.denied_mcp_servers.is_empty() {
@@ -336,12 +320,6 @@ impl Harness for Claude {
             asks_folder_trust: true,
             login_args: &["auth", "login"],
         }
-    }
-
-    /// Its skills folder, in its config folder.
-    fn skill_roots(&self, env: &crate::HostEnv<'_>) -> Vec<std::path::PathBuf> {
-        let home = env.profile_or_home();
-        vec![env.path("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude")).join("skills")]
     }
 
     fn flags(&self) -> &'static [Flag] {
@@ -578,7 +556,6 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
-            specmint: None,
             pre_turn: false,
         })
     }
@@ -612,7 +589,6 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             global_settings: crate::OwnSettings::None,
             via_batch_shim: true,
-            specmint: None,
             pre_turn: false,
         });
         // Only the file's path is on the command line, which `cmd.exe` reads as it is.
@@ -640,7 +616,6 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
-            specmint: None,
             pre_turn: false,
         });
         assert!(!spec.briefed);
@@ -652,15 +627,10 @@ mod tests {
         assert!(!spec.args.iter().any(|a| a.starts_with("--append-system-prompt") || a == "--system-prompt-snapshot"));
     }
 
+    /// No folder of ConsensFlow's own is added (`[NS-05]`: no Specmint copy): no `--add-dir`, and
+    /// `permissions.additionalDirectories` is the person's own, as they gave it, or absent.
     #[test]
-    fn a_specmint_root_is_a_folder_of_the_launchs_settings_beside_the_persons_own_and_no_flag() {
-        let placed = crate::specmint::PlacedSpecmint {
-            variant: cf_proto::SpecVariant::Core,
-            folder: ".specs".to_owned(),
-            skill_file: Path::new("/launch/w1/specmint/SKILL.md").to_path_buf(),
-            own_root: Some(Path::new("/launch/w1/specmint").to_path_buf()),
-        };
-        let root = placed.own_root.as_deref().unwrap().to_string_lossy().into_owned();
+    fn a_launch_adds_no_folder_of_its_own_and_keeps_the_persons() {
         let launched = |own: &[String]| {
             Claude.launch(&MemberLaunch {
                 conversation: None,
@@ -677,7 +647,6 @@ mod tests {
                 own_settings: crate::OwnSettings::None,
                 global_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
-                specmint: Some(&placed),
                 pre_turn: false,
             })
         };
@@ -685,17 +654,12 @@ mod tests {
         assert!(!spec.args.iter().any(|a| a.starts_with("--add-dir")), "{:?}", spec.args);
         assert_eq!(spec.args.last().map(String::as_str), Some("do the thing"));
         let permissions = &settings_of(&spec)["permissions"];
-        assert_eq!(permissions["additionalDirectories"], serde_json::json!([root]));
+        assert_eq!(permissions["additionalDirectories"], serde_json::Value::Null);
         assert_eq!(permissions["defaultMode"], "bypassPermissions");
-        // The person's own folders stay, the root added once.
-        for (theirs, folders) in [
-            (serde_json::json!(["/their/docs"]), serde_json::json!(["/their/docs", root])),
-            (serde_json::json!([root, "/their/docs"]), serde_json::json!([root, "/their/docs"])),
-        ] {
-            let own = serde_json::json!({ "permissions": { "additionalDirectories": theirs } }).to_string();
-            let spec = launched(&["--settings".to_owned(), own]);
-            assert_eq!(settings_of(&spec)["permissions"]["additionalDirectories"], folders);
-        }
+        let theirs = serde_json::json!(["/their/docs"]);
+        let own = serde_json::json!({ "permissions": { "additionalDirectories": theirs } }).to_string();
+        let spec = launched(&["--settings".to_owned(), own]);
+        assert_eq!(settings_of(&spec)["permissions"]["additionalDirectories"], theirs);
     }
 
     /// The settings added for one launch with no conversation kept: Claude Code's
@@ -993,7 +957,6 @@ mod tests {
                 own_settings: crate::OwnSettings::None,
                 global_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
-                specmint: None,
                 pre_turn: false,
             })
         };

@@ -200,11 +200,15 @@ For the Chief, a lead, and for you
                                       written under <dir> once every path in it is checked;
                                       never over a file or through a link already there, so
                                       export again into a fresh folder
-  cf4 spec import --preview [--from <dir|zip> | --folder <path>] [--collision skip|overwrite] [--slug <slug> ...]
-  cf4 spec import --apply   [--from <dir|zip> | --folder <path>] [--collision skip|overwrite] [--slug <slug> ...]
+  cf4 spec import --preview [--from <dir|zip> | --folder <path>] [--overwrite | --collision skip|overwrite]
+                  [--slug <slug> ...]
+  cf4 spec import --apply   [--from <dir|zip> | --folder <path>] [--overwrite | --collision skip|overwrite]
+                  [--slug <slug> ...]
                                       preview and validate, or apply, importing specs from an untouched
-                                      legacy .specs folder or a portable Markdown export (skips existing
-                                      by default; never imports private Board or Memory history)
+                                      legacy .specs folder, or from a portable Markdown export: its folder
+                                      or its .zip, read and never changed. Skips specs that exist unless
+                                      --overwrite; says every file it leaves out; never imports private
+                                      Board or CF4 Memory history
 
 For the Chief, and for you
   cf4 task check <T-n> [--outcome success|partial|blocked]
@@ -246,11 +250,7 @@ You only, from a terminal of your own
   cf4 project rename \"<name>\"         another name to show it by; its short name stays
   cf4 project describe \"<text>\"       one line of your own about it; empty takes it away
   cf4 project remove                  remove the project from ConsensFlow (keeps folder on disk)
-  cf4 specs                           show app-wide Specmint defaults and bundled v3.0.1 variants
-  cf4 specs set (--on|--off) [--folder <path>] [--variant <core|core-html|tdd|tdd-html>]
   cf4 specs tree                      list files inside this project's specs folder
-  cf4 project specs [--on|--off|--follow] [--folder <path>] [--variant <name>]
-                                      set per-project Specmint overrides (omit to follow app defaults)
   cf4 rules [show [<all|role>]]       your global rules for every project on this host: one block
                                       for all roles and one for each role, each at most 2500 bytes;
                                       each team member reads its two with its role brief
@@ -613,7 +613,7 @@ fn spec_shape(verb: &[&str]) -> Shape {
         "spec import" => Shape {
             values: &["--from", "--folder", "--collision", "--slug"],
             repeatable: &["--slug"],
-            switches: &["--preview", "--apply"],
+            switches: &["--preview", "--apply", "--overwrite"],
             ..Shape::default()
         },
         _ => Shape::default(),
@@ -2132,8 +2132,16 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             if from.is_some() && folder.is_some() {
                 return Err("pass either --from <dir|zip> or --folder <path>, not both".to_owned());
             }
-            let collision =
-                line.option("--collision").map(|raw| specs_cmd::collision_of(&raw)).transpose()?.unwrap_or_default();
+            // `--overwrite` is `--collision overwrite`; with `--collision skip`, it is refused.
+            let overwrite = line.switch("--overwrite");
+            let collision = match line.option("--collision").map(|raw| specs_cmd::collision_of(&raw)).transpose()? {
+                Some(SpecImportCollisionPolicy::SkipExisting) if overwrite => {
+                    return Err("--overwrite and --collision skip say opposite things: pass one of them".to_owned())
+                }
+                Some(collision) => collision,
+                None if overwrite => SpecImportCollisionPolicy::OverwriteExisting,
+                None => SpecImportCollisionPolicy::SkipExisting,
+            };
             let mut slugs = Vec::new();
             for raw in line.every("--slug") {
                 let slug = specs_cmd::slug_of(&raw)?;
@@ -2313,7 +2321,8 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         ["desktop", "scroll"] => {
             no_more_of_a_spec(&all, 4, &written)?;
             let element_handle = desktop_cmd::handle_of(one(&all, 2, "the element handle")?, "an element handle")?;
-            let direction = desktop_cmd::direction_of(one(&all, 3, "the scroll direction (up, down, left, or right)")?)?;
+            let direction =
+                desktop_cmd::direction_of(one(&all, 3, "the scroll direction (up, down, left, or right)")?)?;
             let amount = line.option("--amount").map(|w| desktop_cmd::scroll_amount_of(&w)).transpose()?;
             Command::Call(BoardCall::DesktopRun { op: DesktopOp::Scroll { element_handle, direction, amount } })
         }
@@ -3981,6 +3990,54 @@ mod tests {
             let named = usage.contains(&written)
                 || verb.cli_verb[1].starts_with("unlink-") && usage.contains(&verb.cli_verb[1].to_owned());
             assert!(named, "USAGE lacks {written}");
+        }
+    }
+
+    /// `[NS-05]`: `--overwrite` is `--collision overwrite`, from a legacy folder or `--from` alike;
+    /// beside `--collision skip` it is refused, and no refusal repeats what was written.
+    #[test]
+    fn spec_import_reads_overwrite_as_its_collision_policy() {
+        use SpecImportCollisionPolicy::{OverwriteExisting, SkipExisting};
+        let legacy = |collision| BoardCall::NativeSpecImportPreview {
+            source: SpecImportSource::LegacyFolder { folder: Some("docs/specs".into()) },
+            collision,
+            slugs: vec!["alpha".into()],
+        };
+        let preview = ["spec", "import", "--preview", "--folder", "docs/specs", "--slug", "alpha"];
+        assert_eq!(call(&preview), legacy(SkipExisting));
+        for extra in
+            [&["--overwrite"][..], &["--collision", "overwrite", "--overwrite"], &["--collision", "overwriteExisting"]]
+        {
+            assert_eq!(call(&[&preview[..], extra].concat()), legacy(OverwriteExisting), "{extra:?}");
+        }
+        let from = |extra: &[&str]| {
+            parsed(&[&["spec", "import", "--apply", "--from", "bundle.zip"][..], extra].concat()).unwrap().command
+        };
+        let import = |collision, slugs: &[&str]| Command::SpecImport {
+            apply: true,
+            from: PathBuf::from("bundle.zip"),
+            collision,
+            slugs: slugs.iter().map(|slug| (*slug).to_owned()).collect(),
+        };
+        assert_eq!(from(&[]), import(SkipExisting, &[]));
+        assert_eq!(from(&["--overwrite", "--slug", "beta", "--slug", "beta"]), import(OverwriteExisting, &["beta"]));
+        assert_eq!(from(&["--collision", "skip"]), import(SkipExisting, &[]));
+
+        const CANARY: &str = "PRIVATE_CANARY";
+        for (line, says) in [
+            (&["spec", "import", "--apply", "--from", CANARY, "--overwrite", "--collision", "skip"][..], "opposite"),
+            (&["spec", "import", "--preview", "--overwrite", "--collision", "skipExisting"], "opposite"),
+            (&["spec", "import", "--preview", "--collision", "skip-existing", "--overwrite"], "opposite"),
+            (&["spec", "import", "--preview", "--overwrite=PRIVATE_CANARY"], "--overwrite takes no value"),
+            (&["spec", "import", "--overwrite"], "exactly one of --preview or --apply"),
+            (&["spec", "import", "--preview", "--apply"], "exactly one of --preview or --apply"),
+            (&["spec", "import", "--preview", "--collision", CANARY], "skipExisting (skip) or overwriteExisting"),
+            (&["spec", "import", "--preview", "--from", CANARY, "--folder", ".specs"], "not both"),
+            (&["spec", "import", "--preview", "--from", " "], "--from needs a folder or .zip path"),
+        ] {
+            let why = parsed(line).unwrap_err();
+            assert!(why.contains(says), "{line:?}: {why}");
+            assert!(!why.contains(CANARY), "{line:?} repeats what was written: {why}");
         }
     }
 

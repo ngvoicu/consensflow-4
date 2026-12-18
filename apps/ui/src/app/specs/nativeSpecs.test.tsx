@@ -343,7 +343,6 @@ describe("Owner Read-First Native Specs UI (`NS-03`)", () => {
         projectSlug="acme"
         projectName="Acme"
         onChanged={onChanged}
-        onOpenProjectSettings={() => undefined}
         onClose={() => undefined}
       />,
     );
@@ -439,7 +438,6 @@ describe("Owner Read-First Native Specs UI (`NS-03`)", () => {
         projectSlug="acme"
         projectName="Acme"
         onChanged={onChanged}
-        onOpenProjectSettings={() => undefined}
         onClose={() => undefined}
       />,
     );
@@ -495,7 +493,6 @@ describe("Owner Read-First Native Specs UI (`NS-03`)", () => {
         projectSlug="acme"
         projectName="Acme"
         archived
-        onOpenProjectSettings={() => undefined}
         onClose={() => undefined}
       />,
     );
@@ -534,7 +531,6 @@ describe("Owner Read-First Native Specs UI (`NS-03`)", () => {
         projectSlug="acme"
         projectName="Acme"
         saveExport={saveExport}
-        onOpenProjectSettings={() => undefined}
         onClose={() => undefined}
       />,
     );
@@ -588,7 +584,6 @@ describe("Owner Read-First Native Specs UI (`NS-03`)", () => {
         bridge={host.bridge}
         projectSlug="acme"
         projectName="Acme"
-        onOpenProjectSettings={() => undefined}
         onClose={() => undefined}
       />,
     );
@@ -674,7 +669,6 @@ describe("Owner Read-First Native Specs UI (`NS-03`)", () => {
         bridge={bridge}
         projectSlug="acme"
         projectName="Acme"
-        onOpenProjectSettings={() => undefined}
         onClose={() => undefined}
       />,
     );

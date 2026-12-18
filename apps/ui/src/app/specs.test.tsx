@@ -1,17 +1,23 @@
 // @vitest-environment jsdom
-// Specmint v3.0.1 app defaults (Settings → Specs defaults), per-project overrides, and SpecsDialog Markdown/HTML viewer.
+// Specmint settings retirement (`[NS-05]`): App Settings, Project Settings, and New Project have
+// no Specmint On/Off, folder, or variant controls; SpecsDialog keeps Native Specs, Import specs…,
+// and read-only Legacy `.specs/` browsing intact without Specmint status badges or setup CTAs.
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
 import type { BoardCall } from "../bindings/BoardCall";
+import type { BoardView } from "../bindings/BoardView";
 import type { HostResponse } from "../bindings/HostResponse";
-import type { SpecsSettingsView } from "../bindings/SpecsSettingsView";
+import type { NativeSpecSummary } from "../bindings/NativeSpecSummary";
+import type { NativeSpecView } from "../bindings/NativeSpecView";
 import type { SpecsTreeView } from "../bindings/SpecsTreeView";
 import type { Bridge } from "../host/bridge";
+import type { HostIdentityInfo } from "../host/link";
 import { AppSettingsDialog } from "./dialogs/AppSettingsDialog";
+import { NewProjectDialog } from "./dialogs/NewProjectDialog";
+import { ProjectSettingsDialog } from "./dialogs/ProjectSettingsDialog";
 import { SpecsDialog } from "./dialogs/SpecsDialog";
-import { SpecsSection } from "./dialogs/SpecsSection";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
@@ -21,26 +27,20 @@ HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) {
   this.open = false;
 };
 
-const bundledSettings = (on = false, folder: string | null = null, variant: "core" | "core-html" | "tdd" | "tdd-html" = "core"): SpecsSettingsView => ({
-  app: { on, folder, variant },
-  applied: { on, folder: folder ?? ".specs", variant },
-  specmint: {
-    version: "3.0.1",
-    variants: [
-      { name: "core", skill: "specmint-core", version: "3.0.1", commit: "f2738c3", about: "Markdown specs", details: "Phased SPEC.md files.", isHtml: false, isTdd: false },
-      { name: "core-html", skill: "specmint-core-html", version: "3.0.1", commit: "c6b5992", about: "Interactive HTML spec pages", details: "Rich SPEC.html pages.", isHtml: true, isTdd: false },
-      { name: "tdd", skill: "specmint-tdd", version: "3.0.1", commit: "d90a0a4", about: "Test-first Markdown specs", details: "Red-green-refactor Markdown.", isHtml: false, isTdd: true },
-      { name: "tdd-html", skill: "specmint-tdd-html", version: "3.0.1", commit: "5408018", about: "Test-first HTML spec pages", details: "TDD + SPEC.html.", isHtml: true, isTdd: true },
-    ],
-  },
-});
-
 let root: Root | null = null;
 afterEach(() => {
   act(() => root?.unmount());
   root = null;
   document.body.replaceChildren();
 });
+
+async function flush(turns = 4): Promise<void> {
+  for (let i = 0; i < turns; i += 1) {
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
+}
 
 async function mount(element: React.ReactElement): Promise<HTMLElement> {
   const page = document.createElement("div");
@@ -49,125 +49,245 @@ async function mount(element: React.ReactElement): Promise<HTMLElement> {
   await act(async () => {
     root?.render(element);
   });
+  await flush();
   return page;
 }
 
-describe("Settings → Specs defaults", () => {
-  it("renders bundled v3.0.1 variants and saves updated app defaults", async () => {
+const HOST: HostIdentityInfo = {
+  hostId: "h1",
+  bootId: "b1",
+  os: "macos",
+  arch: "aarch64",
+  hostname: "mac",
+  homeDir: "/Users/demo",
+  pathSep: "/",
+  capabilities: ["global-rules", "host-capabilities"],
+};
+
+const EMPTY_BOARD: BoardView = {
+  project: { slug: "p", name: "Proj", dir: "/work/p", description: null, paused: false },
+  members: [],
+  tasks: [],
+  unreadForYou: 0,
+  change: 1,
+};
+
+describe("Retired Specmint settings controls ([NS-05])", () => {
+  it("AppSettingsDialog has only Global rules and Capabilities tabs, with no Specmint controls", async () => {
     const calls: BoardCall[] = [];
     const bridge: Bridge = {
       onEvent: () => () => undefined,
       request: async (req): Promise<HostResponse> => {
-        if (req.op !== "board") return { kind: "ok" };
-        calls.push(req.call);
-        if (req.call.call === "specsGet") {
-          return { kind: "board", reply: { reply: "specsSettings", settings: bundledSettings(false) } };
-        }
-        if (req.call.call === "specsSet") {
-          return {
-            kind: "board",
-            reply: { reply: "specsSettings", settings: bundledSettings(req.call.on, req.call.folder, req.call.variant ?? "core") },
-          };
+        if (req.op === "board") {
+          calls.push(req.call);
+          if (req.call.call === "globalRulesGet") {
+            return { kind: "board", reply: { reply: "globalRules", settings: { rules: { all: "", roles: [] }, blockMaxBytes: 2500 } } };
+          }
         }
         return { kind: "ok" };
       },
     };
-    let said = "";
-    // Opened as Project settings opens it: on Specs defaults, on a host too old for global rules.
-    const page = await mount(
-      <AppSettingsDialog bridge={bridge} hostLabel="Local" initialSection="specs" onSaid={(w) => (said = w)} onClose={() => undefined} />,
+    const page = await mount(<AppSettingsDialog bridge={bridge} hostLabel="Local" host={HOST} onClose={() => undefined} />);
+
+    const tabs = [...page.querySelectorAll<HTMLButtonElement>('[role="tab"]')].map((tab) => tab.textContent?.trim());
+    expect(tabs).toEqual(["Global rules", "Capabilities"]);
+    expect(page.querySelector("#settings-tab-specs")).toBeNull();
+    expect(page.querySelector("#settings-panel-specs")).toBeNull();
+    expect(page.querySelector('input[name="appSpecsFolder"]')).toBeNull();
+    expect(page.querySelector('input[name="appSpecsVariant"]')).toBeNull();
+    expect(page.querySelector('input[type="checkbox"]')).toBeNull();
+    expect(page.textContent).not.toContain("Specs defaults");
+    expect(page.textContent).not.toContain("Specmint");
+    expect(page.textContent).not.toContain("Save defaults");
+    expect(calls.some((c) => c.call === "specsGet" || c.call === "specsSet")).toBe(false);
+  });
+
+  it("ProjectSettingsDialog and NewProjectDialog have no Specs On/Off, folder, or variant controls", async () => {
+    const calls: BoardCall[] = [];
+    const bridge: Bridge = {
+      onEvent: () => () => undefined,
+      request: async (req): Promise<HostResponse> => {
+        if (req.op === "board") {
+          calls.push(req.call);
+          if (req.call.call === "harnesses") {
+            return { kind: "board", reply: { reply: "harnesses", harnesses: [] } };
+          }
+        }
+        return { kind: "ok" };
+      },
+    };
+
+    const settingsPage = await mount(
+      <ProjectSettingsDialog bridge={bridge} board={EMPTY_BOARD} onChanged={() => undefined} onClose={() => undefined} />,
     );
-    expect(page.querySelector("#settings-tab-specs")?.getAttribute("aria-selected")).toBe("true");
-    expect(page.querySelector<HTMLElement>("#settings-panel-specs")?.hidden).toBe(false);
-    expect(page.querySelector<HTMLElement>("#settings-panel-rules")?.hidden).toBe(true);
-    expect(calls.some((call) => call.call === "globalRulesGet")).toBe(false);
-    expect(page.textContent).toContain("Specmint v3.0.1");
-    expect(page.textContent).toContain("f2738c3");
-    expect(page.textContent).toContain("5408018");
+    expect([...settingsPage.querySelectorAll("legend")].map((el) => el.textContent)).toEqual(["Leadership", "Team slots"]);
+    expect(settingsPage.querySelector('select[name="specsMode"]')).toBeNull();
+    expect(settingsPage.querySelector('input[name="specsFolder"]')).toBeNull();
+    expect(settingsPage.querySelector('select[name="specsVariant"]')).toBeNull();
+    expect(settingsPage.textContent).not.toContain("Specmint");
+    expect(settingsPage.textContent).not.toContain("Save specs");
+    expect(settingsPage.textContent).not.toContain("Edit specs defaults");
 
-    const checkbox = page.querySelector<HTMLInputElement>('input[type="checkbox"]');
-    const folderInput = page.querySelector<HTMLInputElement>('input[name="appSpecsFolder"]');
-    const tddHtmlRadio = page.querySelector<HTMLInputElement>('input[type="radio"][value="tdd-html"]');
-    await act(async () => {
-      checkbox?.click();
-    });
-    await act(async () => {
-      if (folderInput) {
-        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-        setter?.call(folderInput, "docs/specs");
-        folderInput.dispatchEvent(new Event("input", { bubbles: true }));
-      }
-      tddHtmlRadio?.click();
-    });
+    act(() => root?.unmount());
+    root = null;
+    document.body.replaceChildren();
 
-    const saveBtn = page.querySelector<HTMLButtonElement>('#settings-panel-specs button[type="submit"]');
-    expect(saveBtn?.textContent).toBe("Save defaults");
-    expect(saveBtn?.disabled).toBe(false);
-    await act(async () => {
-      saveBtn?.click();
-    });
-
-    expect(calls).toContainEqual({ call: "specsSet", on: true, folder: "docs/specs", variant: "tdd-html" });
-    expect(said).toContain("tdd-html in docs/specs");
-    expect(page.querySelector('#settings-panel-specs [role="status"]')?.textContent).toContain("tdd-html in docs/specs");
-    expect(saveBtn?.disabled).toBe(true);
+    const newProjectPage = await mount(
+      <NewProjectDialog bridge={bridge} onStarted={() => undefined} onClose={() => undefined} />,
+    );
+    expect([...newProjectPage.querySelectorAll("legend")].map((el) => el.textContent)).toEqual(["Leadership", "Team slots"]);
+    expect(newProjectPage.querySelector('select[name="specsMode"]')).toBeNull();
+    expect(newProjectPage.querySelector('input[name="specsFolder"]')).toBeNull();
+    expect(newProjectPage.querySelector('select[name="specsVariant"]')).toBeNull();
+    expect(newProjectPage.textContent).not.toContain("Specmint");
+    expect(calls.some((c) => c.call === "specsGet" || c.call === "projectSpecsSet")).toBe(false);
   });
 });
 
-describe("SpecsSection", () => {
-  it("saves per-project overrides via projectSpecsSet", async () => {
+describe("SpecsDialog", () => {
+  it("renders Native Specs, offers Import specs…, and browses Legacy .specs/ read-only without Specmint badges or CTAs", async () => {
+    const nativeSummary: NativeSpecSummary = {
+      slug: "auth-flow",
+      title: "Auth Flow",
+      status: "active",
+      priority: "high",
+      objective: "Host-stored native spec.",
+      progress: {
+        criteriaTotal: 1,
+        criteriaAccepted: 0,
+        criteriaRecheck: 0,
+        tasksTotal: 0,
+        tasksFinished: 0,
+        tasksActive: 0,
+        tasksCancelled: 0,
+      },
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_000_000,
+    };
+    const nativeDetail: NativeSpecView = {
+      ...nativeSummary,
+      bodyMd: "Native spec body.",
+      milestones: [],
+      criteria: [{ seq: 1, text: "Ships cleanly", accepted: false, updatedAtMs: 1_700_000_000_000 }],
+      linkedTasks: [],
+      linkedMemory: [],
+    };
+    const tree: SpecsTreeView = {
+      folder: ".specs",
+      effective: { on: true, folder: ".specs", variant: "core-html" },
+      exists: true,
+      truncated: false,
+      entries: [{ name: "registry.md", path: "registry.md", kind: "file", size: 42, entries: [] }],
+    };
     const calls: BoardCall[] = [];
     const bridge: Bridge = {
       onEvent: () => () => undefined,
       request: async (req): Promise<HostResponse> => {
         if (req.op !== "board") return { kind: "ok" };
         calls.push(req.call);
-        if (req.call.call === "specsGet") {
-          return { kind: "board", reply: { reply: "specsSettings", settings: bundledSettings(true, ".specs", "core") } };
+        if (req.call.call === "nativeSpecList") {
+          return { kind: "board", reply: { reply: "nativeSpecs", specs: [nativeSummary] } };
         }
-        if (req.call.call === "projectSpecsSet") {
+        if (req.call.call === "nativeSpecGet") {
+          return { kind: "board", reply: { reply: "nativeSpec", spec: nativeDetail } };
+        }
+        if (req.call.call === "nativeSpecImportPreview") {
           return {
             kind: "board",
             reply: {
-              reply: "projectSpecs",
-              project: { slug: "p", name: "Proj", dir: "/p", description: null, paused: false, specs: { on: true, variant: "core-html" } },
-              effective: { on: true, folder: ".specs", variant: "core-html" },
+              reply: "nativeSpecImportPreview",
+              preview: {
+                sourceLabel: ".specs",
+                specs: [],
+                unsupportedFiles: [],
+                warnings: [],
+                skippedPrivateHistory: true,
+                totalFilesScanned: 1,
+                valid: true,
+              },
+            },
+          };
+        }
+        if (req.call.call === "specsTree") {
+          return { kind: "board", reply: { reply: "specsTree", tree } };
+        }
+        if (req.call.call === "specsFile" && req.call.path === "registry.md") {
+          return {
+            kind: "board",
+            reply: {
+              reply: "specsFile",
+              file: { folder: ".specs", path: "registry.md", content: "# Legacy Registry", isHtml: false, size: 17, truncated: false },
             },
           };
         }
         return { kind: "ok" };
       },
     };
-    let saved = 0;
+
     const page = await mount(
-      <SpecsSection bridge={bridge} projectSlug="p" hasRunningCoordinator onSaved={() => (saved += 1)} />,
+      <SpecsDialog bridge={bridge} projectSlug="p" projectName="Proj" onClose={() => undefined} />,
     );
-    expect(page.textContent).toContain("Follow app default (on)");
 
-    const modeSelect = page.querySelector<HTMLSelectElement>('select[name="specsMode"]');
-    const variantSelect = page.querySelector<HTMLSelectElement>('select[name="specsVariant"]');
+    // Native Specs tab renders with Import specs…
+    expect(page.querySelector(".ns-detail-title")?.textContent).toBe("Auth Flow");
+    const nativeActions = [...page.querySelectorAll<HTMLButtonElement>(".specs-viewer-actions button")].map((b) => b.textContent);
+    expect(nativeActions).toEqual(["Import specs…", "Export all", "Refresh", "Close"]);
+
+    // Switch to Legacy .specs/ tab: read-only badge + Import specs…, no Specmint On/Off/variant or Project specs… CTA
+    const legacyTab = [...page.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((t) =>
+      t.textContent?.includes("Legacy .specs/"),
+    );
     await act(async () => {
-      if (modeSelect) {
-        modeSelect.value = "on";
-        modeSelect.dispatchEvent(new Event("change", { bubbles: true }));
-      }
-      if (variantSelect) {
-        variantSelect.value = "core-html";
-        variantSelect.dispatchEvent(new Event("change", { bubbles: true }));
-      }
+      legacyTab?.click();
     });
-    const saveBtn = page.querySelector<HTMLButtonElement>(".specs-save-row button");
+    await flush();
+
+    expect(page.querySelector(".specs-folder")?.textContent).toBe(".specs");
+    expect(page.querySelector(".specs-status-badge")?.textContent).toBe("Read-only");
+    expect(page.querySelector(".specs-status-badge")?.getAttribute("data-on")).toBeNull();
+    expect(page.textContent).not.toContain("On · core-html");
+    expect(page.textContent).not.toContain("Project specs…");
+    expect(page.textContent).toContain("Legacy Registry");
+
+    const legacyActions = [...page.querySelectorAll<HTMLButtonElement>(".specs-viewer-actions button")].map((b) => b.textContent);
+    expect(legacyActions).toEqual(["Import specs…", "Refresh", "Close"]);
+
+    // Clicking Import specs… from the Legacy .specs/ tab opens the import preview modal directly
+    const importBtn = page.querySelector<HTMLButtonElement>(".specs-viewer-actions button.ns-import-trigger");
     await act(async () => {
-      saveBtn?.click();
+      importBtn?.click();
     });
-    expect(calls).toContainEqual({ call: "projectSpecsSet", on: true, folder: null, variant: "core-html" });
-    expect(saved).toBe(1);
-    expect(page.textContent).toContain("Running coordinator notified.");
+    await flush();
+    expect(page.querySelector(".ns-import-modal")).not.toBeNull();
+    expect(calls).toContainEqual({
+      call: "nativeSpecImportPreview",
+      source: { kind: "legacyFolder", folder: ".specs" },
+      collision: "skipExisting",
+    });
+
+    // Archived projects hide Import specs… on both tabs
+    act(() => root?.unmount());
+    root = null;
+    document.body.replaceChildren();
+    const archivedPage = await mount(
+      <SpecsDialog bridge={bridge} projectSlug="p" projectName="Proj" archived onClose={() => undefined} />,
+    );
+    expect(archivedPage.querySelector(".ns-import-trigger")).toBeNull();
+    const archivedLegacyTab = [...archivedPage.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((t) =>
+      t.textContent?.includes("Legacy .specs/"),
+    );
+    await act(async () => {
+      archivedLegacyTab?.click();
+    });
+    await flush();
+    expect(archivedPage.querySelector(".ns-import-trigger")).toBeNull();
+    expect([...archivedPage.querySelectorAll<HTMLButtonElement>(".specs-viewer-actions button")].map((b) => b.textContent)).toEqual([
+      "Refresh",
+      "Close",
+    ]);
   });
-});
 
-describe("SpecsDialog", () => {
-  it("auto-selects registry.md and switches to sandboxed iframe for SPEC.html", async () => {
+  it("auto-selects registry.md and switches to sandboxed iframe for SPEC.html in read-only legacy viewer", async () => {
     const tree: SpecsTreeView = {
       folder: ".specs",
       effective: { on: true, folder: ".specs", variant: "core-html" },
@@ -221,16 +341,12 @@ describe("SpecsDialog", () => {
       },
     };
     const page = await mount(
-      <SpecsDialog
-        bridge={bridge}
-        projectSlug="p"
-        projectName="Proj"
-        onOpenProjectSettings={() => undefined}
-        onClose={() => undefined}
-      />,
+      <SpecsDialog bridge={bridge} projectSlug="p" projectName="Proj" onClose={() => undefined} />,
     );
     expect(page.querySelector(".specs-folder")?.textContent).toBe(".specs");
-    expect(page.querySelector(".specs-status-badge")?.textContent).toBe("On · core-html");
+    expect(page.querySelector(".specs-status-badge")?.textContent).toBe("Read-only");
+    expect(page.textContent).not.toContain("On · core-html");
+    expect(page.textContent).not.toContain("Project specs…");
     expect(page.querySelector(".spec-markdown a.md-link")?.getAttribute("href")).toBe("https://example.com/");
 
     const htmlBtn = [...page.querySelectorAll<HTMLButtonElement>("button.tree-file")].find((b) =>
@@ -239,6 +355,7 @@ describe("SpecsDialog", () => {
     await act(async () => {
       htmlBtn?.click();
     });
+    await flush();
     const iframe = page.querySelector<HTMLIFrameElement>("iframe.specs-html-frame");
     expect(iframe).not.toBeNull();
     expect(iframe?.getAttribute("sandbox")).toBe("allow-scripts");
@@ -248,5 +365,36 @@ describe("SpecsDialog", () => {
       page.querySelector<HTMLButtonElement>(".specs-mode-btn")?.click();
     });
     expect(page.querySelector("pre.specs-plain")?.textContent).toContain("Raw Auth");
+  });
+
+  it("shows clean Native Specs empty-state guidance without Specmint On/Off or Project specs CTAs", async () => {
+    const emptyTree: SpecsTreeView = {
+      folder: ".specs",
+      effective: { on: false, folder: ".specs", variant: "core" },
+      exists: false,
+      truncated: false,
+      entries: [],
+    };
+    const bridge: Bridge = {
+      onEvent: () => () => undefined,
+      request: async (req): Promise<HostResponse> => {
+        if (req.op === "board" && req.call.call === "specsTree") {
+          return { kind: "board", reply: { reply: "specsTree", tree: emptyTree } };
+        }
+        return { kind: "ok" };
+      },
+    };
+
+    const page = await mount(
+      <SpecsDialog bridge={bridge} projectSlug="p" projectName="Proj" onClose={() => undefined} />,
+    );
+    expect(page.querySelector(".specs-status-badge")?.textContent).toBe("Read-only");
+    expect(page.querySelector(".specs-empty")?.textContent).toContain("Native Specs are always available");
+    expect(page.querySelector(".specs-empty")?.textContent).toContain("no setup required");
+    expect(page.querySelector(".specs-empty")?.textContent).toContain("Import specs…");
+    expect(page.textContent).not.toContain("Specmint");
+    expect(page.textContent).not.toContain("Turn it on in Project specs");
+    expect(page.textContent).not.toContain("Specs defaults");
+    expect(page.textContent).not.toContain("Project specs…");
   });
 });

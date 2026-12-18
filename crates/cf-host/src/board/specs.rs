@@ -1,12 +1,15 @@
-//! Native Specs `BoardCall::NativeSpec*` handler seam (`[NS-01]..[NS-04]` — Stream B seam).
+//! Native Specs `BoardCall::NativeSpec*` handler seam (`[NS-01]..[NS-05]` — Stream B seam).
 //!
 //! `board/dispatch.rs` delegates every `BoardCall::NativeSpec*` variant here so Stream B owns
 //! all Native Specs host logic without touching `dispatch.rs` or Stream A files.
 
+use std::path::Path;
+
+use cf_engine::board::specs::SpecImportFiles;
 use cf_engine::{BoardError, Caller, NativeSpecCreateInput, NativeSpecUpdateInput};
 use cf_ledger::Project;
 use cf_proto::memory::parse_memory_label;
-use cf_proto::{BoardCall, BoardReply};
+use cf_proto::{BoardCall, BoardReply, SpecImportSource};
 
 use super::BoardRuntime;
 
@@ -33,17 +36,15 @@ impl BoardRuntime {
                     board.ledger().read_snapshot(|| board.native_spec_export(caller, project, slug.as_deref()))?;
                 Ok(BoardReply::NativeSpecExport { bundle })
             }
-            BoardCall::NativeSpecImportPreview { .. } | BoardCall::NativeSpecImportApply { .. } => {
-                match caller {
-                    Caller::Person => {}
-                    Caller::Member(member) if member.role.coordinates() => {}
-                    Caller::Member(_) => {
-                        return Err(BoardError::NotAllowed(
-                            "only the owner, Chief, or a Lead may preview or apply native spec imports".to_owned(),
-                        ));
-                    }
-                }
-                Err(BoardError::Refused("native spec import not implemented yet".to_owned()))
+            BoardCall::NativeSpecImportPreview { source, collision, slugs } => {
+                let load = |live: &Project| self.spec_import_files(live, source);
+                let preview = board.native_spec_import_preview(caller, project, load, collision, &slugs)?;
+                Ok(BoardReply::NativeSpecImportPreview { preview })
+            }
+            BoardCall::NativeSpecImportApply { source, collision, slugs } => {
+                let load = |live: &Project| self.spec_import_files(live, source);
+                let result = board.native_spec_import_apply(caller, project, load, collision, &slugs)?;
+                Ok(BoardReply::NativeSpecImportApply { result })
             }
             BoardCall::NativeSpecCreate { slug, title, priority, objective, body_md, milestones, criteria } => {
                 let spec = board.native_spec_create(
@@ -117,6 +118,21 @@ impl BoardRuntime {
         }
     }
 
+    /// What an import of `source` into `project` reads: the uploaded bundle as it is, or the
+    /// project's legacy specs folder (`folder`, else the one its settings name), read-only.
+    fn spec_import_files(&self, project: &Project, source: SpecImportSource) -> Result<SpecImportFiles, BoardError> {
+        match source {
+            SpecImportSource::PortableBundle { files } => Ok(SpecImportFiles::portable(files)),
+            SpecImportSource::LegacyFolder { folder } => {
+                let folder = match folder {
+                    Some(folder) => folder,
+                    None => project.effective_specs(&self.board.ledger().app_specs()?).folder,
+                };
+                crate::specs::scan_legacy_specs(Path::new(&project.dir), &folder).map_err(BoardError::Refused)
+            }
+        }
+    }
+
     /// The record an `M-<n>` handle names. A malformed handle is refused without repeating it.
     fn memory_seq(handle: &str) -> Result<i64, BoardError> {
         parse_memory_label(handle)
@@ -132,13 +148,14 @@ mod tests {
     use cf_engine::{Telling, Way};
     use cf_proto::{
         BrowserAction, BrowserDiagnosticKind, BrowserTarget, MemberRole, NativeSpecPriority, NativeSpecStatus,
-        SpecCriterionInput, TaskState,
+        SpecCriterionInput, SpecExportFile, SpecImportCollisionPolicy, TaskState,
     };
     use uuid::Uuid;
 
     use super::super::tests::{dummy_live_pane, file_runtime_at, make_runtime_with, member_on, project_of};
     use super::super::{PaneKey, GRANT_PREFIX};
     use super::*;
+    use crate::specs::tests::{legacy_fixture, tree_sha256};
 
     const TEST_NOW: u64 = 1_000_000;
 
@@ -648,5 +665,224 @@ mod tests {
         assert_eq!(spec.criteria[0].text, "Neutral requirement");
         assert!(!spec.criteria[0].accepted);
         assert_eq!(spec.criteria[0].accepted_by, None);
+    }
+
+    fn import_preview(source: SpecImportSource, slugs: &[&str]) -> BoardCall {
+        BoardCall::NativeSpecImportPreview {
+            source,
+            collision: SpecImportCollisionPolicy::SkipExisting,
+            slugs: slugs.iter().map(|slug| (*slug).to_owned()).collect(),
+        }
+    }
+
+    fn import_apply(source: SpecImportSource, collision: SpecImportCollisionPolicy) -> BoardCall {
+        BoardCall::NativeSpecImportApply { source, collision, slugs: Vec::new() }
+    }
+
+    fn previewed(reply: Result<BoardReply, BoardError>) -> cf_proto::SpecImportPreview {
+        match reply {
+            Ok(BoardReply::NativeSpecImportPreview { preview }) => preview,
+            other => panic!("expected an import preview, got {other:?}"),
+        }
+    }
+
+    fn applied(reply: Result<BoardReply, BoardError>) -> cf_proto::SpecImportResult {
+        match reply {
+            Ok(BoardReply::NativeSpecImportApply { result }) => result,
+            other => panic!("expected an import result, got {other:?}"),
+        }
+    }
+
+    /// `[NS-05]`: two projects in one folder each preview and import its untouched `.specs/`
+    /// into their own specs; an `op_id` replays its import; a change in one project stays there.
+    #[tokio::test]
+    async fn projects_sharing_a_folder_import_its_untouched_legacy_specs_apart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(TEST_NOW)), vec![Arc::new(cf_harness::Claude)]);
+        let alpha = project_of(&rt, tmp.path(), "alpha");
+        let beta = rt.board.ledger().project_add("beta", "beta", &alpha.dir, 1).unwrap();
+        let folder = std::path::Path::new(&alpha.dir);
+        legacy_fixture(&folder.join(".specs"));
+        let untouched = tree_sha256(folder);
+        let person = |project: &Project, op: Option<&str>, call| rt.handle(None, Some(&project.slug), None, op, call);
+        let legacy = || SpecImportSource::LegacyFolder { folder: None };
+        let skip = SpecImportCollisionPolicy::SkipExisting;
+
+        let preview = previewed(person(&alpha, None, import_preview(legacy(), &[])));
+        assert!(preview.valid && preview.skipped_private_history);
+        assert_eq!(preview.source_label, "legacy folder .specs");
+        let rows: Vec<_> =
+            preview.specs.iter().map(|spec| (spec.slug.as_str(), spec.status, spec.already_exists)).collect();
+        assert_eq!(rows, [("auth", NativeSpecStatus::Active, false), ("billing", NativeSpecStatus::Paused, false)]);
+        assert_eq!(preview.specs[0].related_files, ["auth/archive/2026-12-01.md", "auth/research.md"]);
+        assert!(preview.specs[0].warnings.iter().any(|w| w.starts_with("1 acceptance criterion was checked")));
+        let unsupported: Vec<_> = preview.unsupported_files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(
+            unsupported,
+            ["assets/spec-runtime.js", "assets/spec-styles.css", "auth/SPEC.html", "billing/chart.png"]
+        );
+        assert_eq!(preview.total_files_scanned, 9, ".DS_Store is passed over");
+        assert!(rt.board.ledger().specs_list(alpha.id, None).unwrap().is_empty(), "a preview stores nothing");
+
+        let apply = import_apply(legacy(), skip);
+        let first = person(&alpha, Some("op-import"), apply.clone()).unwrap();
+        assert_eq!(
+            person(&alpha, Some("op-import"), apply.clone()).unwrap(),
+            first,
+            "the same op_id replays its reply"
+        );
+        let result = applied(Ok(first));
+        assert_eq!(result.imported_slugs, ["auth", "billing"]);
+        assert_eq!(result.unsupported_files.len(), 4);
+        assert_eq!(applied(person(&alpha, Some("op-import-again"), apply.clone())).skipped_slugs, ["auth", "billing"]);
+        assert_eq!(rt.board.ledger().specs_list(alpha.id, None).unwrap().len(), 2);
+
+        let explicit = SpecImportSource::LegacyFolder { folder: Some(".specs".into()) };
+        let preview = previewed(person(&beta, None, import_preview(explicit.clone(), &["auth"])));
+        assert_eq!(
+            preview.specs.iter().map(|s| (s.slug.as_str(), s.already_exists)).collect::<Vec<_>>(),
+            [("auth", false)]
+        );
+        assert_eq!(
+            applied(person(&beta, Some("op-import-beta"), import_apply(explicit, skip))).imported_slugs,
+            ["auth", "billing"]
+        );
+
+        person(
+            &alpha,
+            Some("op-pause"),
+            BoardCall::NativeSpecSetStatus { slug: "auth".into(), status: NativeSpecStatus::Paused },
+        )
+        .unwrap();
+        let get = |project: &Project| match person(project, None, BoardCall::NativeSpecGet { slug: "auth".into() }) {
+            Ok(BoardReply::NativeSpec { spec }) => spec,
+            other => panic!("expected a spec, got {other:?}"),
+        };
+        let (in_alpha, in_beta) = (get(&alpha), get(&beta));
+        assert_eq!((in_alpha.status, in_beta.status), (NativeSpecStatus::Paused, NativeSpecStatus::Active));
+        assert_eq!((&in_alpha.body_md, &in_alpha.criteria), (&in_beta.body_md, &in_beta.criteria));
+        assert!(
+            in_beta.body_md.contains("See [research](./research.md).") && in_beta.body_md.contains("### research.md")
+        );
+        assert!(in_beta.criteria.iter().all(|c| !c.accepted && !c.needs_recheck));
+        assert_eq!(tree_sha256(folder), untouched, "preview and import leave every byte of the folder as it was");
+    }
+
+    /// `[NS-05]`: the person, the Chief and a Lead may import; Counsel, a worker and a `--blind`
+    /// task may not; a folder outside the project, an empty source and an archived project are
+    /// refused.
+    #[tokio::test]
+    async fn import_is_for_the_person_the_chief_and_a_lead_and_refused_where_it_cannot_apply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = make_runtime_with(
+            tmp.path(),
+            Arc::new(ManualClock::at(TEST_NOW)),
+            vec![Arc::new(cf_harness::Claude), Arc::new(cf_harness::Codex)],
+        );
+        let project = project_of(&rt, tmp.path(), "gate");
+        let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "claude", None, None);
+        let lead = member_on(&rt, &project, "lead1", MemberRole::Lead, "claude", None, None);
+        let counsel = member_on(&rt, &project, "counsel", MemberRole::Counsel, "claude", None, None);
+        let worker = member_on(&rt, &project, "w1", MemberRole::Worker, "codex", None, None);
+        let reviewer = member_on(&rt, &project, "r1", MemberRole::Reviewer, "codex", None, None);
+        let blind_task = rt.board.ledger().task_add_with_blind(project.id, "Blind", "b", true, TEST_NOW).unwrap();
+        rt.board.ledger().task_set_assignee(blind_task.id, Some(reviewer.id), TEST_NOW).unwrap();
+        rt.board.ledger().task_set_state(blind_task.id, TaskState::Working, TEST_NOW).unwrap();
+        let grants = [
+            grant_live(&rt, &chief, None, "chief"),
+            grant_live(&rt, &lead, None, "lead"),
+            grant_live(&rt, &counsel, None, "counsel"),
+            grant_live(&rt, &worker, None, "worker"),
+            grant_live(&rt, &reviewer, Some(blind_task.id), "blind"),
+        ];
+        let [chief_grant, lead_grant, counsel_grant, worker_grant, blind_grant] = &grants;
+        let legacy = || SpecImportSource::LegacyFolder { folder: None };
+        let bundle = || SpecImportSource::PortableBundle {
+            files: vec![SpecExportFile { path: "gate/SPEC.md".into(), content: "# Gate".into() }],
+        };
+        let skip = SpecImportCollisionPolicy::SkipExisting;
+        let member = |grant: &str, call| rt.handle(Some(grant), None, None, None, call);
+        let person = |op: Option<&str>, call| rt.handle(None, Some(&project.slug), None, op, call);
+
+        for grant in [counsel_grant, worker_grant, blind_grant] {
+            for call in [import_preview(bundle(), &[]), import_apply(bundle(), skip)] {
+                assert!(matches!(member(grant, call), Err(BoardError::NotAllowed(_))), "{grant} must be denied");
+            }
+        }
+        assert!(rt.board.ledger().specs_list(project.id, None).unwrap().is_empty());
+
+        // The Chief and a Lead preview; with no `.specs/` yet, the preview says so and nothing applies.
+        for grant in [chief_grant, lead_grant] {
+            let preview = previewed(member(grant, import_preview(legacy(), &[])));
+            assert!(!preview.valid && preview.specs.is_empty() && preview.skipped_private_history);
+            assert_eq!(preview.warnings, ["legacy specs folder does not exist"]);
+        }
+        let nothing = member(chief_grant, import_apply(legacy(), skip)).unwrap_err();
+        assert_eq!(
+            nothing.to_string(),
+            BoardError::Refused("nothing to import: legacy specs folder does not exist".into()).to_string()
+        );
+        assert!(
+            matches!(member(lead_grant, import_apply(bundle(), skip)), Err(BoardError::NotAllowed(_))),
+            "a Lead without a feature"
+        );
+        assert_eq!(applied(member(chief_grant, import_apply(bundle(), skip))).imported_slugs, ["gate"]);
+
+        for folder in ["../outside", "con", "docs\\specs"] {
+            let source = SpecImportSource::LegacyFolder { folder: Some(folder.into()) };
+            assert!(matches!(person(None, import_preview(source, &[])), Err(BoardError::Refused(_))), "{folder}");
+        }
+        assert!(matches!(person(None, import_preview(bundle(), &["other"])), Err(BoardError::Refused(_))));
+
+        rt.board.ledger().project_set_archived(project.id, Some(TEST_NOW + 1)).unwrap();
+        assert!(previewed(person(None, import_preview(bundle(), &[]))).specs[0].already_exists);
+        assert!(matches!(person(Some("op-archived"), import_apply(bundle(), skip)), Err(BoardError::Refused(_))));
+    }
+
+    /// `[NS-05]` with `m-4662` #1 through the host: an overwriting import that pauses a spec holds
+    /// its given task from delivery, and one that makes it active again releases the task and
+    /// wakes delivery.
+    #[tokio::test]
+    async fn an_overwriting_import_holds_and_releases_a_spec_s_tasks_through_delivery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(TEST_NOW)), vec![Arc::new(cf_harness::Claude)]);
+        let project = project_of(&rt, tmp.path(), "overwrite");
+        let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "claude", None, None);
+        let worker = member_on(&rt, &project, "w1", MemberRole::Worker, "claude", None, None);
+        let person = |call: BoardCall| rt.handle(None, Some(&project.slug), None, None, call);
+        let bundle = |status: &str| SpecImportSource::PortableBundle {
+            files: vec![SpecExportFile {
+                path: "held/SPEC.md".into(),
+                content: format!("---\nid: held\nstatus: {status}\n---\n# Held\n"),
+            }],
+        };
+        let overwrite = SpecImportCollisionPolicy::OverwriteExisting;
+        let woken = || {
+            let mut notified = std::pin::pin!(rt.wake.notified());
+            notified.as_mut().enable()
+        };
+
+        assert_eq!(
+            applied(person(import_apply(bundle("active"), SpecImportCollisionPolicy::SkipExisting))).imported_slugs,
+            ["held"]
+        );
+        let task = rt.board.task_new_given(&Caller::Member(chief), &project, "Build", "Build it.", "w1").unwrap();
+        let key = PaneKey { member: worker.id, task: Some(task.id) };
+        person(BoardCall::NativeSpecLinkTask { slug: "held".into(), task_id: cf_proto::board::task_label(task.id) })
+            .unwrap();
+        let state = || rt.board.ledger().task(task.id).unwrap().unwrap().state;
+        assert!(rt.next_unread(key).is_some());
+
+        assert_eq!(applied(person(import_apply(bundle("paused"), overwrite))).overwritten_slugs, ["held"]);
+        assert_eq!(state(), TaskState::Lined);
+        assert_eq!(rt.next_unread(key), None);
+        rt.deliver();
+        assert!(rt.slots().get(&key).is_none_or(|slot| slot.live.is_none()), "nothing is started for it");
+        woken();
+
+        assert_eq!(applied(person(import_apply(bundle("active"), overwrite))).overwritten_slugs, ["held"]);
+        assert!(woken(), "the release wakes delivery");
+        assert_eq!(state(), TaskState::Queued);
+        assert!(rt.next_unread(key).is_some(), "the delivery pass has it to bring");
     }
 }

@@ -1,15 +1,15 @@
 // @vitest-environment jsdom
 // Settings (the gear, GR-08/GR-09): reachable with no project open, keyed by machine and
 // connection, says which host it edits, and holds Global rules (ten blocks, one editor,
-// one Save of what changed) beside Specs defaults.
+// one Save of what changed) beside Capabilities.
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
-import type { AppSpecs } from "../bindings/AppSpecs";
 import type { BoardCall } from "../bindings/BoardCall";
 import type { GlobalRules } from "../bindings/GlobalRules";
 import type { GlobalRulesView } from "../bindings/GlobalRulesView";
+import type { HostCapabilitiesView } from "../bindings/HostCapabilitiesView";
 import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
 import type { RoleRulesArchive } from "../bindings/RoleRulesArchive";
@@ -90,15 +90,15 @@ const hostWith = (...capabilities: string[]): HostIdentityInfo => ({
   pathSep: "/",
   capabilities,
 });
-const NEW_HOST = hostWith("fs-browse", "global-rules");
+const NEW_HOST = hostWith("fs-browse", "global-rules", "host-capabilities");
 const OLD_HOST = hostWith("fs-browse");
 
 /**
  * A host that keeps global rules as the real one does (a patch on what it holds, empty blocks
- * left out) and specs defaults as the real one does (all three settings at each save). It can
- * be slow to answer a call (`hold`), refuse one (`refuseNext`), and be changed by another
- * client meanwhile (`specs`, `put`). Given `builtIn`, it tells its own built-in instructions with
- * the rules, at a read and at a save, as a host that has them does; without, it leaves them out.
+ * left out) and minimal host capabilities for cross-section switching tests. It can be slow to
+ * answer a call (`hold`) or refuse one (`refuseNext`). Given `builtIn`, it tells its own built-in
+ * instructions with the rules, at a read and at a save, as a host that has them does; without, it
+ * leaves them out.
  *
  * Given `archive`, it also tells the backup of earlier Architect / Advisor rules that a one-time
  * legacy transition left on the host (`architectArchive`): on the wire, and no part of the window.
@@ -117,18 +117,36 @@ function rulesHost(
     ...(opts.archive ? { architectArchive: opts.archive } : {}),
   });
   const told = (): HostResponse => ({ kind: "board", reply: { reply: "globalRules", settings: view(), ...(opts.notified ? { notified: opts.notified } : {}) } });
-  let specs: AppSpecs = { on: false, folder: null, variant: null };
-  let refuseReads = opts.refuseReads ?? 0;
-  const held = new Map<BoardCall["call"], Promise<void>>();
-  const refusals = new Map<BoardCall["call"], string>();
-  const specsAnswer = (): HostResponse => ({
-    kind: "board",
-    reply: {
-      reply: "specsSettings",
-      settings: { app: specs, applied: { on: specs.on, folder: specs.folder ?? ".specs", variant: specs.variant ?? "core" }, specmint: { version: "3.0.1", variants: [] } },
-    },
+  let capabilities: HostCapabilitiesView["settings"] = { browserUse: "native", computerUse: "native", revision: 0 };
+  const capabilitiesView = (): HostCapabilitiesView => ({
+    settings: capabilities,
+    rows: [],
+    hostPlatform: "macos/aarch64",
+    isHeadless: false,
+    authBrowserSupported: true,
   });
+  let refuseReads = opts.refuseReads ?? 0;
+  const held = new Map<BoardCall["call"] | "hostCapabilitiesSet", Promise<void>>();
+  const refusals = new Map<BoardCall["call"] | "hostCapabilitiesSet", string>();
   const request = async (req: HostRequest): Promise<HostResponse> => {
+    if (req.op === "hostCapabilitiesGet") {
+      return { kind: "hostCapabilities", view: capabilitiesView() };
+    }
+    if (req.op === "hostCapabilitiesSet") {
+      const gate = held.get("hostCapabilitiesSet");
+      if (gate) await gate;
+      const why = refusals.get("hostCapabilitiesSet");
+      if (why !== undefined) {
+        refusals.delete("hostCapabilitiesSet");
+        return { kind: "error", code: "refused", message: why };
+      }
+      capabilities = {
+        browserUse: req.browser_use ?? capabilities.browserUse,
+        computerUse: req.computer_use ?? capabilities.computerUse,
+        revision: capabilities.revision + 1,
+      };
+      return { kind: "hostCapabilities", view: capabilitiesView() };
+    }
     if (req.op !== "board") return { kind: "ok" };
     const call = req.call;
     calls.push(call);
@@ -153,11 +171,6 @@ function rulesHost(
       rules = { all: call.all ?? rules.all, roles: [...roles].filter(([, text]) => text !== "").map(([role, text]) => ({ role, text })) };
       return told();
     }
-    if (call.call === "specsGet") return specsAnswer();
-    if (call.call === "specsSet") {
-      specs = { on: call.on, folder: call.folder ?? null, variant: call.variant ?? null };
-      return specsAnswer();
-    }
     if (call.call === "projectList") return { kind: "board", reply: { reply: "projects", projects: [] } };
     return { kind: "ok" };
   };
@@ -172,10 +185,10 @@ function rulesHost(
     sent: (kind: BoardCall["call"]) => calls.filter((call) => call.call === kind),
     /** What the host holds now. */
     rules: () => rules,
-    /** What the host holds as specs defaults, after a change by another client if one is given. */
-    specs: (change: Partial<AppSpecs> = {}) => (specs = { ...specs, ...change }),
+    /** What the host holds as capability choices now. */
+    capabilities: () => capabilities,
     /** Holds back the host's answers to this call (sent, not applied) until the returned function is called. */
-    hold: (kind: BoardCall["call"]) => {
+    hold: (kind: BoardCall["call"] | "hostCapabilitiesSet") => {
       let letGo = () => undefined as void;
       held.set(
         kind,
@@ -189,7 +202,7 @@ function rulesHost(
       return () => letGo();
     },
     /** The host refuses this call the next time it comes. */
-    refuseNext: (kind: BoardCall["call"], why: string) => void refusals.set(kind, why),
+    refuseNext: (kind: BoardCall["call"] | "hostCapabilitiesSet", why: string) => void refusals.set(kind, why),
   };
 }
 
@@ -205,27 +218,17 @@ async function press(target: HTMLElement | null | undefined): Promise<void> {
   });
 }
 
-/** Lets the host's answers land, however many turns one takes: a save of specs defaults is a read and a write. */
+/** Lets the host's answers land. */
 async function settle(): Promise<void> {
   await act(async () => {
     await new Promise((done) => setTimeout(done, 0));
   });
 }
 
-const specsTab = (page: ParentNode) => page.querySelector<HTMLButtonElement>("#settings-tab-specs");
+const capabilitiesTab = (page: ParentNode) => page.querySelector<HTMLButtonElement>("#settings-tab-capabilities");
 const rulesTab = (page: ParentNode) => page.querySelector<HTMLButtonElement>("#settings-tab-rules");
-const specsOn = (page: ParentNode) => page.querySelector<HTMLInputElement>('#settings-panel-specs input[type="checkbox"]');
-const specsFolder = (page: ParentNode) => page.querySelector<HTMLInputElement>('#settings-panel-specs input[name="appSpecsFolder"]');
-
-async function fill(input: HTMLInputElement | null | undefined, text: string): Promise<void> {
-  expect(input).toBeTruthy();
-  await act(async () => {
-    if (input) {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, text);
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    }
-  });
-}
+const capabilityOption = (page: ParentNode, kind: "browserUse" | "computerUse", mode: "native" | "consensflow") =>
+  page.querySelector<HTMLInputElement>(`.capability-choice[data-capability="${kind}"] input[value="${mode}"]`);
 
 async function type(page: ParentNode, text: string): Promise<void> {
   const area = editor(page);
@@ -413,7 +416,9 @@ describe("AppSettingsDialog", () => {
     expect(page.querySelector(".settings-host")?.textContent).toBe("Host: Local");
     expect(page.querySelector(".settings-host")?.getAttribute("data-remote")).toBeNull();
     expect(page.querySelector(".settings-head")?.textContent).toContain("Do not store secrets or tokens here");
-    expect([...page.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual(["Global rules", "Specs defaults", "Capabilities"]);
+    expect([...page.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual(["Global rules", "Capabilities"]);
+    expect(page.querySelector("#settings-tab-specs")).toBeNull();
+    expect(page.querySelector("#settings-panel-specs")).toBeNull();
     expect(page.querySelector("#settings-tab-rules")?.getAttribute("aria-selected")).toBe("true");
 
     await show(<AppSettingsDialog key="zeewin2:2" bridge={host.bridge} hostLabel="Windows Box" isRemote host={NEW_HOST} onClose={() => undefined} />);
@@ -547,10 +552,10 @@ describe("AppSettingsDialog", () => {
     await type(page, "C\n\n");
 
     // Nothing typed went with the block that was left, or with a look at the other section.
-    await press(page.querySelector<HTMLButtonElement>("#settings-tab-specs"));
+    await press(capabilitiesTab(page));
     expect(page.querySelector<HTMLElement>("#settings-panel-rules")?.hidden).toBe(true);
     expect(page.querySelector("#settings-tab-rules")?.textContent).toBe("Global rules2 unsaved");
-    await press(page.querySelector<HTMLButtonElement>("#settings-tab-rules"));
+    await press(rulesTab(page));
     await press(entry(page, "lead"));
     expect(editor(page)?.value).toBe("L rules  \n");
     const edited = [...page.querySelectorAll<HTMLElement>('.rules-entry[data-dirty="true"]')].map((one) => one.dataset.key);
@@ -619,30 +624,34 @@ describe("AppSettingsDialog", () => {
     expect(button(page, "Save")?.disabled).toBe(false);
   });
 
-  it("on a host too old for global rules, says so and asks it nothing, while Specs defaults work", async () => {
+  it("on a host too old for global rules, says so and asks it nothing, while Capabilities still opens cleanly", async () => {
     const host = rulesHost({ all: "A", roles: [] });
     let opened = 0;
     const page = await mount(
-      <AppSettingsDialog bridge={host.bridge} hostLabel="Old Box" isRemote host={OLD_HOST} onOpenMachineSettings={() => (opened += 1)} onClose={() => undefined} />,
+      <AppSettingsDialog
+        bridge={host.bridge}
+        hostLabel="Old Box"
+        isRemote
+        host={hostWith("fs-browse", "host-capabilities")}
+        onOpenMachineSettings={() => (opened += 1)}
+        onClose={() => undefined}
+      />,
     );
     const rulesPanel = page.querySelector<HTMLElement>("#settings-panel-rules");
     expect(rulesPanel?.textContent).toContain("This host is too old for global rules");
     expect(rulesPanel?.textContent).toContain("The host on Old Box does not know global rules yet. Update it");
+    expect(rulesPanel?.textContent).not.toContain("Specs defaults");
     expect(page.querySelector(".rules-rail")).toBeNull();
     expect(editor(page)).toBeNull();
     expect(host.reads()).toBe(0);
     await press(button(page, "Machine settings…"));
     expect(opened).toBe(1);
 
-    // The other section is the same as on any host.
-    await press(page.querySelector<HTMLButtonElement>("#settings-tab-specs"));
+    // Capabilities works as on any host that supports it; no Specmint controls exist.
+    await press(capabilitiesTab(page));
     await settle();
-    expect(page.querySelector<HTMLElement>("#settings-panel-specs")?.hidden).toBe(false);
-    expect(host.calls).toContainEqual({ call: "specsGet" });
-    await press(page.querySelector<HTMLInputElement>('#settings-panel-specs input[type="checkbox"]'));
-    await press(button(page, "Save defaults"));
-    await settle();
-    expect(host.calls).toContainEqual({ call: "specsSet", on: true, folder: null, variant: "core" });
+    expect(page.querySelector<HTMLElement>("#settings-panel-capabilities")?.hidden).toBe(false);
+    expect(host.sent("specsGet")).toEqual([]);
     expect(host.reads()).toBe(0);
     expect(host.sets()).toEqual([]);
   });
@@ -679,7 +688,6 @@ describe("AppSettingsDialog", () => {
     expect(editor(page)).toBeNull();
     expect(entry(page, "all")?.disabled).toBe(true);
     expect(button(page, "Save")?.disabled).toBe(true);
-    // Specs defaults are not read behind it: only when they are shown.
     expect(host.calls).not.toContainEqual({ call: "specsGet" });
 
     await press(button(page, "Try again"));
@@ -765,82 +773,47 @@ describe("AppSettingsDialog", () => {
     expect(page.querySelector(".settings-leave")).toBeNull();
   });
 
-  it("reads Specs defaults when they are first shown, so a folder edit cannot turn off what another client turned on", async () => {
+  it("retires the Specs defaults tab and navigates cleanly between Global rules and Capabilities via keyboard", async () => {
     const host = rulesHost({ all: "A", roles: [] });
     const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => undefined} />);
     await settle();
-    // Open on Global rules, with specs off: Specs defaults are neither drawn nor read behind it.
+
+    const tabs = [...page.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+    expect(tabs.map((tab) => [tab.textContent, tab.getAttribute("aria-controls")])).toEqual([
+      ["Global rules", "settings-panel-rules"],
+      ["Capabilities", "settings-panel-capabilities"],
+    ]);
+    expect(page.querySelector("#settings-tab-specs")).toBeNull();
+    expect(page.querySelector("#settings-panel-specs")).toBeNull();
+    expect(page.querySelector('input[name="appSpecsFolder"]')).toBeNull();
+    expect(page.querySelector('input[name="appSpecsVariant"]')).toBeNull();
+    expect(page.textContent).not.toContain("Specs defaults");
+    expect(page.textContent).not.toContain("Specmint");
     expect(host.sent("specsGet")).toEqual([]);
-    expect(specsFolder(page)).toBeNull();
 
-    // A second client turns specs on.
-    host.specs({ on: true });
-    await press(specsTab(page));
+    const tablist = page.querySelector<HTMLDivElement>('[role="tablist"]')!;
+    await act(async () => {
+      tablist.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    });
     await settle();
-    expect(host.sent("specsGet").length).toBe(1);
-    expect(specsOn(page)?.checked).toBe(true);
+    expect(capabilitiesTab(page)?.getAttribute("aria-selected")).toBe("true");
+    expect(page.querySelector<HTMLElement>("#settings-panel-capabilities")?.hidden).toBe(false);
 
-    // On this first visit, only the folder is changed.
-    await fill(specsFolder(page), "docs/specs");
-    await press(button(page, "Save defaults"));
-    await settle();
-    expect(host.sent("specsSet")).toEqual([{ call: "specsSet", on: true, folder: "docs/specs", variant: "core" }]);
-    expect(host.specs().on).toBe(true);
-  });
+    await act(async () => {
+      tablist.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+    });
+    expect(rulesTab(page)?.getAttribute("aria-selected")).toBe("true");
+    expect(page.querySelector<HTMLElement>("#settings-panel-rules")?.hidden).toBe(false);
 
-  it("saves back only what was changed in Specs defaults: the rest goes as the host holds it at the save", async () => {
-    const host = rulesHost({ all: "A", roles: [] });
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} initialSection="specs" onClose={() => undefined} />);
-    await settle();
-    expect(specsOn(page)?.checked).toBe(false);
-    await fill(specsFolder(page), "docs/specs");
+    await act(async () => {
+      tablist.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+    });
+    expect(capabilitiesTab(page)?.getAttribute("aria-selected")).toBe("true");
 
-    // A look at Global rules and back keeps the draft, while a second client turns specs on
-    // and picks another variant. The section still shows what it read when it was opened.
-    await press(rulesTab(page));
-    host.specs({ on: true, variant: "tdd" });
-    await press(specsTab(page));
-    await settle();
-    expect(specsFolder(page)?.value).toBe("docs/specs");
-    expect(specsOn(page)?.checked).toBe(false);
-
-    await press(button(page, "Save defaults"));
-    await settle();
-    expect(host.sent("specsSet")).toEqual([{ call: "specsSet", on: true, folder: "docs/specs", variant: "tdd" }]);
-    // The form now shows what the host holds, and none of it counts as an edit.
-    expect(specsOn(page)?.checked).toBe(true);
-    expect(specsFolder(page)?.value).toBe("docs/specs");
-    expect(page.querySelector('#settings-panel-specs [role="status"]')?.textContent).toBe("App default specs saved: on (tdd in docs/specs).");
-    expect(button(page, "Save defaults")?.disabled).toBe(true);
-
-    // What the person does change is sent as they set it.
-    await press(specsOn(page));
-    await press(button(page, "Save defaults"));
-    await settle();
-    expect(host.sent("specsSet")[1]).toEqual({ call: "specsSet", on: false, folder: "docs/specs", variant: "tdd" });
-  });
-
-  it("after a refused Specs defaults save, still counts only the person's changes as edits", async () => {
-    const host = rulesHost({ all: "A", roles: [] });
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} initialSection="specs" onClose={() => undefined} />);
-    await settle();
-    await fill(specsFolder(page), "../outside");
-    host.specs({ on: true });
-    host.refuseNext("specsSet", "the specs folder must stay inside the project");
-    await press(button(page, "Save defaults"));
-    await settle();
-    expect(page.querySelector('#settings-panel-specs [role="alert"]')?.textContent).toBe("the specs folder must stay inside the project");
-    expect(host.specs()).toEqual({ on: true, folder: null, variant: null });
-    // The draft is kept, and the checkbox follows the host: it was never the person's edit.
-    expect(specsFolder(page)?.value).toBe("../outside");
-    expect(specsOn(page)?.checked).toBe(true);
-    await fill(specsFolder(page), "");
-    expect(button(page, "Save defaults")?.disabled).toBe(true);
-
-    await fill(specsFolder(page), "docs/specs");
-    await press(button(page, "Save defaults"));
-    await settle();
-    expect(host.sent("specsSet")[1]).toEqual({ call: "specsSet", on: true, folder: "docs/specs", variant: "core" });
+    await act(async () => {
+      tablist.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
+    });
+    expect(rulesTab(page)?.getAttribute("aria-selected")).toBe("true");
   });
 
   it("waits for a save already sent before it closes, and does not offer to discard it", async () => {
@@ -919,7 +892,7 @@ describe("AppSettingsDialog", () => {
     const answer = host.hold("globalRulesSet");
     host.refuseNext("globalRulesSet", "only you may change the global rules");
     await press(button(page, "Save"));
-    await press(specsTab(page));
+    await press(capabilitiesTab(page));
     await press(button(page, "Close"));
     expect(page.querySelector(".settings-leave")?.textContent).toContain("Saving the global rules");
 
@@ -940,27 +913,25 @@ describe("AppSettingsDialog", () => {
     expect(closed).toBe(1);
   });
 
-  it("waits for a Specs defaults save the same way, its read and its write, then asks about rules still only typed", async () => {
+  it("waits for a Capabilities save the same way, then asks about rules still only typed", async () => {
     const host = rulesHost({ all: "A", roles: [] });
     let closed = 0;
     const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} onClose={() => (closed += 1)} />);
     await type(page, "B");
-    await press(specsTab(page));
+    await press(capabilitiesTab(page));
     await settle();
-    await press(specsOn(page));
-    // The save's own read is slow: the save is on its way from the press on.
-    const answer = host.hold("specsGet");
-    await press(button(page, "Save defaults"));
+    const answer = host.hold("hostCapabilitiesSet");
+    await press(capabilityOption(page, "browserUse", "consensflow"));
     await press(button(page, "Close"));
     expect(closed).toBe(0);
     expect(button(page, "Discard and close")).toBeUndefined();
-    expect(page.querySelector(".settings-leave")?.textContent).toContain("Saving the specs defaults");
+    expect(page.querySelector(".settings-leave")?.textContent).toContain("Saving the capabilities");
 
     await act(async () => {
       answer();
     });
     await settle();
-    expect(host.specs().on).toBe(true);
+    expect(host.capabilities().browserUse).toBe("consensflow");
     // Saved. The rules block was never sent, so it is asked about as at any close.
     expect(closed).toBe(0);
     expect(page.querySelector(".settings-leave")?.textContent).toContain("1 global rules block is edited and not saved.");
@@ -969,52 +940,17 @@ describe("AppSettingsDialog", () => {
     expect(host.sets()).toEqual([]);
   });
 
-  it("stays on Specs defaults when the save it waited for is refused, and closes after one that is saved", async () => {
-    const host = rulesHost({ all: "A", roles: [] });
-    let closed = 0;
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} initialSection="specs" onClose={() => (closed += 1)} />);
-    await settle();
-    await press(specsOn(page));
-    let answer = host.hold("specsSet");
-    host.refuseNext("specsSet", "the ledger is read-only");
-    await press(button(page, "Save defaults"));
-    await settle();
-    await press(rulesTab(page));
-    await press(button(page, "Close"));
-    expect(page.querySelector(".settings-leave")?.textContent).toContain("Saving the specs defaults");
-    await act(async () => {
-      answer();
-    });
-    await settle();
-    expect(closed).toBe(0);
-    expect(page.querySelector(".settings-leave")).toBeNull();
-    expect(specsTab(page)?.getAttribute("aria-selected")).toBe("true");
-    expect(page.querySelector('#settings-panel-specs [role="alert"]')?.textContent).toBe("the ledger is read-only");
-    expect(specsOn(page)?.checked).toBe(true);
-
-    answer = host.hold("specsSet");
-    await press(button(page, "Save defaults"));
-    await settle();
-    await press(button(page, "Close"));
-    expect(closed).toBe(0);
-    await act(async () => {
-      answer();
-    });
-    await settle();
-    expect(host.specs().on).toBe(true);
-    expect(closed).toBe(1);
-  });
-
   it("is held open only by a refusal of the save it waited for, not by an older one still shown", async () => {
     const host = rulesHost({ all: "A", roles: [] });
     let closed = 0;
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} initialSection="specs" onClose={() => (closed += 1)} />);
+    const page = await mount(
+      <AppSettingsDialog bridge={host.bridge} hostLabel="Local" host={NEW_HOST} initialSection="capabilities" onClose={() => (closed += 1)} />,
+    );
     await settle();
-    await press(specsOn(page));
-    host.refuseNext("specsSet", "the ledger is read-only");
-    await press(button(page, "Save defaults"));
+    host.refuseNext("hostCapabilitiesSet", "the ledger is read-only");
+    await press(capabilityOption(page, "browserUse", "consensflow"));
     await settle();
-    expect(page.querySelector('#settings-panel-specs [role="alert"]')?.textContent).toBe("the ledger is read-only");
+    expect(page.querySelector('#settings-panel-capabilities [role="alert"]')?.textContent).toContain("the ledger is read-only");
 
     // That refusal stays on its section while a rules save is sent, waited for, and saved.
     await press(rulesTab(page));
@@ -1993,7 +1929,7 @@ describe("the Settings gear in the top bar", () => {
     expect(page.querySelectorAll('.rules-entry[data-dirty="true"]').length).toBe(0);
   });
 
-  it("opens on Specs defaults from Project settings' link, where the app-wide specs settings now live", async () => {
+  it("shows no Specs defaults link or Specmint controls in Project settings", async () => {
     const host = rulesHost({ all: "A", roles: [] });
     const project = { slug: "pantry", name: "Pantry", dir: "/Users/demo/pantry", description: "", paused: false };
     const link = linkIn(connected(), async (req) => {
@@ -2013,17 +1949,12 @@ describe("the Settings gear in the top bar", () => {
     await act(async () => {
       await Promise.resolve();
     });
-    await press(button(page, "Edit specs defaults in Settings…"));
-    await act(async () => {
-      await Promise.resolve();
-    });
-    expect(page.querySelector("dialog.app-settings")).not.toBeNull();
-    expect(page.querySelector("#settings-tab-specs")?.getAttribute("aria-selected")).toBe("true");
-    expect(page.querySelector<HTMLElement>("#settings-panel-specs")?.hidden).toBe(false);
-    expect(page.querySelector<HTMLElement>("#settings-panel-rules")?.hidden).toBe(true);
-    expect(page.querySelector(".settings-host")?.textContent).toBe("Host: Local");
-    // The project's own dialog made way for it, and no separate specs settings dialog is left.
-    expect(page.querySelectorAll("dialog").length).toBe(1);
+    expect(button(page, "Edit specs defaults in Settings…")).toBeUndefined();
+    expect(page.querySelector('select[name="specsMode"]')).toBeNull();
+    expect(page.querySelector('input[name="specsFolder"]')).toBeNull();
+    expect(page.querySelector('select[name="specsVariant"]')).toBeNull();
+    expect(page.textContent).not.toContain("Specmint");
+    expect(host.sent("specsGet")).toEqual([]);
   });
 
   it("after a switch to another machine, opens on that machine's host", async () => {

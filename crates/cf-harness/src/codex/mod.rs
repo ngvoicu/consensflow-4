@@ -367,15 +367,6 @@ impl Harness for Codex {
         }
     }
 
-    /// Its skills folder, in its home, and the one agents share.
-    fn skill_roots(&self, env: &crate::HostEnv<'_>) -> Vec<std::path::PathBuf> {
-        let home = env.profile_or_home();
-        vec![
-            env.path("CODEX_HOME").unwrap_or_else(|| home.join(".codex")).join("skills"),
-            home.join(".agents").join("skills"),
-        ]
-    }
-
     fn flags(&self) -> &'static [Flag] {
         FLAGS
     }
@@ -716,7 +707,6 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
-            specmint: None,
             pre_turn: false,
         })
     }
@@ -806,7 +796,6 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
-            specmint: None,
             pre_turn: false,
         });
         let at = taken_up.args.iter().position(|arg| arg == bypass).unwrap();
@@ -913,7 +902,6 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
-            specmint: None,
             pre_turn: false,
         })
     }
@@ -1015,7 +1003,6 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             global_settings: crate::OwnSettings::None,
             via_batch_shim: true,
-            specmint: None,
             pre_turn: false,
         });
         assert!(!shim.briefed);
@@ -1038,7 +1025,6 @@ mod tests {
             own_settings: crate::OwnSettings::None,
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
-            specmint: None,
             pre_turn: false,
         })
     }
@@ -1134,7 +1120,6 @@ mod tests {
                     own_settings: crate::OwnSettings::None,
                     global_settings: crate::OwnSettings::None,
                     via_batch_shim: false,
-                    specmint: None,
                     pre_turn: false,
                 });
                 assert!(!spec.args.iter().any(|arg| arg.contains(secret)), "{:?}", spec.args);
@@ -1204,7 +1189,6 @@ mod tests {
                 own_settings: own,
                 global_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
-                specmint: None,
                 pre_turn: false,
             })
         };

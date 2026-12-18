@@ -1,5 +1,5 @@
-//! Role brief assembly (`roles/*.md`), the staffed roles a coordinator is told of, the Specmint
-//! section, and the user's global rules.
+//! Role brief assembly (`roles/*.md`), the staffed roles a coordinator is told of, and the user's
+//! global rules.
 
 use cf_proto::MemberRole;
 
@@ -221,46 +221,7 @@ fn built_in_role_prompt(role: MemberRole) -> String {
                 you have no board identity: never run `cf4` commands or call the board's tools; answer your parent \
                 directly.",
     };
-    let brief = assemble(BUILT_IN_NAME, role, &parts, false);
-    if receives_project_specs(role) {
-        format!(
-            "{brief}\n[While this project's specs are on (Specmint): a `## Project specifications` section, with the \
-             skill's and the specs' paths.]"
-        )
-    } else {
-        brief.trim_end().to_owned()
-    }
-}
-
-/// Appends the `## Project specifications` section to a coordinator's brief while its project's
-/// specs are on (Specmint): the Chief's or the Lead's text, as `role` is, with the skill's and the
-/// specs' paths. The skill's path names its variant, so `_variant` adds nothing to the text.
-pub fn with_project_specs(
-    mut brief: String,
-    role: MemberRole,
-    _variant: cf_proto::SpecVariant,
-    folder: &str,
-    skill_path: &str,
-) -> String {
-    let decide = if role == MemberRole::Lead {
-        "Decide when a specification would benefit your assigned feature. Use the provided Specmint skill and \
-         check existing specifications before creating new ones. Manage specifications directly."
-    } else {
-        "Decide when a specification would benefit the project. Use the provided Specmint skill and check \
-         existing specifications before creating new ones. Manage specifications directly."
-    };
-    if !brief.ends_with('\n') {
-        brief.push('\n');
-    }
-    brief.push_str(&format!(
-        "\n## Project specifications\n\n{decide}\n\nSkill: {skill_path}\nSpecifications: {folder}\n"
-    ));
-    brief
-}
-
-/// Whether `role` receives the project's Specmint skill and section (Chief and all Leads).
-pub fn receives_project_specs(role: MemberRole) -> bool {
-    role.coordinates()
+    assemble(BUILT_IN_NAME, role, &parts, false).trim_end().to_owned()
 }
 
 /// Appends the `## User's global rules` section last: the user's rules `all` for every role, then

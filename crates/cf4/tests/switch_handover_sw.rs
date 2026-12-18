@@ -407,7 +407,8 @@ fn sw_a7_4_cross_harness_chief_switch_preserves_history_substantive_request_spec
     );
     scene.cf4(&["project", "add", "--harness", "scripted", "--model", "m-1", "--effort", "low", "--", &chief_steps]);
 
-    // Enable Specmint and write `.specs/registry.md` with one active spec and one completed spec.
+    // Turn the legacy specs setting on and write `.specs/registry.md` with one active spec and one
+    // completed spec.
     scene.cf4(&["specs", "set", "--on"]);
     let specs_dir = scene.project.join(".specs");
     std::fs::create_dir_all(&specs_dir).unwrap();

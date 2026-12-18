@@ -38,6 +38,7 @@ mod projects;
 mod quota_records;
 mod recovery;
 mod sessions;
+mod specmint_retired;
 mod team_news;
 #[cfg(unix)]
 mod teardown;

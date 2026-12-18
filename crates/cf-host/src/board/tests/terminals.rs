@@ -128,7 +128,7 @@ async fn a_team_change_is_told_with_a_coordinators_next_read_and_writes_no_messa
     member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
     member_on(&rt, &p, "r1", MemberRole::Reviewer, "mock", None, None);
     rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, 10_000).unwrap();
-    let (brief, _) = rt.role_brief_for(&p, &chief, MemberRole::Chief, &rt.roles_held(p.id), text::Channel::Cli, false);
+    let brief = rt.role_brief_for(&chief, MemberRole::Chief, &rt.roles_held(p.id), text::Channel::Cli);
     let mut live = dummy_live_pane("p-chief", "rg-chief", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     live.has_read = true;
     live.brief_revision = fnv1a_64(brief.as_bytes());
@@ -210,7 +210,7 @@ async fn a_team_change_is_told_with_a_coordinators_next_read_and_writes_no_messa
 /// it is now.
 fn read_once(rt: &BoardRuntime, p: &cf_ledger::Project, member: &cf_ledger::Member, grant: &str) {
     rt.board.ledger().run_grant_issue(grant, member.id, None, 1, 10_000).unwrap();
-    let (brief, _) = rt.role_brief_for(p, member, member.role, &rt.roles_held(p.id), text::Channel::Cli, false);
+    let brief = rt.role_brief_for(member, member.role, &rt.roles_held(p.id), text::Channel::Cli);
     let mut live = dummy_live_pane(grant, grant, Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     live.has_read = true;
     live.brief_revision = fnv1a_64(brief.as_bytes());
@@ -304,8 +304,7 @@ async fn a_launch_brief_gone_stale_before_the_first_read_is_given_anew_with_it()
     let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
     member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
     rt.board.ledger().run_grant_issue("rg-chief", chief.id, None, 1, 10_000).unwrap();
-    let brief_now =
-        || rt.role_brief_for(&p, &chief, MemberRole::Chief, &rt.roles_held(p.id), text::Channel::Cli, false).0;
+    let brief_now = || rt.role_brief_for(&chief, MemberRole::Chief, &rt.roles_held(p.id), text::Channel::Cli);
     // Launched briefed, not read yet.
     let launch = || {
         let brief = brief_now();

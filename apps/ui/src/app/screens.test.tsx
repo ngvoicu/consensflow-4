@@ -701,7 +701,7 @@ describe("a project's menu and its dialogs", () => {
     const page = drawn(<ProjectSettingsDialog bridge={bridge} board={board(members)} onChanged={nothing} onClose={nothing} />);
     expect(page.querySelector("dialog.dialog-wide")).not.toBeNull();
     expect(text(page.querySelector("h2"))).toBe("Project settings");
-    expect(texts(page, "legend")).toEqual(["Leadership", "Team slots", "Specs (Specmint)"]);
+    expect(texts(page, "legend")).toEqual(["Leadership", "Team slots"]);
     // Only Chief and Counsels live in Leadership; Leads live in Team slots.
     expect([...page.querySelectorAll(".leader-card")].map((one) => one.getAttribute("data-member"))).toEqual(["chief"]);
     expect(page.querySelector(".leader-card[data-role='chief'] .slot-fire")).toBeNull();
@@ -742,7 +742,7 @@ describe("a project's menu and its dialogs", () => {
     const folder = page.querySelector("input[name='directory']");
     expect(folder?.hasAttribute("required")).toBe(true);
     expect(page.querySelector(".folder-pick button")).toBeNull();
-    expect(texts(page, "legend")).toEqual(["Leadership", "Team slots", "Specs (Specmint)"]);
+    expect(texts(page, "legend")).toEqual(["Leadership", "Team slots"]);
     // Mandatory Chief cannot be removed; Counsel empty well offers Hire Counsel (0/3).
     expect(page.querySelector(".leader-card[data-role='chief'] .slot-fire")).toBeNull();
     expect(texts(page, ".leader-empty button")).toEqual(["Hire Counsel"]);

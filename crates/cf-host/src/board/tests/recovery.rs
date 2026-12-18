@@ -2364,7 +2364,7 @@ fn disk_runtime(dir: &Path) -> Arc<BoardRuntime> {
 }
 
 /// A host on the board store of `dir`, made where there is none yet.
-fn disk_runtime_with(dir: &Path, now_ms: u64, harness: Arc<dyn Harness>) -> Arc<BoardRuntime> {
+pub(super) fn disk_runtime_with(dir: &Path, now_ms: u64, harness: Arc<dyn Harness>) -> Arc<BoardRuntime> {
     let path = dir.join("board.sqlite3");
     let cfg = BoardConfig {
         ledger_path: path.clone(),

@@ -42,7 +42,6 @@ import { effectiveRole } from "../roles";
 import { InstanceCount, type SlotCard, SlotGrid, slotWords } from "../SlotGrid";
 import { harnessName, limitWords, type MoveWords, movesWords, restartPending, seatSwitchWords, stoppedOrStartedBut, triedAgainWords } from "../words";
 import { emptyDraft, MemberFields, RoleAndTier, useHarnesses } from "./MemberFields";
-import { SpecsSection } from "./SpecsSection";
 import { SwitchDialog } from "./SwitchDialog";
 
 
@@ -112,17 +111,15 @@ export function ProjectSettingsDialog({
   projects = [],
   onChanged,
   onRemove,
-  onOpenSpecsDefaults,
   onRenamed,
   onClose,
 }: {
   bridge: Bridge;
   board: BoardView;
-  /** Every project listed: those in this one's folder are named, and their specs folders compared. */
+  /** Every project listed: those in this one's folder are named. */
   projects?: readonly ProjectView[] | undefined;
   onChanged: () => void;
   onRemove?: (() => void) | undefined;
-  onOpenSpecsDefaults?: (() => void) | undefined;
   onRenamed?: ((from: string, to: string) => void) | undefined;
   onClose: () => void;
 }) {
@@ -130,7 +127,6 @@ export function ProjectSettingsDialog({
   const models = useModels(bridge, harnesses);
   const project = board.project;
   const sameFolderPeers = projectsInFolder(projects, project.dir, project.slug);
-  const [specsShared, setSpecsShared] = useState(false);
   // Clock times, so nothing counts down: drawn again once, as a board pause of a member or a slot ends.
   const nowMs = useCooldownNow(board.members, board.tasks);
   // Try again from the host's facts, while the member can be started at all: not in a paused
@@ -795,7 +791,7 @@ export function ProjectSettingsDialog({
             <p className="dialog-help shared-folder-note" role="note">
               <strong>Shared folder.</strong> {projectsNamed(sameFolderPeers)} {sameFolderPeers.length === 1 ? "works" : "work"}{" "}
               in this folder too: files and Git are shared by design, and each project keeps its own board, team and
-              history.{specsShared ? " The specs folder is shared as well: see Specs below." : null}
+              history.
             </p>
           ) : null}
         </div>
@@ -959,17 +955,6 @@ export function ProjectSettingsDialog({
             </p>
           ) : null}
         </fieldset>
-        <SpecsSection
-          bridge={bridge}
-          initial={project.specs}
-          projectSlug={project.slug}
-          sameFolderPeers={sameFolderPeers}
-          suggestedFolderHint={project.slug}
-          onSharedChange={setSpecsShared}
-          hasRunningCoordinator={board.members.some((m) => (m.role === "chief" || m.role === "lead") && m.running)}
-          onSaved={onChanged}
-          onOpenAppDefaults={onOpenSpecsDefaults}
-        />
         <div className="dialog-actions">
           {onRemove ? (
             <button

@@ -66,7 +66,7 @@ fn notes_to(rt: &BoardRuntime, member: &cf_ledger::Member) -> Vec<String> {
 /// `member`'s role brief as it is now, in its harness's channel.
 fn brief_now(rt: &BoardRuntime, p: &cf_ledger::Project, member: &cf_ledger::Member) -> String {
     let channel = channel_of(rt.harness_supports_mcp(&member.harness));
-    rt.role_brief_for(p, member, member.role, &rt.roles_held(p.id), channel, false).0
+    rt.role_brief_for(member, member.role, &rt.roles_held(p.id), channel)
 }
 
 /// `brief` as a terminal that may hold an older one is given it.
@@ -84,8 +84,8 @@ fn brief_asked(rt: &Arc<BoardRuntime>, grant: &str, session: Option<&str>) -> (S
 }
 
 /// With no global rules (none ever saved, or all cleared since), every role's brief on either
-/// channel is byte for byte the brief as it was built before there were any, specs included:
-/// an upgrade changes no running member's `brief_revision`.
+/// channel is byte for byte the role's brief alone: an upgrade changes no running member's
+/// `brief_revision`. A legacy specs setting left on adds nothing to it (`[NS-05]`).
 #[tokio::test]
 async fn with_no_global_rules_every_brief_is_byte_for_byte_as_before() {
     let tmp = tempfile::tempdir().unwrap();
@@ -96,25 +96,18 @@ async fn with_no_global_rules_every_brief_is_byte_for_byte_as_before() {
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
     let held = rt.roles_held(p.id);
     let check = |case: &str| {
-        let mut with_specs = 0;
         for role in MemberRole::ALL {
             for channel in [text::Channel::Cli, text::Channel::Mcp] {
                 let member = if role.outlives_tasks() { &chief } else { &w1 };
-                let (brief, placed) = rt.role_brief_for(&p, member, role, &held, channel, false);
-                let base = text::role_brief(&member.name, role, &held, channel);
-                let before = match &placed {
-                    Some(specs) => {
-                        with_specs += 1;
-                        let skill_path = specs.skill_file.to_string_lossy();
-                        text::with_project_specs(base, role, specs.variant, &specs.folder, &skill_path)
-                    }
-                    None => base,
-                };
-                assert_eq!(brief, before, "{case}: {role:?} on {channel:?}");
+                let brief = rt.role_brief_for(member, role, &held, channel);
+                assert_eq!(
+                    brief,
+                    text::role_brief(&member.name, role, &held, channel),
+                    "{case}: {role:?} on {channel:?}"
+                );
                 assert!(!brief.contains("<user_rules>"), "{case}: {role:?} on {channel:?}");
             }
         }
-        assert_eq!(with_specs, 4, "{case}: the Chief and a lead, on both channels, carry the specs");
     };
     check("no rules saved");
     set_rules(&rt, None, Some("Answer in English."), &[(MemberRole::Chief, "Plan first.")]);
@@ -148,7 +141,7 @@ async fn saving_global_rules_tells_each_standing_seat_once_in_every_project() {
     // A worker's task terminal at work.
     let task_key = routed_task_on(&rt, &p, &w1);
     rt.board.ledger().run_grant_issue("rg-w1", w1.id, task_key.task, 1, 10_000).unwrap();
-    let w1_brief = rt.role_brief_for(&p, &w1, MemberRole::Worker, &rt.roles_held(p.id), text::Channel::Cli, false).0;
+    let w1_brief = rt.role_brief_for(&w1, MemberRole::Worker, &rt.roles_held(p.id), text::Channel::Cli);
     let mut pane = dummy_live_pane("rg-w1", "rg-w1", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
     pane.has_read = true;
     pane.brief_revision = fnv1a_64(w1_brief.as_bytes());
@@ -468,7 +461,7 @@ fn brief_with_read(rt: &Arc<BoardRuntime>, member: &cf_ledger::Member, grant: &s
 
 /// A terminal whose harness carries the role it was launched with into each session it begins
 /// is given the brief as it is now with a new session's first read, once that brief is no longer
-/// the launch's: the global rules or the specs changed since. It is said to replace the launch's,
+/// the launch's: the global rules changed since. It is said to replace the launch's,
 /// which its harness still brings. With nothing changed, it is given none (T-443 #1).
 #[tokio::test]
 async fn a_new_session_in_a_terminal_briefed_at_launch_is_given_the_brief_as_it_is_now() {
@@ -502,12 +495,18 @@ async fn a_new_session_in_a_terminal_briefed_at_launch_is_given_the_brief_as_it_
     rt.on_session_switched(PaneKey::own(chief.id), "chief-d");
     assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), Some(brief));
 
-    // The project's specs turned on: the lead's next session is given its brief with them.
-    let specs_on = BoardCall::ProjectSpecsSet { on: Some(true), folder: None, variant: None };
+    // A legacy specs setting turned on changes no brief (`[NS-05]`): no note, the same brief and
+    // revision, and a new session's brief names no specs skill.
+    let (lead_notes, lead_brief) = (notes_to(&rt, &lead), brief_now(&rt, &p, &lead));
+    let lead_revision = live(&rt, PaneKey::own(lead.id), |pane| pane.brief_revision);
+    let specs_on = BoardCall::ProjectSpecsSet { on: Some(true), folder: Some("docs/specs".into()), variant: None };
     rt.handle(None, Some("p"), None, None, specs_on).unwrap();
+    assert_eq!(notes_to(&rt, &lead), lead_notes);
+    assert_eq!(brief_now(&rt, &p, &lead), lead_brief);
+    assert_eq!(live(&rt, PaneKey::own(lead.id), |pane| pane.brief_revision), lead_revision);
     rt.on_session_switched(PaneKey::own(lead.id), "lead-b");
-    let brief = brief_with_read(&rt, &lead, "rg-lead").expect("the brief with the specs");
-    assert!(brief.contains("## Project specifications"), "{brief}");
+    let given = brief_with_read(&rt, &lead, "rg-lead").unwrap_or_default();
+    assert!(!given.contains("## Project specifications") && !given.contains("Specmint"), "{given}");
 }
 
 /// A save that fails as it is committed (its receipt, or a note, not written) is undone whole:
@@ -1036,8 +1035,7 @@ async fn architect_advisor_unified_briefs_views_receipt_replay_and_transition() 
     let held = rt.roles_held(active_p.id);
     assert!(held.contains(&MemberRole::Architect) && !held.contains(&MemberRole::Advisor));
     for member in [&ar1, &ar1_backup, &ad1, &ad1_backup] {
-        let (brief, _, ok) =
-            rt.role_brief_read(&active_p, member, rt.role_in(member, None), &held, text::Channel::Cli, false);
+        let (brief, ok) = rt.role_brief_read(member, rt.role_in(member, None), &held, text::Channel::Cli);
         assert!(ok, "{}", member.name);
         assert!(brief.contains("Shared rule."), "{}", member.name);
         assert!(!brief.contains("OLD_ARCH_RULE") && !brief.contains("OLD_ADV_RULE"), "{}", member.name);
@@ -1063,8 +1061,7 @@ async fn architect_advisor_unified_briefs_views_receipt_replay_and_transition() 
     assert_eq!(settings.rules.for_role(MemberRole::Architect), ("Shared rule.", "UNIFIED_ARCH_ADV_RULE"));
     assert!(settings.architect_archive.is_some());
     for member in [&ar1, &ar1_backup, &ad1, &ad1_backup] {
-        let (brief, _, ok) =
-            rt.role_brief_read(&active_p, member, rt.role_in(member, None), &held, text::Channel::Cli, false);
+        let (brief, ok) = rt.role_brief_read(member, rt.role_in(member, None), &held, text::Channel::Cli);
         assert!(ok, "{}", member.name);
         assert!(brief.contains("Shared rule.") && brief.contains("UNIFIED_ARCH_ADV_RULE"), "{}", member.name);
     }

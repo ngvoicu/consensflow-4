@@ -13,6 +13,5 @@ export { ProjectSettingsDialog } from "./dialogs/ProjectSettingsDialog";
 export { RemoveProjectDialog } from "./specs/RemoveProjectWithSpecsDialog";
 export { RenameDialog } from "./dialogs/RenameDialog";
 export { SpecsDialog } from "./dialogs/SpecsDialog";
-export { SpecsSection } from "./dialogs/SpecsSection";
 export { SwitchDialog } from "./dialogs/SwitchDialog";
 export { BoardMessageEntry, TeamInboxDialog } from "./dialogs/TeamInboxDialog";

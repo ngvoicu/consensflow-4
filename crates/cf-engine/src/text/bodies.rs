@@ -1159,21 +1159,3 @@ pub fn global_rules_changed_body() -> &'static str {
      \"User's global rules\" section from here on: it replaces the rules you started with. If the section \
      is gone, those rules no longer apply."
 }
-
-/// Board note to a running coordinator when the project's specs setting changed. `skill_file` is
-/// where the placed Specmint `SKILL.md` is, when there is one.
-pub fn specs_changed_body(effective: &cf_proto::EffectiveSpecs, skill_file: Option<&str>) -> String {
-    if effective.on {
-        let skill_note = skill_file.map(|path| format!(" Its SKILL.md is at {path}.")).unwrap_or_default();
-        format!(
-            "Project specs setting updated: Specmint is now ON using `{}` ({}) in `{}`.{skill_note} \
-             Re-read your role brief to see the update.",
-            effective.variant.skill_name(),
-            effective.variant.about(),
-            effective.folder,
-        )
-    } else {
-        "Project specs setting updated: Specmint is now OFF for this project. Re-read your role brief to see the update."
-            .to_owned()
-    }
-}

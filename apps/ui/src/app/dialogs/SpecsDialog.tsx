@@ -11,6 +11,7 @@ import { SpecDiagram } from "../specDiagrams";
 import { saveExportBundle, type SaveExportFn } from "../specs/exportBundle";
 import { NativeSpecsView } from "../specs/NativeSpecsView";
 import type { ExportFeedback } from "../specs/SpecDetailPane";
+import { SpecImportModal } from "../specs/SpecImportModal";
 import {
   arrange,
   type ArrangedEntry,
@@ -145,7 +146,6 @@ export function SpecsDialog({
   projectName,
   archived = false,
   onChanged,
-  onOpenProjectSettings,
   onClose,
   saveExport,
 }: {
@@ -154,7 +154,6 @@ export function SpecsDialog({
   projectName: string;
   archived?: boolean | undefined;
   onChanged?: (() => void) | undefined;
-  onOpenProjectSettings: () => void;
   onClose: () => void;
   saveExport?: SaveExportFn | undefined;
 }) {
@@ -173,6 +172,7 @@ export function SpecsDialog({
   const [nativeRefreshNonce, setNativeRefreshNonce] = useState(0);
   const [exportingAll, setExportingAll] = useState(false);
   const [exportFeedback, setExportFeedback] = useState<ExportFeedback | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
 
   // Legacy `.specs/` viewer state
   const [tree, setTree] = useState<SpecsTreeView | null>(null);
@@ -329,6 +329,7 @@ export function SpecsDialog({
     setNativeProblem(null);
     setTreeProblem(null);
     setExportFeedback(null);
+    setImportOpen(false);
     legacyHydratedRef.current = false;
 
     void (async () => {
@@ -361,6 +362,12 @@ export function SpecsDialog({
       fileSeq.current += 1;
     };
   }, [bridge, projectSlug, hydrateLegacyTree]);
+
+  useEffect(() => {
+    if (archived) {
+      setImportOpen(false);
+    }
+  }, [archived]);
 
   const switchSource = useCallback(
     (next: SpecsSource) => {
@@ -523,6 +530,7 @@ export function SpecsDialog({
       isSvgWithSource);
 
   return (
+    <>
     <Dialog kind="specs" labelledBy="specs-viewer-title" onClose={onClose}>
       <div className="specs-viewer">
         <header className="specs-head">
@@ -565,14 +573,22 @@ export function SpecsDialog({
             ) : null}
             {!showingNative && tree ? <span className="specs-folder">{tree.folder}</span> : null}
             {!showingNative && tree ? (
-              <span className="specs-status-badge" data-on={tree.effective.on ? "true" : "false"}>
-                {tree.effective.on ? `On · ${tree.effective.variant}` : "Off"}
-              </span>
+              <span className="specs-status-badge">Read-only</span>
             ) : null}
           </div>
           <div className="specs-viewer-actions">
             {showingNative ? (
               <>
+                {!archived ? (
+                  <button
+                    type="button"
+                    className="quiet-button ns-import-trigger"
+                    disabled={nativeLoading}
+                    onClick={() => setImportOpen(true)}
+                  >
+                    Import specs…
+                  </button>
+                ) : null}
                 {nativeSpecs.length > 0 ? (
                   <button
                     type="button"
@@ -598,11 +614,18 @@ export function SpecsDialog({
               </>
             ) : (
               <>
+                {nativeSupported && !archived ? (
+                  <button
+                    type="button"
+                    className="quiet-button ns-import-trigger"
+                    disabled={nativeLoading}
+                    onClick={() => setImportOpen(true)}
+                  >
+                    Import specs…
+                  </button>
+                ) : null}
                 <button type="button" className="quiet-button" disabled={treeLoading} onClick={() => void loadTree(selected)}>
                   Refresh
-                </button>
-                <button type="button" className="quiet-button" onClick={onOpenProjectSettings}>
-                  Project specs…
                 </button>
                 <button type="button" className="quiet-button" onClick={onClose}>
                   Close
@@ -652,13 +675,15 @@ export function SpecsDialog({
               <div className="specs-empty">
                 <p className="specs-note">
                   {tree.exists
-                    ? `The specs folder ${tree.folder} holds no files yet.`
-                    : `No specs folder yet: ${tree.folder} is not in the project's folder. The Chief creates it when it writes its first spec.`}
+                    ? `The legacy ${tree.folder} folder holds no files.`
+                    : `No legacy ${tree.folder} folder found in this project's folder.`}
                 </p>
                 <p className="dialog-help">
-                  {tree.effective.on
-                    ? `Specmint (${tree.effective.variant}) is enabled for this project. Ask your Chief to forge a spec for a feature to create your first phased plan.`
-                    : "Specmint is currently off for this project. Turn it on in Project specs, or for every project in Settings (the gear) under Specs defaults, then ask your Chief to forge a spec."}
+                  {nativeSupported
+                    ? archived
+                      ? "Native Specs are always available on every project with no setup required."
+                      : "Native Specs are always available on every project with no setup required. Ask your Chief or a Lead to create one, or use Import specs… to bring in existing specs."
+                    : "Native Specs are always available with no setup required on hosts that support them. Update this host to browse Native Specs and use Import specs… directly."}
                 </p>
               </div>
             ) : tree ? (
@@ -757,5 +782,20 @@ export function SpecsDialog({
         )}
       </div>
     </Dialog>
+    {importOpen && nativeSupported && !archived ? (
+      <SpecImportModal
+        bridge={bridge}
+        projectSlug={projectSlug}
+        projectName={projectName}
+        defaultFolder={tree?.folder || ".specs"}
+        onImported={() => {
+          setSource("native");
+          void refreshNative();
+          onChanged?.();
+        }}
+        onClose={() => setImportOpen(false)}
+      />
+    ) : null}
+    </>
   );
 }

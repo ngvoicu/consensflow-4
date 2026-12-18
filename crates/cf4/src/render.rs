@@ -2016,23 +2016,12 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             }
         }
         BoardReply::SpecsSettings { settings } => {
-            let mut out = String::new();
             let state = if settings.app.on { "on" } else { "off" };
-            let _ = writeln!(
-                out,
-                "App default specs: {state} (folder: {}, variant: {})",
+            format!(
+                "App default specs: {state} (folder: {}, variant: {})\n",
                 settings.applied.folder,
                 settings.applied.variant.as_str()
-            );
-            if let Some(version) = &settings.specmint.version {
-                let _ = writeln!(out, "Bundled Specmint: v{version}");
-            }
-            for v in &settings.specmint.variants {
-                let ver = v.version.as_deref().unwrap_or("unknown");
-                let commit = v.commit.as_deref().unwrap_or("unknown");
-                let _ = writeln!(out, "  {:10} v{ver} ({commit}) — {}", v.name.as_str(), v.about);
-            }
-            out
+            )
         }
         // Every block; who was told, where a save told anyone. `cf4 rules set|clear` names its
         // block ([`reply_at`]) and `cf4 rules show <block>` shows one ([`global_rules`]).

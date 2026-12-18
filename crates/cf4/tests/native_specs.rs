@@ -576,3 +576,509 @@ fn a_blind_view_never_prints_status_priority_acceptors_tasks_or_memory() {
         assert!(!shown.contains(never), "blind view leaks {never:?}:\n{shown}");
     }
 }
+
+/// Deterministic recursive snapshot of every entry under `root` (kind + raw bytes or link target),
+/// used to prove legacy `.specs/` and portable import sources remain byte-for-byte untouched.
+fn snapshot_tree(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(base: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap()).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let rel = path.strip_prefix(base).unwrap().to_string_lossy().into_owned();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(&path).unwrap().to_string_lossy().into_owned();
+                out.push((format!("L:{rel}"), target.into_bytes()));
+            } else if meta.is_dir() {
+                out.push((format!("D:{rel}"), Vec::new()));
+                walk(base, &path, out);
+            } else {
+                out.push((format!("F:{rel}"), std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out
+}
+
+#[tokio::test]
+async fn spec_import_end_to_end_legacy_shared_folder_zip_mcp_and_frame_cap() {
+    use std::io::Write as _;
+
+    let host = MiniHost::start().await;
+    let (client, _) = HostClient::connect(&host.socket, "native-specs-import").await.unwrap();
+
+    // Host advertises native-specs-import capability.
+    let (session, info) = HostSession::connect_local(&host.socket, HelloOptions::local("specs-import")).await.unwrap();
+    assert!(
+        info.capabilities.iter().any(|c| c == cf_proto::NATIVE_SPECS_IMPORT_CAPABILITY),
+        "missing native-specs-import capability: {:?}",
+        info.capabilities
+    );
+    session.close();
+
+    // Two independent projects sharing the exact same working directory (`host.project_dir`).
+    let proj_a = start_project(
+        &client,
+        &host.project_dir,
+        "import-a",
+        &[("chief", MemberRole::Chief, None, "cli-idle"), ("w1", MemberRole::Worker, Some(Tier::Standard), "cli-idle")],
+    )
+    .await;
+    let proj_b =
+        start_project(&client, &host.project_dir, "import-b", &[("chief", MemberRole::Chief, None, "cli-idle")]).await;
+    assert_ne!(proj_a, proj_b);
+
+    // Seed an untouched legacy `.specs/` folder with valid Markdown, related notes, checked
+    // checkboxes, private history sections, unsupported HTML/PNG, and an escaping symlink.
+    let outside = host.home.join("outside-secret.md");
+    std::fs::write(&outside, "# OUTSIDE SECRET\nNever read.\n").unwrap();
+    let specs_dir = host.project_dir.join(".specs");
+    std::fs::create_dir_all(specs_dir.join("alpha")).unwrap();
+    std::fs::write(
+        specs_dir.join("registry.md"),
+        "| ID | Title | Status | Priority |\n|---|---|---|---|\n| alpha | Alpha Auth | active | high |\n",
+    )
+    .unwrap();
+    std::fs::write(
+        specs_dir.join("alpha/SPEC.md"),
+        "---\nid: alpha\ntitle: Alpha Auth\nstatus: active\npriority: high\n---\n\n\
+         ## Objective\n\n\
+         Rotate keys safely. See [design notes](./notes.md).\n\n\
+         ## Phase 1: Core [done]\n\n\
+         Core rotation work.\n\n\
+         ## Acceptance Criteria\n\n\
+         - [x] Keys rotate automatically\n\
+         - [ ] Old keys expire cleanly\n\n\
+         ## Linked Tasks\n\n\
+         - T-999 PRIVATE_TASK_HISTORY\n\n\
+         ## Linked Memory\n\n\
+         - M-777 PRIVATE_MEMORY_HISTORY\n",
+    )
+    .unwrap();
+    std::fs::write(specs_dir.join("alpha/notes.md"), "# Notes\n\nRefer back to [SPEC](./SPEC.md).\n").unwrap();
+    std::fs::write(specs_dir.join("alpha/preview.html"), "<html><body>not markdown</body></html>").unwrap();
+    std::fs::write(specs_dir.join("alpha/diagram.png"), b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0d").unwrap();
+    std::os::unix::fs::symlink(&outside, specs_dir.join("alpha/escape.md")).unwrap();
+
+    let legacy_before = snapshot_tree(&specs_dir);
+    let person: &[(&str, &str)] = &[];
+
+    // 1. Project A previews and applies from untouched legacy `.specs/`.
+    let preview_a = ok(&host, &proj_a, person, &["spec", "import", "--preview"], "").await;
+    for expected in [
+        "Import preview [valid]",
+        "[import] alpha — Alpha Auth",
+        "alpha/notes.md",
+        "Unsupported files, not imported",
+        "alpha/preview.html",
+        "alpha/diagram.png",
+        "alpha/escape.md",
+        "Nothing is imported yet",
+        "Private Board and CF4 Memory history is never imported",
+    ] {
+        assert!(preview_a.contains(expected), "preview missing {expected:?}:\n{preview_a}");
+    }
+    assert!(!preview_a.contains("OUTSIDE SECRET"), "preview followed escaping symlink:\n{preview_a}");
+    assert_eq!(ok(&host, &proj_a, person, &["spec", "list"], "").await, "No specs in this project.\n");
+
+    let applied_a = ok(&host, &proj_a, person, &["spec", "import", "--apply"], "").await;
+    assert!(applied_a.contains("Imported 1 spec(s), overwritten 0, skipped 0."), "{applied_a}");
+    assert!(applied_a.contains("alpha/preview.html") && applied_a.contains("alpha/escape.md"), "{applied_a}");
+
+    // Verify Project A's imported spec: checked criteria arrived UNACCEPTED, relative links kept,
+    // private Linked Tasks/Memory sections excluded.
+    let spec_a = ok(&host, &proj_a, person, &["spec", "get", "alpha"], "").await;
+    assert!(spec_a.contains("  [ ] (1) Keys rotate automatically\n"), "checked box must arrive unaccepted:\n{spec_a}");
+    assert!(spec_a.contains("  [ ] (2) Old keys expire cleanly\n"), "{spec_a}");
+    assert!(spec_a.contains("./notes.md") && spec_a.contains("./SPEC.md"), "relative links lost:\n{spec_a}");
+    assert!(!spec_a.contains("PRIVATE_TASK_HISTORY") && !spec_a.contains("PRIVATE_MEMORY_HISTORY"), "{spec_a}");
+
+    // Accept criterion 1 & pause spec in Project A; verify Project B is completely unaffected!
+    ok(&host, &proj_a, person, &["spec", "accept", "alpha", "1"], "").await;
+    ok(&host, &proj_a, person, &["spec", "pause", "alpha"], "").await;
+    assert_eq!(ok(&host, &proj_b, person, &["spec", "list"], "").await, "No specs in this project.\n");
+
+    // 2. Project B independently imports from the exact same untouched `.specs/` folder.
+    ok(&host, &proj_b, person, &["spec", "import", "--apply"], "").await;
+    let spec_b = ok(&host, &proj_b, person, &["spec", "get", "alpha"], "").await;
+    assert!(spec_b.starts_with("alpha — Alpha Auth [active · high]"), "Project B must be independent:\n{spec_b}");
+    assert!(spec_b.contains("  [ ] (1) Keys rotate automatically\n"), "Project B must stay unaccepted:\n{spec_b}");
+
+    // Legacy `.specs/` is byte-for-byte unchanged after previews and applies in both projects!
+    assert_eq!(snapshot_tree(&specs_dir), legacy_before, ".specs/ was mutated during import");
+
+    // 3. Portable export -> directory & `.zip` import round-trip (with `--overwrite` + unsupported warnings).
+    let export_out = ok(&host, &proj_a, person, &["spec", "export", "--out", "exported-a"], "").await;
+    assert!(
+        !export_out.contains("Warning:"),
+        "related notes must export with zero broken-link warnings:\n{export_out}"
+    );
+    let exported_dir = host.project_dir.join("exported-a");
+    let exported_notes = std::fs::read_to_string(exported_dir.join("alpha/notes.md")).unwrap();
+    assert!(exported_notes.contains("./SPEC.md"), "exported alpha/notes.md lost back-link:\n{exported_notes}");
+    let zip_path = host.project_dir.join("bundle-a.zip");
+    {
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (rel, bytes) in snapshot_tree(&exported_dir) {
+            if let Some(rel_path) = rel.strip_prefix("F:") {
+                writer.start_file(rel_path, opts).unwrap();
+                writer.write_all(&bytes).unwrap();
+            }
+        }
+        writer.start_file("alpha/extra.html", opts).unwrap();
+        writer.write_all(b"<p>ignore me</p>").unwrap();
+        writer.add_symlink("alpha/link.md", "../../etc/passwd", zip::write::SimpleFileOptions::default()).unwrap();
+        writer.finish().unwrap();
+    }
+    let zip_before = std::fs::read(&zip_path).unwrap();
+
+    // Preview `--from bundle-a.zip` in Project B (default SkipExisting -> skip; `--overwrite` -> overwrite).
+    let zip_preview_json: Value = serde_json::from_str(
+        &ok(&host, &proj_b, person, &["spec", "import", "--preview", "--from", "bundle-a.zip", "--json"], "").await,
+    )
+    .unwrap();
+    assert_eq!(zip_preview_json["reply"], "nativeSpecImportPreview");
+    assert_eq!(zip_preview_json["preview"]["specs"][0]["slug"], "alpha");
+    assert_eq!(zip_preview_json["preview"]["specs"][0]["alreadyExists"], true);
+    assert_eq!(zip_preview_json["preview"]["specs"][0]["willImport"], false);
+    let unsup_paths: Vec<&str> = zip_preview_json["preview"]["unsupportedFiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["path"].as_str().unwrap())
+        .collect();
+    assert!(unsup_paths.contains(&"alpha/extra.html") && unsup_paths.contains(&"alpha/link.md"), "{unsup_paths:?}");
+
+    // Apply `--from bundle-a.zip --overwrite --slug alpha` in Project B -> reflects Project A's paused status,
+    // while criteria remain unaccepted and the `.zip` stays untouched.
+    let zip_applied = ok(
+        &host,
+        &proj_b,
+        person,
+        &["spec", "import", "--apply", "--from", "bundle-a.zip", "--overwrite", "--slug", "alpha"],
+        "",
+    )
+    .await;
+    assert!(zip_applied.contains("Imported 0 spec(s), overwritten 1, skipped 0."), "{zip_applied}");
+    assert!(zip_applied.contains("alpha/extra.html") && zip_applied.contains("alpha/link.md"), "{zip_applied}");
+    let spec_b_after = ok(&host, &proj_b, person, &["spec", "get", "alpha"], "").await;
+    assert!(spec_b_after.starts_with("alpha — Alpha Auth [paused · high]"), "{spec_b_after}");
+    assert!(spec_b_after.contains("  [ ] (1) Keys rotate automatically\n"), "{spec_b_after}");
+    assert_eq!(std::fs::read(&zip_path).unwrap(), zip_before, "zip archive was mutated");
+
+    // 4. Pre-flight portable-bundle 1 MiB IPC frame-cap refusal (clean message, never raw IPC frame error).
+    let huge_dir = host.project_dir.join("huge-bundle");
+    std::fs::create_dir_all(huge_dir.join("s1")).unwrap();
+    std::fs::create_dir_all(huge_dir.join("s2")).unwrap();
+    std::fs::create_dir_all(huge_dir.join("s3")).unwrap();
+    let filler = "a".repeat(400 * 1024);
+    for slug in ["s1", "s2", "s3"] {
+        std::fs::write(huge_dir.join(format!("{slug}/SPEC.md")), format!("# {slug}\n\n{filler}\n")).unwrap();
+    }
+    let (code, out, err) =
+        cf4(&host, &proj_b, person, &["spec", "import", "--preview", "--from", "huge-bundle"], "").await;
+    assert_eq!(code, 1, "expected refusal: out={out} err={err}");
+    assert!(err.contains("1 MiB IPC frame limit"), "expected friendly IPC cap refusal:\n{err}");
+    assert!(!err.contains("IPC frame exceeded"), "raw transport error leaked:\n{err}");
+
+    // 5. Real `cf4 mcp` `spec_import_preview` & `spec_import_apply` parity (Chief allowed; Worker denied).
+    let chief_a = host.live_grant(&proj_a, "chief", None).await;
+    let answers = mcp(
+        &host,
+        &proj_a,
+        &chief_a,
+        "chief",
+        &[
+            tool_call(1, "spec_import_preview", json!({ "folder": ".specs" })),
+            tool_call(
+                2,
+                "spec_import_apply",
+                json!({
+                    "source": "portableBundle",
+                    "files": [{ "path": "mcp-imported/SPEC.md", "content": "# MCP Imported\n\n## Objective\n\nFrom MCP.\n\n## Acceptance Criteria\n\n- [x] Neutral criterion\n" }]
+                }),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(answers[0]["result"]["isError"], false, "{}", answers[0]);
+    assert!(answers[0]["result"]["content"][0]["text"].as_str().unwrap().contains("Import preview [valid]"));
+    assert_eq!(answers[1]["result"]["isError"], false, "{}", answers[1]);
+    assert!(answers[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Imported 1 spec(s), overwritten 0, skipped 0."));
+    let mcp_spec = ok(&host, &proj_a, person, &["spec", "get", "mcp-imported"], "").await;
+    assert!(mcp_spec.contains("  [ ] (1) Neutral criterion\n"), "{mcp_spec}");
+
+    // Worker cannot call spec_import_preview or spec_import_apply over MCP.
+    let chief_env = [("CF4_MEMBER", chief_a.as_str()), ("CF4_ROLE", "chief")];
+    ok(&host, &proj_a, &chief_env, &["task", "new", "Check import", "--brief", "Check", "--to", "w1"], "").await;
+    let worker_a = host.live_grant(&proj_a, "w1", Some(1)).await;
+    let worker_answers = mcp(
+        &host,
+        &proj_a,
+        &worker_a,
+        "worker",
+        &[tool_call(1, "spec_import_preview", json!({})), tool_call(2, "spec_import_apply", json!({}))],
+    )
+    .await;
+    assert_eq!(worker_answers[0]["result"]["_meta"]["errorCode"], "UNKNOWN_TOOL");
+    assert_eq!(worker_answers[1]["result"]["_meta"]["errorCode"], "UNKNOWN_TOOL");
+
+    host.stop().await;
+}
+
+/// `[NS-06]` End-to-end real-host verification gate:
+/// - Same-folder multi-project isolation including deletion of Project A leaving Project B and `.specs/` intact.
+/// - `--blind` task non-disclosure over real host (denied import/export/list/writes, zero slug oracle,
+///   strictly neutral projection on linked imported spec).
+/// - Multi-spec Pause/Resume (pause wins across linked specs, cancelled tasks stay cancelled on resume).
+/// - Full persistence across `project close`, `project archive` (read/preview/export allowed; writes/apply refused),
+///   `project restore`, full `MiniHost::restart`, `project resume`, and `team switch`.
+#[tokio::test]
+async fn ns06_lifecycle_restart_archive_restore_pause_resume_blind_and_shared_delete_isolation() {
+    let mut host = MiniHost::start().await;
+    let (client, _) = HostClient::connect(&host.socket, "ns06-gate").await.unwrap();
+
+    // Two projects sharing the exact same working directory (`host.project_dir`).
+    let proj_a =
+        start_project(&client, &host.project_dir, "ns06-a", &[("chief", MemberRole::Chief, None, "cli-idle")]).await;
+    let proj_b = start_project(
+        &client,
+        &host.project_dir,
+        "ns06-b",
+        &[
+            ("chief", MemberRole::Chief, None, "cli-idle"),
+            ("r1", MemberRole::Reviewer, Some(Tier::Standard), "cli-idle"),
+            ("w1", MemberRole::Worker, Some(Tier::Standard), "cli-idle"),
+        ],
+    )
+    .await;
+
+    // Untouched legacy `.specs/` in shared working directory.
+    let specs_dir = host.project_dir.join(".specs");
+    std::fs::create_dir_all(specs_dir.join("payments")).unwrap();
+    std::fs::write(
+        specs_dir.join("payments/SPEC.md"),
+        "---\nid: payments\ntitle: Payments Hardening\nstatus: active\npriority: high\n---\n\n\
+         ## Objective\n\n\
+         Idempotent charge retries.\n\n\
+         ## Phase 1: Ledger [in-progress]\n\n\
+         Internal details SECRET_BODY_TEXT.\n\n\
+         ## Acceptance Criteria\n\n\
+         - [x] Duplicate charge keys return original receipt\n\
+         - [ ] Expired idempotency keys fail safely\n\n\
+         ## Linked Tasks\n\n\
+         - T-404 SECRET_LEGACY_TASK\n\n\
+         ## Linked Memory\n\n\
+         - M-505 SECRET_LEGACY_MEMORY\n",
+    )
+    .unwrap();
+    let legacy_before = snapshot_tree(&specs_dir);
+    let person: &[(&str, &str)] = &[];
+
+    // 1. Both projects independently import from the same untouched `.specs/`, then Project A is
+    // closed and permanently removed — Project B's specs and `.specs/` must remain untouched.
+    ok(&host, &proj_a, person, &["spec", "import", "--apply"], "").await;
+    ok(&host, &proj_b, person, &["spec", "import", "--apply"], "").await;
+    ok(&host, &proj_a, person, &["project", "close"], "").await;
+    ok(&host, &proj_a, person, &["project", "remove"], "").await;
+
+    assert_eq!(snapshot_tree(&specs_dir), legacy_before, "removing Project A mutated .specs/");
+    let b_after_delete = ok(&host, &proj_b, person, &["spec", "get", "payments"], "").await;
+    assert!(b_after_delete.starts_with("payments — Payments Hardening [active · high]"), "{b_after_delete}");
+    assert!(b_after_delete.contains("  [ ] (1) Duplicate charge keys return original receipt\n"), "{b_after_delete}");
+
+    // 2. Accept criterion 1, edit criterion 2 (sets recheck flag), link a memory entry, and create
+    // a second spec `webhooks` for multi-spec Pause/Resume & cancelled-task invariants.
+    ok(&host, &proj_b, person, &["spec", "accept", "payments", "1"], "").await;
+    ok(
+        &host,
+        &proj_b,
+        person,
+        &[
+            "spec",
+            "update",
+            "payments",
+            "--criterion",
+            "1:Duplicate charge keys return original receipt",
+            "--criterion",
+            "2:Expired idempotency keys fail closed with 409",
+        ],
+        "",
+    )
+    .await;
+    ok(&host, &proj_b, person, &["spec", "create", "webhooks", "--title", "Webhooks", "--criterion", "Signed"], "")
+        .await;
+
+    let chief_b = host.live_grant(&proj_b, "chief", None).await;
+    let chief_env = [("CF4_MEMBER", chief_b.as_str()), ("CF4_ROLE", "chief")];
+    ok(
+        &host,
+        &proj_b,
+        &chief_env,
+        &[
+            "memory",
+            "save",
+            "--kind",
+            "verification",
+            "--topic",
+            "test",
+            "--verdict",
+            "fail",
+            "--summary",
+            "PRIOR_VERDICT_SECRET",
+        ],
+        "",
+    )
+    .await;
+    ok(&host, &proj_b, person, &["spec", "link-memory", "payments", "M-1"], "").await;
+
+    // 3. `--blind` task non-disclosure over real host (`cf4` CLI):
+    // Create a blind review task (T-1) assigned to `r1`.
+    ok(
+        &host,
+        &proj_b,
+        &chief_env,
+        &["task", "new", "Blind payments audit", "--brief", "Verify idempotency", "--to", "r1", "--blind"],
+        "",
+    )
+    .await;
+    let blind_grant = host.live_grant(&proj_b, "r1", Some(1)).await;
+    let blind_env = [("CF4_MEMBER", blind_grant.as_str()), ("CF4_ROLE", "reviewer")];
+
+    // Denied import preview/apply, export, list, writes, and unlinked/missing get with identical
+    // non-oracle refusal error!
+    let (c_unlinked, _, err_unlinked) = cf4(&host, &proj_b, &blind_env, &["spec", "get", "payments"], "").await;
+    let (c_missing, _, err_missing) = cf4(&host, &proj_b, &blind_env, &["spec", "get", "does-not-exist"], "").await;
+    assert_ne!(c_unlinked, 0);
+    assert_eq!(c_unlinked, c_missing);
+    assert_eq!(err_unlinked, err_missing, "blind get must not leak slug existence oracle");
+
+    for denied in [
+        &["spec", "list"][..],
+        &["spec", "export", "payments"][..],
+        &["spec", "import", "--preview"][..],
+        &["spec", "import", "--apply"][..],
+        &["spec", "pause", "payments"][..],
+    ] {
+        let (code, out, err) = cf4(&host, &proj_b, &blind_env, denied, "").await;
+        assert_ne!(code, 0, "blind caller must be denied {denied:?}: out={out}");
+        assert!(out.is_empty(), "{denied:?}: {out}");
+        assert!(!err.contains("payments") && !err.contains("PRIOR_VERDICT_SECRET"), "{denied:?}: {err}");
+    }
+
+    // Link `payments` to blind task T-1 -> blind caller gets strictly neutral view!
+    ok(&host, &proj_b, person, &["spec", "link-task", "payments", "T-1"], "").await;
+    let blind_view = ok(&host, &proj_b, &blind_env, &["spec", "get", "payments"], "").await;
+    assert_eq!(
+        blind_view,
+        concat!(
+            "payments — Payments Hardening\n",
+            "Objective: Idempotent charge retries.\n",
+            "Criteria:\n",
+            "  (1) Duplicate charge keys return original receipt\n",
+            "  (2) Expired idempotency keys fail closed with 409\n",
+        )
+    );
+    for forbidden in [
+        "SECRET_BODY_TEXT",
+        "SECRET_LEGACY_TASK",
+        "SECRET_LEGACY_MEMORY",
+        "PRIOR_VERDICT_SECRET",
+        "accepted",
+        "recheck",
+        "high",
+        "active",
+        "M-1",
+        "T-1",
+    ] {
+        assert!(!blind_view.contains(forbidden), "blind view leaked {forbidden:?}:\n{blind_view}");
+    }
+
+    // 4. Multi-spec Pause/Resume & cancelled-task non-revival on real host:
+    // Pause both `payments` and `webhooks`, create T-2 (linked to both) & T-3 (linked and cancelled).
+    ok(&host, &proj_b, person, &["spec", "pause", "payments"], "").await;
+    ok(&host, &proj_b, person, &["spec", "pause", "webhooks"], "").await;
+    ok(&host, &proj_b, &chief_env, &["task", "new", "Held work", "--brief", "Wait for resume", "--to", "w1"], "").await;
+    ok(&host, &proj_b, person, &["spec", "link-task", "payments", "T-2"], "").await;
+    ok(&host, &proj_b, person, &["spec", "link-task", "webhooks", "T-2"], "").await;
+    ok(&host, &proj_b, &chief_env, &["task", "new", "Cancelled work", "--brief", "Will cancel", "--to", "w1"], "")
+        .await;
+    ok(&host, &proj_b, person, &["spec", "link-task", "payments", "T-3"], "").await;
+    ok(&host, &proj_b, person, &["task", "cancel", "T-3", "obsolete"], "").await;
+
+    // Resume `payments` while `webhooks` stays paused -> pause wins for T-2; T-3 stays cancelled!
+    ok(&host, &proj_b, person, &["spec", "resume", "payments"], "").await;
+    let webhooks_view = ok(&host, &proj_b, person, &["spec", "get", "webhooks"], "").await;
+    assert!(
+        webhooks_view.contains("[paused spec]"),
+        "pause must still hold T-2 while webhooks is paused:\n{webhooks_view}"
+    );
+    let payments_after_first_resume = ok(&host, &proj_b, person, &["spec", "get", "payments"], "").await;
+    assert!(
+        payments_after_first_resume.contains("T-3  cancelled"),
+        "cancelled task must never revive on resume:\n{payments_after_first_resume}"
+    );
+    // Resume `webhooks` -> T-2 unblocked while T-3 remains cancelled.
+    ok(&host, &proj_b, person, &["spec", "resume", "webhooks"], "").await;
+    let payments_after_both_resumed = ok(&host, &proj_b, person, &["spec", "get", "payments"], "").await;
+    assert!(!payments_after_both_resumed.contains("[paused spec]"), "{payments_after_both_resumed}");
+    assert!(payments_after_both_resumed.contains("T-3  cancelled"), "{payments_after_both_resumed}");
+
+    // Pause `webhooks` again so we verify paused status also survives close/archive/restart/restore/switch.
+    ok(&host, &proj_b, person, &["spec", "pause", "webhooks"], "").await;
+
+    // 5. Persistence across Close -> Archive (preview/export allowed; apply/writes refused) -> Restore ->
+    // Full Host Restart (`host.restart()`) -> Resume -> Member Switch (`cli-idle` -> `mcp-idle`).
+    ok(&host, &proj_b, person, &["project", "close"], "").await;
+    ok(&host, &proj_b, person, &["project", "archive"], "").await;
+
+    // Archived project: read, export, and import --preview succeed; import --apply and writes are refused!
+    let archived_preview = ok(&host, &proj_b, person, &["spec", "import", "--preview"], "").await;
+    assert!(archived_preview.contains("Import preview [valid]"), "{archived_preview}");
+    let archived_export = ok(&host, &proj_b, person, &["spec", "export", "payments"], "").await;
+    assert!(archived_export.contains("Payments Hardening"), "{archived_export}");
+    let (c_arch_apply, _, err_arch_apply) = cf4(&host, &proj_b, person, &["spec", "import", "--apply"], "").await;
+    assert_ne!(c_arch_apply, 0, "archived project must refuse spec import --apply");
+    assert!(!err_arch_apply.is_empty());
+
+    // Restore, restart the entire HostServer from SQLite on disk, resume, and switch Chief's harness!
+    ok(&host, &proj_b, person, &["project", "restore"], "").await;
+    drop(client);
+    host.restart().await;
+    ok(&host, &proj_b, person, &["project", "resume"], "").await;
+    ok(&host, &proj_b, person, &["team", "switch", "chief", "--harness", "mcp-idle", "--now"], "").await;
+
+    // Verify EVERY piece of Native Spec state survived intact across archive, restore, restart, and switch!
+    let survived_payments = ok(&host, &proj_b, person, &["spec", "get", "payments"], "").await;
+    for expected in [
+        "payments — Payments Hardening [active · high]",
+        "Objective: Idempotent charge retries.",
+        "  [x] (1) Duplicate charge keys return original receipt  (accepted",
+        "  [ ] (2) Expired idempotency keys fail closed with 409  [recheck]",
+        "Linked memory:\n  M-1  verification/test",
+        "T-3  cancelled",
+    ] {
+        assert!(
+            survived_payments.contains(expected),
+            "missing {expected:?} after restart/switch:\n{survived_payments}"
+        );
+    }
+    let survived_webhooks = ok(&host, &proj_b, person, &["spec", "get", "webhooks"], "").await;
+    assert!(
+        survived_webhooks.starts_with("webhooks — Webhooks [paused · medium]"),
+        "paused status lost across restart/archive/restore:\n{survived_webhooks}"
+    );
+    // And bundled Specmint still placed NOTHING in host.home/integrations!
+    assert!(!host.home.join("integrations").exists(), "Specmint integrations folder must never be created");
+    assert_eq!(snapshot_tree(&specs_dir), legacy_before, ".specs/ must stay untouched throughout");
+
+    host.stop().await;
+}

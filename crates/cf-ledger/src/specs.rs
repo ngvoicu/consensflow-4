@@ -222,42 +222,89 @@ impl Ledger {
                 return Err(LedgerError::Sqlite(err));
             }
             let spec_id = conn.last_insert_rowid();
-
-            let mut used_seqs: HashSet<u32> = HashSet::new();
-            let mut max_explicit = 0u32;
-            for row in new.criteria {
-                if let Some(seq) = row.seq {
-                    if seq == 0 {
-                        return Err(LedgerError::Unknown("spec criterion seq must be > 0".to_owned()));
-                    }
-                    if !used_seqs.insert(seq) {
-                        return Err(LedgerError::Unknown(format!("duplicate spec criterion seq {seq}")));
-                    }
-                    max_explicit = max_explicit.max(seq);
-                }
-            }
-            let mut next_seq = max_explicit.saturating_add(1);
-            let mut stmt = conn.prepare_cached(
-                "INSERT INTO spec_criteria (
-                     spec_id, seq, text, accepted, accepted_by, accepted_at_ms, needs_recheck, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, 0, NULL, NULL, 0, ?4)",
-            )?;
-            for row in new.criteria {
-                let seq = match row.seq {
-                    Some(seq) => seq,
-                    None => {
-                        let s = next_seq;
-                        next_seq = next_seq.saturating_add(1);
-                        s
-                    }
-                };
-                stmt.execute(params![spec_id, i64::from(seq), row.text, now])?;
-            }
-            drop(stmt);
             drop(conn);
+            self.insert_neutral_criteria(spec_id, new.criteria, now)?;
             self.spec_get(new.project_id, spec_id)?
                 .ok_or_else(|| LedgerError::Unknown(format!("spec {spec_id} vanished immediately after insert")))
         })
+    }
+
+    /// Replaces every field of `(new.project_id, spec_id)` but its slug in place, for an import
+    /// over an existing spec (`[NS-05]`): status included, and its criteria rewritten as `new`
+    /// gives them, none accepted and none to recheck. The row keeps its `id`, so its links to
+    /// Board tasks and CF4 Memory stay as they were.
+    pub fn spec_replace_for_import(
+        &self,
+        spec_id: i64,
+        new: &NewProjectSpec<'_>,
+    ) -> Result<Option<ProjectSpec>, LedgerError> {
+        self.atomic(|| {
+            let now = ms(new.now_ms);
+            let updated = self
+                .conn()
+                .prepare_cached(
+                    "UPDATE project_specs
+                     SET title = ?3, status = ?4, priority = ?5, objective = ?6, body_md = ?7,
+                         milestones_json = ?8, updated_at_ms = ?9
+                     WHERE project_id = ?1 AND id = ?2",
+                )?
+                .execute(params![
+                    new.project_id,
+                    spec_id,
+                    new.title,
+                    new.status.word(),
+                    new.priority.word(),
+                    new.objective,
+                    new.body_md,
+                    new.milestones_json,
+                    now,
+                ])?;
+            if updated == 0 {
+                return Ok(None);
+            }
+            self.exec("DELETE FROM spec_criteria WHERE spec_id = ?1", [spec_id])?;
+            self.insert_neutral_criteria(spec_id, new.criteria, now)?;
+            self.spec_get(new.project_id, spec_id)
+        })
+    }
+
+    /// Inserts `rows` as `spec_id`'s criteria, none accepted and none to recheck: an explicit
+    /// `seq` is kept, and each row without one takes the next number after the highest explicit.
+    fn insert_neutral_criteria(
+        &self,
+        spec_id: i64,
+        rows: &[SpecCriterionInputRow],
+        now: i64,
+    ) -> Result<(), LedgerError> {
+        let mut used_seqs: HashSet<u32> = HashSet::new();
+        let mut max_explicit = 0u32;
+        for row in rows {
+            if let Some(seq) = row.seq {
+                if seq == 0 {
+                    return Err(LedgerError::Unknown("spec criterion seq must be > 0".to_owned()));
+                }
+                if !used_seqs.insert(seq) {
+                    return Err(LedgerError::Unknown(format!("duplicate spec criterion seq {seq}")));
+                }
+                max_explicit = max_explicit.max(seq);
+            }
+        }
+        let mut next_seq = max_explicit.saturating_add(1);
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(
+            "INSERT INTO spec_criteria (
+                 spec_id, seq, text, accepted, accepted_by, accepted_at_ms, needs_recheck, updated_at_ms
+             ) VALUES (?1, ?2, ?3, 0, NULL, NULL, 0, ?4)",
+        )?;
+        for row in rows {
+            let seq = row.seq.unwrap_or_else(|| {
+                let seq = next_seq;
+                next_seq = next_seq.saturating_add(1);
+                seq
+            });
+            stmt.execute(params![spec_id, i64::from(seq), row.text, now])?;
+        }
+        Ok(())
     }
 
     /// Reads one Native Spec strictly scoped to `(project_id, id)`.

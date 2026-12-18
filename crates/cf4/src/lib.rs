@@ -1679,22 +1679,39 @@ pub fn run(
                 }
             }
         }
+        // The bundle is read here, never changed; each file of it the host is not sent is said with
+        // the host's reply, as text and as `--json` alike.
         Command::SpecImport { apply, ref from, collision, ref slugs } => {
-            let source_path = cwd.join(from);
-            let source = match specs_cmd::read_import_source(&source_path) {
-                Ok(src) => src,
-                Err(why) => {
-                    let invalid = catalog::CatalogError::new(catalog::CatalogError::INVALID_ARGUMENT, why);
-                    let _ = write!(err, "{}", render::call_failed(&invalid, caller_role.is_some(), invocation.json));
-                    return 1;
-                }
-            };
+            let specs_cmd::LoadedImportSource { source, local_unsupported, local_warnings } =
+                match specs_cmd::read_import_source(cwd, from) {
+                    Ok(loaded) => loaded,
+                    Err(why) => {
+                        let invalid = catalog::CatalogError::new(catalog::CatalogError::INVALID_ARGUMENT, why);
+                        let _ =
+                            write!(err, "{}", render::call_failed(&invalid, caller_role.is_some(), invocation.json));
+                        return 1;
+                    }
+                };
             let call = if apply {
                 BoardCall::NativeSpecImportApply { source, collision, slugs: slugs.clone() }
             } else {
                 BoardCall::NativeSpecImportPreview { source, collision, slugs: slugs.clone() }
             };
-            match ask(call.clone(), None) {
+            // Portable bundles travel in one JSON IPC frame (legacy `.specs/` folders are scanned
+            // directly by the host on disk and are not bound by the wire frame limit).
+            let max_call_bytes = cf_proto::MAX_FRAME_BYTES.saturating_sub(16 * 1024);
+            if serde_json::to_vec(&call).is_ok_and(|encoded| encoded.len() > max_call_bytes) {
+                let invalid = catalog::CatalogError::new(
+                    catalog::CatalogError::INVALID_ARGUMENT,
+                    "the import bundle given to --from exceeds the host's 1 MiB IPC frame limit: import smaller \
+                     batches or import directly from the project's local .specs folder instead. Nothing was imported.",
+                );
+                let _ = write!(err, "{}", render::call_failed(&invalid, caller_role.is_some(), invocation.json));
+                return 1;
+            }
+            let answered = ask(call.clone(), None)
+                .map(|reply| specs_cmd::with_local_findings(reply, local_unsupported, local_warnings));
+            match answered {
                 Ok(reply) if not_done(&reply) => {
                     let _ = write!(err, "{}", show(&call, &reply));
                     1

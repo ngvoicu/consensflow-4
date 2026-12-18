@@ -3226,17 +3226,10 @@ impl BoardRuntime {
             args: mcp_args.iter().map(|&arg| arg.to_owned()).collect(),
             env: mcp_env,
         };
-        let (brief, placed_specs, rules_read) = self.role_brief_read_with(
-            &project,
+        let (brief, rules_read) = self.role_brief_read_with(
             member,
             &held,
-            BriefOptions {
-                role: role_in,
-                channel: channel_of(supports_mcp),
-                place: true,
-                browser_enabled,
-                computer_enabled,
-            },
+            BriefOptions { role: role_in, channel: channel_of(supports_mcp), browser_enabled, computer_enabled },
         );
         let brief_revision = fnv1a_64(brief.as_bytes());
         let spec = harness.launch_with_capabilities(
@@ -3255,7 +3248,6 @@ impl BoardRuntime {
                 own_settings: own.as_own(),
                 global_settings: global.as_own(),
                 via_batch_shim,
-                specmint: placed_specs.as_ref(),
                 // A Chief's, a lead's or a Counsel's own terminal is told what changed of its team
                 // before each turn, where its harness has a hook for it (`BCC-05`).
                 pre_turn: member.standing() && key.task.is_none(),
@@ -3723,10 +3715,7 @@ mod tests {
             "unrelated host env vars stay intact"
         );
         assert!(
-            disabled
-                .env
-                .iter()
-                .all(|(k, _)| k != "CF4_BROWSER_USE" && k != "CF4_COMPUTER_USE" && k != "CF4_MACHINE"),
+            disabled.env.iter().all(|(k, _)| k != "CF4_BROWSER_USE" && k != "CF4_COMPUTER_USE" && k != "CF4_MACHINE"),
             "disabled launch must not keep capability or machine overrides in config.env: {:?}",
             disabled.env
         );

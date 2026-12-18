@@ -67,6 +67,7 @@ fn is_incarnation_scoped_receipt(call: &BoardCall) -> bool {
             | BoardCall::NativeSpecUnlinkTask { .. }
             | BoardCall::NativeSpecLinkMemory { .. }
             | BoardCall::NativeSpecUnlinkMemory { .. }
+            | BoardCall::NativeSpecImportApply { .. }
     )
 }
 
@@ -1323,18 +1324,16 @@ impl BoardRuntime {
                     let app = self.board.app_specs(&caller)?;
                     Ok(BoardReply::SpecsSettings { settings: self.specs_settings_view(app) })
                 }
+                // Kept for legacy callers: the saved setting names the folder legacy specs are
+                // read and imported from. No role brief or launch reads it (`[NS-05]`).
                 BoardCall::SpecsSet { on, folder, variant } => {
                     let before_app = self.board.app_specs(&caller)?;
                     let projects = self.board.ledger().projects()?;
-                    let before_eff: HashMap<i64, cf_proto::EffectiveSpecs> =
-                        projects.iter().map(|p| (p.id, p.effective_specs(&before_app))).collect();
                     let next_app = self.board.app_specs_set(&caller, on, folder.as_deref(), variant)?;
-                    for proj in &projects {
-                        let after = proj.effective_specs(&next_app);
-                        if before_eff.get(&proj.id) != Some(&after) {
-                            self.notify_specs_changed(proj, &after, &mut changes.briefs)?;
-                            self.touched(proj);
-                        }
+                    for proj in
+                        projects.iter().filter(|p| p.effective_specs(&before_app) != p.effective_specs(&next_app))
+                    {
+                        self.touched(proj);
                     }
                     Ok(BoardReply::SpecsSettings { settings: self.specs_settings_view(next_app) })
                 }
@@ -3252,7 +3251,7 @@ impl BoardRuntime {
                         (live.supports_mcp, live.briefed, first, began, live.telling.turn_start_grace_ms())
                     };
                     if !briefed || receipt.rules_owed || first.is_some() {
-                        let (body, revision, rules_read) = self.brief_given(project, member, key);
+                        let (body, revision, rules_read) = self.brief_given(member, key);
                         // One that has a brief is given none built without the rules: it is
                         // looked at again with its next read.
                         if !briefed || (rules_read && receipt.brief_revision != revision) {
@@ -3371,7 +3370,7 @@ impl BoardRuntime {
             }
             BoardCall::RoleBrief => match caller {
                 Caller::Member(member) => {
-                    let (brief, revision, rules_read) = self.brief_given(project, member, self.key_of_caller(member));
+                    let (brief, revision, rules_read) = self.brief_given(member, self.key_of_caller(member));
                     changes.rules_owed = !rules_read;
                     Ok(BoardReply::RoleBrief { brief, revision })
                 }
@@ -3383,13 +3382,9 @@ impl BoardRuntime {
                 Caller::Person => Ok(BoardReply::TeamNotified { notified: Vec::new() }),
                 Caller::Member(_) => Err(refused("only the user can flush team change notices")),
             },
+            // Kept for legacy callers, as `SpecsSet` is: no role brief or launch reads it.
             BoardCall::ProjectSpecsSet { on, folder, variant } => {
-                let app = board.app_specs(caller)?;
-                let before = project.effective_specs(&app);
                 let (updated, effective) = board.project_specs_set(caller, project, on, folder.as_deref(), variant)?;
-                if before != effective {
-                    self.notify_specs_changed(&updated, &effective, &mut changes.briefs)?;
-                }
                 Ok(BoardReply::ProjectSpecs { project: self.project_shown(&updated, caller), effective })
             }
             BoardCall::SpecsTree => {

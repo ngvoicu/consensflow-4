@@ -185,16 +185,16 @@ describe("CF3-style Specs viewer & helpers", () => {
         bridge={bridge}
         projectSlug="iym"
         projectName="IYM"
-        onOpenProjectSettings={() => undefined}
         onClose={() => undefined}
       />,
     );
 
     const authRow = page.querySelector<HTMLButtonElement>('button.registry-row[data-spec="auth-flow"]');
     expect(authRow).not.toBeNull();
-    // App-wide settings live under the gear alone: this dialog opens the project's, no more.
     const actions = [...page.querySelectorAll<HTMLButtonElement>(".specs-viewer-actions button")].map((b) => b.textContent);
-    expect(actions).toEqual(["Refresh", "Project specs…", "Close"]);
+    expect(actions).toEqual(["Refresh", "Close"]);
+    expect(page.querySelector(".specs-status-badge")?.textContent).toBe("Read-only");
+    expect(page.textContent).not.toContain("Project specs");
     expect(page.textContent).not.toContain("Specs settings");
     expect(page.textContent).not.toContain("App defaults");
     expect(page.textContent).toContain("3/5");
@@ -337,15 +337,6 @@ describe("Model-derived member auto-rename", () => {
             },
           };
         }
-        if (req.call.call === "specsGet") {
-          return {
-            kind: "board",
-            reply: {
-              reply: "specsSettings",
-              settings: { app: { on: false, folder: null, variant: null }, applied: { on: false, folder: ".specs", variant: "core" }, specmint: { version: "3.0.1", variants: [] } },
-            },
-          };
-        }
         return { kind: "ok" };
       },
     };
@@ -385,6 +376,7 @@ describe("Model-derived member auto-rename", () => {
       effort: "high",
     });
     expect(onRenamed).toHaveBeenCalledWith("gpt-6-1-terra-max", "claude-opus-5-5-high");
+    expect(calls.some((c) => c.call === "specsGet")).toBe(false);
   });
 });
 
@@ -511,7 +503,6 @@ describe("Offline Mermaid rendering & SVG sanitization", () => {
         bridge={bridge}
         projectSlug="iym"
         projectName="IYM"
-        onOpenProjectSettings={() => undefined}
         onClose={() => undefined}
       />,
     );
@@ -604,6 +595,23 @@ describe("Native Specs & Legacy .specs/ transition coexistence", () => {
             },
           };
         }
+        if (req.op === "board" && req.call.call === "nativeSpecImportPreview") {
+          return {
+            kind: "board",
+            reply: {
+              reply: "nativeSpecImportPreview",
+              preview: {
+                sourceLabel: ".specs",
+                specs: [],
+                unsupportedFiles: [],
+                warnings: [],
+                skippedPrivateHistory: true,
+                totalFilesScanned: 1,
+                valid: true,
+              },
+            },
+          };
+        }
         return legacy.bridge.request(req);
       },
     };
@@ -613,16 +621,16 @@ describe("Native Specs & Legacy .specs/ transition coexistence", () => {
         bridge={bridge}
         projectSlug="iym"
         projectName="IYM"
-        onOpenProjectSettings={() => undefined}
         onClose={() => undefined}
       />,
     );
 
-    // Defaults to Native Specs
+    // Defaults to Native Specs with Import specs…
     expect(page.querySelector(".ns-detail-title")?.textContent).toBe("Host-Stored Spec");
     expect(page.textContent).toContain("Native details body.");
+    expect(page.querySelector(".ns-import-trigger")?.textContent).toBe("Import specs…");
 
-    // Switches cleanly to Legacy .specs/ and renders registry.md intact
+    // Switches cleanly to Legacy .specs/, shows Read-only badge + Import specs… (no Specmint badge or Project specs…)
     const legacyTab = [...page.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((t) =>
       t.textContent?.includes("Legacy .specs/"),
     );
@@ -632,5 +640,18 @@ describe("Native Specs & Legacy .specs/ transition coexistence", () => {
     });
     await flush();
     expect(page.querySelector('button.registry-row[data-spec="auth-flow"]')).not.toBeNull();
+    expect(page.querySelector(".specs-status-badge")?.textContent).toBe("Read-only");
+    expect(page.textContent).not.toContain("On · core");
+    expect([...page.querySelectorAll<HTMLButtonElement>(".specs-viewer-actions button")].map((b) => b.textContent)).toEqual([
+      "Import specs…",
+      "Refresh",
+      "Close",
+    ]);
+
+    await act(async () => {
+      page.querySelector<HTMLButtonElement>(".ns-import-trigger")?.click();
+    });
+    await flush();
+    expect(page.querySelector(".ns-import-modal")).not.toBeNull();
   });
 });

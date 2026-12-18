@@ -1,6 +1,5 @@
 import { useRef, useState } from "react";
 import type { ProjectView } from "../../bindings/ProjectView";
-import type { SpecsOverride } from "../../bindings/SpecsOverride";
 import type { Tier } from "../../bindings/Tier";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
@@ -30,7 +29,6 @@ import { InstanceCount, type SlotCard, SlotGrid, type SlotOpenForm, slotWords } 
 import { harnessName } from "../words";
 import { FolderPickerDialog } from "./FolderPickerDialog";
 import { emptyDraft, MemberFields, useHarnesses } from "./MemberFields";
-import { SpecsSection } from "./SpecsSection";
 
 interface KeyedCounsel {
   id: number;
@@ -116,8 +114,6 @@ export function NewProjectDialog({
   const [dir, setDir] = useState("");
   const [name, setName] = useState("");
   const sameFolderPeers = projectsInFolder(existingProjects, dir);
-  const [specsOverride, setSpecsOverride] = useState<SpecsOverride | undefined>(undefined);
-  const [specsShared, setSpecsShared] = useState(false);
   const [chief, setChief] = useState<MemberDraft>(emptyDraft("chief"));
   const [counsels, setCounsels] = useState<KeyedCounsel[]>([]);
   const [slots, setSlots] = useState<KeyedSlot[]>([]);
@@ -399,7 +395,6 @@ export function NewProjectDialog({
           ];
         }),
       ],
-      ...(specsOverride ? { specs: specsOverride } : {}),
     });
     setBusy(false);
     if (!answer.ok) {
@@ -470,7 +465,6 @@ export function NewProjectDialog({
             {sameFolderPeers.length === 1 ? "works" : "work"} in this folder. Starting another project here gives it a
             board, slug, team, tasks and history of its own. Files and Git in the folder stay shared on disk by
             design: ConsensFlow makes no copies, clones, merges or worktrees.
-            {specsShared ? " The specs folder would be shared as well: see Specs below." : null}
           </p>
         ) : null}
         <fieldset className="project-section">
@@ -618,13 +612,6 @@ export function NewProjectDialog({
             }}
           />
         </fieldset>
-        <SpecsSection
-          bridge={bridge}
-          sameFolderPeers={sameFolderPeers}
-          suggestedFolderHint={name.trim() || nameFromFolder(dir.trim())}
-          onDraftChange={setSpecsOverride}
-          onSharedChange={setSpecsShared}
-        />
         {harnessProblem ? (
           <p className="dialog-refusal" role="alert">
             {harnessProblem}

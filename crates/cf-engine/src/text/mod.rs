@@ -668,11 +668,6 @@ mod tests {
         add("team_changed_body", team_changed_body(&lines, Some(&[MemberRole::Chief, MemberRole::Worker])));
         let team = ["@chief: chief on claude".to_owned(), "@w2: worker (standard) on pi".to_owned()];
         add("team_now_body", team_now_body(&team, Some(&[MemberRole::Chief, MemberRole::Worker])));
-        for on in [false, true] {
-            let effective =
-                cf_proto::EffectiveSpecs { on, folder: ".specs".to_owned(), variant: cf_proto::SpecVariant::Core };
-            add("specs_changed_body", specs_changed_body(&effective, Some("/x/SKILL.md")));
-        }
         add(
             "coordinator_removal_handover",
             coordinator_removal_handover(
@@ -790,17 +785,13 @@ mod tests {
         assert!(!changed.contains("cf4 ") && !changed.contains("role_read"), "{changed}");
     }
 
-    /// Every role's brief, in both channels, with its project's specs where it has them.
+    /// Every role's brief, in both channels.
     fn every_brief() -> Vec<(MemberRole, Channel, String)> {
         let held = &[MemberRole::Chief, MemberRole::Lead, MemberRole::Worker, MemberRole::Designer];
         let mut briefs = Vec::new();
         for role in MemberRole::ALL {
             for channel in [Channel::Cli, Channel::Mcp] {
-                let mut brief = role_brief("m1", role, held, channel);
-                if receives_project_specs(role) {
-                    brief = with_project_specs(brief, role, cf_proto::SpecVariant::Core, ".specs", "/x/SKILL.md");
-                }
-                briefs.push((role, channel, brief));
+                briefs.push((role, channel, role_brief("m1", role, held, channel)));
             }
         }
         briefs
@@ -874,13 +865,9 @@ mod tests {
                 ),
                 "{role:?}/{channel:?}"
             );
-            // Last: after the sub-agent rule and the project's specs.
+            // Last: after the sub-agent rule.
             let rules_at = ruled.find("## User's global rules").unwrap();
-            for earlier in ["## Sub-agents", "## Project specifications"] {
-                if let Some(at) = ruled.find(earlier) {
-                    assert!(at < rules_at, "{role:?}/{channel:?}: {earlier} after the rules:\n{ruled}");
-                }
-            }
+            assert!(ruled.find("## Sub-agents").unwrap() < rules_at, "{role:?}/{channel:?}:\n{ruled}");
             assert_eq!(ruled.matches("<user_rules>").count(), 2, "{ruled}");
             assert_eq!(ruled.matches("</user_rules>").count(), 2, "{ruled}");
             // The single-interface guarantee holds with the rules in.
@@ -1222,7 +1209,7 @@ mod tests {
 
     /// A Chief's and a Lead's brief, whole: the role's own file, the shared coordination guidance
     /// once, the staffed roles, its commands, the shared all-roles rule, the sub-agent rule, then
-    /// its project's specs and the user's global rules where there are any.
+    /// the user's global rules where there are any.
     #[test]
     fn approved_chief_and_lead_are_their_file_then_the_shared_coordination_once() {
         let held = [MemberRole::Chief, MemberRole::Lead, MemberRole::Worker];
@@ -1242,8 +1229,7 @@ mod tests {
                     ),
                     "{role:?}/{channel:?}"
                 );
-                let specced = with_project_specs(brief, role, cf_proto::SpecVariant::Core, ".specs", "/x/SKILL.md");
-                let whole = with_global_rules(specced, role, "Use British spelling.", "");
+                let whole = with_global_rules(brief, role, "Use British spelling.", "");
                 assert_eq!(
                     headings(&whole),
                     [
@@ -1255,7 +1241,6 @@ mod tests {
                         "## Commands",
                         "## Facts & evidence",
                         "## Sub-agents",
-                        "## Project specifications",
                         "## User's global rules",
                     ],
                     "{whole}"
@@ -1338,46 +1323,16 @@ mod tests {
         }
     }
 
+    /// Bundled Specmint is retired (`[NS-05]`): no brief and no Settings preview names it, its
+    /// skill, or a `## Project specifications` section. Specs are the board's Native Specs.
     #[test]
-    fn approved_specmint_section_is_added_only_when_enabled_with_its_paths() {
-        let held = [MemberRole::Chief, MemberRole::Lead, MemberRole::Worker];
-        for channel in [Channel::Cli, Channel::Mcp] {
-            let chief = role_brief("chief", MemberRole::Chief, &held, channel);
-            assert!(!chief.contains("Project specifications") && !chief.contains("Specmint"), "{chief}");
-            let specced = with_project_specs(
-                chief.clone(),
-                MemberRole::Chief,
-                cf_proto::SpecVariant::Core,
-                "docs/specs",
-                "/x/SKILL.md",
-            );
-            assert_eq!(
-                specced.strip_prefix(chief.as_str()),
-                Some(
-                    "\n## Project specifications\n\nDecide when a specification would benefit the project. Use \
-                     the provided Specmint skill and check existing specifications before creating new ones. \
-                     Manage specifications directly.\n\nSkill: /x/SKILL.md\nSpecifications: docs/specs\n"
-                ),
-                "{specced}"
-            );
-            let lead = role_brief("lead1", MemberRole::Lead, &held, channel);
-            assert!(!lead.contains("Project specifications") && !lead.contains("Specmint"), "{lead}");
-            let specced = with_project_specs(
-                lead.clone(),
-                MemberRole::Lead,
-                cf_proto::SpecVariant::TddHtml,
-                ".specs",
-                "/y/SKILL.md",
-            );
-            assert_eq!(
-                specced.strip_prefix(lead.as_str()),
-                Some(
-                    "\n## Project specifications\n\nDecide when a specification would benefit your assigned feature. \
-                     Use the provided Specmint skill and check existing specifications before creating new ones. \
-                     Manage specifications directly.\n\nSkill: /y/SKILL.md\nSpecifications: .specs\n"
-                ),
-                "{specced}"
-            );
+    fn no_brief_or_preview_names_specmint() {
+        let previews = built_in_role_prompts().roles.into_iter().map(|rules| (rules.role, rules.text));
+        let briefs = every_brief().into_iter().map(|(role, _, brief)| (role, brief));
+        for (role, text) in briefs.chain(previews) {
+            for gone in ["Specmint", "specmint", "SKILL.md", "## Project specifications"] {
+                assert!(!text.contains(gone), "{role:?} names {gone:?}:\n{text}");
+            }
         }
     }
 
@@ -1641,12 +1596,12 @@ mod tests {
             }
             assert!(!brief.to_lowercase().contains("git"), "{role:?}/{channel:?} names git:\n{brief}");
         }
-        // Settings shows it in each role's own part (a coordinator's specs section follows it), not in Shared.
+        // Settings shows it last in each role's own part, not in Shared.
         for rules in built_in_role_prompts().roles {
             let (role, text) = (rules.role, rules.text.as_str());
             let guarded = format!("\n\n## Sub-agents\n{NEUTRAL_GUARD}");
             assert_eq!(text.matches(&guarded).count(), 1, "{role:?}:\n{text}");
-            assert_eq!(text.ends_with(&guarded), !receives_project_specs(role), "{role:?}:\n{text}");
+            assert!(text.ends_with(&guarded), "{role:?}:\n{text}");
         }
     }
 
@@ -1688,7 +1643,7 @@ mod tests {
     }
 
     /// What a Settings preview says in brackets, where a real brief has what its project, member or
-    /// channel makes of it: the staffed roles (and what is said with none), the commands, the specs.
+    /// channel makes of it: the staffed roles (and what is said with none), the commands.
     #[test]
     fn approved_previews_say_in_brackets_what_differs_in_a_real_brief() {
         for rules in built_in_role_prompts().roles {
@@ -1698,13 +1653,7 @@ mod tests {
                 "[This role's board commands: MCP tools or `cf4` commands, whichever its harness is given.]".to_owned();
             let expected = if role.coordinates() {
                 let alone = if role == MemberRole::Chief { CHIEF_ALONE } else { LEAD_ALONE };
-                vec![
-                    format!("[Only the roles staffed in this project; with none: \"{alone}\"]"),
-                    commands,
-                    "[While this project's specs are on (Specmint): a `## Project specifications` section, with the \
-                     skill's and the specs' paths.]"
-                        .to_owned(),
-                ]
+                vec![format!("[Only the roles staffed in this project; with none: \"{alone}\"]"), commands]
             } else {
                 vec![commands]
             };

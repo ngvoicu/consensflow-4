@@ -22,8 +22,8 @@ fn the_host_as_a_process_of_its_own() {
 
 /// (a) 17-site Lead-backup isolation: across start, close/resume, specs toggle, team notice,
 /// harness change on backup, `team start` while paused, `say`/`screen` refusals, and host restart,
-/// `lead1-backup` has zero terminals, zero messages, zero tasks, zero conversations, and zero
-/// Specmint files placed for it.
+/// `lead1-backup` has zero terminals, zero messages, zero tasks and zero conversations; and no
+/// Specmint file is placed for anyone (`[NS-05]`).
 #[test]
 fn lead_backup_is_completely_isolated_across_lifecycle() {
     let mut scene = Scene::apart_chief(&["cf4 inbox > /dev/null"]);
@@ -46,7 +46,7 @@ fn lead_backup_is_completely_isolated_across_lifecycle() {
         .cf4_fails(&["team", "switch", "lead1-backup", "--harness", "scripted"])
         .contains("not a standing seat"));
 
-    // Toggle Specmint ON and trigger a team roster notice by hiring & firing a worker.
+    // Turn the legacy specs setting on and trigger a team roster notice by hiring & firing a worker.
     scene.cf4(&["project", "specs", "--on"]);
     scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
     scene.cf4(&["team", "remove", "w1"]);
@@ -89,6 +89,7 @@ fn lead_backup_is_completely_isolated_across_lifecycle() {
     );
     assert!(store.tasks(pid).unwrap().iter().all(|t| t.assignee != Some(b.id)));
     assert!(!scene.root.join("launches/demo/lead1-backup").exists());
+    assert!(!scene.root.join("integrations").exists(), "no Specmint copy is placed");
     // Changing a Lead backup's harness is a plain change (NOT refused as Switch!).
     let other_scene = Scene::new_chief(Door::TypedLine, &[]);
     other_scene.member("lead1", "lead", &[]);
