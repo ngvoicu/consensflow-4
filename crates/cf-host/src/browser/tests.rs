@@ -4568,7 +4568,28 @@ function record(entry) {{
 }}
 function makePage(id) {{
   let currentUrl = "about:blank";
+  let focusedRef = null;
   const listeners = new Map();
+  const controls = {{
+    e1: {{
+      nodeType: 1, isConnected: true, tagName: "BUTTON", id: "submit-btn",
+      attrs: {{}}, innerText: "Submit", textContent: "Submit", childNodes: [],
+      getAttribute(k) {{ return k === "id" ? this.id : (this.attrs[k] ?? null); }},
+      hasAttribute(k) {{ return k === "id" || Object.prototype.hasOwnProperty.call(this.attrs, k); }},
+      getBoundingClientRect() {{ return {{ left: 0, top: 0, right: 80, bottom: 30, width: 80, height: 30 }}; }},
+      closest() {{ return null; }},
+      ownerDocument: {{ baseURI: "http://127.0.0.1:3000/login", elementFromPoint() {{ return controls.e1; }} }},
+    }},
+    e2: {{
+      nodeType: 1, isConnected: true, tagName: "INPUT", id: "email-input",
+      attrs: {{ type: "email", "aria-label": "Email" }}, value: "", childNodes: [],
+      getAttribute(k) {{ return k === "id" ? this.id : (this.attrs[k] ?? null); }},
+      hasAttribute(k) {{ return k === "id" || Object.prototype.hasOwnProperty.call(this.attrs, k); }},
+      getBoundingClientRect() {{ return {{ left: 0, top: 40, right: 200, bottom: 70, width: 200, height: 30 }}; }},
+      closest() {{ return null; }},
+      ownerDocument: {{ baseURI: "http://127.0.0.1:3000/login", elementFromPoint() {{ return controls.e2; }} }},
+    }},
+  }};
   return {{
     on(evt, fn) {{
       const list = listeners.get(evt) || [];
@@ -4585,21 +4606,32 @@ function makePage(id) {{
       record({{ op: "close", id }});
       for (const fn of listeners.get("close") || []) fn();
     }},
-    locator(selector) {{
+    async ariaSnapshotJSON(opts) {{
+      record({{ op: "ariaSnapshotJSON", mode: opts?.mode }});
+      return [
+        {{ role: "button", name: "Submit", ref: "e1", active: focusedRef === "e1" }},
+        {{ role: "textbox", name: "Email", ref: "e2", text: controls.e2.value, active: focusedRef === "e2" }},
+      ];
+    }},
+    getByRef(pwRef) {{
+      const el = controls[pwRef];
+      const selector = pwRef === "e1" ? "#submit-btn" : pwRef === "e2" ? "#email-input" : pwRef;
       return {{
-        first() {{
-          return {{
-            async click(opts) {{ record({{ op: "click", selector, opts }}); }},
-            async fill(value, opts) {{ record({{ op: "fill", selector, value, opts }}); }},
-          }};
-        }},
+        async evaluate(fn, arg) {{ return fn(el, arg); }},
+        async scrollIntoViewIfNeeded() {{}},
+        async focus() {{ focusedRef = pwRef; record({{ op: "focus", pwRef, selector }}); }},
+        async click(opts) {{ focusedRef = pwRef; record({{ op: "click", pwRef, selector, opts }}); }},
+        async fill(value, opts) {{ el.value = value; focusedRef = pwRef; record({{ op: "fill", pwRef, selector, value, opts }}); }},
       }};
     }},
     keyboard: {{
+      async down(key) {{ record({{ op: "keyDown", key }}); }},
+      async up(key) {{ record({{ op: "keyUp", key }}); }},
       async press(key, opts) {{ record({{ op: "press", key, opts }}); }},
     }},
     async waitForSelector(selector, opts) {{
       record({{ op: "waitForSelector", selector, timeout: opts?.timeout }});
+      return {{ async dispose() {{ record({{ op: "disposeWaitHandle", selector }}); }} }};
     }},
     getByText(text) {{
       return {{
@@ -4616,15 +4648,7 @@ function makePage(id) {{
       }};
     }},
     async waitForTimeout(ms) {{ record({{ op: "waitForTimeout", ms }}); }},
-    async evaluate() {{
-      return {{
-        items: [
-          {{ selector: "#submit-btn", tag: "button", type: "", role: "button", label: "Submit", valueSnippet: "", sensitive: false }},
-          {{ selector: "#email-input", tag: "input", type: "email", role: "textbox", label: "Email", valueSnippet: "", sensitive: false }},
-        ],
-        textPreview: "Stub sign-in page",
-      }};
-    }},
+    async evaluate() {{ return "Stub sign-in page"; }},
   }};
 }}
 export const chromium = {{
@@ -4635,6 +4659,7 @@ export const chromium = {{
         record({{ op: "newContext", ctxOpts }});
         let pageSeq = 0;
         return {{
+          async addInitScript() {{}},
           async newPage() {{
             pageSeq += 1;
             return makePage(`page-${{pageSeq}}`);
@@ -4696,7 +4721,7 @@ export default {{ chromium }};
             .perform(&BrowserAction::Fill { element_ref: "el-2-2".to_owned(), value: "alice@example.test".to_owned() })
             .unwrap();
         assert!(fill_res.ok, "Fill must decode snake_case element_ref: {fill_res:?}");
-        assert!(!fill_res.observation.contains("alice@example.test"));
+        assert!(fill_res.observation.contains("[el-3-2] input[email] \"Email\""), "{}", fill_res.observation);
 
         // 4. `Wait` with BOTH `selector` AND `text` AND snake_case `timeout_ms`.
         let wait_ok = session
@@ -5968,6 +5993,7 @@ function mkEl(spec) {{
   const childNodes = spec.childNodes || (spec.innerText ? [mkTextNode(spec.innerText)] : []);
   const el = {{
     nodeType: 1,
+    isConnected: true,
     tagName: spec.tag.toUpperCase(),
     id: spec.id || "",
     value: spec.value || "",
@@ -5978,11 +6004,16 @@ function mkEl(spec) {{
     labels: spec.labels || [],
     parentElement: null,
     previousElementSibling: null,
+    ownerDocument: null,
     getAttribute(k) {{
       if (k === "id") return this.id || null;
       return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null;
     }},
-    getBoundingClientRect() {{ return {{ width: 100, height: 30 }}; }},
+    hasAttribute(k) {{
+      if (k === "id") return Boolean(this.id);
+      return Object.prototype.hasOwnProperty.call(attrs, k);
+    }},
+    getBoundingClientRect() {{ return {{ left: 0, top: 0, right: 100, bottom: 30, width: 100, height: 30 }}; }},
     closest() {{ return null; }},
   }};
   for (const ch of childNodes) {{
@@ -6215,9 +6246,11 @@ function buildMockDocument() {{
     updateProfileBtn,
     skipTutorialBtn,
   ];
-  return {{
+  const doc = {{
     title: "Account Settings",
+    baseURI: "https://app.example.test/account",
     body: {{ innerText: "CANARY_BODY_PRIVATE_BALANCE_99999" }},
+    allNodes,
     querySelectorAll() {{ return allNodes; }},
     querySelector(sel) {{
       if (sel === 'label[for="display-name"]') return displayNameLabel;
@@ -6230,12 +6263,36 @@ function buildMockDocument() {{
       if (id === "multi-role-textbox-span") return multiRoleTextboxSpan;
       return null;
     }},
+    elementFromPoint() {{ return currentHitTarget; }},
   }};
+  let currentHitTarget = null;
+  for (const node of allNodes) {{
+    node.ownerDocument = doc;
+  }}
+  doc.setHitTarget = (n) => {{ currentHitTarget = n; }};
+  return doc;
+}}
+function ariaRoleForMock(el) {{
+  const explicit = el.getAttribute("role");
+  if (explicit) return explicit.split(/\s+/)[0];
+  const t = el.tagName.toLowerCase();
+  if (t === "a") return "link";
+  if (t === "textarea") return "textbox";
+  if (t === "input") {{
+    const ty = (el.getAttribute("type") || "text").toLowerCase();
+    return (ty === "submit" || ty === "button" || ty === "reset") ? "button" : "textbox";
+  }}
+  return "button";
 }}
 function makePage() {{
   let currentUrl = "about:blank";
   let closed = false;
   const listeners = new Map();
+  const doc = buildMockDocument();
+  const refMap = new Map();
+  doc.allNodes.forEach((el, idx) => {{
+    refMap.set(`e${{idx + 1}}`, el);
+  }});
   return {{
     on(evt, fn) {{
       const list = listeners.get(evt) || [];
@@ -6250,19 +6307,39 @@ function makePage() {{
       closed = true;
       for (const fn of listeners.get("close") || []) fn();
     }},
-    locator(selector) {{
+    async ariaSnapshotJSON() {{
+      return doc.allNodes.map((el, idx) => ({{
+        role: ariaRoleForMock(el),
+        name: el.getAttribute("aria-label") || el.innerText || el.getAttribute("value") || "",
+        ref: `e${{idx + 1}}`,
+        text: el.value || "",
+        url: el.getAttribute("href") || "",
+      }}));
+    }},
+    getByRef(pwRef) {{
+      const el = refMap.get(pwRef);
       return {{
-        first() {{
-          return {{
-            async click() {{ record({{ op: "click", selector }}); }},
-          }};
+        async evaluate(fn, arg) {{
+          const prevDoc = globalThis.document;
+          const prevCss = globalThis.CSS;
+          globalThis.document = doc;
+          globalThis.CSS = {{ escape: (s) => String(s) }};
+          doc.setHitTarget(el);
+          try {{
+            return fn(el, arg);
+          }} finally {{
+            globalThis.document = prevDoc;
+            globalThis.CSS = prevCss;
+          }}
         }},
+        async scrollIntoViewIfNeeded() {{}},
+        async click() {{ record({{ op: "click", pwRef, selector: `#${{el.id}}` }}); }},
       }};
     }},
     async evaluate(fn, arg) {{
       const prevDoc = globalThis.document;
       const prevCss = globalThis.CSS;
-      globalThis.document = buildMockDocument();
+      globalThis.document = doc;
       globalThis.CSS = {{ escape: (s) => String(s) }};
       try {{
         return fn(arg);
@@ -6278,6 +6355,7 @@ export const chromium = {{
     record({{ op: "launchPersistentContext", userDataDir, opts }});
     const pages = [];
     return {{
+      async addInitScript() {{}},
       pages() {{ return pages.filter((p) => !p.isClosed()); }},
       async newPage() {{
         const p = makePage();
@@ -6471,6 +6549,1005 @@ export default {{ chromium }};
                 clicks,
                 vec!["#save-btn"],
                 "reversed={reversed_order}: agent must click #save-btn and never #delete-btn: {calls:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_press_validation_enforces_strict_modifier_only_chords_and_element_ref() {
+        for ok_key in [
+            "Enter",
+            " ",
+            "+",
+            "Space",
+            "NumpadEnter",
+            "Escape",
+            "Shift+Enter",
+            "Shift+ ",
+            "Control++",
+            "Control+Shift+Enter",
+            "ControlOrMeta+Enter",
+            "shift+enter",
+        ] {
+            assert!(
+                validate_press_action(ok_key, None).is_ok(),
+                "expected valid press key {ok_key:?} to pass host validation"
+            );
+            assert!(
+                validate_press_action(ok_key, Some("el-1-2")).is_ok(),
+                "expected valid press key {ok_key:?} with element_ref to pass host validation"
+            );
+        }
+
+        for bad_key in [
+            "",
+            "  ",
+            "Enter+Tab",
+            "Space+Escape",
+            "Shift+Enter+Tab",
+            "Shift+",
+            "+Enter",
+            "++",
+            "Shift+Shift",
+            "Shift+Shift+Enter",
+            "Control+control",
+            "Control+control+a",
+            "Shift + Enter",
+            "Enter ",
+            "Enter\n",
+            &"a".repeat(65),
+        ] {
+            let err = validate_press_action(bad_key, None)
+                .expect_err(&format!("expected invalid press key {bad_key:?} to be rejected"));
+            assert!(
+                !err.contains("Enter+Tab") && !err.contains("Space+Escape"),
+                "host press error must not echo raw rejected payload: {err}"
+            );
+        }
+
+        for bad_ref in ["", " ", "el 1", "el\n1", &"x".repeat(129)] {
+            assert!(
+                validate_press_action("Enter", Some(bad_ref)).is_err(),
+                "expected invalid element_ref {bad_ref:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn embedded_adapter_public_aria_refs_enclosing_records_fill_semantics_and_focus_guards_both_modes() {
+        let Some(node_bin) = crate::found::program(&Env::from_process(), "node") else {
+            eprintln!("node is not installed: embedded adapter P0 safety test skipped");
+            return;
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let browser_root = tmp.path().join("browser");
+        let fake_chromium = tmp.path().join("fake-chromium");
+        std::fs::write(&fake_chromium, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_chromium, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        for launch_mode in [BrowserLaunchMode::Disposable, BrowserLaunchMode::ControlledPersistent] {
+            let mode_name = match launch_mode {
+                BrowserLaunchMode::Disposable => "disposable",
+                BrowserLaunchMode::ControlledPersistent => "controlled",
+                BrowserLaunchMode::ManualOnly => unreachable!(),
+            };
+            let log_path = tmp.path().join(format!("p0-calls-{mode_name}.jsonl"));
+            let mutate_flag = tmp.path().join(format!("p0-mutate-{mode_name}.flag"));
+            let stub_playwright = tmp.path().join(format!("p0-stub-{mode_name}.mjs"));
+
+            // Stateful fake Playwright implementing ONLY public 1.66.0 APIs (`ariaSnapshotJSON`,
+            // `getByRef`, `context.addInitScript`, `keyboard.down/up/press`), switching test
+            // scenarios by URL pathname and reading an out-of-band flag file for live mutations
+            // without advancing observation generations.
+            std::fs::write(
+                &stub_playwright,
+                format!(
+                    r##"import fs from "node:fs";
+const LOG = {log_path};
+const MUTATE_FLAG = {mutate_flag};
+function isMutated() {{
+  return fs.existsSync(MUTATE_FLAG);
+}}
+function record(entry) {{
+  fs.appendFileSync(LOG, JSON.stringify(entry) + "\n");
+}}
+
+function makeEl(spec, doc) {{
+  const attrs = {{ ...(spec.attrs || {{}}) }};
+  const el = {{
+    nodeType: 1,
+    isConnected: true,
+    tagName: (spec.tag || "button").toUpperCase(),
+    id: spec.id || "",
+    value: spec.value || "",
+    innerText: spec.innerText || "",
+    textContent: spec.textContent ?? spec.innerText ?? "",
+    disabled: Boolean(spec.disabled),
+    readOnly: Boolean(spec.readOnly),
+    inert: Boolean(spec.inert),
+    isContentEditable: Boolean(spec.isContentEditable),
+    childNodes: [],
+    labels: [],
+    form: spec.form || null,
+    parentElement: null,
+    ownerDocument: doc,
+    attrs,
+    getAttribute(k) {{
+      if (k === "id") return this.id || null;
+      return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+    }},
+    hasAttribute(k) {{
+      if (k === "id") return Boolean(this.id);
+      return Object.prototype.hasOwnProperty.call(this.attrs, k);
+    }},
+    getBoundingClientRect() {{ return {{ left: 0, top: 0, right: 100, bottom: 30, width: 100, height: 30 }}; }},
+    closest(sel) {{ return sel === "form" ? this.form : null; }},
+  }};
+  return el;
+}}
+
+function makePage() {{
+  let currentUrl = "about:blank";
+  let closed = false;
+  let focusedRef = null;
+  let lastTargetRef = null;
+  let lastMouse = {{ x: 0, y: 0 }};
+  let scenario = "none";
+  let hitEl = null;
+  let closedShadowFn = null;
+  const listeners = new Map();
+  const doc = {{
+    baseURI: "http://127.0.0.1:4100/",
+    elementFromPoint() {{ return hitEl; }},
+    getElementById() {{ return null; }},
+    querySelector() {{ return null; }},
+  }};
+  let state = {{ tree: [], els: new Map() }};
+
+  function setupScenario(url) {{
+    currentUrl = url;
+    doc.baseURI = url;
+    focusedRef = null;
+    const p = new URL(url).pathname;
+    scenario = p;
+    const els = new Map();
+
+    if (p === "/reorder") {{
+      const save = makeEl({{ tag: "button", id: "save", innerText: "Save" }}, doc);
+      const del = makeEl({{ tag: "button", id: "del", innerText: "Delete" }}, doc);
+      els.set("e1", save);
+      els.set("e2", del);
+      state = {{
+        els,
+        getTree: () => {{
+          const s = {{ role: "button", name: "Save", ref: "e1", active: focusedRef === "e1" }};
+          const d = {{ role: "button", name: "Delete", ref: "e2", active: focusedRef === "e2" }};
+          return isMutated() ? [d, s] : [s, d];
+        }},
+      }};
+    }} else if (p === "/record") {{
+      const save = makeEl({{ tag: "button", id: "save", innerText: "Save" }}, doc);
+      els.set("e1", save);
+      state = {{
+        els,
+        getTree: () => [{{
+          role: "generic",
+          children: [{{ role: "paragraph", text: isMutated() ? "Two" : "One" }}, {{ role: "button", name: "Save", ref: "e1", active: focusedRef === "e1" }}],
+        }}],
+      }};
+    }} else if (p === "/identities") {{
+      const frm = {{
+        nodeType: 1, tagName: "FORM", id: "frm",
+        getAttribute(k) {{
+          if (k === "action") return isMutated() ? "/submit?id=Joe" : "/submit?id=Jane";
+          if (k === "method") return "post";
+          return null;
+        }},
+        hasAttribute(k) {{ return k === "action" || k === "method"; }},
+        elements: [],
+      }};
+      const lnk = makeEl({{ tag: "a", id: "lnk", innerText: "Remove", attrs: {{ href: "/remove?id=Jane" }} }}, doc);
+      const sub = makeEl({{ tag: "button", id: "sub", innerText: "Apply", form: frm, attrs: {{ type: "submit" }} }}, doc);
+      frm.elements.push(sub);
+      const rowDel = makeEl({{ tag: "button", id: "row-del", innerText: "Delete" }}, doc);
+      const ico = makeEl({{ tag: "button", id: "ico", attrs: {{ "aria-label": "Action" }} }}, doc);
+      const cardsFrm = {{
+        nodeType: 1, tagName: "FORM", id: "cards-frm",
+        getAttribute(k) {{
+          if (k === "action") return "/cards";
+          if (k === "method") return "post";
+          return null;
+        }},
+        hasAttribute(k) {{ return k === "action" || k === "method"; }},
+        elements: [],
+      }};
+      const cardDel = makeEl({{ tag: "button", id: "card-del", innerText: "Drop", form: cardsFrm, attrs: {{ type: "button" }} }}, doc);
+      els.set("e1", lnk);
+      els.set("e2", sub);
+      els.set("e3", rowDel);
+      els.set("e4", ico);
+      els.set("e5", cardDel);
+      state = {{
+        els,
+        getTree: () => {{
+          const m = isMutated();
+          return [
+            {{ role: "link", name: "Remove", ref: "e1", url: m ? "/remove?id=Joe" : "/remove?id=Jane" }},
+            {{ role: "button", name: "Apply", ref: "e2" }},
+            {{
+              role: "row", ref: "r1",
+              children: [
+                {{ role: "cell", children: [{{ role: "link", name: m ? "Joe" : "Jane", url: m ? "/u/joe" : "/u/jane" }}] }},
+                {{ role: "cell", children: [{{ role: "button", name: "Delete", ref: "e3" }}] }},
+              ],
+            }},
+            {{ role: "button", name: "Action", ref: "e4", children: [{{ role: "img", name: m ? "Delete Icon" : "Save Icon" }}] }},
+            {{
+              role: "form",
+              children: m
+                ? [
+                    {{ role: "generic", children: ["Alice"] }},
+                    {{ role: "generic", children: ["Bob", {{ role: "button", name: "Drop", ref: "e5" }}] }},
+                  ]
+                : [
+                    {{ role: "generic", children: ["Alice", {{ role: "button", name: "Drop", ref: "e5" }}] }},
+                    {{ role: "generic", children: ["Bob"] }},
+                  ],
+            }},
+          ];
+        }},
+      }};
+    }} else if (p === "/fill") {{
+      const stealA = makeEl({{ tag: "input", id: "steal-a", attrs: {{ type: "text", "aria-label": "First" }} }}, doc);
+      const stealB = makeEl({{ tag: "input", id: "steal-b", value: "keep", attrs: {{ type: "text", "aria-label": "Second" }} }}, doc);
+      const qty = makeEl({{ tag: "input", id: "qty", value: "42", attrs: {{ type: "number", "aria-label": "Quantity" }} }}, doc);
+      const pfx = makeEl({{ tag: "input", id: "pfx", value: "", attrs: {{ type: "text", maxlength: "3", "aria-label": "Prefix" }} }}, doc);
+      const dt = makeEl({{ tag: "input", id: "dt", value: "2026-01-15", attrs: {{ type: "date", "aria-label": "DueDate" }} }}, doc);
+      els.set("e1", stealA);
+      els.set("e2", stealB);
+      els.set("e3", qty);
+      els.set("e4", pfx);
+      els.set("e5", dt);
+      state = {{
+        els,
+        onFocus(pwRef) {{
+          focusedRef = pwRef === "e1" ? "e2" : pwRef;
+        }},
+        getTree: () => [
+          {{ role: "textbox", name: "First", ref: "e1", text: stealA.value, active: focusedRef === "e1" }},
+          {{ role: "textbox", name: "Second", ref: "e2", text: stealB.value, active: focusedRef === "e2" }},
+          {{ role: "spinbutton", name: "Quantity", ref: "e3", text: qty.value, active: focusedRef === "e3" }},
+          {{ role: "textbox", name: "Prefix", ref: "e4", text: pfx.value, active: focusedRef === "e4" }},
+          {{ role: "textbox", name: "DueDate", ref: "e5", text: dt.value, active: focusedRef === "e5" }},
+        ],
+      }};
+    }} else if (p === "/focus-guards") {{
+      const frm = {{
+        nodeType: 1, tagName: "FORM", id: "f1",
+        attrs: {{ action: "/submit", method: "post" }},
+        getAttribute(k) {{ return this.attrs[k] ?? null; }},
+        hasAttribute(k) {{ return Object.prototype.hasOwnProperty.call(this.attrs, k); }},
+        elements: [],
+      }};
+      const q = makeEl({{ tag: "input", id: "q", form: frm, attrs: {{ type: "text", "aria-label": "Query" }} }}, doc);
+      const sub = makeEl({{ tag: "button", id: "sub", innerText: "Apply", form: frm, attrs: {{ type: "submit", formaction: "/submit?op=save" }} }}, doc);
+      const origSubGetAttr = sub.getAttribute.bind(sub);
+      sub.getAttribute = (k) => (k === "formaction" ? (isMutated() ? "/submit?op=delete" : "/submit?op=save") : origSubGetAttr(k));
+      Object.defineProperty(sub, "innerText", {{ get() {{ return isMutated() ? "Destroy" : "Apply"; }} }});
+      Object.defineProperty(sub, "textContent", {{ get() {{ return isMutated() ? "Destroy" : "Apply"; }} }});
+      frm.elements.push(q, sub);
+      const toggle = makeEl({{ tag: "button", id: "toggle", innerText: "Save" }}, doc);
+      const del = makeEl({{ tag: "button", id: "del", innerText: "Delete" }}, doc);
+      const shadowHost = makeEl({{ tag: "div", id: "shadow-host", attrs: {{ role: "button", "aria-label": "Widget" }} }}, doc);
+      shadowHost.__cf4ClosedShadow = true;
+      els.set("e1", q);
+      els.set("e2", sub);
+      els.set("e3", toggle);
+      els.set("e4", del);
+      els.set("e5", shadowHost);
+      state = {{
+        els,
+        onClick(pwRef) {{
+          focusedRef = pwRef;
+          if (pwRef === "e3") {{
+            toggle.innerText = "Erase";
+            toggle.textContent = "Erase";
+          }}
+        }},
+        onKeyDown(key) {{
+          if (key === "Shift" && focusedRef === "e2") {{
+            focusedRef = "e4";
+          }}
+        }},
+        getTree: () => [
+          {{ role: "textbox", name: "Query", ref: "e1", text: q.value, active: focusedRef === "e1" }},
+          {{ role: "button", name: sub.innerText, ref: "e2", active: focusedRef === "e2" }},
+          {{ role: "button", name: toggle.innerText, ref: "e3", active: focusedRef === "e3" }},
+          {{ role: "button", name: "Delete", ref: "e4", active: focusedRef === "e4" }},
+          {{ role: "button", name: "Widget", ref: "e5", active: focusedRef === "e5" }},
+        ],
+      }};
+    }} else if (p === "/scaled-iframe") {{
+      // Exact m-5833 geometry: 360x160 borderless iframe at left:20, top:0 scaled by 0.75
+      // (rendered width 270, height 120), Save centered at local (200, 60) -> top-level (170, 45).
+      let overlayVisible = false;
+      const delOverlay = {{ nodeType: 1, tagName: "BUTTON", id: "parent-del" }};
+      const parentWin = {{ innerWidth: 1280, innerHeight: 800 }};
+      parentWin.parent = parentWin;
+      const frameEl = {{
+        nodeType: 1,
+        tagName: "IFRAME",
+        offsetWidth: 360,
+        offsetHeight: 160,
+        parentElement: null,
+        getBoundingClientRect() {{ return {{ left: 20, top: 0, right: 290, bottom: 120, width: 270, height: 120 }}; }},
+      }};
+      parentWin.getComputedStyle = (node) =>
+        node === frameEl
+          ? {{ transform: "matrix(0.75, 0, 0, 0.75, 0, 0)", zoom: "1", borderLeftWidth: "0px", borderRightWidth: "0px", borderTopWidth: "0px", borderBottomWidth: "0px", paddingLeft: "0px", paddingRight: "0px", paddingTop: "0px", paddingBottom: "0px" }}
+          : {{ transform: "none", zoom: "1" }};
+      const parentDoc = {{
+        defaultView: parentWin,
+        elementFromPoint(x, y) {{
+          // Delete covers the visible scaled Save around (170, 45), NOT the unscaled (220, 60)!
+          if (overlayVisible && x >= 134 && x <= 206 && y >= 27 && y <= 63) return delOverlay;
+          return frameEl;
+        }},
+      }};
+      frameEl.ownerDocument = parentDoc;
+      const childWin = {{ innerWidth: 360, innerHeight: 160, parent: parentWin, frameElement: frameEl }};
+      const childDoc = {{
+        baseURI: "http://127.0.0.1:4100/scaled-iframe",
+        defaultView: childWin,
+        elementFromPoint() {{ return saveInFrame; }},
+        getElementById() {{ return null; }},
+        querySelector() {{ return null; }},
+      }};
+      const saveInFrame = makeEl({{ tag: "button", id: "frame-save", innerText: "Save" }}, childDoc);
+      saveInFrame.getBoundingClientRect = () => ({{ left: 160, top: 40, right: 240, bottom: 80, width: 80, height: 40 }});
+      els.set("f1e1", saveInFrame);
+      state = {{
+        els,
+        boundingBox: () => ({{ x: 140, y: 30, width: 60, height: 30 }}),
+        onMouseMove(x, y) {{
+          if (isMutated() && Math.abs(x - 170) <= 2 && Math.abs(y - 45) <= 2) overlayVisible = true;
+        }},
+        getTree: () => [{{ role: "button", name: "Save", ref: "f1e1", active: focusedRef === "f1e1" }}],
+      }};
+    }} else if (p === "/scaled-multiline-iframe") {{
+      // Exact m-5843 geometry: borderless 360x160 iframe at (20, 80) scaled by 0.75 (270x120),
+      // containing a 3-line inline <a> at (100, 20), 172x36 per line. Line 1 center (186, 38) maps
+      // to top-level (159.5, 108.5); bounding-box center (line 2: 186, 74) maps to (159.5, 135.5).
+      // On mouseMove over line 1, parent Delete (72x20) covers ONLY line 1, leaving line 2 clear!
+      let overlayVisible = false;
+      const delOverlay = {{ nodeType: 1, tagName: "BUTTON", id: "parent-del" }};
+      const parentWin = {{ innerWidth: 1280, innerHeight: 800 }};
+      parentWin.parent = parentWin;
+      const frameEl = {{
+        nodeType: 1,
+        tagName: "IFRAME",
+        offsetWidth: 360,
+        offsetHeight: 160,
+        parentElement: null,
+        getBoundingClientRect() {{ return {{ left: 20, top: 80, right: 290, bottom: 200, width: 270, height: 120 }}; }},
+      }};
+      parentWin.getComputedStyle = (node) =>
+        node === frameEl
+          ? {{ transform: "matrix(0.75, 0, 0, 0.75, 0, 0)", zoom: "1", rotate: "none", scale: "none", borderLeftWidth: "0px", borderRightWidth: "0px", borderTopWidth: "0px", borderBottomWidth: "0px", paddingLeft: "0px", paddingRight: "0px", paddingTop: "0px", paddingBottom: "0px" }}
+          : {{ transform: "none", zoom: "1", rotate: "none", scale: "none" }};
+      const parentDoc = {{
+        defaultView: parentWin,
+        elementFromPoint(x, y) {{
+          // Covers line 1 centered at (159.5, 108.5), NOT line 2 bounding-box center (159.5, 135.5)!
+          if (overlayVisible && x >= 123.5 && x <= 195.5 && y >= 98.5 && y <= 118.5) return delOverlay;
+          return frameEl;
+        }},
+      }};
+      frameEl.ownerDocument = parentDoc;
+      const childWin = {{ innerWidth: 360, innerHeight: 160, parent: parentWin, frameElement: frameEl }};
+      const childDoc = {{
+        baseURI: "http://127.0.0.1:4100/scaled-multiline-iframe",
+        defaultView: childWin,
+        elementFromPoint() {{ return linkInFrame; }},
+        getElementById() {{ return null; }},
+        querySelector() {{ return null; }},
+      }};
+      const linkInFrame = makeEl({{
+        tag: "a",
+        id: "frame-ml-link",
+        innerText: "Confirm Save account data for customer",
+        attrs: {{ href: "/save" }},
+      }}, childDoc);
+      linkInFrame.getClientRects = () => [
+        {{ left: 100, top: 20, right: 272, bottom: 56, width: 172, height: 36 }},
+        {{ left: 100, top: 56, right: 272, bottom: 92, width: 172, height: 36 }},
+        {{ left: 100, top: 92, right: 272, bottom: 128, width: 172, height: 36 }},
+      ];
+      linkInFrame.getBoundingClientRect = () => ({{ left: 100, top: 20, right: 272, bottom: 128, width: 172, height: 108 }});
+      els.set("f2e1", linkInFrame);
+      state = {{
+        els,
+        boundingBox: () => ({{ x: 95, y: 95, width: 129, height: 81 }}),
+        onMouseMove(x, y) {{
+          if (isMutated() && Math.abs(x - 159.5) <= 2 && Math.abs(y - 108.5) <= 2) overlayVisible = true;
+        }},
+        getTree: () => [{{ role: "link", name: "Confirm Save account data for customer", url: "/save", ref: "f2e1", active: focusedRef === "f2e1" }}],
+      }};
+    }} else if (p === "/auth-privacy") {{
+      const straddle = makeEl({{
+        tag: "button", id: "straddle",
+        attrs: {{ "aria-label": "Confirm workspace settings update for billing account user alice@example.com" }},
+      }}, doc);
+      const draftTa = makeEl({{ tag: "textarea", id: "draft-ta", innerText: "Private draft secret" }}, doc);
+      const wrapLabel = makeEl({{ tag: "label", id: "wrap-lbl", innerText: "Private draft secret" }}, doc);
+      wrapLabel.childNodes = [draftTa];
+      draftTa.labels = [wrapLabel];
+      const hiddenSpan = makeEl({{ tag: "span", id: "hid-span", attrs: {{ hidden: "" }}, innerText: "HiddenSecretCopy" }}, doc);
+      const hiddenBtn = makeEl({{ tag: "button", id: "hid-btn", innerText: "HiddenSecretCopy" }}, doc);
+      hiddenBtn.childNodes = [hiddenSpan];
+      const safe = makeEl({{ tag: "button", id: "safe", innerText: "Save" }}, doc);
+      els.set("e1", straddle);
+      els.set("e2", draftTa);
+      els.set("e3", hiddenBtn);
+      els.set("e4", safe);
+      state = {{
+        els,
+        getTree: () => [{{
+          role: "form",
+          name: "Private billing form alice@example.com 482910",
+          children: [
+            "Private copy $99,999",
+            {{ role: "button", name: straddle.attrs["aria-label"], ref: "e1" }},
+            {{ role: "textbox", name: "", ref: "e2", text: "Private draft secret" }},
+            {{ role: "button", name: "", ref: "e3" }},
+            {{ role: "button", name: "Save", ref: "e4" }},
+          ],
+        }}],
+      }};
+    }}
+  }}
+
+  const pageObj = {{
+    on(evt, fn) {{
+      const list = listeners.get(evt) || [];
+      list.push(fn);
+      listeners.set(evt, list);
+    }},
+    isClosed() {{ return closed; }},
+    url() {{ return currentUrl; }},
+    async title() {{ return "P0 Test"; }},
+    async goto(url) {{ setupScenario(url); record({{ op: "goto", url }}); }},
+    async close() {{
+      closed = true;
+      for (const fn of listeners.get("close") || []) fn();
+    }},
+    async waitForTimeout() {{}},
+    async ariaSnapshotJSON() {{
+      return typeof state.getTree === "function" ? state.getTree() : [];
+    }},
+    getActiveEl() {{ return focusedRef ? state.els.get(focusedRef) : null; }},
+    getByRef(pwRef) {{
+      const el = state.els.get(pwRef);
+      return {{
+        async evaluate(fn, arg) {{
+          hitEl = el;
+          lastTargetRef = pwRef;
+          const prevDoc = globalThis.document;
+          globalThis.document = doc;
+          try {{
+            return fn(el, arg);
+          }} finally {{
+            globalThis.document = prevDoc;
+          }}
+        }},
+        async scrollIntoViewIfNeeded() {{}},
+        async boundingBox() {{
+          if (typeof state.boundingBox === "function") return state.boundingBox(pwRef);
+          const r = el && typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+          return r ? {{ x: r.left, y: r.top, width: r.width, height: r.height }} : null;
+        }},
+        async hover() {{
+          record({{ op: "hover", scenario, pwRef, id: el?.id }});
+          if (typeof state.onHover === "function") state.onHover(pwRef);
+        }},
+        async focus() {{
+          record({{ op: "focus", scenario, pwRef, id: el?.id }});
+          if (typeof state.onFocus === "function") state.onFocus(pwRef);
+          else focusedRef = pwRef;
+        }},
+        async click() {{
+          record({{ op: "click", scenario, pwRef, id: el?.id }});
+          if (typeof state.onClick === "function") state.onClick(pwRef);
+          else focusedRef = pwRef;
+        }},
+        async fill(value) {{
+          record({{ op: "fill", scenario, pwRef, id: el?.id, value }});
+          if (el) el.value = value;
+          focusedRef = pwRef;
+        }},
+      }};
+    }},
+    mouse: {{
+      async move(x, y) {{
+        lastMouse = {{ x, y }};
+        record({{ op: "mouseMove", scenario, x, y }});
+        if (typeof state.onMouseMove === "function") state.onMouseMove(x, y);
+      }},
+      async down() {{
+        const target = lastTargetRef ? state.els.get(lastTargetRef) : null;
+        record({{ op: "mouseDown", scenario, x: lastMouse.x, y: lastMouse.y, id: target?.id }});
+        if (lastTargetRef) {{
+          if (typeof state.onClick === "function") state.onClick(lastTargetRef);
+          else focusedRef = lastTargetRef;
+        }}
+      }},
+      async up() {{ record({{ op: "mouseUp", scenario, x: lastMouse.x, y: lastMouse.y }}); }},
+    }},
+    keyboard: {{
+      async down(key) {{
+        record({{ op: "keyDown", scenario, key, focusedRef }});
+        if (typeof state.onKeyDown === "function") state.onKeyDown(key);
+      }},
+      async up(key) {{
+        record({{ op: "keyUp", scenario, key, focusedRef }});
+      }},
+      async press(key) {{
+        record({{ op: "keyPress", scenario, key, focusedRef }});
+        if (key === "InvalidKeyName") throw new Error("Unknown key: InvalidKeyName");
+      }},
+    }},
+    async evaluate() {{ return ""; }},
+  }};
+  return pageObj;
+}}
+
+function makeCdpSession(page) {{
+  return {{
+    async send(method, params) {{
+      if (method === "Runtime.evaluate") {{
+        const active = page.getActiveEl();
+        return active ? {{ result: {{ objectId: active.id }} }} : {{ result: {{ type: "object", subtype: "null" }} }};
+      }}
+      if (method === "DOM.describeNode") {{
+        const active = page.getActiveEl();
+        const isClosed = Boolean(active && active.__cf4ClosedShadow && params?.objectId === active.id);
+        return {{ node: {{ shadowRoots: isClosed ? [{{ shadowRootType: "closed" }}] : [] }} }};
+      }}
+      return {{}};
+    }},
+    async detach() {{}},
+  }};
+}}
+
+export const chromium = {{
+  async launch() {{
+    return {{
+      async newContext() {{
+        return {{
+          async newCDPSession(page) {{ return makeCdpSession(page); }},
+          async newPage() {{ return makePage(); }},
+          async close() {{}},
+        }};
+      }},
+      async close() {{}},
+    }};
+  }},
+  async launchPersistentContext() {{
+    const pages = [];
+    return {{
+      async newCDPSession(page) {{ return makeCdpSession(page); }},
+      pages() {{ return pages.filter((p) => !p.isClosed()); }},
+      async newPage() {{
+        const p = makePage();
+        pages.push(p);
+        return p;
+      }},
+      async close() {{}},
+    }};
+  }},
+}};
+export default {{ chromium }};
+"##,
+                    log_path = serde_json::to_string(&log_path.to_string_lossy().into_owned()).unwrap(),
+                    mutate_flag = serde_json::to_string(&mutate_flag.to_string_lossy().into_owned()).unwrap(),
+                ),
+            )
+            .unwrap();
+
+            let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref())]);
+            let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
+                env_override: Some(env),
+                browser_root_override: Some(browser_root.clone()),
+                node_override: Some(node_bin.clone()),
+                adapter_script_override: None,
+                executable_override: Some(fake_chromium.clone()),
+                playwright_module_override: Some(stub_playwright),
+                skip_revision_check_for_tests: true,
+                ..PlaywrightEngineConfig::default()
+            });
+
+            let profile_dir = (launch_mode == BrowserLaunchMode::ControlledPersistent).then(|| {
+                let p = browser_root.join(format!("p0-profile-{mode_name}"));
+                std::fs::create_dir_all(&p).unwrap();
+                p
+            });
+            let session = engine
+                .start(BrowserLaunchRequest {
+                    mode: launch_mode,
+                    session_key: format!("p0-session-{mode_name}"),
+                    profile_dir,
+                    url: None,
+                })
+                .unwrap();
+
+            let ref_for = |obs: &str, needle: &str| -> String {
+                obs.lines()
+                    .find(|l| l.contains(needle))
+                    .and_then(|l| l.strip_prefix('['))
+                    .and_then(|r| r.split(']').next())
+                    .unwrap_or_else(|| panic!("missing {needle:?} in:\n{obs}"))
+                    .to_owned()
+            };
+
+            let set_mutated = |on: bool| {
+                if on {
+                    std::fs::write(&mutate_flag, "1").unwrap();
+                } else {
+                    let _ = std::fs::remove_file(&mutate_flag);
+                }
+            };
+
+            // 1. Live ref follows in-place DOM reorder (clicks #save, never #del).
+            set_mutated(false);
+            let o1 = session
+                .perform(&BrowserAction::Open {
+                    url: "http://127.0.0.1:4100/reorder".to_owned(),
+                    viewport: None,
+                    color_scheme: None,
+                })
+                .unwrap();
+            assert!(o1.ok);
+            let save_ref = ref_for(&o1.observation, "\"Save\"");
+            set_mutated(true);
+            let reorder_click = session.perform(&BrowserAction::Click { element_ref: save_ref }).unwrap();
+            assert!(reorder_click.ok, "live ref must follow reordered Save: {reorder_click:?}");
+
+            // 2. Enclosing record "One" -> "Two" on the exact same Save button refuses (`container_context_changed`).
+            set_mutated(false);
+            let o2 = session
+                .perform(&BrowserAction::Open {
+                    url: "http://127.0.0.1:4100/record".to_owned(),
+                    viewport: None,
+                    color_scheme: None,
+                })
+                .unwrap();
+            let save_rec = ref_for(&o2.observation, "\"Save\"");
+            set_mutated(true);
+            let rec_res = session.perform(&BrowserAction::Click { element_ref: save_rec }).unwrap();
+            assert!(!rec_res.ok, "One->Two enclosing record change must refuse: {rec_res:?}");
+            assert!(
+                rec_res.failure.as_ref().is_some_and(|f| f.failing_step.contains("container_context_changed")),
+                "{rec_res:?}"
+            );
+
+            // 2b. Identity mutations: link `?query`, POST form `?query`, linked table row `Jane -> Joe`,
+            //     button `<img alt>` change, and `<div>` card move inside `<form>` ALL refuse!
+            set_mutated(false);
+            let oi = session
+                .perform(&BrowserAction::Open {
+                    url: "http://127.0.0.1:4100/identities".to_owned(),
+                    viewport: None,
+                    color_scheme: None,
+                })
+                .unwrap();
+            let lnk_ref = ref_for(&oi.observation, "\"Remove\"");
+            let sub_ref = ref_for(&oi.observation, "\"Apply\"");
+            let row_ref = ref_for(&oi.observation, "\"Delete\"");
+            let ico_ref = ref_for(&oi.observation, "\"Action\"");
+            let card_ref = ref_for(&oi.observation, "\"Drop\"");
+            set_mutated(true);
+            for (r, expected_reason) in [
+                (lnk_ref, "href_changed"),
+                (sub_ref, "form_changed"),
+                (row_ref, "container_context_changed"),
+                (ico_ref, "label_changed"),
+                (card_ref, "container_context_changed"),
+            ] {
+                let res = session.perform(&BrowserAction::Click { element_ref: r }).unwrap();
+                assert!(!res.ok, "expected {expected_reason} refusal, got {res:?}");
+                assert!(
+                    res.failure.as_ref().is_some_and(|f| f.failing_step.contains(expected_reason)),
+                    "expected {expected_reason}, got {res:?}"
+                );
+            }
+            set_mutated(false);
+
+            // 3. Fill onfocus steal (A -> B), `<input type="number" value="42">` pre-validation, and maxlength native fill.
+            let o3 = session
+                .perform(&BrowserAction::Open {
+                    url: "http://127.0.0.1:4100/fill".to_owned(),
+                    viewport: None,
+                    color_scheme: None,
+                })
+                .unwrap();
+            let first_ref = ref_for(&o3.observation, "\"First\"");
+            let qty_ref = ref_for(&o3.observation, "\"Quantity\"");
+            let pfx_ref = ref_for(&o3.observation, "\"Prefix\"");
+
+            // onfocus A -> B MUST fail closed with focus_drifted and ZERO fills on B!
+            let steal_res =
+                session.perform(&BrowserAction::Fill { element_ref: first_ref, value: "PWNED".to_owned() }).unwrap();
+            assert!(!steal_res.ok, "{steal_res:?}");
+            assert!(
+                steal_res.failure.as_ref().is_some_and(|f| f.failing_step.contains("focus_drifted")),
+                "{steal_res:?}"
+            );
+
+            // `<input type="number" value="42">` & `<input type="date">` invalid values refuse pre-focus with `invalid_fill_value`!
+            for bad in ["1.", "1,5", "oops", " "] {
+                let bad_res = session
+                    .perform(&BrowserAction::Fill { element_ref: qty_ref.clone(), value: bad.to_owned() })
+                    .unwrap();
+                assert!(!bad_res.ok, "bad number {bad:?} must fail: {bad_res:?}");
+                assert!(
+                    bad_res.failure.as_ref().is_some_and(|f| f.failing_step.contains("invalid_fill_value")),
+                    "{bad_res:?}"
+                );
+            }
+            let dt_ref = ref_for(&o3.observation, "\"DueDate\"");
+            for bad_dt in ["oops", "2026-02-30"] {
+                let bad_dt_res = session
+                    .perform(&BrowserAction::Fill { element_ref: dt_ref.clone(), value: bad_dt.to_owned() })
+                    .unwrap();
+                assert!(!bad_dt_res.ok, "bad date {bad_dt:?} must fail: {bad_dt_res:?}");
+                assert!(
+                    bad_dt_res.failure.as_ref().is_some_and(|f| f.failing_step.contains("invalid_fill_value")),
+                    "{bad_dt_res:?}"
+                );
+            }
+            // Valid number `"37"` and empty `""` succeed via native `loc.fill`.
+            let ok_num =
+                session.perform(&BrowserAction::Fill { element_ref: qty_ref, value: "37".to_owned() }).unwrap();
+            assert!(ok_num.ok, "{ok_num:?}");
+            let qty_ref2 = ref_for(&ok_num.observation, "\"Quantity\"");
+            let ok_clear =
+                session.perform(&BrowserAction::Fill { element_ref: qty_ref2, value: String::new() }).unwrap();
+            assert!(ok_clear.ok, "{ok_clear:?}");
+            let pfx_ref2 = ref_for(&ok_clear.observation, "\"Prefix\"");
+            let ok_pfx =
+                session.perform(&BrowserAction::Fill { element_ref: pfx_ref2, value: "excess".to_owned() }).unwrap();
+            assert!(ok_pfx.ok, "{ok_pfx:?}");
+            let _ = pfx_ref;
+
+            // 4. Focus guards: unfocused activating keys refused, Escape works, post-click Save->Erase
+            //    blocks bare Enter, closed shadow host refuses as ambiguous_focus, Shift+Enter keydown
+            //    focus-steal refuses & releases Shift, repurposed default submitter blocks bare Enter.
+            let o4 = session
+                .perform(&BrowserAction::Open {
+                    url: "http://127.0.0.1:4100/focus-guards".to_owned(),
+                    viewport: None,
+                    color_scheme: None,
+                })
+                .unwrap();
+            assert!(o4.ok);
+            // Unfocused activating keys refused; Escape succeeds.
+            for act_key in ["Enter", "Space", " ", "NumpadEnter"] {
+                let r = session.perform(&BrowserAction::Press { key: act_key.to_owned(), element_ref: None }).unwrap();
+                assert!(!r.ok, "unfocused {act_key:?} must refuse");
+            }
+            assert!(session.perform(&BrowserAction::Press { key: "Escape".to_owned(), element_ref: None }).unwrap().ok);
+
+            // Post-click Save -> Erase rename keeping focus blocks next bare Enter!
+            let i4 = session.perform(&BrowserAction::Inspect).unwrap();
+            let toggle_ref = ref_for(&i4.observation, "button \"Save\"");
+            let clicked_toggle = session.perform(&BrowserAction::Click { element_ref: toggle_ref }).unwrap();
+            assert!(clicked_toggle.ok);
+            let bare_enter_after_rename =
+                session.perform(&BrowserAction::Press { key: "Enter".to_owned(), element_ref: None }).unwrap();
+            assert!(!bare_enter_after_rename.ok);
+            assert!(
+                bare_enter_after_rename.failure.as_ref().is_some_and(|f| f.failing_step.contains("focus_drifted")),
+                "{bare_enter_after_rename:?}"
+            );
+
+            // Closed shadow host explicit element_ref activating press refuses as `ambiguous_focus`!
+            let shadow_ref = ref_for(&clicked_toggle.observation, "\"Widget\"");
+            let shadow_res = session
+                .perform(&BrowserAction::Press { key: "Enter".to_owned(), element_ref: Some(shadow_ref) })
+                .unwrap();
+            assert!(!shadow_res.ok);
+            assert!(
+                shadow_res.failure.as_ref().is_some_and(|f| f.failing_step.contains("ambiguous_focus")),
+                "{shadow_res:?}"
+            );
+
+            // Shift+Enter where Shift keydown moves focus from Apply(e2) to Delete(e4) refuses & releases Shift!
+            let apply_ref = ref_for(&clicked_toggle.observation, "\"Apply\"");
+            let shift_res = session
+                .perform(&BrowserAction::Press { key: "Shift+Enter".to_owned(), element_ref: Some(apply_ref) })
+                .unwrap();
+            assert!(!shift_res.ok, "{shift_res:?}");
+            assert!(
+                shift_res.failure.as_ref().is_some_and(|f| f.failing_step.contains("focus_drifted")),
+                "{shift_res:?}"
+            );
+
+            // Repurposed form default submitter blocks bare Enter in unchanged focused `<input>` (`form_changed`)!
+            let q_ref = ref_for(&clicked_toggle.observation, "\"Query\"");
+            let filled_q =
+                session.perform(&BrowserAction::Fill { element_ref: q_ref, value: "hello".to_owned() }).unwrap();
+            assert!(filled_q.ok, "{filled_q:?}");
+            set_mutated(true);
+            let repurposed_enter =
+                session.perform(&BrowserAction::Press { key: "Enter".to_owned(), element_ref: None }).unwrap();
+            assert!(!repurposed_enter.ok, "{repurposed_enter:?}");
+            assert!(
+                repurposed_enter.failure.as_ref().is_some_and(|f| f.failing_step.contains("form_changed")),
+                "{repurposed_enter:?}"
+            );
+            set_mutated(false);
+
+            // Untargeted Shift+InvalidKeyName fails and MUST still release Shift (`keyUp`)!
+            let bad_untargeted = session
+                .perform(&BrowserAction::Press { key: "Shift+InvalidKeyName".to_owned(), element_ref: None })
+                .unwrap();
+            assert!(!bad_untargeted.ok, "{bad_untargeted:?}");
+
+            // 4b. Scaled iframe overlay regression (`m-5833`): hover reveals parent Delete over
+            //     visible scaled Save at (170, 45) while unscaled (220, 60) stays uncovered -> MUST
+            //     refuse `pre_dispatch_failed` with 0 mouseDown; stable scaled Save succeeds!
+            set_mutated(true);
+            let osc = session
+                .perform(&BrowserAction::Open {
+                    url: "http://127.0.0.1:4100/scaled-iframe".to_owned(),
+                    viewport: None,
+                    color_scheme: None,
+                })
+                .unwrap();
+            assert!(osc.ok);
+            let sc_ref = ref_for(&osc.observation, "\"Save\"");
+            let sc_blocked = session.perform(&BrowserAction::Click { element_ref: sc_ref }).unwrap();
+            assert!(!sc_blocked.ok, "scaled iframe parent overlay MUST refuse: {sc_blocked:?}");
+            assert!(
+                sc_blocked.failure.as_ref().is_some_and(|f| f.failing_step.contains("pre_dispatch_failed")),
+                "{sc_blocked:?}"
+            );
+            set_mutated(false);
+            let osc_ok = session
+                .perform(&BrowserAction::Open {
+                    url: "http://127.0.0.1:4100/scaled-iframe".to_owned(),
+                    viewport: None,
+                    color_scheme: None,
+                })
+                .unwrap();
+            let sc_ref2 = ref_for(&osc_ok.observation, "\"Save\"");
+            let sc_clicked = session.perform(&BrowserAction::Click { element_ref: sc_ref2 }).unwrap();
+            assert!(sc_clicked.ok, "stable scaled iframe Save must click cleanly: {sc_clicked:?}");
+
+            // 4c. Scaled multi-line inline link overlay regression (`m-5843`): pointer moves to
+            //     verified line-1 center (159.5, 108.5), revealing parent Delete ONLY over line 1
+            //     while bounding-box center (line 2: 159.5, 135.5) stays clear -> MUST refuse
+            //     `pre_dispatch_failed` with 0 mouseDown; stable run clicks line 1 at (159.5, 108.5)!
+            set_mutated(true);
+            let oml = session
+                .perform(&BrowserAction::Open {
+                    url: "http://127.0.0.1:4100/scaled-multiline-iframe".to_owned(),
+                    viewport: None,
+                    color_scheme: None,
+                })
+                .unwrap();
+            assert!(oml.ok);
+            let ml_ref = ref_for(&oml.observation, "\"Confirm Save account data for customer\"");
+            let ml_blocked = session.perform(&BrowserAction::Click { element_ref: ml_ref }).unwrap();
+            assert!(!ml_blocked.ok, "scaled multi-line iframe line-1 overlay MUST refuse: {ml_blocked:?}");
+            assert!(
+                ml_blocked.failure.as_ref().is_some_and(|f| f.failing_step.contains("pre_dispatch_failed")),
+                "{ml_blocked:?}"
+            );
+            set_mutated(false);
+            let oml_ok = session
+                .perform(&BrowserAction::Open {
+                    url: "http://127.0.0.1:4100/scaled-multiline-iframe".to_owned(),
+                    viewport: None,
+                    color_scheme: None,
+                })
+                .unwrap();
+            let ml_ref2 = ref_for(&oml_ok.observation, "\"Confirm Save account data for customer\"");
+            let ml_clicked = session.perform(&BrowserAction::Click { element_ref: ml_ref2 }).unwrap();
+            assert!(ml_clicked.ok, "stable scaled multi-line link must click cleanly: {ml_clicked:?}");
+
+            // 5. Authenticated privacy: char-64 straddling email, form container text,
+            //    `<label><textarea>`, and hidden child spans NEVER leak!
+            if launch_mode == BrowserLaunchMode::ControlledPersistent {
+                let o5 = session
+                    .perform(&BrowserAction::Open {
+                        url: "http://127.0.0.1:4100/auth-privacy".to_owned(),
+                        viewport: None,
+                        color_scheme: None,
+                    })
+                    .unwrap();
+                assert!(o5.ok);
+                assert!(o5.observation.contains("button \"Save\""), "{}", o5.observation);
+                for forbidden in [
+                    "alice@example.com",
+                    "alice",
+                    "482910",
+                    "99,999",
+                    "Private billing form",
+                    "Confirm workspace settings",
+                    "Private draft secret",
+                    "HiddenSecretCopy",
+                ] {
+                    assert!(
+                        !o5.observation.contains(forbidden),
+                        "controlledPersistent leaked {forbidden:?} in:\n{}",
+                        o5.observation
+                    );
+                }
+            }
+
+            let _ = session.close(2_000);
+
+            let calls: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            // Reorder clicked ONLY `#save` (never `#del`), and ZERO clicks/mouseDown ever ran on `/record` or `/identities`!
+            let reorder_clicks: Vec<&str> = calls
+                .iter()
+                .filter(|c| (c["op"] == "click" || c["op"] == "mouseDown") && c["scenario"] == "/reorder")
+                .filter_map(|c| c["id"].as_str())
+                .collect();
+            assert_eq!(reorder_clicks, vec!["save"], "{calls:?}");
+            assert!(
+                !calls.iter().any(|c| {
+                    (c["op"] == "click" || c["op"] == "mouseDown")
+                        && (c["scenario"] == "/record" || c["scenario"] == "/identities")
+                }),
+                "refused record/identity mutations must never dispatch click/mouseDown: {calls:?}"
+            );
+            // Zero fills ever dispatched to steal-a, steal-b, or invalid number values!
+            assert!(
+                !calls.iter().any(|c| c["op"] == "fill" && (c["id"] == "steal-a" || c["id"] == "steal-b")),
+                "onfocus steal must never dispatch fill: {calls:?}"
+            );
+            assert!(
+                !calls
+                    .iter()
+                    .any(|c| c["op"] == "fill" && (c["value"] == "1." || c["value"] == "1,5" || c["value"] == "oops")),
+                "invalid constrained input fill must never dispatch fill: {calls:?}"
+            );
+            // Every Shift keyDown (both targeted focus-drift refusal & untargeted Shift+InvalidKeyName)
+            // MUST have a matching Shift keyUp release!
+            let shift_downs = calls.iter().filter(|c| c["op"] == "keyDown" && c["key"] == "Shift").count();
+            let shift_ups = calls.iter().filter(|c| c["op"] == "keyUp" && c["key"] == "Shift").count();
+            assert!(shift_downs >= 2, "expected >=2 Shift keyDown calls: {calls:?}");
+            assert_eq!(shift_downs, shift_ups, "every Shift keyDown must be paired with Shift keyUp: {calls:?}");
+            assert!(
+                !calls.iter().any(|c| c["op"] == "keyPress" && c["scenario"] == "/focus-guards" && c["key"] == "Enter"),
+                "no blocked Enter must ever be dispatched in /focus-guards: {calls:?}"
+            );
+            // Scaled iframe: exactly 1 mouseDown (the stable run), ZERO mouseDown on the overlay-blocked run!
+            let scaled_downs =
+                calls.iter().filter(|c| c["op"] == "mouseDown" && c["scenario"] == "/scaled-iframe").count();
+            assert_eq!(scaled_downs, 1, "scaled iframe must only dispatch mouseDown on stable run: {calls:?}");
+            // Scaled multi-line inline link iframe (`m-5843`): exactly 1 mouseDown at line-1 center (159.5, 108.5),
+            // ZERO mouseDown on the line-1 overlay-blocked run!
+            let ml_downs: Vec<&serde_json::Value> = calls
+                .iter()
+                .filter(|c| c["op"] == "mouseDown" && c["scenario"] == "/scaled-multiline-iframe")
+                .collect();
+            assert_eq!(
+                ml_downs.len(),
+                1,
+                "multi-line scaled iframe must only dispatch mouseDown on stable run: {calls:?}"
+            );
+            assert!(
+                (ml_downs[0]["x"].as_f64().unwrap_or_default() - 159.5).abs() <= 0.5
+                    && (ml_downs[0]["y"].as_f64().unwrap_or_default() - 108.5).abs() <= 0.5,
+                "stable multi-line click must dispatch at verified line-1 top point (159.5, 108.5): {ml_downs:?}"
             );
         }
     }

@@ -2049,6 +2049,13 @@ mod tests {
                 vec!["browser", "press", "Enter"],
                 json!({ "action": "press", "key": "Enter" }),
             ),
+            ("browser", MemberRole::Worker, vec!["browser", "press", " "], json!({ "action": "press", "key": " " })),
+            (
+                "browser",
+                MemberRole::Tester,
+                vec!["browser", "press", "Enter", "--element-ref", "el-1-2"],
+                json!({ "action": "press", "key": "Enter", "elementRef": "el-1-2" }),
+            ),
             (
                 "browser",
                 MemberRole::Tester,

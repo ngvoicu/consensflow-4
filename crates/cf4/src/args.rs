@@ -71,7 +71,14 @@ For an agent on the team
   cf4 browser inspect [--target isolated|authenticated]
   cf4 browser click <element-ref> [--target isolated|authenticated]
   cf4 browser fill <element-ref> (<value>|--value <text>|-) [--target isolated|authenticated]
-  cf4 browser press <key> [--target isolated|authenticated]
+  cf4 browser press <key> [--element-ref <element-ref>] [--target isolated|authenticated]
+                                      navigation and page-level keys (Escape, Tab, Arrow*, Home, End,
+                                      PageUp, PageDown) need no target. An activating key (Enter,
+                                      NumpadEnter, or \" \" for Space) needs --element-ref from inspect
+                                      or focus unchanged on the control you last inspected; otherwise
+                                      press refuses without sending it and asks you to run inspect.
+                                      A chord may hold only Shift, Control, Alt, Meta, or ControlOrMeta
+                                      before its last key, joined by + (e.g. Shift+Tab)
   cf4 browser wait [--text <text>] [--selector <selector>] [--timeout-ms <ms>] [--target isolated|authenticated]
   cf4 browser select-tab <tab-ref> [--target isolated|authenticated]
   cf4 browser close-tab <tab-ref> [--target isolated|authenticated]
@@ -658,15 +665,13 @@ fn browser_shape(verb: &[&str]) -> Shape {
     let shape = match said_as {
         "browser open" => Shape { values: &["--target", "--viewport", "--color-scheme"], ..Shape::default() },
         "browser fill" => Shape { values: &["--target", "--value"], ..Shape::default() },
+        "browser press" => Shape { values: &["--target", "--element-ref"], ..Shape::default() },
         "browser wait" => Shape { values: &["--target", "--text", "--selector", "--timeout-ms"], ..Shape::default() },
         "browser diagnose" => Shape { values: &["--target", "--url"], ..Shape::default() },
         "browser request-login" => Shape { values: &["--url", "--reason"], ..Shape::default() },
-        "browser inspect"
-        | "browser click"
-        | "browser press"
-        | "browser select-tab"
-        | "browser close-tab"
-        | "browser close-session" => Shape { values: &["--target"], ..Shape::default() },
+        "browser inspect" | "browser click" | "browser select-tab" | "browser close-tab" | "browser close-session" => {
+            Shape { values: &["--target"], ..Shape::default() }
+        }
         _ => Shape::default(),
     };
     Shape { said_as: Some(said_as), ..shape }
@@ -2238,8 +2243,10 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             no_more_of_a_spec(&all, 3, &written)?;
             let target =
                 line.option("--target").map(|word| browser_cmd::target_of(&word)).transpose()?.unwrap_or_default();
+            let element_ref =
+                line.option("--element-ref").map(|word| browser_cmd::element_ref_of(&word)).transpose()?;
             let key = browser_cmd::key_of(one(&all, 2, "the key")?)?;
-            Command::Call(BoardCall::BrowserRun { target, action: BrowserAction::Press { key } })
+            Command::Call(BoardCall::BrowserRun { target, action: BrowserAction::Press { key, element_ref } })
         }
         ["browser", "wait"] => {
             no_more_of_a_spec(&all, 2, &written)?;
@@ -4151,13 +4158,44 @@ mod tests {
                 })
             );
         }
-        assert_eq!(
-            call(&["browser", "press", "Enter"]),
-            BoardCall::BrowserRun {
-                target: BrowserTarget::Isolated,
-                action: BrowserAction::Press { key: "Enter".to_owned() },
-            }
-        );
+        for (line, target, key, element_ref) in [
+            (&["browser", "press", "Enter"][..], BrowserTarget::Isolated, "Enter", None),
+            (&["browser", "press", " "], BrowserTarget::Isolated, " ", None),
+            (
+                &["browser", "press", "Enter", "--element-ref", "el-1-2"],
+                BrowserTarget::Isolated,
+                "Enter",
+                Some("el-1-2"),
+            ),
+            (&["browser", "press", "--element-ref=el-1-2", " "], BrowserTarget::Isolated, " ", Some("el-1-2")),
+            (
+                &["browser", "press", "Enter", "--target", "authenticated", "--element-ref", "el-1-2"],
+                BrowserTarget::Authenticated,
+                "Enter",
+                Some("el-1-2"),
+            ),
+            (&["browser", "press", "+"], BrowserTarget::Isolated, "+", None),
+            (&["browser", "press", "Shift+Tab"], BrowserTarget::Isolated, "Shift+Tab", None),
+            (
+                &["browser", "press", "Shift+Enter", "--element-ref", "el-1-2"],
+                BrowserTarget::Isolated,
+                "Shift+Enter",
+                Some("el-1-2"),
+            ),
+            (&["browser", "press", "Shift+ "], BrowserTarget::Isolated, "Shift+ ", None),
+            (&["browser", "press", "Control+Shift+Enter"], BrowserTarget::Isolated, "Control+Shift+Enter", None),
+            (&["browser", "press", "Control++"], BrowserTarget::Isolated, "Control++", None),
+            (&["browser", "press", "control+enter"], BrowserTarget::Isolated, "Control+enter", None),
+        ] {
+            assert_eq!(
+                call(line),
+                BoardCall::BrowserRun {
+                    target,
+                    action: BrowserAction::Press { key: key.to_owned(), element_ref: element_ref.map(str::to_owned) },
+                },
+                "{line:?}"
+            );
+        }
         assert_eq!(
             call(&["browser", "wait", "--text", "Done", "--selector", "#done", "--timeout-ms", "1500"]),
             BoardCall::BrowserRun {
@@ -4264,6 +4302,29 @@ mod tests {
             &["browser", "fill", "el-1", CANARY, "--target", CANARY],
             &["browser", "fill", "el-1", CANARY, "--SECRET_FILL_CANARY=1"],
             &["browser", "fill", "el-1", CANARY, "--json=SECRET_FILL_CANARY"],
+            &["browser", "press"],
+            &["browser", "press", ""],
+            &["browser", "press", "  "],
+            &["browser", "press", "\t"],
+            &["browser", "press", "SECRET_FILL_CANARY\n"],
+            &["browser", "press", "SECRET_FILL_CANARY\u{7}"],
+            &["browser", "press", "Enter+Tab"],
+            &["browser", "press", "Space+Escape"],
+            &["browser", "press", "Shift+Enter+Tab"],
+            &["browser", "press", "Shift+"],
+            &["browser", "press", "+Enter"],
+            &["browser", "press", "Shift+Shift+Enter"],
+            &["browser", "press", "Enter Tab"],
+            &["browser", "press", "SECRET_FILL_CANARY+Enter"],
+            &["browser", "press", "Shift+SECRET_FILL_CANARY+Tab"],
+            &["browser", "press", "Enter SECRET_FILL_CANARY"],
+            &["browser", "press", "Enter", CANARY],
+            &["browser", "press", "Enter", "--element-ref", ""],
+            &["browser", "press", "Enter", "--element-ref", "bad SECRET_FILL_CANARY"],
+            &["browser", "press", "Enter", "--element-ref", "el-1", "--element-ref", "el-2"],
+            &["browser", "press", "Enter", "--value", CANARY],
+            &["browser", "press", "Enter", "--SECRET_FILL_CANARY=1"],
+            &["browser", "click", "el-1", "--element-ref", CANARY],
             &["browser", "wait", "--timeout-ms", "0"],
             &["browser", "wait", "--timeout-ms", CANARY],
             &["browser", "diagnose"],
@@ -4324,6 +4385,25 @@ mod tests {
         let usage = USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
         for cmd in crate::browser_cmd::BROWSER_COMMANDS {
             assert!(usage.contains(&format!("cf4 {cmd}")), "USAGE lacks `cf4 {cmd}`");
+        }
+
+        // `--element-ref` belongs to `press` alone among the commands that take `--target` only.
+        for command in ["inspect", "click", "select-tab", "close-tab", "close-session"] {
+            let why = parsed(&["browser", command, "x-1", "--element-ref", "el-1"]).unwrap_err();
+            assert_eq!(why, format!("cf4 browser {command} has no option by that name"));
+        }
+
+        // `press`'s help says when an activating key needs a focus target.
+        let press_help = usage.split("cf4 browser press").nth(1).unwrap().split("cf4 browser wait").next().unwrap();
+        for says in [
+            "<key> [--element-ref <element-ref>] [--target isolated|authenticated]",
+            "navigation and page-level keys (Escape, Tab, Arrow*, Home, End, PageUp, PageDown) need no target",
+            "An activating key (Enter, NumpadEnter, or \" \" for Space) needs --element-ref from inspect",
+            "or focus unchanged on the control you last inspected",
+            "press refuses without sending it and asks you to run inspect",
+            "A chord may hold only Shift, Control, Alt, Meta, or ControlOrMeta before its last key, joined by + (e.g. Shift+Tab)",
+        ] {
+            assert!(press_help.contains(says), "press help lacks {says:?}: {press_help}");
         }
     }
 

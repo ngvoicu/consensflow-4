@@ -362,6 +362,9 @@ pub enum BrowserAction {
     },
     Press {
         key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        element_ref: Option<String>,
     },
     Wait {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -386,6 +389,70 @@ pub enum BrowserAction {
         url: String,
         reason: String,
     },
+}
+
+/// Maximum UTF-8 byte length of a `BrowserAction::Press` key / chord.
+pub const MAX_BROWSER_PRESS_KEY_BYTES: usize = 64;
+/// Maximum UTF-8 byte length of a browser `element_ref`.
+pub const MAX_BROWSER_ELEMENT_REF_BYTES: usize = 128;
+
+/// Playwright's modifier keys in canonical spelling: the only keys a `press` chord may hold
+/// down before its base key.
+const BROWSER_PRESS_MODIFIERS: [&str; 5] = ["Shift", "Control", "Alt", "Meta", "ControlOrMeta"];
+
+/// Validates and canonicalizes a `BrowserAction::Press` key or modifier chord (`T-1807`, `m-5820`).
+///
+/// Accepts a single key name (`"Enter"`, `"a"`), `" "` for Space, `"+"` for Plus, or unique
+/// modifier prefixes (`Shift`, `Control`, `Alt`, `Meta`, `ControlOrMeta`, case-insensitive, each
+/// at most once, including against the base key so `Shift+Shift` is refused) joined by `+` before
+/// one base key (`"Shift+Tab"`, `"Shift+ "`, `"Control++"`). Never echoes raw rejected input.
+pub fn canonicalize_browser_press_key(raw: &str) -> Result<String, String> {
+    let refused = || {
+        format!(
+            "a key is one key name or \" \" for Space, after any of Shift, Control, Alt, Meta, or ControlOrMeta \
+             joined by + (e.g. \"Shift+Tab\"), at most {MAX_BROWSER_PRESS_KEY_BYTES} bytes, without other spaces or \
+             control characters"
+        )
+    };
+    if raw.is_empty() || raw.len() > MAX_BROWSER_PRESS_KEY_BYTES || raw.chars().any(char::is_control) {
+        return Err(refused());
+    }
+    let (modifiers, base) = match (raw, raw.strip_suffix("++")) {
+        ("+", _) => (None, "+"),
+        (_, Some(modifiers)) => (Some(modifiers), "+"),
+        _ => raw.rsplit_once('+').map_or((None, raw), |(modifiers, base)| (Some(modifiers), base)),
+    };
+    if !matches!(base, " " | "+") && (base.is_empty() || base.contains(char::is_whitespace)) {
+        return Err(refused());
+    }
+    let mut chord: Vec<&str> = Vec::new();
+    for written in modifiers.into_iter().flat_map(|modifiers| modifiers.split('+')) {
+        let modifier =
+            BROWSER_PRESS_MODIFIERS.into_iter().find(|m| m.eq_ignore_ascii_case(written)).ok_or_else(refused)?;
+        if chord.contains(&modifier) {
+            return Err(refused());
+        }
+        chord.push(modifier);
+    }
+    if let Some(base_mod) = BROWSER_PRESS_MODIFIERS.into_iter().find(|m| m.eq_ignore_ascii_case(base)) {
+        if chord.contains(&base_mod) {
+            return Err(refused());
+        }
+    }
+    chord.push(base);
+    Ok(chord.join("+"))
+}
+
+/// Validates a browser `element_ref` without echoing raw rejected input.
+pub fn validate_browser_element_ref(raw: &str) -> Result<(), String> {
+    if raw.is_empty()
+        || raw.len() > MAX_BROWSER_ELEMENT_REF_BYTES
+        || raw.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("an element reference must be non-empty without spaces or control characters".to_owned());
+    }
+    Ok(())
 }
 
 /// Structured, compact failure diagnostics returned on browser action failure (`m-4533`).
@@ -540,6 +607,19 @@ mod tests {
         assert_eq!(ev_val["kind"], "wheel");
         assert_eq!(serde_json::from_value::<BrowserViewerInputEvent>(ev_val).unwrap(), viewer_ev);
 
+        let press_bare = BrowserAction::Press { key: "Escape".to_owned(), element_ref: None };
+        let press_bare_val = serde_json::to_value(&press_bare).unwrap();
+        assert_eq!(press_bare_val, serde_json::json!({ "action": "press", "key": "Escape" }));
+        assert_eq!(serde_json::from_value::<BrowserAction>(press_bare_val).unwrap(), press_bare);
+
+        let press_targeted = BrowserAction::Press { key: "Enter".to_owned(), element_ref: Some("el-1-2".to_owned()) };
+        let press_targeted_val = serde_json::to_value(&press_targeted).unwrap();
+        assert_eq!(
+            press_targeted_val,
+            serde_json::json!({ "action": "press", "key": "Enter", "element_ref": "el-1-2" })
+        );
+        assert_eq!(serde_json::from_value::<BrowserAction>(press_targeted_val).unwrap(), press_targeted);
+
         let login = BrowserAction::RequestLogin {
             url: "https://example.com/login".to_owned(),
             reason: "Need sign-in to check staging".to_owned(),
@@ -582,5 +662,37 @@ mod tests {
         let auth_empty_val = serde_json::to_value(&auth_empty).unwrap();
         assert!(auth_empty_val.get("pendingLoginRequests").is_none());
         assert_eq!(serde_json::from_value::<BrowserAuthSessionView>(auth_empty_val).unwrap(), auth_empty);
+    }
+
+    #[test]
+    fn shared_browser_press_chord_validation_rejects_duplicate_and_non_modifier_prefixes() {
+        assert_eq!(canonicalize_browser_press_key("Enter").unwrap(), "Enter");
+        assert_eq!(canonicalize_browser_press_key(" ").unwrap(), " ");
+        assert_eq!(canonicalize_browser_press_key("+").unwrap(), "+");
+        assert_eq!(canonicalize_browser_press_key("shift+ ").unwrap(), "Shift+ ");
+        assert_eq!(canonicalize_browser_press_key("control++").unwrap(), "Control++");
+        assert_eq!(canonicalize_browser_press_key("controlormeta+shift+Enter").unwrap(), "ControlOrMeta+Shift+Enter");
+
+        for bad in [
+            "",
+            "  ",
+            "Enter+Tab",
+            "Space+Escape",
+            "Shift+Enter+Tab",
+            "Shift+",
+            "+Enter",
+            "++",
+            "Shift+Shift",
+            "Control+control",
+            "Shift+Shift+Enter",
+            "Shift + Enter",
+            "Enter\n",
+        ] {
+            let err = canonicalize_browser_press_key(bad).expect_err(&format!("{bad:?} must fail"));
+            assert!(!err.contains("Enter+Tab") && !err.contains("Shift+Shift"), "{err}");
+        }
+        assert!(validate_browser_element_ref("el-1-2").is_ok());
+        assert!(validate_browser_element_ref("").is_err());
+        assert!(validate_browser_element_ref("el 1").is_err());
     }
 }

@@ -154,14 +154,17 @@ impl OwnedBrowserSession for RecordingSession {
                 observation: format!("Filled {element_ref}."),
                 failure: None,
             }),
-            BrowserAction::Press { key } => Ok(BrowserActionResult {
+            BrowserAction::Press { key, element_ref } => Ok(BrowserActionResult {
                 ok: true,
                 target: BrowserTarget::Isolated,
                 tab_ref: Some("tab-1".to_owned()),
                 open_tabs: vec!["tab-1".to_owned()],
                 url: Some("http://127.0.0.1:3000/".to_owned()),
                 title: Some("Demo App".to_owned()),
-                observation: format!("Pressed {key}."),
+                observation: match element_ref {
+                    Some(element_ref) => format!("Pressed {key:?} on {element_ref}."),
+                    None => format!("Pressed {key:?}."),
+                },
                 failure: None,
             }),
             BrowserAction::Wait { text, selector, timeout_ms } => Ok(BrowserActionResult {
@@ -883,6 +886,20 @@ async fn consensflow_non_counsel_runs_actions_and_diagnostics_end_to_end_via_mcp
                         "url": "http://127.0.0.1:3000/diag-fail"
                     }),
                 ),
+                tool_call(11, "browser", json!({ "action": "press", "key": "Enter", "elementRef": "el-1-2" })),
+                tool_call(12, "browser", json!({ "action": "press", "key": " " })),
+                tool_call(13, "browser", json!({ "action": "press", "key": "Escape" })),
+                tool_call(14, "browser", json!({ "action": "press", "key": "+" })),
+                tool_call(15, "browser", json!({ "action": "press", "key": "Shift+Tab" })),
+                tool_call(16, "browser", json!({ "action": "press", "key": "Shift+Enter", "elementRef": "el-1-2" })),
+                tool_call(17, "browser", json!({ "action": "press", "key": "Shift+ ", "elementRef": "el-1-2" })),
+                tool_call(
+                    18,
+                    "browser",
+                    json!({ "action": "press", "key": "Control+Shift+Enter", "elementRef": "el-1-2" }),
+                ),
+                tool_call(19, "browser", json!({ "action": "press", "key": "Control++" })),
+                tool_call(20, "browser", json!({ "action": "press", "key": "control+enter", "elementRef": "el-1-2" })),
             ],
         )
         .await;
@@ -932,6 +949,28 @@ async fn consensflow_non_counsel_runs_actions_and_diagnostics_end_to_end_via_mcp
     let diag_fail_text = tool_text(&mcp_answers[9]);
     assert!(diag_fail_text.contains("Browser diagnostic [failed · lighthouse (performance/SEO)]"), "{diag_fail_text}");
     assert!(diag_fail_text.contains("Main document returned HTTP 500."), "{diag_fail_text}");
+    // `press` carries its optional `elementRef` and the single-space Space key through to the engine.
+    assert!(tool_text(&mcp_answers[10]).contains("Pressed \"Enter\" on el-1-2."), "{}", mcp_answers[10]);
+    assert!(tool_text(&mcp_answers[11]).contains("Pressed \" \"."), "{}", mcp_answers[11]);
+    assert!(tool_text(&mcp_answers[12]).contains("Pressed \"Escape\"."), "{}", mcp_answers[12]);
+    // Modifier chords decode cleanly, with each modifier respelled as Playwright spells it.
+    assert!(tool_text(&mcp_answers[19]).contains("Pressed \"Control+enter\" on el-1-2."), "{}", mcp_answers[19]);
+    let recorded = host.engine.snapshot();
+    for (key, element_ref) in [
+        ("Enter", Some("el-1-2")),
+        (" ", None),
+        ("Escape", None),
+        ("+", None),
+        ("Shift+Tab", None),
+        ("Shift+Enter", Some("el-1-2")),
+        ("Shift+ ", Some("el-1-2")),
+        ("Control+Shift+Enter", Some("el-1-2")),
+        ("Control++", None),
+        ("Control+enter", Some("el-1-2")),
+    ] {
+        let press = BrowserAction::Press { key: key.to_owned(), element_ref: element_ref.map(str::to_owned) };
+        assert!(recorded.contains(&RecordedCall::Action(press.clone())), "{press:?} not recorded: {recorded:?}");
+    }
 
     // 3b. Real `cf4 mcp member` spawned inside Chief's terminal pane (real OS peer-PID binding).
     let member_answers = host
@@ -1015,9 +1054,25 @@ async fn consensflow_non_counsel_runs_actions_and_diagnostics_end_to_end_via_mcp
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("Filled el-2.") && !out.contains("piped-secret-99"), "{out}");
 
-    let (code, out, err) = host.run_cf4(&slug, &worker_env, &["browser", "press", "Enter"], "").await;
-    assert_eq!(code, 0, "{err}");
-    assert!(out.contains("Pressed Enter."), "{out}");
+    for (args, pressed) in [
+        (&["browser", "press", "Enter"][..], "Pressed \"Enter\"."),
+        (&["browser", "press", " "], "Pressed \" \"."),
+        (&["browser", "press", "Enter", "--element-ref", "el-1-2"], "Pressed \"Enter\" on el-1-2."),
+        (&["browser", "press", "+"], "Pressed \"+\"."),
+        (&["browser", "press", "Shift+Tab"], "Pressed \"Shift+Tab\"."),
+        (&["browser", "press", "Shift+Enter", "--element-ref", "el-1-2"], "Pressed \"Shift+Enter\" on el-1-2."),
+        (&["browser", "press", "Shift+ ", "--element-ref", "el-1-2"], "Pressed \"Shift+ \" on el-1-2."),
+        (
+            &["browser", "press", "Control+Shift+Enter", "--element-ref", "el-1-2"],
+            "Pressed \"Control+Shift+Enter\" on el-1-2.",
+        ),
+        (&["browser", "press", "Control++"], "Pressed \"Control++\"."),
+        (&["browser", "press", "control+enter", "--element-ref", "el-1-2"], "Pressed \"Control+enter\" on el-1-2."),
+    ] {
+        let (code, out, err) = host.run_cf4(&slug, &worker_env, args, "").await;
+        assert_eq!(code, 0, "{args:?}: {err}");
+        assert!(out.contains(pressed), "{args:?}: {out}");
+    }
 
     let (code, out, err) =
         host.run_cf4(&slug, &worker_env, &["browser", "wait", "--text", "Saved", "--timeout-ms", "1500"], "").await;
@@ -1103,6 +1158,21 @@ async fn consensflow_non_counsel_runs_actions_and_diagnostics_end_to_end_via_mcp
     assert_eq!(fail_diag_json["result"]["issues"], json!(["Main document returned HTTP 500."]));
 
     let recorded = host.engine.snapshot();
+    for (key, element_ref) in [
+        ("Enter", None),
+        (" ", None),
+        ("Enter", Some("el-1-2")),
+        ("+", None),
+        ("Shift+Tab", None),
+        ("Shift+Enter", Some("el-1-2")),
+        ("Shift+ ", Some("el-1-2")),
+        ("Control+Shift+Enter", Some("el-1-2")),
+        ("Control++", None),
+        ("Control+enter", Some("el-1-2")),
+    ] {
+        let press = BrowserAction::Press { key: key.to_owned(), element_ref: element_ref.map(str::to_owned) };
+        assert!(recorded.contains(&RecordedCall::Action(press.clone())), "{press:?} not recorded: {recorded:?}");
+    }
     assert!(recorded.contains(&RecordedCall::Action(BrowserAction::Fill {
         element_ref: "el-2".to_owned(),
         value: "piped-secret-99".to_owned(),
@@ -1152,6 +1222,25 @@ async fn schema_validation_and_no_echo_security_hold_over_real_mcp_and_cli() {
         tool_call(11, "browser", json!({ "action": "fill", "elementRef": "el-1", "value": [CANARY] })),
         tool_call(12, "browser", json!({ "action": "fill", "elementRef": "el-1", "value": null })),
         tool_call(13, "browser", json!({ "action": "open", "url": format!("javascript:{CANARY}") })),
+        // press: invalid or null `elementRef`, blank / control / multi-space keys, other actions' fields
+        tool_call(14, "browser", json!({ "action": "press", "key": "Enter", "elementRef": null })),
+        tool_call(15, "browser", json!({ "action": "press", "key": "Enter", "elementRef": format!("bad {CANARY}") })),
+        tool_call(16, "browser", json!({ "action": "press", "key": "" })),
+        tool_call(17, "browser", json!({ "action": "press", "key": "  " })),
+        tool_call(18, "browser", json!({ "action": "press", "key": format!("{CANARY}\n") })),
+        tool_call(19, "browser", json!({ "action": "press", "key": "Enter", "value": CANARY })),
+        tool_call(20, "browser", json!({ "action": "press", "key": "Enter", "tabRef": CANARY })),
+        // press chords: only modifiers may come before the last key, since Playwright holds each one down
+        tool_call(21, "browser", json!({ "action": "press", "key": "Enter+Tab", "elementRef": "el-1" })),
+        tool_call(22, "browser", json!({ "action": "press", "key": "Space+Escape" })),
+        tool_call(23, "browser", json!({ "action": "press", "key": "Shift+Enter+Tab" })),
+        tool_call(24, "browser", json!({ "action": "press", "key": "Shift+" })),
+        tool_call(25, "browser", json!({ "action": "press", "key": "+Enter" })),
+        tool_call(26, "browser", json!({ "action": "press", "key": "Shift+Shift+Enter" })),
+        tool_call(27, "browser", json!({ "action": "press", "key": "Enter Tab" })),
+        tool_call(28, "browser", json!({ "action": "press", "key": format!("{CANARY}+Enter") })),
+        tool_call(29, "browser", json!({ "action": "press", "key": format!("Shift+{CANARY}+Tab") })),
+        tool_call(30, "browser", json!({ "action": "press", "key": format!("Enter {CANARY}") })),
     ];
     let answers = host.run_mcp(&slug, &chief, "chief", Some("consensflow"), &bad_mcp_calls).await;
     assert_eq!(answers.len(), bad_mcp_calls.len());
@@ -1161,6 +1250,10 @@ async fn schema_validation_and_no_echo_security_hold_over_real_mcp_and_cli() {
         assert!(!raw.contains(CANARY), "MCP error leaked canary: {raw}");
         assert!(!raw.contains("UNKNOWN_KEY_CANARY"), "MCP error leaked unknown key: {raw}");
     }
+    // Bad press chords (calls 21–30) are refused by cf4's own decoder, not by the host.
+    for answer in &answers[20..] {
+        assert_eq!(answer["result"]["_meta"]["errorCode"], "INVALID_ARGUMENT", "{answer}");
+    }
 
     // Invalid CLI invocations never echo canary secrets either.
     let chief_env = [("CF4_MEMBER", chief.as_str()), ("CF4_ROLE", "chief"), ("CF4_BROWSER_USE", "consensflow")];
@@ -1169,6 +1262,22 @@ async fn schema_validation_and_no_echo_security_hold_over_real_mcp_and_cli() {
         &["browser", "fill", "el-1", CANARY, "extra"],
         &["browser", "fill", "el-1", CANARY, "--target", CANARY],
         &["browser", "open", "javascript:CANARY_SECRET_PW_8842"],
+        &["browser", "press", "Enter", "--element-ref", "bad CANARY_SECRET_PW_8842"],
+        &["browser", "press", "Enter", "--element-ref", ""],
+        &["browser", "press", "  "],
+        &["browser", "press", "CANARY_SECRET_PW_8842\t"],
+        &["browser", "press", "Enter+Tab"],
+        &["browser", "press", "Space+Escape"],
+        &["browser", "press", "Shift+Enter+Tab"],
+        &["browser", "press", "Shift+"],
+        &["browser", "press", "+Enter"],
+        &["browser", "press", "Shift+Shift+Enter"],
+        &["browser", "press", "Enter Tab"],
+        &["browser", "press", "CANARY_SECRET_PW_8842+Enter"],
+        &["browser", "press", "Shift+CANARY_SECRET_PW_8842+Tab"],
+        &["browser", "press", "Enter CANARY_SECRET_PW_8842"],
+        &["browser", "press", "Enter", "--value", CANARY],
+        &["browser", "press", "Enter", CANARY],
     ] {
         let (code, out, err) = host.run_cf4(&slug, &chief_env, args, "").await;
         assert_eq!(code, 2, "{args:?}: out={out} err={err}");
