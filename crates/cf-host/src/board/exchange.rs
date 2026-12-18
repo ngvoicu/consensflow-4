@@ -180,20 +180,20 @@ impl BoardRuntime {
             return (false, false, None);
         }
         let key = PaneKey::own(run.member_id);
-        let (sync_copy, project_id) = {
+        let (sync_copy, member_id) = {
             let slots = self.slots();
             slots
                 .get(&key)
                 .and_then(|s| s.exchange.as_ref())
                 .filter(|x| x.run == *run)
-                .map_or((None, None), |x| (x.sync_copy.clone(), Some(x.member.project_id)))
+                .map_or((None, None), |x| (x.sync_copy.clone(), Some(x.member.id)))
         };
         let mut synced = false;
         if let Some(copy) = sync_copy {
             self.copy_said(&[copy]);
             synced = true;
         }
-        let active_specs = project_id.and_then(|pid| self.active_specs_for_handover(pid));
+        let active_specs = member_id.and_then(|id| self.active_specs_for_handover(id));
         (true, synced, active_specs)
     }
 

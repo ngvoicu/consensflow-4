@@ -1890,9 +1890,7 @@ impl BoardRuntime {
                     runtime.copy_said(&[copy]);
                     synced_copy = true;
                 }
-                if let Ok(Some(member)) = runtime.board.ledger().member(member_id) {
-                    active_specs = runtime.active_specs_for_handover(member.project_id);
-                }
+                active_specs = runtime.active_specs_for_handover(member_id);
             }
             if let Err(why) = runtime.switch_member_prepared(
                 member_id,
@@ -2993,14 +2991,23 @@ impl BoardRuntime {
         cf_proto::SpecsSettingsView { app, applied, specmint: cf_harness::specmint::bundled_specmint() }
     }
 
-    /// Resolves a compact active-specs pointer/summary from `<specs-folder>/registry.md` off-turn
-    /// for inclusion in a Switch handover (`SW-03`). Never touches the filesystem under `self.turn`.
-    pub(super) fn active_specs_for_handover(&self, project_id: i64) -> Option<String> {
+    /// What a Switch handover to `member_id` names of its project's specs (`SW-03`): the active
+    /// and paused Native Specs, or, with no Native Specs at all, the legacy
+    /// `<specs-folder>/registry.md` summary while legacy specs are on. Nothing for a member on a
+    /// `--blind` task (`B2`). The legacy read touches the filesystem: never under `self.turn`.
+    pub(super) fn active_specs_for_handover(&self, member_id: i64) -> Option<String> {
         let ledger = self.board.ledger();
-        let project = ledger.project(project_id).ok().flatten()?;
-        let app = ledger.app_specs().ok()?;
-        let effective = project.effective_specs(&app);
-        crate::specs::read_active_specs_summary(Path::new(&project.dir), &effective)
+        let member = ledger.member(member_id).ok().flatten()?;
+        let project = ledger.project(member.project_id).ok().flatten()?;
+        if self.board.is_blind_caller(&Caller::Member(member)).ok()? {
+            return None;
+        }
+        let specs = self.board.native_specs_list(&Caller::Person, &project, None).ok()?;
+        if specs.is_empty() {
+            let effective = project.effective_specs(&ledger.app_specs().ok()?);
+            return crate::specs::read_active_specs_summary(Path::new(&project.dir), &effective);
+        }
+        crate::specs::native_specs_summary(&specs)
     }
 
     /// Whether `harness` hands its agent `cf-board` over MCP.

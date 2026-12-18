@@ -1367,6 +1367,45 @@ mod tests {
         }
     }
 
+    /// The Chief clarifies substantial work and keeps a specification or plan that adds value as a
+    /// Native Spec; a Lead follows its feature's. Both files say so in plain words: how is each
+    /// channel's own, under `## Commands`.
+    #[test]
+    fn approved_chief_and_lead_keep_native_specs_in_plain_words() {
+        const CHIEF_CLARIFY: &str = "\n- For substantial or ambiguous work, clarify open requirements, trade-offs and \
+            constraints with the user, and research the code and options, directly or through an Architect, before \
+            settling on a design.\n";
+        const CHIEF_SPECS: &str = "\n- When a specification or plan adds value, keep it as a Native Spec: the \
+            objective, verifiable acceptance criteria, milestones and key decisions, with Mermaid diagrams where they \
+            help. Link the relevant tasks and CF4 Memory, update it as scope changes and accept criteria only after \
+            verification.\n";
+        const LEAD_SPECS: &str = "\n- When a feature belongs to a Native Spec, follow it and link its tasks and \
+            relevant CF4 Memory. When scope or key decisions change, update the spec or tell the Chief.\n";
+        for name in ["chief", "lead"] {
+            let file = role_file(name);
+            for how in ["cf4", "spec_", "`"] {
+                assert!(!file.contains(how), "roles/{name}.md names a command ({how:?}):\n{file}");
+            }
+        }
+        let live = every_brief().into_iter().map(|(role, channel, brief)| (role, Some(channel), brief));
+        let previews = built_in_role_prompts().roles.into_iter().map(|rules| (rules.role, None, rules.text));
+        for (role, channel, text) in live.chain(previews) {
+            let chief = role == MemberRole::Chief;
+            for (line, told) in [(CHIEF_CLARIFY, chief), (CHIEF_SPECS, chief), (LEAD_SPECS, role == MemberRole::Lead)] {
+                assert_eq!(text.contains(line), told, "{role:?}/{channel:?}:\n{text}");
+            }
+            if role.coordinates() {
+                match channel {
+                    Some(Channel::Cli) => assert!(text.contains("- `cf4 spec create "), "{role:?}:\n{text}"),
+                    Some(Channel::Mcp) => {
+                        assert!(text.contains("- `spec_create` — ") && !text.contains("cf4 "), "{role:?}:\n{text}");
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
     /// What a Chief and a Lead are told while nobody they can give work to is staffed.
     const CHIEF_ALONE: &str = "No delegatable team roles are staffed yet — handle work directly.";
     const LEAD_ALONE: &str = "No task-taking roles are staffed yet — deliver your assigned features directly.";
