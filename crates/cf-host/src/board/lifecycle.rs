@@ -106,8 +106,6 @@ pub(super) struct TakenPersonSwitch {
     pub(super) pre_conv: ConvCheck,
     /// Outgoing conversation to copy synchronously off-turn before `member_switch` (`SW-03`).
     pub(super) sync_copy: Option<Arc<said::Pending>>,
-    /// Project id for off-turn active specs registry lookup before `member_switch` (`SW-03`).
-    pub(super) specs_project_id: Option<i64>,
 }
 
 impl TakenPersonSwitch {
@@ -1512,7 +1510,6 @@ impl BoardRuntime {
         } else {
             None
         };
-        let specs_project_id = (!request.skip_history).then_some(member.project_id);
 
         if let Some(pane_id) = live_pane_id {
             let gate = self.input_owner.gate(&pane_id);
@@ -1566,7 +1563,6 @@ impl BoardRuntime {
                 stop,
                 pre_conv,
                 sync_copy,
-                specs_project_id,
             })));
         }
 
@@ -1600,11 +1596,10 @@ impl BoardRuntime {
             stop: SwitchStop::LeftoversOnly,
             pre_conv,
             sync_copy,
-            specs_project_id,
         })))
     }
 
-    /// Off-turn teardown, synchronous outgoing transcript copy, and active specs registry lookup
+    /// Off-turn teardown, synchronous outgoing transcript copy, and active specs lookup
     /// for a detached `!swap` person Switch (`SW-01`/`SW-03`). Must NEVER be called with
     /// `self.turn` or `slots()` held.
     pub(super) fn end_person_switch(&self, taken: &TakenPersonSwitch) -> PersonSwitchOutcome {
@@ -1625,8 +1620,8 @@ impl BoardRuntime {
                 self.copy_said(std::slice::from_ref(copy));
                 synced_copy = true;
             }
-            if let Some(project_id) = taken.specs_project_id {
-                active_specs = self.active_specs_for_handover(project_id);
+            if !taken.request.skip_history {
+                active_specs = self.active_specs_for_handover(taken.member_id);
             }
         }
         PersonSwitchOutcome { gone, synced_copy, active_specs }
@@ -2015,14 +2010,14 @@ impl BoardRuntime {
                 }
             } else {
                 let copy = (!request.skip_history).then(|| self.active_copy(key)).flatten();
-                let project_id = (!request.skip_history).then_some(member.project_id);
+                let specs_for = (!request.skip_history).then_some(member.id);
                 drop(_turn);
                 let mut synced_copy = false;
                 if let Some(copy) = copy {
                     self.copy_said(&[copy]);
                     synced_copy = true;
                 }
-                let active_specs = project_id.and_then(|pid| self.active_specs_for_handover(pid));
+                let active_specs = specs_for.and_then(|id| self.active_specs_for_handover(id));
                 let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if self.slot_rest_blocker(key, self.uptime_ms()).is_none()
                     && self.slots().get(&key).is_none_or(|s| s.live.is_none())

@@ -1,5 +1,5 @@
-//! Safe host-side reading of a project's Specmint folder (`SpecsTree`, `SpecsFile`, and the
-//! legacy source of a Native Specs import).
+//! Safe host-side reading of a project's legacy specs folder (`SpecsTree`, `SpecsFile`, and the
+//! source of a Native Specs import), and the compact specs summary a Switch handover carries.
 //!
 //! Canonicalizes the project directory and specs folder, rejects symlink escapes outside the
 //! specs folder, bounds recursion depth and entry count, caps file reads at 512 KiB, and
@@ -17,8 +17,8 @@ use cf_engine::board::specs::{
     MAX_IMPORT_TOTAL_BYTES,
 };
 use cf_proto::{
-    check_specs_folder, EffectiveSpecs, SpecEntry, SpecExportFile, SpecImportUnsupportedFile, SpecsFileView,
-    SpecsTreeView,
+    check_specs_folder, EffectiveSpecs, NativeSpecPriority, NativeSpecStatus, NativeSpecSummary, SpecEntry,
+    SpecExportFile, SpecImportUnsupportedFile, SpecsFileView, SpecsTreeView,
 };
 
 const MAX_DEPTH: usize = MAX_IMPORT_DEPTH;
@@ -390,10 +390,46 @@ impl LegacyScan {
     }
 }
 
-/// Reads `<specs-folder>/registry.md` safely off-turn when project specs are enabled and builds a
-/// compact, bounded active-specs pointer and summary for a Switch handover (`SW-03`).
+/// The active and paused Native Specs of `specs` as a compact list for a Switch handover
+/// (`SW-03`): active before paused, then by priority, each with its criteria and task progress.
+/// `None` when none is active or paused.
+pub fn native_specs_summary(specs: &[NativeSpecSummary]) -> Option<String> {
+    let mut open: Vec<&NativeSpecSummary> = specs
+        .iter()
+        .filter(|spec| matches!(spec.status, NativeSpecStatus::Active | NativeSpecStatus::Paused))
+        .collect();
+    if open.is_empty() {
+        return None;
+    }
+    open.sort_by_key(|spec| {
+        (spec.status != NativeSpecStatus::Active, NativeSpecPriority::ALL.iter().position(|&p| p == spec.priority))
+    });
+    let rows: Vec<String> = open
+        .iter()
+        .map(|spec| {
+            let progress = &spec.progress;
+            format!(
+                "- {} [{} · {}] ({}/{} criteria, {}/{} tasks): {}",
+                spec.slug,
+                spec.status.word(),
+                spec.priority.word(),
+                progress.criteria_accepted,
+                progress.criteria_total,
+                progress.tasks_finished,
+                progress.tasks_total,
+                truncate_chars(&spec.title, MAX_HANDOVER_SPEC_TITLE_CHARS)
+            )
+        })
+        .collect();
+    Some(capped_rows(String::new(), &rows, |more| {
+        format!("- ... and {more} more active or paused spec{}", if more == 1 { "" } else { "s" })
+    }))
+}
+
+/// Reads the legacy `<specs-folder>/registry.md` safely off-turn when legacy specs are on and
+/// builds a compact, bounded summary of its non-completed specs for a Switch handover (`SW-03`).
 ///
-/// Returns `None` when specs are disabled or `registry.md` is absent/unreadable.
+/// Returns `None` when legacy specs are off or `registry.md` is absent/unreadable.
 pub fn read_active_specs_summary(project_dir: &Path, effective: &EffectiveSpecs) -> Option<String> {
     if !effective.on {
         return None;
@@ -497,33 +533,46 @@ fn summarize_registry(registry_path: &str, content: &str) -> String {
         return format!("Registry: {registry_path} (no active specs listed)");
     }
     rows.sort_by_key(|row| row.priority);
-    let total = rows.len();
-    let mut out = format!("Registry: {registry_path}");
-    let mut shown = 0usize;
+    let lines: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            let meta = match (row.status.is_empty(), row.progress.is_empty()) {
+                (false, false) => format!(" ({}, {})", row.status, row.progress),
+                (false, true) => format!(" ({})", row.status),
+                (true, false) => format!(" ({})", row.progress),
+                (true, true) => String::new(),
+            };
+            if row.title.is_empty() {
+                format!("- {}{meta}", row.id)
+            } else {
+                format!("- {}{meta}: {}", row.id, row.title)
+            }
+        })
+        .collect();
+    capped_rows(format!("Registry: {registry_path}"), &lines, |more| {
+        format!("- ... and {more} more non-completed spec{} in {registry_path}", if more == 1 { "" } else { "s" })
+    })
+}
+
+/// `head` (when not empty), then one line each for as many `rows` as fit
+/// [`MAX_HANDOVER_SPEC_ROWS`] and, past the first, [`MAX_HANDOVER_SPEC_CHARS`], then `more(n)`
+/// for the `n` rows left out.
+fn capped_rows(head: String, rows: &[String], more: impl FnOnce(usize) -> String) -> String {
+    let mut out = head;
+    let mut shown = 0;
     for row in rows.iter().take(MAX_HANDOVER_SPEC_ROWS) {
-        let meta = match (row.status.is_empty(), row.progress.is_empty()) {
-            (false, false) => format!(" ({}, {})", row.status, row.progress),
-            (false, true) => format!(" ({})", row.status),
-            (true, false) => format!(" ({})", row.progress),
-            (true, true) => String::new(),
-        };
-        let entry = if row.title.is_empty() {
-            format!("\n- {}{meta}", row.id)
-        } else {
-            format!("\n- {}{meta}: {}", row.id, row.title)
-        };
-        if shown > 0 && out.chars().count() + entry.chars().count() > MAX_HANDOVER_SPEC_CHARS {
+        if shown > 0 && out.chars().count() + 1 + row.chars().count() > MAX_HANDOVER_SPEC_CHARS {
             break;
         }
-        out.push_str(&entry);
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(row);
         shown += 1;
     }
-    if total > shown {
-        let more = total - shown;
-        out.push_str(&format!(
-            "\n- ... and {more} more non-completed spec{} in {registry_path}",
-            if more == 1 { "" } else { "s" }
-        ));
+    if rows.len() > shown {
+        out.push('\n');
+        out.push_str(&more(rows.len() - shown));
     }
     out
 }
@@ -595,7 +644,7 @@ pub(crate) mod tests {
     use sha2::{Digest, Sha256};
 
     use super::*;
-    use cf_proto::SpecVariant;
+    use cf_proto::{SpecProgressView, SpecVariant};
 
     /// SHA-256 over every entry under `dir` in path order: its path, and its bytes, its link
     /// target, or that it is a folder, with its modification time. Links are not followed.
@@ -874,5 +923,48 @@ pub(crate) mod tests {
         // Missing registry returns None without error.
         fs::remove_file(specs.join("registry.md")).unwrap();
         assert_eq!(read_active_specs_summary(&proj, &on), None);
+    }
+
+    #[test]
+    fn native_specs_summary_lists_active_then_paused_by_priority_and_caps_rows() {
+        use NativeSpecPriority::{High, Low, Medium};
+        use NativeSpecStatus::{Active, Archived, Completed, Paused};
+        let spec = |slug: &str, status, priority, title: &str| NativeSpecSummary {
+            slug: slug.to_owned(),
+            title: title.to_owned(),
+            status,
+            priority,
+            objective: String::new(),
+            progress: SpecProgressView {
+                criteria_total: 4,
+                criteria_accepted: 1,
+                tasks_total: 3,
+                tasks_finished: 2,
+                ..SpecProgressView::default()
+            },
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        assert_eq!(native_specs_summary(&[]), None);
+        let closed = [spec("shipped", Completed, High, "Shipped"), spec("shelved", Archived, High, "Shelved")];
+        assert_eq!(native_specs_summary(&closed), None, "completed and archived specs are left out");
+
+        let mut specs = vec![
+            spec("paused-high", Paused, High, "Paused\n  work"),
+            spec("active-low", Active, Low, "Low"),
+            spec("shipped", Completed, High, "Shipped"),
+            spec("active-high", Active, High, &"x".repeat(200)),
+        ];
+        specs.extend((0..10).map(|i| spec(&format!("extra-{i}"), Paused, Medium, "Extra")));
+        let summary = native_specs_summary(&specs).expect("summary");
+        let lines: Vec<&str> = summary.lines().collect();
+        let long_title = format!("{}…", "x".repeat(MAX_HANDOVER_SPEC_TITLE_CHARS - 1));
+        assert_eq!(lines[0], format!("- active-high [active · high] (1/4 criteria, 2/3 tasks): {long_title}"));
+        assert_eq!(lines[1], "- active-low [active · low] (1/4 criteria, 2/3 tasks): Low");
+        assert_eq!(lines[2], "- paused-high [paused · high] (1/4 criteria, 2/3 tasks): Paused work");
+        assert_eq!(lines[3], "- extra-0 [paused · medium] (1/4 criteria, 2/3 tasks): Extra");
+        assert_eq!(lines.len(), MAX_HANDOVER_SPEC_ROWS + 1, "{summary}");
+        assert_eq!(lines[MAX_HANDOVER_SPEC_ROWS], "- ... and 5 more active or paused specs");
+        assert!(!summary.contains("shipped"), "{summary}");
     }
 }

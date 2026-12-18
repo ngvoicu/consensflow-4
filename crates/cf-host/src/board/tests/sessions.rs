@@ -3318,3 +3318,109 @@ async fn sw03_synchronous_copy_said_and_active_specs_populate_handover_before_me
     assert!(!latest.contains("Active project specifications"), "{latest}");
     assert!(!latest.contains(".specs/registry.md"), "{latest}");
 }
+
+/// A Native Spec of `p` titled after its `slug`, with one criterion, then set to `status`.
+fn native_spec(
+    rt: &BoardRuntime,
+    p: &cf_ledger::Project,
+    slug: &str,
+    priority: cf_proto::NativeSpecPriority,
+    status: cf_proto::NativeSpecStatus,
+) {
+    let criteria = [cf_proto::SpecCriterionInput { seq: None, text: "It works".to_owned() }];
+    let input = cf_engine::NativeSpecCreateInput {
+        slug,
+        title: &format!("Title of {slug}"),
+        priority,
+        objective: "",
+        body_md: "",
+        milestones: &[],
+        criteria: &criteria,
+    };
+    rt.board.native_spec_create(&Caller::Person, p, &input).unwrap();
+    if status != cf_proto::NativeSpecStatus::Active {
+        rt.board.native_spec_set_status(&Caller::Person, p, slug, status).unwrap();
+    }
+}
+
+/// `SW-03`: a Switch handover names the project's Native Specs with the legacy specs setting left
+/// as it starts (off) and no specs folder on disk: active before paused, completed and archived
+/// left out, each with its criteria and task progress.
+#[tokio::test]
+async fn sw03_native_specs_populate_handover_without_a_specs_folder() {
+    use cf_proto::{NativeSpecPriority as Priority, NativeSpecStatus as Status};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    // Created first, so the ledger lists it last: the handover puts it first for being active.
+    native_spec(&rt, &p, "live-spec", Priority::Low, Status::Active);
+    rt.board.native_spec_criterion_accept(&Caller::Person, &p, "live-spec", 1, true).unwrap();
+    let task = rt.board.ledger().task_add(p.id, "Build it", "Build the thing.", 10_000).unwrap();
+    rt.board.native_spec_link_task(&Caller::Person, &p, "live-spec", task.id).unwrap();
+    native_spec(&rt, &p, "paused-spec", Priority::High, Status::Paused);
+    native_spec(&rt, &p, "done-spec", Priority::High, Status::Completed);
+    native_spec(&rt, &p, "gone-spec", Priority::High, Status::Archived);
+    assert!(!rt.board.ledger().app_specs().unwrap().on);
+    assert!(!Path::new(&p.dir).join(".specs").exists());
+
+    let reply = rt.handle(None, Some("p"), None, None, same_runs("chief", true, false)).unwrap();
+    assert!(matches!(reply, BoardReply::MemberSwitched { .. }), "{reply:?}");
+
+    let handovers = handovers_to(&rt, &p, chief.id);
+    assert_eq!(handovers.len(), 1, "{handovers:?}");
+    let body = &handovers[0].1;
+    assert!(
+        body.contains(
+            "\nActive project specifications (reference):\n\
+             - live-spec [active · low] (1/1 criteria, 0/1 tasks): Title of live-spec\n\
+             - paused-spec [paused · high] (0/1 criteria, 0/0 tasks): Title of paused-spec\n"
+        ),
+        "{body}"
+    );
+    for gone in ["done-spec", "gone-spec", "Registry:"] {
+        assert!(!body.contains(gone), "{gone:?} in:\n{body}");
+    }
+}
+
+/// `SW-03`: the legacy `registry.md` is read only while the project has no Native Spec at all;
+/// once it has any, only its active and paused ones are named, and with none of those, nothing.
+/// A member on a `--blind` task is named none (`B2`).
+#[tokio::test]
+async fn sw03_handover_specs_fall_back_to_the_legacy_registry_only_without_native_specs() {
+    use cf_proto::{NativeSpecPriority as Priority, NativeSpecStatus as Status};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let specs_dir = Path::new(&p.dir).join(".specs");
+    std::fs::create_dir_all(&specs_dir).unwrap();
+    std::fs::write(
+        specs_dir.join("registry.md"),
+        "| ID | Title | Status | Progress |\n|---|---|---|---|\n| legacy-spec | Legacy work | active | 1/3 |\n",
+    )
+    .unwrap();
+    rt.board.ledger().app_specs_set(&cf_proto::AppSpecs { on: true, ..Default::default() }).unwrap();
+
+    assert_eq!(
+        rt.active_specs_for_handover(chief.id).as_deref(),
+        Some("Registry: .specs/registry.md\n- legacy-spec (active, 1/3): Legacy work")
+    );
+
+    native_spec(&rt, &p, "shipped", Priority::High, Status::Completed);
+    assert_eq!(rt.active_specs_for_handover(chief.id), None, "Native Specs exist: the legacy registry is not read");
+
+    native_spec(&rt, &p, "next-up", Priority::Medium, Status::Active);
+    let native = Some("- next-up [active · medium] (0/1 criteria, 0/0 tasks): Title of next-up");
+    assert_eq!(rt.active_specs_for_handover(chief.id).as_deref(), native);
+    assert_eq!(rt.active_specs_for_handover(w1.id).as_deref(), native);
+
+    let blind = cf_engine::TaskNewOptions { blind: true, ..Default::default() };
+    let chief_caller = Caller::Member(chief.clone());
+    rt.board.task_new_given_with_options(&chief_caller, &p, "Audit", "Review it.", "w1", None, blind).unwrap();
+    assert_eq!(rt.active_specs_for_handover(w1.id), None, "a member on a blind task is named no spec");
+    assert_eq!(rt.active_specs_for_handover(chief.id).as_deref(), native);
+}
