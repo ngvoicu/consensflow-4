@@ -1737,6 +1737,30 @@ pub fn run(
                 }
             }
         }
+        // Sent in turn; the first that fails stops the rest, and says what was applied before it.
+        Command::SpecBatch { ref calls } => {
+            let mut last = None;
+            for (applied, call) in calls.iter().enumerate() {
+                match ask(call.clone(), None) {
+                    Ok(reply) => last = Some(reply),
+                    Err(why) => {
+                        let mut stopped = why.tool_error();
+                        stopped.message = specs_cmd::batch_stopped(calls, applied, &stopped.message);
+                        let _ =
+                            write!(err, "{}", render::call_failed(&stopped, caller_role.is_some(), invocation.json));
+                        return 1;
+                    }
+                }
+            }
+            let shown = match &last {
+                Some(reply) if invocation.json => json_of(reply) + "\n",
+                Some(BoardReply::NativeSpec { spec }) => specs_cmd::render_spec_change(calls, spec),
+                Some(reply) => show(&calls[calls.len() - 1], reply),
+                None => String::new(),
+            };
+            let _ = write!(out, "{shown}");
+            0
+        }
         Command::Call(ref call) => match ask(call.clone(), None) {
             Ok(reply) if not_done(&reply) => {
                 let _ = write!(err, "{}", show(call, &reply));

@@ -79,9 +79,25 @@ pub(crate) fn seq_of(raw: &str) -> Result<u32, String> {
         .ok_or_else(|| "a criterion is named by its number, a positive integer like 2".to_owned())
 }
 
-/// Criterion numbers written `2,5` (`cf4 spec update --recheck`).
+/// Criterion numbers written `2,5` (`cf4 spec update --recheck`, `cf4 spec accept`).
 pub(crate) fn seqs_of(raw: &str) -> Result<Vec<u32>, String> {
-    raw.split(',').map(seq_of).collect()
+    list_of(raw, seq_of)
+}
+
+/// Items written `a,b,c`, each read by `read`; one given twice is kept once, where it is first.
+/// Refused whole when any item is empty or does not read.
+pub(crate) fn list_of<T: PartialEq>(raw: &str, read: impl Fn(&str) -> Result<T, String>) -> Result<Vec<T>, String> {
+    let mut items = Vec::new();
+    for part in raw.split(',') {
+        if part.trim().is_empty() {
+            return Err("a list is written with commas between its items, none of them empty".to_owned());
+        }
+        let item = read(part)?;
+        if !items.contains(&item) {
+            items.push(item);
+        }
+    }
+    Ok(items)
 }
 
 /// A criterion's text as written: on create, and wherever no number goes with it.
@@ -689,6 +705,77 @@ fn progress_line(progress: &SpecProgressView) -> String {
         }
     }
     line
+}
+
+/// The item a spec call that `cf4 spec` takes in a list is about: `(4)`, `T-9`, `M-2`.
+pub(crate) fn item_of(call: &BoardCall) -> Option<String> {
+    match call {
+        BoardCall::NativeSpecCriterionAccept { seq, .. } => Some(format!("({seq})")),
+        BoardCall::NativeSpecLinkTask { task_id, .. } | BoardCall::NativeSpecUnlinkTask { task_id, .. } => {
+            Some(task_id.clone())
+        }
+        BoardCall::NativeSpecLinkMemory { handle, .. } | BoardCall::NativeSpecUnlinkMemory { handle, .. } => {
+            Some(handle.clone())
+        }
+        _ => None,
+    }
+}
+
+/// The items of `calls`, as [`item_of`] names them, or `none`.
+fn items_of(calls: &[BoardCall]) -> String {
+    let items: Vec<String> = calls.iter().filter_map(item_of).collect();
+    if items.is_empty() {
+        "none".to_owned()
+    } else {
+        items.join(", ")
+    }
+}
+
+/// What `calls`, all of one kind, changed in a spec: `accepted criterion (4)`, `linked T-1, T-2`.
+fn change_of(calls: &[BoardCall]) -> String {
+    let items = items_of(calls);
+    let criteria = if calls.len() == 1 { "criterion" } else { "criteria" };
+    match calls.first() {
+        Some(BoardCall::NativeSpecCreate { .. }) => "created".to_owned(),
+        Some(BoardCall::NativeSpecUpdate { .. }) => "updated".to_owned(),
+        Some(BoardCall::NativeSpecSetStatus { status: NativeSpecStatus::Paused, .. }) => "paused".to_owned(),
+        Some(BoardCall::NativeSpecSetStatus { status: NativeSpecStatus::Active, .. }) => "resumed".to_owned(),
+        Some(BoardCall::NativeSpecSetStatus { status, .. }) => format!("status {}", status.word()),
+        Some(BoardCall::NativeSpecCriterionAccept { accepted: true, .. }) => format!("accepted {criteria} {items}"),
+        Some(BoardCall::NativeSpecCriterionAccept { accepted: false, .. }) => format!("withdrew {criteria} {items}"),
+        Some(BoardCall::NativeSpecLinkTask { .. } | BoardCall::NativeSpecLinkMemory { .. }) => {
+            format!("linked {items}")
+        }
+        Some(BoardCall::NativeSpecUnlinkTask { .. } | BoardCall::NativeSpecUnlinkMemory { .. }) => {
+            format!("unlinked {items}")
+        }
+        _ => "changed".to_owned(),
+    }
+}
+
+/// A spec as `calls`, made in turn, left it: what they changed, and its progress now. Two lines,
+/// never its body; `cf4 spec get` shows it whole.
+pub fn render_spec_change(calls: &[BoardCall], spec: &NativeSpecView) -> String {
+    format!(
+        "{} [{} · {}] — {}\nProgress: {}\n",
+        spec.slug,
+        spec.status.word(),
+        spec.priority.word(),
+        change_of(calls),
+        progress_line(&spec.progress)
+    )
+}
+
+/// Why a list of spec calls stopped at `calls[applied]`, refused `why`: what was applied before
+/// it and what was not tried.
+pub(crate) fn batch_stopped(calls: &[BoardCall], applied: usize, why: &str) -> String {
+    let failed = calls.get(applied).and_then(item_of).unwrap_or_default();
+    let why = why.trim_end_matches('.');
+    let mut said = format!("stopped at {failed}: {why}. Already applied: {}.", items_of(&calls[..applied]));
+    if let Some(rest) = calls.get(applied + 1..).filter(|rest| !rest.is_empty()) {
+        let _ = write!(said, " Not tried: {}.", items_of(rest));
+    }
+    said
 }
 
 /// A list of Native Specs, one line each.
@@ -1680,6 +1767,102 @@ mod tests {
         assert_eq!(task_id_of("t-12").unwrap(), "T-12");
         assert_eq!(memory_handle_of("M-3").unwrap(), "M-3");
         assert!(task_id_of("M-3").is_err() && memory_handle_of("T-3").is_err());
+    }
+
+    /// `T-1819`: a list is read whole, each item once where it first comes; one empty item, or one
+    /// that does not read, refuses all of it without repeating it.
+    #[test]
+    fn a_list_reads_each_item_once_in_order_or_not_at_all() {
+        assert_eq!(seqs_of(" 3, 1 ,3,2").unwrap(), vec![3, 1, 2]);
+        assert_eq!(list_of("t-1,T-2,1", task_id_of).unwrap(), ["T-1", "T-2"]);
+        assert_eq!(list_of("m-4", memory_handle_of).unwrap(), ["M-4"]);
+        for (raw, says) in [
+            ("", "none of them empty"),
+            (",", "none of them empty"),
+            ("1, ,2", "none of them empty"),
+            ("2,", "none of them empty"),
+            ("1,PRIVATE_CANARY", "positive integer"),
+        ] {
+            let refused = seqs_of(raw).unwrap_err();
+            assert!(refused.contains(says) && !refused.contains("PRIVATE_CANARY"), "{raw:?}: {refused}");
+        }
+        assert!(list_of("T-1,M-2", task_id_of).is_err());
+    }
+
+    /// `T-1819`: a change is said in two lines, what it did and the progress since, never the body;
+    /// several calls of one kind name their items together.
+    #[test]
+    fn a_change_is_said_in_two_lines_never_with_the_body() {
+        let spec = full_view();
+        let slug = || "native-specs".to_owned();
+        let accept = |seq, accepted| BoardCall::NativeSpecCriterionAccept { slug: slug(), seq, accepted };
+        let task = |id: &str| id.to_owned();
+        let progress = "Progress: 1/3 criteria accepted, 1 to recheck · 2/5 tasks finished, 1 active, 1 cancelled\n";
+        for (calls, change) in [
+            (
+                vec![BoardCall::NativeSpecCreate {
+                    slug: slug(),
+                    title: "Native Specs".into(),
+                    priority: NativeSpecPriority::High,
+                    objective: String::new(),
+                    body_md: String::new(),
+                    milestones: Vec::new(),
+                    criteria: Vec::new(),
+                }],
+                "created",
+            ),
+            (
+                vec![BoardCall::NativeSpecUpdate {
+                    slug: slug(),
+                    title: None,
+                    priority: None,
+                    objective: Some("x".into()),
+                    body_md: None,
+                    milestones: None,
+                    criteria: None,
+                    recheck_seqs: Vec::new(),
+                }],
+                "updated",
+            ),
+            (vec![BoardCall::NativeSpecSetStatus { slug: slug(), status: NativeSpecStatus::Paused }], "paused"),
+            (vec![BoardCall::NativeSpecSetStatus { slug: slug(), status: NativeSpecStatus::Active }], "resumed"),
+            (
+                vec![BoardCall::NativeSpecSetStatus { slug: slug(), status: NativeSpecStatus::Completed }],
+                "status completed",
+            ),
+            (vec![accept(4, true)], "accepted criterion (4)"),
+            (vec![accept(4, false)], "withdrew criterion (4)"),
+            (vec![accept(1, true), accept(3, true)], "accepted criteria (1), (3)"),
+            (vec![BoardCall::NativeSpecLinkTask { slug: slug(), task_id: task("T-1807") }], "linked T-1807"),
+            (
+                vec![
+                    BoardCall::NativeSpecUnlinkTask { slug: slug(), task_id: task("T-1") },
+                    BoardCall::NativeSpecUnlinkTask { slug: slug(), task_id: task("T-2") },
+                ],
+                "unlinked T-1, T-2",
+            ),
+            (vec![BoardCall::NativeSpecLinkMemory { slug: slug(), handle: "M-12".into() }], "linked M-12"),
+            (vec![BoardCall::NativeSpecUnlinkMemory { slug: slug(), handle: "M-12".into() }], "unlinked M-12"),
+        ] {
+            let said = render_spec_change(&calls, &spec);
+            assert_eq!(said, format!("native-specs [paused · high] — {change}\n{progress}"), "{calls:?}");
+        }
+    }
+
+    /// `T-1819`: a list stopped by the host says where, why, what was applied and what was not tried.
+    #[test]
+    fn a_stopped_list_says_what_was_applied_and_what_was_not_tried() {
+        let link = |id: &str| BoardCall::NativeSpecLinkTask { slug: "s".into(), task_id: id.into() };
+        let calls = [link("T-1"), link("T-9"), link("T-2"), link("T-3")];
+        assert_eq!(
+            batch_stopped(&calls, 1, "no task T-9 in this project."),
+            "stopped at T-9: no task T-9 in this project. Already applied: T-1. Not tried: T-2, T-3."
+        );
+        assert_eq!(
+            batch_stopped(&calls, 0, "refused"),
+            "stopped at T-1: refused. Already applied: none. Not tried: T-9, T-2, T-3."
+        );
+        assert_eq!(batch_stopped(&calls, 3, "refused"), "stopped at T-3: refused. Already applied: T-1, T-9, T-2.");
     }
 
     #[test]

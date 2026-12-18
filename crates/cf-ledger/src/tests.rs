@@ -4882,6 +4882,8 @@ fn native_specs_crud_isolation_criteria_recheck_links_pause_wins_and_cleanup() {
                 SpecCriterionInputRow { seq: None, text: "Logout clears token".to_owned() },
                 SpecCriterionInputRow { seq: None, text: "Session persists".to_owned() },
             ],
+            created_at_ms: None,
+            updated_at_ms: None,
             now_ms: 100,
         })
         .unwrap();
@@ -4896,6 +4898,8 @@ fn native_specs_crud_isolation_criteria_recheck_links_pause_wins_and_cleanup() {
             body_md: "# Billing",
             milestones_json: "[]",
             criteria: &[],
+            created_at_ms: None,
+            updated_at_ms: None,
             now_ms: 101,
         })
         .unwrap();
@@ -4910,6 +4914,8 @@ fn native_specs_crud_isolation_criteria_recheck_links_pause_wins_and_cleanup() {
             body_md: "# Beta",
             milestones_json: "[]",
             criteria: &[],
+            created_at_ms: None,
+            updated_at_ms: None,
             now_ms: 102,
         })
         .unwrap();
@@ -4926,6 +4932,8 @@ fn native_specs_crud_isolation_criteria_recheck_links_pause_wins_and_cleanup() {
             body_md: "",
             milestones_json: "[]",
             criteria: &[],
+            created_at_ms: None,
+            updated_at_ms: None,
             now_ms: 103,
         }),
         Err(LedgerError::SpecSlugExists)
@@ -5240,6 +5248,8 @@ fn t1549_neutral_spec_queries_never_read_unlinked_or_non_allowlisted_columns() {
             body_md: "Prior verdict",
             milestones_json: "[]",
             criteria: &[SpecCriterionInputRow { seq: Some(1), text: "Neutral criterion".to_owned() }],
+            created_at_ms: None,
+            updated_at_ms: None,
             now_ms: 10,
         })
         .unwrap();
@@ -5257,6 +5267,8 @@ fn t1549_neutral_spec_queries_never_read_unlinked_or_non_allowlisted_columns() {
             body_md: "Secret",
             milestones_json: "[]",
             criteria: &[],
+            created_at_ms: None,
+            updated_at_ms: None,
             now_ms: 12,
         })
         .unwrap();
@@ -5433,6 +5445,8 @@ fn memory_cancel_delete_withdraw_conflicts_and_spec_current_memory_links() {
             body_md: "",
             milestones_json: "[]",
             criteria: &[],
+            created_at_ms: None,
+            updated_at_ms: None,
             now_ms: 25,
         })
         .unwrap();
@@ -5579,4 +5593,48 @@ fn layout_45_upgrade_to_46_preserves_project_memory_sqlite_sequence_high_water_m
         .unwrap();
     assert_eq!(next2.id, 3, "next internal id must be 3 even when all prior rows were deleted");
     assert_eq!(next2.seq, 1);
+}
+
+/// An imported spec keeps the times its source gives (`T-1819`): each falls back to the other,
+/// then to now; an overwrite keeps the row's created time unless the source gives one, and a spec
+/// is never updated before it was created. The list reads newest change first.
+#[test]
+fn native_spec_times_come_from_the_source_with_fallbacks_and_survive_an_overwrite() {
+    use cf_proto::{NativeSpecPriority, NativeSpecStatus};
+
+    let store = Ledger::in_memory().unwrap();
+    let project = store.project_add("alpha", "Alpha", "/alpha", 1).unwrap();
+    let spec = |slug: &'static str, created_at_ms: Option<u64>, updated_at_ms: Option<u64>| NewProjectSpec {
+        project_id: project.id,
+        slug,
+        title: slug,
+        status: NativeSpecStatus::Active,
+        priority: NativeSpecPriority::Medium,
+        objective: "",
+        body_md: "",
+        milestones_json: "[]",
+        criteria: &[],
+        created_at_ms,
+        updated_at_ms,
+        now_ms: 9_000,
+    };
+    let times = |spec: &ProjectSpec| (spec.created_at_ms, spec.updated_at_ms);
+
+    let both = store.spec_create(&spec("both", Some(1_000), Some(3_000))).unwrap();
+    assert_eq!(times(&both), (1_000, 3_000));
+    assert_eq!(times(&store.spec_create(&spec("updated-only", None, Some(2_000))).unwrap()), (2_000, 2_000));
+    assert_eq!(times(&store.spec_create(&spec("created-only", Some(4_000), None)).unwrap()), (4_000, 4_000));
+    assert_eq!(times(&store.spec_create(&spec("neither", None, None)).unwrap()), (9_000, 9_000));
+    assert_eq!(times(&store.spec_create(&spec("backwards", Some(5_000), Some(4_500))).unwrap()), (5_000, 5_000));
+    let listed: Vec<String> = store.specs_list(project.id, None).unwrap().into_iter().map(|spec| spec.slug).collect();
+    assert_eq!(listed, ["neither", "backwards", "created-only", "both", "updated-only"]);
+
+    // An overwrite: the source's times, else the row's created time and now.
+    let replace = |created, updated| store.spec_replace_for_import(both.id, &spec("both", created, updated)).unwrap();
+    assert_eq!(times(&replace(None, None).unwrap()), (1_000, 9_000));
+    assert_eq!(times(&replace(None, Some(6_000)).unwrap()), (1_000, 6_000));
+    assert_eq!(times(&replace(None, Some(500)).unwrap()), (500, 500), "created moves back, never after updated");
+    assert_eq!(times(&replace(Some(700), Some(800)).unwrap()), (700, 800));
+    assert_eq!(times(&replace(Some(750), None).unwrap()), (750, 750));
+    assert_eq!(store.spec_replace_for_import(999, &spec("both", None, None)).unwrap(), None);
 }

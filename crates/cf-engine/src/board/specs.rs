@@ -177,6 +177,11 @@ fn render_portable_spec_md(spec: &ProjectSpec, body: &str, criteria: &[SpecCrite
     let _ = writeln!(out, "title: {:?}", spec.title);
     let _ = writeln!(out, "status: {}", spec.status.word());
     let _ = writeln!(out, "priority: {}", spec.priority.word());
+    for (key, at_ms) in [("created", spec.created_at_ms), ("updated", spec.updated_at_ms)] {
+        if at_ms > 0 {
+            let _ = writeln!(out, "{key}: {}", crate::history::utc_iso(at_ms));
+        }
+    }
     let _ = writeln!(out, "---\n");
     let _ = writeln!(out, "# {}\n", spec.title);
     if !spec.objective.trim().is_empty() {
@@ -918,6 +923,8 @@ impl Board {
                     body_md: input.body_md,
                     milestones_json: &milestones_json,
                     criteria: &criteria,
+                    created_at_ms: None,
+                    updated_at_ms: None,
                     now_ms: self.now(),
                 })
                 .map_err(|err| match err {
@@ -1361,7 +1368,12 @@ mod tests {
     }
 
     fn team() -> Team {
-        let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
+        team_at(1_000)
+    }
+
+    /// [`team`] on a clock standing at `now_ms`.
+    fn team_at(now_ms: u64) -> Team {
+        let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(now_ms)));
         let project = board.ledger().project_add("demo", "Demo", "/work/demo", 1).unwrap();
         let chief = Caller::Member(add_member(&board, project.id, "chief", MemberRole::Chief));
         let w1 = Caller::Member(add_member(&board, project.id, "w1", MemberRole::Worker));
@@ -2766,5 +2778,84 @@ graph TD; A[\"x\"] --> B; click A \"/in/fence\"
         task_held(&t.board, &t.project, "Second", &lead_member, TaskState::Working, &chief, None);
         refused_on_apply("a Lead holding several open features cannot create a spec");
         assert!(t.board.ledger().specs_list(t.project.id, None).unwrap().is_empty());
+    }
+
+    /// `T-1819`: an import keeps the times a legacy `.specs/` folder gives, `registry.md`'s
+    /// `Updated` standing in for a missing or unreadable `updated`, so the list reads newest change
+    /// first; an overwrite takes the source's times; and an export writes them, so export and
+    /// import bring them back whole, milliseconds too.
+    #[test]
+    fn imported_specs_keep_their_source_times_and_an_export_round_trips_them() {
+        let now = crate::history::utc_ms("2026-12-18T09:15:30.123Z").unwrap();
+        let t = team_at(now);
+        let at = |text: &str| crate::history::utc_ms(text).unwrap();
+        let legacy = |files: &[(&str, &str)]| SpecImportFiles {
+            label: "legacy folder .specs".into(),
+            files: files.iter().map(|(path, content)| import_file(path, content)).collect(),
+            ..SpecImportFiles::default()
+        };
+        let apply = |source: SpecImportFiles, collision| {
+            t.board.native_spec_import_apply(&t.chief, &t.project, |_| Ok(source), collision, &[]).unwrap()
+        };
+        let times = |project: &Project, slug: &str| {
+            let spec = t.board.ledger().spec_get_by_slug(project.id, slug).unwrap().unwrap();
+            (spec.created_at_ms, spec.updated_at_ms)
+        };
+        let (skip, overwrite) = (SpecImportCollisionPolicy::SkipExisting, SpecImportCollisionPolicy::OverwriteExisting);
+
+        let registry = "| ID | Title | Status | Priority | Progress | Updated |\n|---|---|---|---|---|---|\n\
+                        | old | Old | active | high | 1/2 | 2026-12-03 |\n\
+                        | from-registry | From registry | active | high | 0/1 | 2026-12-07 |\n\
+                        | unreadable | Unreadable | active | low | 0/0 | soon |\n";
+        let result = apply(
+            legacy(&[
+                ("registry.md", registry),
+                ("old/SPEC.md", "---\nid: old\ncreated: 2026-12-01\nupdated: '2026-12-02T08:00:00Z'\n---\n# Old\n"),
+                ("from-registry/SPEC.md", "---\nid: from-registry\ncreated: \"2026-12-04\"\n---\n# From registry\n"),
+                ("unreadable/SPEC.md", "---\nid: unreadable\nupdated: someday\n---\n# Unreadable\n"),
+                ("updated-only/SPEC.md", "---\nupdated: 2026-12-05T16:30:00+02:00\n---\n# Updated only\n"),
+                ("backwards/SPEC.md", "---\ncreated: 2026-12-10\nupdated: 2026-12-09\n---\n# Backwards\n"),
+            ]),
+            skip,
+        );
+        assert_eq!(result.imported_slugs.len(), 5, "{result:?}");
+        for warning in [
+            "unreadable: updated \"someday\" is not a date or an RFC 3339 time: left out",
+            "unreadable: registry.md's Updated \"soon\" is not a date or an RFC 3339 time: left out",
+        ] {
+            assert!(result.warnings.iter().any(|said| said == warning), "{warning:?} not in {:?}", result.warnings);
+        }
+        assert_eq!(times(&t.project, "old"), (at("2026-12-01"), at("2026-12-02T08:00:00Z")), "frontmatter wins");
+        assert_eq!(times(&t.project, "from-registry"), (at("2026-12-04"), at("2026-12-07")));
+        assert_eq!(times(&t.project, "unreadable"), (now, now));
+        assert_eq!(times(&t.project, "updated-only"), (at("2026-12-05T14:30:00Z"), at("2026-12-05T14:30:00Z")));
+        assert_eq!(times(&t.project, "backwards"), (at("2026-12-10"), at("2026-12-10")));
+        let listed: Vec<String> =
+            t.board.native_specs_list(&t.chief, &t.project, None).unwrap().into_iter().map(|spec| spec.slug).collect();
+        assert_eq!(listed, ["unreadable", "backwards", "from-registry", "updated-only", "old"]);
+
+        // An overwrite takes the source's times; with none, the spec keeps its created time.
+        apply(legacy(&[("old/SPEC.md", "---\ncreated: 2026-11-30T10:00:00Z\n---\n# Old\n")]), overwrite);
+        assert_eq!(times(&t.project, "old"), (at("2026-11-30T10:00:00Z"), at("2026-11-30T10:00:00Z")));
+        apply(legacy(&[("old/SPEC.md", "---\nupdated: 2026-12-06\n---\n# Old\n")]), overwrite);
+        assert_eq!(times(&t.project, "old"), (at("2026-11-30T10:00:00Z"), at("2026-12-06")));
+        apply(legacy(&[("old/SPEC.md", "# Old\n")]), overwrite);
+        assert_eq!(times(&t.project, "old"), (at("2026-11-30T10:00:00Z"), now));
+
+        // A spec made here, at a time with milliseconds, and the imported ones: exported, then
+        // imported into another project, each comes back with its times.
+        t.spec("native");
+        let bundle = t.board.native_spec_export(&t.chief, &t.project, None).unwrap();
+        let native = bundle.files.iter().find(|file| file.path == "native/SPEC.md").unwrap();
+        assert!(native
+            .content
+            .contains("\ncreated: 2026-12-18T09:15:30.123Z\nupdated: 2026-12-18T09:15:30.123Z\n---\n"));
+        let old = bundle.files.iter().find(|file| file.path == "old/SPEC.md").unwrap();
+        assert!(old.content.contains("\ncreated: 2026-11-30T10:00:00Z\nupdated: 2026-12-18T09:15:30.123Z\n"));
+        let other = t.board.ledger().project_add("other", "Other", &t.project.dir, 1).unwrap();
+        apply_import(&t.board, &Caller::Person, &other, &bundle.files, skip, &[]).unwrap();
+        for slug in ["native", "old", "from-registry", "unreadable", "updated-only", "backwards"] {
+            assert_eq!(times(&other, slug), times(&t.project, slug), "{slug}");
+        }
     }
 }
