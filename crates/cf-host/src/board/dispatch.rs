@@ -259,6 +259,9 @@ struct Changes {
     /// A task held for a usage or credit limit that a fresh message, read with its hold in the
     /// message's own transaction, starts again once that transaction is committed (`QM-06`).
     held_wake: Option<super::held_recovery::HeldWake>,
+    /// A newly configured backup committed by `MemberBackup` that may trigger one-shot safe
+    /// failover for an open task on its primary held solely for lacking a backup (`m-6074`).
+    backup_added: Option<(Project, Member)>,
     /// Runs a held task's start took back, its hold not ended with it: ended off the turn, each
     /// alone, and settled with the turn again (`QM-06`).
     held_taken: Vec<super::held_recovery::HeldTaken>,
@@ -1684,6 +1687,11 @@ impl BoardRuntime {
                 self.held_taken_ended(&taken, gone);
             }
         }
+        if let Some((proj, backup)) = changes.backup_added {
+            // One-shot safe transfer for open work held solely because the primary lacked a
+            // backup (`m-6074`): runs after the backup and its receipt commit, still under `_turn`.
+            self.recover_held_for_new_backup(&mut _turn, &proj, &backup);
+        }
         if let Some((proj, coord_name)) = post_commit_start {
             // Start newly hired standing seats AFTER SQLite commit so no process spawn ever runs
             // inside `ledger.atomic` (`A2-03`, `#6`). Fresh Leads stay idle until their first
@@ -2539,6 +2547,7 @@ impl BoardRuntime {
                     args: &args,
                 };
                 let backup = board.member_backup(caller, project, &of, name.as_deref(), &runs, &pass)?;
+                changes.backup_added = Some((project.clone(), backup.clone()));
                 Ok(BoardReply::Member { member: self.member_view(&backup, Viewer::Person)? })
             }
             BoardCall::MemberRemove { name, handover_to } => {

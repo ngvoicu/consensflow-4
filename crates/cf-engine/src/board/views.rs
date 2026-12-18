@@ -294,16 +294,18 @@ impl Board {
         })
     }
 
-    /// `member`'s own limit as the board shows it (`QM-07`), the first there is of:
+    /// `member`'s own limit as the board shows it (`QM-07`, `m-6074`), the first there is of:
     /// - an attempt of its own that its provider refused, as the host recorded it, that keeps
     ///   its task with it (held, blocked or moving), the newest first; then a Lead's swapped seat;
     /// - `rate_task`, the task whose terminal shows a live rate-limit error now, as the host alone
     ///   knows it (never kept in the ledger, and never with coverage);
     /// - its operative hold: a model, repeated-errors or unrecognised one. An old usage or credit
-    ///   hold is history, and gives nothing;
-    /// - an attempt of its own moved to another member, the newest first. It stays until that task
-    ///   ends, while the member goes on with new work (`QM-A32`), so it is history behind what
-    ///   that work has now.
+    ///   hold is history, and gives nothing.
+    ///
+    /// A refusal whose move has committed (`RefusalCoverage::Moved(_)`) is retired immediately
+    /// from active member warnings so the member shows its real current worker state without
+    /// waiting for task acceptance or provider reset; the refusal row remains in SQLite so
+    /// `TaskView.refusal`, task history, and `TaskDrawer` keep full provenance.
     ///
     /// Its `next` is [`Self::next_try`]'s, or [`NextTry::NotRunning`] while its project is
     /// `paused`.
@@ -350,7 +352,7 @@ impl Board {
             }));
         }
         let Some(hold) = self.ledger.member_cooldown_active(member.id, self.now())? else {
-            return facts.first().map_or(Ok(None), refused);
+            return Ok(None);
         };
         let (kind, heading) = hold_shown(&hold.reason);
         Ok(Some(LimitView {
@@ -866,10 +868,11 @@ mod tests {
         name.to_owned()
     }
 
-    /// `QM-07`, `QM-A34`: an automatic move shows on the member whose attempt was refused while it
-    /// is staged and once it is done, and on the task as where it came from; never on the backup
-    /// that took it over. Once the attempt ends nothing is shown, and the next task tries the
-    /// primary.
+    /// `QM-07`, `QM-A34`, `m-6074`: an automatic move shows on the member while it is staged
+    /// (`Moving`), and retires immediately from `member_limit` once the move commits (`Moved`)
+    /// while staying on the task (`TaskView.refusal`) as provenance; never on the backup that took
+    /// it over. Slot occupancy (`next_try`) stays intact until the task finishes, and once the
+    /// task ends the provenance clears too.
     #[test]
     fn an_automatic_move_shows_on_its_origin_and_its_task_and_never_on_the_backup() {
         let team = Team::new();
@@ -889,8 +892,9 @@ mod tests {
         team.moved(&w1, &b, t);
         let moved = Coverage::Moved { to: to("w1-b"), by: None };
         let next = NextTry::AfterTask { task: task_label(t), on: to("w1-b") };
-        assert_eq!(team.limit(&w1), Some(usage(t, moved.clone(), next.clone())));
-        assert_eq!(team.shown(t), on_task("w1", moved));
+        assert_eq!(team.limit(&w1), None, "committed move retires active member warning immediately");
+        assert_eq!(team.next(&w1), next, "real slot occupancy remains intact while backup runs the task");
+        assert_eq!(team.shown(t), on_task("w1", moved), "task provenance stays intact");
         assert_eq!(team.limit(&b), None);
         assert_eq!(team.next(&b), next);
 
@@ -952,8 +956,8 @@ mod tests {
         let t3 = team.task(&w3);
         team.moved(&w3, &w3b, t3);
         team.refused(&w3b, Some(t3), RefusalCoverage::Held(KeptWhy::AlreadyMoved), None);
-        let moved = Coverage::Moved { to: to("w3-b"), by: None };
-        assert_eq!(team.limit(&w3), Some(usage(t3, moved, waits(t3))));
+        assert_eq!(team.limit(&w3), None, "primary's moved refusal is retired from active member warnings");
+        assert_eq!(team.next(&w3), waits(t3), "primary slot still waits on backup's held task");
         let again = held(HeldWhy::AlreadyMoved);
         assert_eq!(team.limit(&w3b), Some(usage(t3, again.clone(), waits(t3))));
         assert_eq!(team.shown(t3), on_task("w3-b", again));
@@ -1032,12 +1036,11 @@ mod tests {
         assert_eq!(team.next(&team.member("chief", cf_proto::MemberRole::Chief, None)), NextTry::NotRunning);
     }
 
-    /// `QM-07`, `QM-A07`, `QM-A32`: the person's move of a held task onto another primary stays
-    /// with its origin, as history, until that task ends. What the origin has now on its new work
-    /// comes first: a live rate limit on that task, then a pause in force. An attempt of its own
-    /// that keeps its task comes before both. Once the indication clears the move shows again; the
-    /// moved task's own projection never changes, and its new holder and the new work are never
-    /// marked by it.
+    /// `QM-07`, `QM-A07`, `QM-A32`, `m-6074`: once a held task moves to another member, the
+    /// origin member's active warning retires immediately (never falling back to `Moved`, even
+    /// after later rate limits or operative holds clear), while the moved task keeps its origin
+    /// provenance (`TaskView.refusal`) untouched. Newer indications on new work (`Rate`, operative
+    /// pauses, `Held`, `Moving`, `Blocked`) all render normally on the origin member.
     #[test]
     fn a_current_indication_on_new_work_comes_before_an_older_move() {
         let team = Team::new();
@@ -1071,12 +1074,11 @@ mod tests {
             |rate| team.board.member_limit(&team.ledger().member(w3.id).unwrap().unwrap(), rate, false).unwrap();
         let on_t10 = NextTry::AfterTask { task: task_label(t10), on: to("w3") };
         let moved = Coverage::Moved { to: to("w4"), by: Some(to("you")) };
-        let history = Some(usage(t9, moved.clone(), on_t10.clone()));
         let projections = || {
             assert_eq!(team.shown(t9), on_task("w3", moved.clone()), "the moved task keeps its origin");
             assert_eq!(team.limit(&w4), None, "its new holder is not marked");
         };
-        assert_eq!(limit(None), history);
+        assert_eq!(limit(None), None, "committed move retires active member warning immediately");
         assert_eq!(team.shown(t10), None);
         projections();
 
@@ -1093,7 +1095,7 @@ mod tests {
         assert_eq!(limit(Some(t10)), rate, "the new work's live rate limit, not the moved task");
         assert_eq!(team.shown(t10), None);
         projections();
-        assert_eq!(limit(None), history, "the move again once the rate limit clears");
+        assert_eq!(limit(None), None, "once the rate limit clears, old moved refusal stays retired");
 
         let until = NOW + 3_600_000;
         for (reason, kind, heading) in [
@@ -1116,11 +1118,11 @@ mod tests {
             assert_eq!(limit(Some(t10)), rate, "{reason}: a live rate limit first");
             projections();
         }
-        // An old usage hold is history: the move stays in front of it.
+        // An old usage hold is history, and the committed move stays retired too.
         team.ledger().member_cooldown_set(w3.id, until, "quota reached; resets in about 2 h 0 min").unwrap();
-        assert_eq!(limit(None), history);
+        assert_eq!(limit(None), None);
         team.ledger().member_cooldown_clear(w3.id).unwrap();
-        assert_eq!(limit(None), history, "the move again once the pause clears");
+        assert_eq!(limit(None), None, "once the pause clears, old moved refusal stays retired");
 
         // An attempt of its own that keeps the new work comes before a rate limit and a pause.
         team.ledger().member_cooldown_set(w3.id, until, "repeated harness errors").unwrap();
@@ -1142,6 +1144,61 @@ mod tests {
         assert_eq!(limit(Some(t10)), Some(usage(t10, blocked.clone(), waits)));
         assert_eq!(team.shown(t10), on_task("w3", blocked));
         projections();
+    }
+
+    /// `m-6074`: owner repro — `@fe2` hit quota on a task, `@chief` reassigned it to `@fe1`
+    /// (now `Done` awaiting acceptance), and `@fe2-backup` was configured. `@fe2` must have no
+    /// active `member_limit` immediately (before acceptance), while the task keeps its `Moved`
+    /// provenance (`TaskView.refusal`) intact.
+    #[test]
+    fn moved_refusal_retires_member_limit_immediately_before_acceptance_while_keeping_task_provenance() {
+        let team = Team::new();
+        let chief = team.member("chief", MemberRole::Chief, None);
+        let fe1 = team.member("fe1", MemberRole::Frontend, None);
+        let fe2 = team.member("fe2", MemberRole::Frontend, None);
+        let task = team.task(&fe2);
+        team.refused(&fe2, Some(task), RefusalCoverage::Held(KeptWhy::NoBackup), None);
+        assert!(team.limit(&fe2).is_some(), "active hold shows while task is held");
+
+        let run = StopRun {
+            member_id: fe2.id,
+            task_id: Some(task),
+            pane_id: format!("pane-{task}"),
+            run_gen: 1,
+            host_open: team.ledger().host_open(),
+        };
+        let stage = team
+            .ledger()
+            .pending_handoff_stage(
+                HandoffRequest {
+                    task_id: task,
+                    from_member: fe2.id,
+                    to_member: fe1.id,
+                    why: "Fable limit reached",
+                    asked_by: Party::Member(chief.id),
+                    run: HandoffRun::Begin(&run),
+                    reservation: None,
+                },
+                None,
+                None,
+                NOW,
+            )
+            .unwrap();
+        assert!(team.ledger().record_stop_proof(&run, NOW).unwrap());
+        team.ledger().pending_handoff_finish(task, stage, HandoffOutcome::Moved, None, NOW).unwrap();
+        team.ledger().task_set_assignee(task, Some(fe1.id), NOW).unwrap();
+        team.ledger().task_set_state(task, TaskState::Done, NOW).unwrap();
+        let fe2_backup = team.member("fe2-backup", MemberRole::Frontend, Some(&fe2));
+
+        assert_eq!(team.limit(&fe2), None, "@fe2 active limit retires immediately on move commit");
+        assert_eq!(team.limit(&fe2_backup), None);
+        assert_eq!(team.limit(&fe1), None);
+        assert_eq!(team.next(&fe2), NextTry::TriesFirst);
+        assert_eq!(
+            team.shown(task),
+            on_task("fe2", Coverage::Moved { to: to("fe1"), by: Some(to("chief")) }),
+            "task refusal provenance stays intact while awaiting acceptance"
+        );
     }
 
     /// `QM-07`: the heading is the host's fixed words for the kind and scope it stored; a model

@@ -1480,6 +1480,29 @@ fn reply_at(
             };
         }
     }
+    // After a committed reassignment of a held/refused task to another member, make the scope
+    // explicit in both CLI and MCP replies without claiming restored quota or readiness, and
+    // keeping wording role-safe whether `from` is a primary or a custom-named backup (`m-6074`).
+    if let (BoardCall::TaskAssign { .. }, BoardReply::Task { task }) = (call, reply) {
+        if let Some(refusal) = &task.refusal {
+            if let Coverage::Moved { to, .. } = &refusal.coverage {
+                let from = refusal.member.as_str();
+                if !from.is_empty()
+                    && !to.is_empty()
+                    && task.assignee.as_deref() == Some(to.as_str())
+                    && from != to.as_str()
+                {
+                    let _ = writeln!(
+                        out,
+                        "{} moved to @{to}. This move is for {} only: you can still assign new work to @{from}'s \
+                         slot as usual (by role/tier, or by primary name). CF4 tries the primary first and uses its \
+                         current backup if needed and eligible.",
+                        task.id, task.id
+                    );
+                }
+            }
+        }
+    }
     if let (Some(role), BoardCall::Ask { .. }, BoardReply::Message { message, .. }) = (caller_role, call, reply) {
         if message.withheld.is_none() {
             if role.takes_tasks() {
@@ -5908,12 +5931,20 @@ mod tests {
             reply_at(channel, role, &call, &BoardReply::Task { task: task.clone() }, NOW)
         };
         let chief = Some(MemberRole::Chief);
+        let moved_scope = "T-9 moved to @w4. This move is for T-9 only: you can still assign new work to @w3's slot \
+                           as usual (by role/tier, or by primary name). CF4 tries the primary first and uses its \
+                           current backup if needed and eligible.\n";
         for channel in [Channel::Cli, Channel::Mcp] {
-            assert_eq!(said(&moved, channel, chief), "T-9  queued  w4  Fix  (moved from @w3 · moved by @chief)\n");
+            assert_eq!(
+                said(&moved, channel, chief),
+                format!("T-9  queued  w4  Fix  (moved from @w3 · moved by @chief)\n{moved_scope}")
+            );
             assert_eq!(
                 said(&lined, channel, chief),
-                "T-9  in line  w4  Fix  (waits for w4 holding T-11)  (moved from @w3 · moved by @chief)\nIt waits in \
-                 line for w4 holding T-11.\n"
+                format!(
+                    "T-9  in line  w4  Fix  (waits for w4 holding T-11)  (moved from @w3 · moved by @chief)\nIt waits \
+                     in line for w4 holding T-11.\n{moved_scope}"
+                )
             );
             let not_moved = "T-9  queued  w3  Fix  (Move of T-9 to @w4 blocked: its terminal did not confirm its stop \
                              · Only the user can stop w3.)\n";
@@ -5924,7 +5955,8 @@ mod tests {
                     "T-9  queued  w3  Fix  (T-9 · on hold with @w3 (its backup is busy with T-11) · @w3 may be \
                      available again at any time · "
                 ) && !held_out.contains("Usage limit")
-                    && !held_out.contains("14:02"),
+                    && !held_out.contains("14:02")
+                    && !held_out.contains("You can still assign new work"),
                 "{channel:?}: {held_out}"
             );
             match channel {
@@ -5940,7 +5972,7 @@ mod tests {
             }
             assert_eq!(
                 said(&by_person, channel, chief),
-                "T-9  queued  w4  Fix  (moved from @w3 · moved by the user)\n"
+                format!("T-9  queued  w4  Fix  (moved from @w3 · moved by the user)\n{moved_scope}")
             );
         }
         // The person: its own move as "you", and a held or blocked task as one to give to another.
@@ -5953,15 +5985,87 @@ mod tests {
             assert!(!said(task, Channel::Cli, chief).ends_with(give), "{task:?}");
             assert!(!said(task, Channel::Mcp, chief).contains("cf4 "), "{task:?}");
         }
-        // `task show` says it too, whole.
+        // `task show` says it too, whole, and NEVER emits the `task_assign` committed-move line.
         let shown = reply_at(
             Channel::Cli,
             None,
             &BoardCall::TaskShow { task_id: None },
-            &BoardReply::Task { task: blocked },
+            &BoardReply::Task { task: blocked.clone() },
             NOW,
         );
         assert!(shown.contains("blocked: its terminal did not confirm its stop)\n") && shown.contains(give), "{shown}");
+        let shown_moved = reply_at(
+            Channel::Mcp,
+            chief,
+            &BoardCall::TaskShow { task_id: Some("T-9".to_owned()) },
+            &BoardReply::Task { task: moved.clone() },
+            NOW,
+        );
+        assert!(
+            !shown_moved.contains("You can still assign new work"),
+            "task show must not emit task_assign confirmation: {shown_moved}"
+        );
+
+        // `m-6074`: pending (`Moving`), interrupted (`MoveNotCommitted`), same-member move, and
+        // non-refused normal `task_assign` must NEVER emit the committed-move scope line; Lead
+        // and Chief get the exact same scope line on CLI and MCP when a move commits.
+        let moving = TaskView {
+            assignee: Some("w3".to_owned()),
+            refusal: Some(refused(Coverage::Moving { to: "w4".to_owned() })),
+            ..moved.clone()
+        };
+        let interrupted = TaskView {
+            assignee: Some("w3".to_owned()),
+            refusal: Some(refused(Coverage::Held { why: HeldWhy::MoveNotCommitted { to: "w4".to_owned() } })),
+            ..moved.clone()
+        };
+        let normal = TaskView { refusal: None, ..moved.clone() };
+        let same_member = TaskView {
+            assignee: Some("w3".to_owned()),
+            refusal: Some(refused(Coverage::Moved { to: "w3".to_owned(), by: Some("chief".to_owned()) })),
+            ..moved.clone()
+        };
+        // Custom-named backup origin (e.g. `@spare` -> `@w4`, and `@spare` -> `@w1`): guidance must
+        // stay role-safe on both CLI and MCP without promising direct named assignment to `@spare`
+        // or claiming `@spare` is tried first / has its own backup.
+        let from_custom_backup = TaskView {
+            assignee: Some("w4".to_owned()),
+            refusal: Some(TaskRefusalView {
+                member: "spare".to_owned(),
+                heading: "Usage limit reached".to_owned(),
+                at_ms: today(14, 2),
+                coverage: Coverage::Moved { to: "w4".to_owned(), by: Some("chief".to_owned()) },
+            }),
+            ..moved.clone()
+        };
+        let custom_backup_scope = "T-9 moved to @w4. This move is for T-9 only: you can still assign new work to \
+                                   @spare's slot as usual (by role/tier, or by primary name). CF4 tries the primary \
+                                   first and uses its current backup if needed and eligible.\n";
+        for channel in [Channel::Cli, Channel::Mcp] {
+            for role in [Some(MemberRole::Chief), Some(MemberRole::Lead), None] {
+                let committed = said(&moved, channel, role);
+                assert!(committed.ends_with(moved_scope), "{channel:?}/{role:?}: {committed}");
+                assert!(
+                    !committed.to_ascii_lowercase().contains("restored")
+                        && !committed.to_ascii_lowercase().contains("ready"),
+                    "must never claim restored quota or immediate readiness: {committed}"
+                );
+                let backup_out = said(&from_custom_backup, channel, role);
+                assert!(backup_out.ends_with(custom_backup_scope), "{channel:?}/{role:?}: {backup_out}");
+                assert!(
+                    !backup_out.contains("to @spare, including by name") && !backup_out.contains("try @spare first"),
+                    "{channel:?}/{role:?} must stay role-safe for a custom-named backup: {backup_out}"
+                );
+                for non_commit in [&blocked, &held, &moving, &interrupted, &normal, &same_member] {
+                    let out = said(non_commit, channel, role);
+                    assert!(
+                        !out.contains("You can still assign new work")
+                            && !out.contains("you can still assign new work"),
+                        "{channel:?}/{role:?} must not emit move confirmation for {non_commit:?}: {out}"
+                    );
+                }
+            }
+        }
     }
 
     /// `QM-10`, `QM-A19`: a worker's `team use-backup` reply is each move as the host did it, from

@@ -315,11 +315,11 @@ async fn qm_a03_a09_six_native_quota_records_hold_once_past_every_stated_reset_o
         // and to keep assigning by role/tier; Person gets ONE technical diagnostic note.
         let label = cf_proto::board::task_label(task);
         let expected_owner = format!(
-            "{label} is on hold with @seat: it could not run there, and it has no backup. @seat may be available \
-             again at any time, and nothing retries {label} by itself. A new note from you to @seat about {label}, \
+            "{label} is on hold with @seat: it could not run there, and it has no backup. @seat may recover at \
+             any time, and nothing retries {label} by itself. A new note from you to @seat about {label}, \
              or your answer to a question @seat asked on it, tries it again once; the reply says whether it was \
              taken. You can also reassign {label} to another worker, or cancel it. Keep assigning work by role and \
-             tier as usual. Work given to @seat by name waits behind {label}."
+             tier as usual. Work given to @seat by name waits while {label} is held."
         );
         assert_eq!(notes[0].body, expected_owner, "{name}: {:?}", notes[0].body);
         row.assert_clean(&notes);

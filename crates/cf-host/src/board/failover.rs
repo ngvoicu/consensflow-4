@@ -956,4 +956,434 @@ impl BoardRuntime {
             Ok(moved)
         })
     }
+
+    /// One-shot safe failover after `BoardCall::MemberBackup` configures a new eligible backup
+    /// for a primary member (`m-6074`).
+    ///
+    /// Runs once right after the backup commits, under `self.turn` (releasing `turn` only while
+    /// awaiting an active `StopGuard` teardown off-turn). Never creates background timers, never
+    /// bypasses stop confirmation, and never touches tasks that were already moved, finished,
+    /// cancelled, held for another reason (including `AlreadyMoved`), or paused by project/spec.
+    ///
+    /// - **Taking workers:** looks for an open task on `primary` still held solely because it
+    ///   lacked a backup (`Held(NoBackup | BackupLeft)` with no active stage). Follows the exact
+    ///   `StopGuard` three-way rule: proven stop commits atomically; active `Ending` stop joins
+    ///   the stop wait off-turn and commits or blocks on its word; unconfirmed stop records
+    ///   `Blocked` without launching the backup.
+    /// - **Standing Leads:** when held solely for `NoBackup | BackupLeft` with a live terminal
+    ///   still attached, triggers the normal stop-confirmed [`Self::take_exchange`] ->
+    ///   [`Self::end_exchange_off_turn`] -> [`Self::finish_exchange`] swap once. An already-exited
+    ///   Lead terminal with no live pane or proven stop is left held (never bypassing `StopGuard`).
+    pub(super) fn recover_held_for_new_backup<'a>(
+        self: &'a Arc<Self>,
+        turn: &mut Option<std::sync::MutexGuard<'a, ()>>,
+        project: &Project,
+        added_backup: &Member,
+    ) {
+        if let Err(err) = self.recover_held_for_new_backup_inner(turn, project, added_backup) {
+            tracing::warn!(
+                backup_id = added_backup.id,
+                backup = %added_backup.name,
+                error = %err,
+                "new-backup held recovery did not complete"
+            );
+        }
+    }
+
+    fn recover_held_for_new_backup_inner<'a>(
+        self: &'a Arc<Self>,
+        turn: &mut Option<std::sync::MutexGuard<'a, ()>>,
+        project: &Project,
+        added_backup: &Member,
+    ) -> Result<(), BoardError> {
+        if self.closing.load(std::sync::atomic::Ordering::SeqCst)
+            || self.is_paused(project.id)
+            || self.is_archived(project.id)
+        {
+            return Ok(());
+        }
+        let ledger = self.board.ledger();
+        let Some(backup) = ledger.member(added_backup.id)?.filter(|b| !b.left && !b.stopped) else {
+            return Ok(());
+        };
+        let Some(primary_id) = backup.backup_of else {
+            return Ok(());
+        };
+        let Some(primary) = ledger.member(primary_id)?.filter(|m| m.project_id == project.id && !m.left && !m.stopped)
+        else {
+            return Ok(());
+        };
+
+        if primary.role == MemberRole::Lead && primary.standing() {
+            return self.recover_held_lead_for_new_backup(turn, project, &primary, &backup);
+        }
+        if !primary.role.takes_tasks() {
+            return Ok(());
+        }
+        self.recover_held_worker_for_new_backup(turn, project, &primary, &backup)
+    }
+
+    fn recover_held_lead_for_new_backup<'a>(
+        self: &'a Arc<Self>,
+        turn: &mut Option<std::sync::MutexGuard<'a, ()>>,
+        project: &Project,
+        primary: &Member,
+        backup: &Member,
+    ) -> Result<(), BoardError> {
+        let ledger = self.board.ledger();
+        let key = PaneKey::own(primary.id);
+        if self.start_blocked(key).is_some()
+            || ledger.switch_of(primary.id)?.is_some()
+            || !self.automatic_swap_allowed(primary.id)
+        {
+            return Ok(());
+        }
+        let Some(fact) = ledger
+            .refusal(primary.id, None)?
+            .filter(|f| matches!(f.coverage, RefusalCoverage::Held(HeldWhy::NoBackup | HeldWhy::BackupLeft)))
+        else {
+            return Ok(());
+        };
+        if self.board.refusal_reserve(primary)?.as_ref().ok() != Some(backup) {
+            return Ok(());
+        }
+        // Only auto-swap a Lead whose pane is still waiting on this refusal (`refused_through` is
+        // set by `mark_standing_refusal` and cleared by any successful retry launch in
+        // `lifecycle.rs`), and never terminate a newer active turn, command, or in-flight check.
+        let pane = {
+            let slots = self.slots();
+            let Some(slot) = slots.get(&key) else {
+                return Ok(());
+            };
+            if slot.refused_through.is_none()
+                || slot.exchange.is_some()
+                || slot.change_at_rest
+                || slot.start_as_new
+                || slot.launching_dir.is_some()
+            {
+                return Ok(());
+            }
+            let Some(live) = slot.live.as_ref() else {
+                return Ok(());
+            };
+            if live.telling.in_turn()
+                || live.command_running()
+                || live.refusal_check
+                || live.error_check
+                || live.early_read.is_some()
+            {
+                return Ok(());
+            }
+            live.pane_id.clone()
+        };
+        let gate = self.input_owner.gate(&pane);
+        let Ok(held) = gate.try_lock() else {
+            return Ok(());
+        };
+        let mut request = self.exchange_request(backup, Some(fact.heading.clone()));
+        request.asked_at_ms = fact.at_ms;
+        let mut swap_fact = fact;
+        swap_fact.coverage = RefusalCoverage::Blocked;
+        swap_fact.to_member_id = Some(backup.id);
+        let run = self.take_exchange(
+            primary,
+            backup.clone(),
+            request,
+            &pane,
+            AutoExchange { fact: Some(swap_fact), cause: None, cooldown: None },
+        )?;
+        self.announce_ended(primary.id);
+        drop(held);
+        let (gone, synced_copy, active_specs) = self.off_turn(turn, || self.end_exchange_off_turn(&run));
+        warn_err("finish_new_backup_exchange", self.finish_exchange(&run, gone, synced_copy, active_specs.as_deref()));
+        self.announce(primary.id);
+        self.touched(project);
+        Ok(())
+    }
+
+    fn recover_held_worker_for_new_backup<'a>(
+        self: &'a Arc<Self>,
+        turn: &mut Option<std::sync::MutexGuard<'a, ()>>,
+        project: &Project,
+        primary: &Member,
+        backup: &Member,
+    ) -> Result<(), BoardError> {
+        let ledger = self.board.ledger();
+        let mut open_tasks = ledger.open_tasks_of(primary.id)?;
+        open_tasks.sort_by_key(|t| t.id);
+        let mut candidate: Option<(cf_ledger::Task, Refusal)> = None;
+        for task in open_tasks {
+            if task.project_id != project.id
+                || task.assignee != Some(primary.id)
+                || !matches!(
+                    task.state,
+                    cf_proto::TaskState::Queued | cf_proto::TaskState::Working | cf_proto::TaskState::Waiting
+                )
+            {
+                continue;
+            }
+            if ledger.pending_handoff_get(task.id)?.is_some() {
+                continue;
+            }
+            if !ledger.project_task_blocked_by_paused_spec(project.id, task.id)?.is_empty() {
+                continue;
+            }
+            let Some(fact) = ledger.refusal(primary.id, Some(task.id))?.filter(|f| {
+                matches!(f.coverage, RefusalCoverage::Held(HeldWhy::NoBackup | HeldWhy::BackupLeft))
+                    && f.stage_id.is_none()
+            }) else {
+                continue;
+            };
+            if self.board.refusal_backup(primary, task.id)?.as_ref().ok() != Some(backup) {
+                continue;
+            }
+            if task.blind == Some(true) && self.member_names_a_conversation(backup) {
+                continue;
+            }
+            candidate = Some((task, fact));
+            break;
+        }
+        let Some((task, fact)) = candidate else {
+            return Ok(());
+        };
+        let key = PaneKey { member: primary.id, task: Some(task.id) };
+        if self.slots().get(&key).is_some_and(|s| s.live.is_some() || s.launching_dir.is_some()) {
+            return Ok(());
+        }
+        let Some(stop) = ledger.latest_stop(primary.id, Some(task.id))? else {
+            return Ok(());
+        };
+        let run = stop.run.clone();
+        let proven = stop.proven_at_ms.is_some()
+            && !ledger.stop_unproven(primary.id, Some(task.id))?
+            && self.start_blocked(key).is_none()
+            && self.slots().get(&key).is_none_or(|s| !s.ends_unconfirmed);
+        let ending = !proven && self.ends_now(key, &run);
+        let now = self.board.now();
+
+        if ending {
+            let (stage, word) =
+                self.stage_board_held_join(task.id, primary.id, backup.id, &fact.heading, &run, project.id, now)?;
+            self.announce(primary.id);
+            let confirmed = self.off_turn(turn, || word.heard());
+            let authorized = self.take_board_held_join(task.id, stage);
+            let settled = self.settle_backup_recovery_join(
+                project, primary, backup, &task, &fact, key, &run, stage, confirmed, authorized,
+            );
+            if let Err(err) = settled {
+                // Never leave a committed joined stage stranded if settling failed mid-flight.
+                tracing::warn!(
+                    member_id = primary.id,
+                    task_id = task.id,
+                    stage,
+                    error = %err,
+                    "new-backup joined recovery failed; settling remaining stage"
+                );
+                if ledger.pending_handoff_get(task.id).ok().flatten().is_some_and(|h| h.stage_id == stage && !h.blocked)
+                {
+                    if confirmed {
+                        warn_err("discard_backup_recovery_stage", ledger.pending_handoff_discard(task.id, stage));
+                    } else {
+                        warn_err(
+                            "block_backup_recovery_stage",
+                            ledger.pending_handoff_finish(
+                                task.id,
+                                stage,
+                                HandoffOutcome::Blocked,
+                                None,
+                                self.board.now(),
+                            ),
+                        );
+                    }
+                    self.announce(primary.id);
+                }
+            }
+            return Ok(());
+        }
+
+        if proven {
+            let mut copy = None;
+            let moved = ledger.atomic(|| -> Result<Option<Member>, BoardError> {
+                let stage = ledger.pending_handoff_stage(
+                    HandoffRequest {
+                        task_id: task.id,
+                        from_member: primary.id,
+                        to_member: backup.id,
+                        why: &fact.heading,
+                        asked_by: Party::Board,
+                        run: HandoffRun::Join(&run),
+                        reservation: None,
+                    },
+                    None,
+                    None,
+                    now,
+                )?;
+                copy = self.active_copy(key);
+                let moved = self.board.move_held_to_new_backup(task.id, stage)?;
+                if moved.is_none() && ledger.pending_handoff_get(task.id)?.is_some_and(|h| h.stage_id == stage) {
+                    ledger.pending_handoff_discard(task.id, stage)?;
+                }
+                Ok(moved)
+            })?;
+            if let Some(moved) = moved {
+                if let Some(copy) = copy {
+                    self.copy_scheduled(vec![copy], None);
+                }
+                self.forget_slot(key);
+                self.announce(moved.id);
+                self.announce(primary.id);
+                self.touched(project);
+            }
+            return Ok(());
+        }
+
+        // Stop is unconfirmed (or lost proof across restart) and not currently ending: follow
+        // existing `Blocked` rules without ever bypassing stop confirmation.
+        ledger.atomic(|| -> Result<(), BoardError> {
+            let stage = ledger.pending_handoff_stage(
+                HandoffRequest {
+                    task_id: task.id,
+                    from_member: primary.id,
+                    to_member: backup.id,
+                    why: &fact.heading,
+                    asked_by: Party::Board,
+                    run: HandoffRun::Join(&run),
+                    reservation: None,
+                },
+                None,
+                None,
+                now,
+            )?;
+            self.block_backup_recovery(primary, backup, task.id, stage, &fact)
+        })?;
+        self.announce(primary.id);
+        self.touched(project);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle_backup_recovery_join(
+        self: &Arc<Self>,
+        project: &Project,
+        primary: &Member,
+        backup: &Member,
+        task: &cf_ledger::Task,
+        fact: &Refusal,
+        key: PaneKey,
+        run: &StopRun,
+        stage: i64,
+        confirmed: bool,
+        authorized: bool,
+    ) -> Result<(), BoardError> {
+        let ledger = self.board.ledger();
+        let current =
+            ledger.pending_handoff_get(task.id)?.is_some_and(|h| h.stage_id == stage && !h.blocked && !h.after_turn);
+        if !current || self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
+        let proven_now =
+            ledger.latest_stop(primary.id, Some(task.id))?.is_some_and(|s| s.run == *run && s.proven_at_ms.is_some())
+                && !ledger.stop_unproven(primary.id, Some(task.id))?;
+        if confirmed && proven_now {
+            let still_allowed = authorized
+                && !self.is_paused(project.id)
+                && !self.is_archived(project.id)
+                && self.start_blocked(key).is_none()
+                && self
+                    .slots()
+                    .get(&key)
+                    .is_none_or(|s| s.live.is_none() && s.launching_dir.is_none() && !s.ends_unconfirmed);
+            let backup_ok = ledger
+                .member(backup.id)?
+                .is_some_and(|b| !(task.blind == Some(true) && self.member_names_a_conversation(&b)));
+            if still_allowed && backup_ok {
+                let mut copy = None;
+                let moved = match ledger.atomic(|| -> Result<Option<Member>, BoardError> {
+                    copy = self.active_copy(key);
+                    self.board.move_held_to_new_backup(task.id, stage)
+                }) {
+                    Ok(moved) => moved,
+                    Err(err) => {
+                        tracing::warn!(
+                            member_id = primary.id,
+                            task_id = task.id,
+                            stage,
+                            error = %err,
+                            "new-backup joined transfer rolled back; settling stage"
+                        );
+                        None
+                    }
+                };
+                if let Some(moved) = moved {
+                    if let Some(copy) = copy {
+                        self.copy_scheduled(vec![copy], None);
+                    }
+                    self.forget_slot(key);
+                    self.announce(moved.id);
+                    self.announce(primary.id);
+                    self.touched(project);
+                    return Ok(());
+                }
+            }
+            if ledger.pending_handoff_get(task.id)?.is_some_and(|h| h.stage_id == stage && !h.blocked) {
+                ledger.pending_handoff_discard(task.id, stage)?;
+                self.announce(primary.id);
+            }
+            return Ok(());
+        }
+        self.block_backup_recovery(primary, backup, task.id, stage, fact)?;
+        self.announce(primary.id);
+        self.touched(project);
+        Ok(())
+    }
+
+    fn block_backup_recovery(
+        &self,
+        primary: &Member,
+        backup: &Member,
+        task_id: i64,
+        stage: i64,
+        fact: &Refusal,
+    ) -> Result<(), BoardError> {
+        let ledger = self.board.ledger();
+        let now = self.board.now();
+        let should_notify = ledger.atomic(|| -> Result<bool, BoardError> {
+            let still_current = ledger
+                .pending_handoff_get(task_id)?
+                .is_some_and(|h| h.stage_id == stage && !h.blocked && !h.after_turn)
+                && self.board.work_under_way(primary.id, Some(task_id))?;
+            if !still_current {
+                if ledger.pending_handoff_get(task_id)?.is_some_and(|h| h.stage_id == stage) {
+                    ledger.pending_handoff_discard(task_id, stage)?;
+                }
+                return Ok(false);
+            }
+            ledger.pending_handoff_finish(task_id, stage, HandoffOutcome::Blocked, None, now)?;
+            Ok(ledger.task(task_id)?.is_some_and(|t| !t.told))
+        })?;
+        if should_notify {
+            let detail = match fact.provider_reset_ms.filter(|&at| at > now) {
+                Some(at) => {
+                    let minutes = at.saturating_sub(now).div_ceil(60_000);
+                    format!("{}; resets in about {} h {} min", fact.heading, minutes / 60, minutes % 60)
+                }
+                None => fact.heading.clone(),
+            };
+            let cause = Cause::ProviderRefusal {
+                kind: RefusalCause::from_ledger(fact.kind),
+                detail: &detail,
+                said: None,
+                backup_why: None,
+            };
+            let notified = ledger.atomic(|| -> Result<(), BoardError> {
+                if ledger.task(task_id)?.is_some_and(|t| !t.told) {
+                    self.board.failover_blocked_notice(primary.id, task_id, &backup.name, &cause)?;
+                    ledger.task_set_told(task_id, true)?;
+                }
+                Ok(())
+            });
+            warn_err("backup_recovery_blocked_notice", notified);
+        }
+        Ok(())
+    }
 }

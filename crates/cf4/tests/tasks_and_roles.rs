@@ -1412,10 +1412,10 @@ fn a_worker_out_of_credit_goes_to_its_backup_and_a_backup_out_of_quota_is_told_o
     scene.cf4(&["team", "backup", "w1", "--harness", "other", "--", &steps.to_string_lossy()]);
     scene.cf4(&["task", "new", "Write hello.txt", "--brief", "One word.", "--tier", "standard", "--role", "worker"]);
     let held = "T-1 is on hold with @w1-backup: it could not run there, and it already moved to a backup once. \
-                @w1-backup may be available again at any time, and nothing retries T-1 by itself. A new note from you \
+                @w1-backup may recover at any time, and nothing retries T-1 by itself. A new note from you \
                 to @w1-backup about T-1, or your answer to a question @w1-backup asked on it, tries it again once; \
                 the reply says whether it was taken. You can also reassign T-1 to another worker, or cancel it. \
-                Keep assigning work by role and tier as usual. Work given to @w1-backup by name waits behind T-1.";
+                Keep assigning work by role and tier as usual. Work given to @w1-backup by name waits while T-1 is held.";
     wait(30, "the backup's refusal told to Chief", || {
         messages_to_chief(&scene).iter().any(|m| m.body.contains("T-1 is on hold with @w1-backup"))
     });

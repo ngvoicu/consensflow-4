@@ -938,3 +938,748 @@ async fn reopened_hold_blocks_without_proof_and_commits_once_with_it_seeded() {
         assert_eq!(ledger.task(task).unwrap().unwrap(), task_after, "{proven}");
     }
 }
+
+fn add_backup_call(of: &str, name: &str, harness: &str, args: Vec<String>) -> BoardCall {
+    BoardCall::MemberBackup {
+        of: of.to_owned(),
+        name: Some(name.to_owned()),
+        harness: harness.to_owned(),
+        model: None,
+        effort: None,
+        read: None,
+        args,
+    }
+}
+
+/// `m-6074`: exact owner board repro BEFORE acceptance AND AFTER host restart:
+/// `@fe2` hits quota on a task (no backup), `@chief` reassigns it to `@fe1` (done awaiting
+/// acceptance), and `@fe2-backup` is added AFTER reassignment. `@fe2`'s active warning retires
+/// immediately on move commit (and stays retired after host restart), `T` stays untouched on
+/// `@fe1` with `TaskView.refusal` provenance and historical messages preserved, and newer active
+/// incidents on `@fe2` still render normally.
+#[tokio::test]
+async fn m6074_owner_repro_moved_warning_retires_before_acceptance_and_after_restart_and_backup_after_move_is_noop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (rt, _) = file_runtime(tmp.path());
+    let p = project_with_chief(&rt, tmp.path(), "p");
+    let chief_id = rt.board.ledger().chief(p.id).unwrap().unwrap().id;
+    let chief_pass = format!("{GRANT_PREFIX}{chief_id}-{}", Uuid::new_v4());
+    rt.board.ledger().run_grant_issue(&chief_pass, chief_id, None, 1, NOW).unwrap();
+    let chief_live = dummy_live_pane("chief", "chief", Telling::new(Way::Typed { enter_after_ms: 250 }, 0, 0));
+    rt.slots().entry(PaneKey::own(chief_id)).or_default().live = Some(chief_live);
+
+    let fe1 = member_on(&rt, &p, "fe1", MemberRole::Frontend, "mock", None, None);
+    let fe2 = member_on(&rt, &p, "fe2", MemberRole::Frontend, "mock", None, None);
+    let task = rt.board.task_new_given(&Caller::Person, &p, "Capabilities bar", "Polish it.", "fe2").unwrap();
+    let key = PaneKey { member: fe2.id, task: Some(task.id) };
+    let ledger = rt.board.ledger();
+    let run = cf_ledger::StopRun {
+        member_id: fe2.id,
+        task_id: Some(task.id),
+        pane_id: "pane-fe2".into(),
+        run_gen: 1,
+        host_open: ledger.host_open(),
+    };
+    ledger.protect_stop(&run).unwrap();
+    assert!(ledger.record_stop_proof(&run, NOW).unwrap());
+    ledger
+        .refusal_record(&cf_ledger::Refusal {
+            member_id: fe2.id,
+            task_id: Some(task.id),
+            kind: cf_ledger::RefusalKind::Usage,
+            heading: "Fable limit reached".into(),
+            at_ms: NOW,
+            provider_reset_ms: Some(NOW + 3_600_000),
+            coverage: RefusalCoverage::Held(HeldWhy::NoBackup),
+            to_member_id: None,
+            told: false,
+            stage_id: None,
+        })
+        .unwrap();
+    // Active hold shows on @fe2 before move.
+    let before_board = rt.view(&p, &Caller::Person).unwrap();
+    let fe2_before = before_board.members.iter().find(|m| m.name == "fe2").unwrap();
+    assert!(fe2_before.limit.is_some(), "active hold must show while held");
+
+    // @chief reassigns the held task to @fe1.
+    let task_label = cf_proto::board::task_label(task.id);
+    let assign_reply = rt
+        .handle(
+            Some(&chief_pass),
+            Some("p"),
+            None,
+            Some("assign-fe1"),
+            BoardCall::TaskAssign { task_id: task_label.clone(), member: "fe1".into() },
+        )
+        .unwrap();
+    assert_eq!(view(&assign_reply).assignee.as_deref(), Some("fe1"));
+
+    // @fe1 reads and finishes the task (`Done`, awaiting acceptance).
+    let fe1_caller = rt.board.caller(Some(&fe1.pass)).unwrap();
+    rt.board.inbox(&fe1_caller, &p).unwrap();
+    rt.board.task_finish(&fe1_caller, Some(task.id), "Polished and verified.").unwrap();
+
+    // Now add @fe2-backup AFTER reassignment: must NOT touch the already-moved Done task.
+    let backup_reply = rt
+        .handle(None, Some("p"), None, Some("add-fe2-b"), add_backup_call("fe2", "fe2-backup", "mock", vec![]))
+        .unwrap();
+    assert!(matches!(backup_reply, BoardReply::Member { ref member } if member.name == "fe2-backup"));
+
+    let check_board = |rt: &BoardRuntime, phase: &str| {
+        let project = rt.board.ledger().project_by_slug("p").unwrap().unwrap();
+        let board = rt.view(&project, &Caller::Person).unwrap();
+        let fe2_view = board.members.iter().find(|m| m.name == "fe2").unwrap();
+        assert_eq!(fe2_view.limit, None, "{phase}: @fe2 active limit must be retired immediately");
+        assert_eq!(fe2_view.off, Some(cf_proto::Off::Ready), "{phase}: @fe2 shows real Ready state");
+        let fe2_row = rt.board.ledger().member(fe2.id).unwrap().unwrap();
+        assert_eq!(rt.board.next_try(&fe2_row).unwrap(), cf_proto::NextTry::TriesFirst, "{phase}");
+        let fe1_view = board.members.iter().find(|m| m.name == "fe1").unwrap();
+        assert_eq!(fe1_view.limit, None, "{phase}: @fe1 not marked");
+        let task_view = board.tasks.iter().find(|t| t.id == task_label).unwrap();
+        assert_eq!(task_view.state, cf_proto::TaskState::Done, "{phase}: task still awaiting acceptance");
+        assert_eq!(task_view.assignee.as_deref(), Some("fe1"), "{phase}: task stayed on @fe1");
+        let refusal = task_view.refusal.as_ref().expect("task refusal provenance preserved");
+        assert_eq!(refusal.member, "fe2", "{phase}");
+        assert_eq!(refusal.heading, "Fable limit reached", "{phase}");
+        assert_eq!(
+            refusal.coverage,
+            Coverage::Moved { to: "fe1".into(), by: Some("chief".into()) },
+            "{phase}: provenance must remain intact"
+        );
+        // Historical move note preserved in task messages.
+        let history = rt.board.ledger().task_messages(task.id).unwrap();
+        assert!(
+            history.iter().any(|m| m.body.contains("is moved from @fe2 to @fe1")),
+            "{phase}: historical move record must stay intact"
+        );
+    };
+
+    // Verified BEFORE acceptance.
+    check_board(&rt, "before acceptance");
+
+    // Verified AFTER host restart on the same SQLite ledger.
+    drop(rt);
+    let (rt, _) = file_runtime(tmp.path());
+    check_board(&rt, "after host restart");
+
+    // Newer active incident on @fe2 still renders normally while old moved task keeps provenance.
+    let project = rt.board.ledger().project_by_slug("p").unwrap().unwrap();
+    let t2 = rt.board.task_new_given(&Caller::Person, &project, "New work", "Do more.", "fe2").unwrap();
+    rt.board
+        .ledger()
+        .refusal_record(&cf_ledger::Refusal {
+            member_id: fe2.id,
+            task_id: Some(t2.id),
+            kind: cf_ledger::RefusalKind::Usage,
+            heading: "Fable limit reached".into(),
+            at_ms: NOW + 60_000,
+            provider_reset_ms: None,
+            coverage: RefusalCoverage::Held(HeldWhy::NoBackup),
+            to_member_id: None,
+            told: false,
+            stage_id: None,
+        })
+        .unwrap();
+    let after_new = rt.view(&project, &Caller::Person).unwrap();
+    let fe2_new = after_new.members.iter().find(|m| m.name == "fe2").unwrap();
+    assert_eq!(
+        fe2_new.limit.as_ref().and_then(|l| l.task.as_deref()),
+        Some(cf_proto::board::task_label(t2.id).as_str()),
+        "newer active hold on @fe2 renders normally"
+    );
+    assert!(rt.start_blocked(key).is_none());
+}
+
+/// `m-6074`: adding a new eligible backup BEFORE reassignment when a task is held solely because
+/// it lacked a backup (`NoBackup` or `BackupLeft`) triggers the normal safe transfer ONCE after
+/// confirmed stop, retires primary active warning immediately, preserves provenance & real slot
+/// occupancy, and never duplicates on `op_id` replay.
+#[tokio::test]
+async fn m6074_new_backup_before_reassignment_transfers_once_for_no_backup_and_backup_left_observed() {
+    for left_before in [false, true] {
+        let e = Ends::new(MemberRole::Worker);
+        if left_before {
+            let old_b = ask(&e, None, None, add_backup_call("seat", "old-b", "stand", vec![])).unwrap();
+            assert!(matches!(old_b, BoardReply::Member { .. }));
+            ask(&e, None, None, BoardCall::MemberRemove { name: "old-b".into(), handover_to: None }).unwrap();
+        }
+        let pane = e.pane(e.key);
+        fail(&e, &pane, spent());
+        pane.assert_ended();
+
+        let task_id = e.key.task.unwrap();
+        let ledger = e.rt.board.ledger();
+        let expected_why = if left_before { HeldWhy::BackupLeft } else { HeldWhy::NoBackup };
+        let held_fact = ledger.refusal(e.seat, Some(task_id)).unwrap().unwrap();
+        assert_eq!(held_fact.coverage, RefusalCoverage::Held(expected_why), "left_before={left_before}");
+        assert!(ledger.latest_stop(e.seat, Some(task_id)).unwrap().unwrap().proven_at_ms.is_some());
+
+        // Adding the new backup triggers one-shot safe transfer immediately (stop already proven).
+        let call = add_backup_call("seat", "seat-backup", "stand", vec![]);
+        let reply = ask(&e, None, Some("add-b"), call.clone()).unwrap();
+        let backup_id = ledger.member_by_name(e.project.id, "seat-backup").unwrap().unwrap().id;
+        assert!(matches!(reply, BoardReply::Member { ref member } if member.name == "seat-backup"));
+
+        let task = ledger.task(task_id).unwrap().unwrap();
+        assert_eq!(task.assignee, Some(backup_id), "task moved to new backup (left_before={left_before})");
+        assert_eq!(task.state, cf_proto::TaskState::Queued);
+        let moved_fact = ledger.refusal(e.seat, Some(task_id)).unwrap().unwrap();
+        assert_eq!(
+            (moved_fact.coverage, moved_fact.to_member_id),
+            (RefusalCoverage::Moved(Party::Board), Some(backup_id))
+        );
+        assert!(ledger.pending_handoff_get(task_id).unwrap().is_none());
+
+        // Primary warning retired immediately; task provenance & real slot occupancy preserved.
+        let board = e.rt.view(&e.project, &Caller::Person).unwrap();
+        let seat_view = board.members.iter().find(|m| m.name == "seat").unwrap();
+        assert_eq!(seat_view.limit, None, "primary active warning retires immediately on commit");
+        let task_view = board.tasks.iter().find(|t| t.id == label(&e)).unwrap();
+        assert_eq!(
+            task_view.refusal.as_ref().map(|r| &r.coverage),
+            Some(&Coverage::Moved { to: "seat-backup".into(), by: None })
+        );
+        let seat_row = ledger.member(e.seat).unwrap().unwrap();
+        assert_eq!(
+            e.rt.board.next_try(&seat_row).unwrap(),
+            cf_proto::NextTry::AfterTask { task: label(&e), on: "seat-backup".into() },
+            "real slot occupancy stays intact while backup holds the task"
+        );
+        // Exactly one moved brief delivered to backup; one move notice to owner.
+        let backup_unread = ledger.unread_for_member(backup_id).unwrap();
+        assert_eq!(backup_unread.len(), 1);
+        assert!(backup_unread[0].body.contains("Moved to you from @seat"), "{:?}", backup_unread[0].body);
+
+        // Replaying `MemberBackup` with the same `op_id` never duplicates anything.
+        let replay = ask(&e, None, Some("add-b"), call).unwrap();
+        assert_eq!(replay, reply);
+        assert_eq!(ledger.unread_for_member(backup_id).unwrap().len(), 1);
+    }
+}
+
+/// `m-6074`: while a held task's stop is still `Ending`, `BoardCall::MemberBackup` joins the
+/// existing `StopGuard` wait off-turn:
+/// - confirmed stop -> commits safe transfer ONCE;
+/// - unconfirmed stop (`inject_unconfirmed`) -> records `Blocked`, task stays on primary, ZERO backup launch;
+/// - explicit `task_assign` superseding during wait -> explicit reassignment wins cleanly.
+#[tokio::test]
+async fn m6074_new_backup_joins_active_ending_stop_and_respects_confirmation_block_and_supersede() {
+    // 1. Confirmed stop during wait -> commits once.
+    {
+        let e = Ends::new(MemberRole::Worker);
+        let pane = e.pane(e.key);
+        let task_id = e.key.task.unwrap();
+        let mut reply_rx = None;
+        during_hold(&e, &pane, |scope| {
+            reply_rx = Some(asked(
+                scope,
+                &e,
+                |h| h.is_some_and(|h| !h.blocked && h.asked_by == Party::Board),
+                || ask(&e, None, Some("B1"), add_backup_call("seat", "seat-b", "stand", vec![])),
+            ));
+            still_held(&e);
+        });
+        let reply = reply_rx.unwrap().recv_timeout(PATIENCE).unwrap().unwrap();
+        assert!(matches!(reply, BoardReply::Member { ref member } if member.name == "seat-b"));
+        let backup_id = e.rt.board.ledger().member_by_name(e.project.id, "seat-b").unwrap().unwrap().id;
+        assert_eq!(e.rt.board.ledger().task(task_id).unwrap().unwrap().assignee, Some(backup_id));
+        assert_eq!(
+            e.rt.board.ledger().refusal(e.seat, Some(task_id)).unwrap().unwrap().coverage,
+            RefusalCoverage::Moved(Party::Board)
+        );
+    }
+
+    // 2. Unconfirmed stop during wait -> marks Blocked, zero launch on backup.
+    {
+        let e = Ends::new(MemberRole::Worker);
+        let pane = e.pane(e.key);
+        let task_id = e.key.task.unwrap();
+        inject_unconfirmed(&e.rt, &pane.id, pane.run_gen);
+        let mut reply_rx = None;
+        during_hold(&e, &pane, |scope| {
+            reply_rx = Some(asked(
+                scope,
+                &e,
+                |h| h.is_some_and(|h| !h.blocked && h.asked_by == Party::Board),
+                || ask(&e, None, Some("B2"), add_backup_call("seat", "seat-b", "stand", vec![])),
+            ));
+        });
+        let reply = reply_rx.unwrap().recv_timeout(PATIENCE).unwrap().unwrap();
+        assert!(matches!(reply, BoardReply::Member { ref member } if member.name == "seat-b"));
+        let ledger = e.rt.board.ledger();
+        let backup_id = ledger.member_by_name(e.project.id, "seat-b").unwrap().unwrap().id;
+        assert_eq!(ledger.task(task_id).unwrap().unwrap().assignee, Some(e.seat), "task must stay on primary");
+        assert_eq!(ledger.refusal(e.seat, Some(task_id)).unwrap().unwrap().coverage, RefusalCoverage::Blocked);
+        assert!(ledger.pending_handoff_get(task_id).unwrap().unwrap().blocked);
+        assert!(ledger.unread_for_member(backup_id).unwrap().is_empty(), "backup receives nothing on blocked stop");
+    }
+
+    // 3. Explicit `task_assign` supersedes a waiting new-backup join during `Ending` stop.
+    {
+        let e = Ends::new(MemberRole::Worker);
+        let w4 = target(&e);
+        let pane = e.pane(e.key);
+        let task_id = e.key.task.unwrap();
+        let mut backup_rx = None;
+        let mut assign_rx = None;
+        during_hold(&e, &pane, |scope| {
+            backup_rx = Some(asked(
+                scope,
+                &e,
+                |h| h.is_some_and(|h| !h.blocked && h.asked_by == Party::Board),
+                || ask(&e, None, Some("B3"), add_backup_call("seat", "seat-b", "stand", vec![])),
+            ));
+            let backup_stage = e.rt.board.ledger().pending_handoff_get(task_id).unwrap().unwrap().stage_id;
+            assign_rx = Some(asked(
+                scope,
+                &e,
+                move |h| h.is_some_and(|h| h.stage_id != backup_stage && h.to_member == w4.id),
+                || ask(&e, None, Some("A3"), assign(&e, "w4")),
+            ));
+        });
+        let _ = backup_rx.unwrap().recv_timeout(PATIENCE).unwrap().unwrap();
+        let assign_reply = assign_rx.unwrap().recv_timeout(PATIENCE).unwrap().unwrap();
+        assert_eq!(view(&assign_reply).assignee.as_deref(), Some("w4"));
+        let ledger = e.rt.board.ledger();
+        let backup_id = ledger.member_by_name(e.project.id, "seat-b").unwrap().unwrap().id;
+        assert_eq!(ledger.task(task_id).unwrap().unwrap().assignee, Some(w4.id), "explicit assign wins");
+        assert!(ledger.unread_for_member(backup_id).unwrap().is_empty(), "superseded backup untouched");
+    }
+}
+
+/// `m-6074`: `BoardCall::MemberBackup` strictly respects:
+/// - unconfirmed stop across restart (never bypasses `StopGuard` -> `Blocked`, zero backup launch),
+/// - project pause (stays held, no transfer on pause or resume),
+/// - paused Native Spec linked to the held task (stays held),
+/// - cancelled / Done tasks (untouched),
+/// - one-backup rule (`AlreadyMoved` never bounces again),
+/// - backup ineligibility mid-wait (stopped / busy / active hold) and blind-task resume args.
+#[tokio::test]
+async fn m6074_new_backup_respects_unconfirmed_pause_spec_cancel_one_backup_and_ineligibility() {
+    // (a) Unconfirmed stop across restart -> marks Blocked, never bypasses StopGuard.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rt, _) = file_runtime(tmp.path());
+        let p = project_with_chief(&rt, tmp.path(), "p");
+        let seat = member_on(&rt, &p, "seat", MemberRole::Worker, "mock", None, None);
+        let key = routed_task_on(&rt, &p, &seat);
+        let task = key.task.unwrap();
+        let ledger = rt.board.ledger();
+        let run = cf_ledger::StopRun {
+            member_id: seat.id,
+            task_id: key.task,
+            pane_id: "fixture".into(),
+            run_gen: 1,
+            host_open: ledger.host_open(),
+        };
+        ledger.protect_stop(&run).unwrap();
+        ledger
+            .refusal_record(&cf_ledger::Refusal {
+                member_id: seat.id,
+                task_id: key.task,
+                kind: cf_ledger::RefusalKind::Usage,
+                heading: "quota reached".into(),
+                at_ms: NOW,
+                provider_reset_ms: None,
+                coverage: RefusalCoverage::Held(HeldWhy::NoBackup),
+                to_member_id: None,
+                told: false,
+                stage_id: None,
+            })
+            .unwrap();
+        drop(rt);
+        let (rt, _) = file_runtime(tmp.path());
+        // Reopened projects begin paused; resume it so the unconfirmed-stop guard itself is tested.
+        rt.set_paused(p.id, false);
+        rt.handle(None, Some("p"), None, Some("B-unconf"), add_backup_call("seat", "seat-b", "mock", vec![])).unwrap();
+        let ledger = rt.board.ledger();
+        let backup_id = ledger.member_by_name(p.id, "seat-b").unwrap().unwrap().id;
+        assert_eq!(ledger.task(task).unwrap().unwrap().assignee, Some(seat.id));
+        assert_eq!(ledger.refusal(seat.id, Some(task)).unwrap().unwrap().coverage, RefusalCoverage::Blocked);
+        assert!(ledger.pending_handoff_get(task).unwrap().unwrap().blocked);
+        assert!(ledger.unread_for_member(backup_id).unwrap().is_empty());
+    }
+
+    // (b) Project paused -> stays held on backup add AND stays held after project resume.
+    {
+        let e = Ends::new(MemberRole::Worker);
+        let pane = e.pane(e.key);
+        let task_id = e.key.task.unwrap();
+        fail(&e, &pane, spent());
+        pane.assert_ended();
+        e.rt.set_paused(e.project.id, true);
+        ask(&e, None, Some("B-paused"), add_backup_call("seat", "seat-b", "stand", vec![])).unwrap();
+        let ledger = e.rt.board.ledger();
+        assert_eq!(ledger.task(task_id).unwrap().unwrap().assignee, Some(e.seat));
+        assert_eq!(
+            ledger.refusal(e.seat, Some(task_id)).unwrap().unwrap().coverage,
+            RefusalCoverage::Held(HeldWhy::NoBackup)
+        );
+        // Resuming the project does NOT auto-transfer or launch the held task.
+        ask(&e, None, None, BoardCall::ProjectResume).unwrap();
+        assert_eq!(ledger.task(task_id).unwrap().unwrap().assignee, Some(e.seat));
+        assert_eq!(
+            ledger.refusal(e.seat, Some(task_id)).unwrap().unwrap().coverage,
+            RefusalCoverage::Held(HeldWhy::NoBackup)
+        );
+    }
+
+    // (c) Paused Native Spec linked to held task -> stays held.
+    {
+        let e = Ends::new(MemberRole::Worker);
+        let pane = e.pane(e.key);
+        let task_id = e.key.task.unwrap();
+        fail(&e, &pane, spent());
+        pane.assert_ended();
+        let criteria = [cf_proto::SpecCriterionInput { seq: None, text: "Done".into() }];
+        let spec_input = cf_engine::NativeSpecCreateInput {
+            slug: "hold-spec",
+            title: "Hold spec",
+            priority: cf_proto::NativeSpecPriority::High,
+            objective: "",
+            body_md: "",
+            milestones: &[],
+            criteria: &criteria,
+        };
+        e.rt.board.native_spec_create(&Caller::Person, &e.project, &spec_input).unwrap();
+        e.rt.board.native_spec_link_task(&Caller::Person, &e.project, "hold-spec", task_id).unwrap();
+        e.rt.board
+            .native_spec_set_status(&Caller::Person, &e.project, "hold-spec", cf_proto::NativeSpecStatus::Paused)
+            .unwrap();
+        ask(&e, None, Some("B-spec"), add_backup_call("seat", "seat-b", "stand", vec![])).unwrap();
+        let ledger = e.rt.board.ledger();
+        assert_eq!(ledger.task(task_id).unwrap().unwrap().assignee, Some(e.seat));
+        assert_eq!(
+            ledger.refusal(e.seat, Some(task_id)).unwrap().unwrap().coverage,
+            RefusalCoverage::Held(HeldWhy::NoBackup)
+        );
+    }
+
+    // (d) Cancelled task -> untouched.
+    {
+        let e = Ends::new(MemberRole::Worker);
+        let pane = e.pane(e.key);
+        let task_id = e.key.task.unwrap();
+        fail(&e, &pane, spent());
+        pane.assert_ended();
+        ask(&e, None, None, BoardCall::TaskCancel { task_id: label(&e), reason: Some("dropped".into()) }).unwrap();
+        ask(&e, None, Some("B-cancel"), add_backup_call("seat", "seat-b", "stand", vec![])).unwrap();
+        let ledger = e.rt.board.ledger();
+        assert_eq!(ledger.task(task_id).unwrap().unwrap().state, cf_proto::TaskState::Cancelled);
+        let backup_id = ledger.member_by_name(e.project.id, "seat-b").unwrap().unwrap().id;
+        assert!(ledger.unread_for_member(backup_id).unwrap().is_empty());
+    }
+
+    // (e) One-backup rule (`AlreadyMoved`): task moved once to @w4, then @w4 refused -> adding
+    // @w4-backup NEVER transfers or bounces it again.
+    {
+        let e = Ends::new(MemberRole::Worker);
+        let w4 = target(&e);
+        let pane = e.pane(e.key);
+        let task_id = e.key.task.unwrap();
+        fail(&e, &pane, spent());
+        pane.assert_ended();
+        ask(&e, None, None, assign(&e, "w4")).unwrap();
+        assert_eq!(e.rt.board.ledger().task(task_id).unwrap().unwrap().assignee, Some(w4.id));
+        let w4_key = PaneKey { member: w4.id, task: Some(task_id) };
+        let w4_pane = e.pane(w4_key);
+        fail(&e, &w4_pane, spent());
+        w4_pane.assert_ended();
+        assert_eq!(
+            e.rt.board.ledger().refusal(w4.id, Some(task_id)).unwrap().unwrap().coverage,
+            RefusalCoverage::Held(HeldWhy::AlreadyMoved)
+        );
+        ask(&e, None, Some("B-w4"), add_backup_call("w4", "w4-b", "stand", vec![])).unwrap();
+        let ledger = e.rt.board.ledger();
+        let w4b_id = ledger.member_by_name(e.project.id, "w4-b").unwrap().unwrap().id;
+        assert_eq!(ledger.task(task_id).unwrap().unwrap().assignee, Some(w4.id), "AlreadyMoved must never bounce");
+        assert!(ledger.unread_for_member(w4b_id).unwrap().is_empty());
+    }
+
+    // (f) Backup becomes ineligible mid-wait (stopped, busy, or on active model hold) -> declines cleanly.
+    for reason in ["stopped", "busy", "model_hold"] {
+        let e = Ends::new(MemberRole::Worker);
+        let pane = e.pane(e.key);
+        let task_id = e.key.task.unwrap();
+        let mut reply_rx = None;
+        let mut backup_id = 0;
+        during_hold(&e, &pane, |scope| {
+            reply_rx = Some(asked(
+                scope,
+                &e,
+                |h| h.is_some_and(|h| !h.blocked && h.asked_by == Party::Board),
+                || ask(&e, None, Some("B-inelig"), add_backup_call("seat", "seat-b", "stand", vec![])),
+            ));
+            let ledger = e.rt.board.ledger();
+            backup_id = ledger.member_by_name(e.project.id, "seat-b").unwrap().unwrap().id;
+            match reason {
+                "stopped" => ledger.member_set_stopped(backup_id, true).unwrap(),
+                "busy" => {
+                    let other = ledger.task_add(e.project.id, "Other", "Busy.", NOW).unwrap();
+                    ledger.task_set_assignee(other.id, Some(backup_id), NOW).unwrap();
+                    ledger.task_set_state(other.id, cf_proto::TaskState::Working, NOW).unwrap();
+                }
+                "model_hold" => {
+                    ledger.member_cooldown_set(backup_id, NOW + 3_600_000, "model unavailable or moved").unwrap();
+                }
+                _ => unreachable!(),
+            }
+        });
+        let _ = reply_rx.unwrap().recv_timeout(PATIENCE).unwrap().unwrap();
+        let ledger = e.rt.board.ledger();
+        assert_eq!(ledger.task(task_id).unwrap().unwrap().assignee, Some(e.seat), "{reason}: must not transfer");
+        assert_eq!(
+            ledger.refusal(e.seat, Some(task_id)).unwrap().unwrap().coverage,
+            RefusalCoverage::Held(HeldWhy::NoBackup),
+            "{reason}: hold stays clean"
+        );
+        assert!(ledger.pending_handoff_get(task_id).unwrap().is_none(), "{reason}: stage discarded");
+        assert!(ledger.unread_for_member(backup_id).unwrap().is_empty(), "{reason}: backup receives nothing");
+    }
+
+    // (g) Blind task with conversation-naming backup harness args -> skipped cleanly.
+    {
+        let mut e = Ends::new(MemberRole::Worker);
+        if let Some(claude) = cf_harness::all().into_iter().find(|h| h.id() == "claude") {
+            Arc::get_mut(&mut e.rt).unwrap().harnesses.insert("claude", claude);
+        }
+        let task_id = e.key.task.unwrap();
+        let pane = e.pane(e.key);
+        fail(&e, &pane, spent());
+        pane.assert_ended();
+        e.rt.board.ledger().task_set_blind(task_id, true).unwrap();
+        ask(
+            &e,
+            None,
+            Some("B-blind"),
+            add_backup_call("seat", "seat-b", "claude", vec!["--resume".into(), "sess-1".into()]),
+        )
+        .unwrap();
+        let ledger = e.rt.board.ledger();
+        assert_eq!(ledger.task(task_id).unwrap().unwrap().assignee, Some(e.seat));
+        assert_eq!(
+            ledger.refusal(e.seat, Some(task_id)).unwrap().unwrap().coverage,
+            RefusalCoverage::Held(HeldWhy::NoBackup)
+        );
+    }
+}
+
+/// `m-6074`: a Lead held solely for lacking a backup (`Held(NoBackup)`) with a live terminal
+/// triggers its normal stop-confirmed `take_exchange` -> `Swapped` ONCE when a new backup is
+/// configured, and does NOT swap when the project is paused or the Lead is stopped.
+#[tokio::test]
+async fn m6074_new_backup_for_held_lead_swaps_once_via_stop_guard_and_respects_pause_and_stop_observed() {
+    // 1. Active held Lead with live terminal -> auto-swaps once via StopGuard.
+    {
+        let e = Ends::new(MemberRole::Lead);
+        let pane = e.pane(e.key);
+        fail(&e, &pane, spent());
+        let ledger = e.rt.board.ledger();
+        assert_eq!(ledger.refusal(e.seat, None).unwrap().unwrap().coverage, RefusalCoverage::Held(HeldWhy::NoBackup));
+        let reply = ask(
+            &e,
+            None,
+            Some("B-lead"),
+            BoardCall::MemberBackup {
+                of: "seat".into(),
+                name: Some("seat-b".into()),
+                harness: "stand".into(),
+                model: Some("alt-model".into()),
+                effort: None,
+                read: None,
+                args: vec![],
+            },
+        )
+        .unwrap();
+        assert!(matches!(reply, BoardReply::Member { ref member } if member.name == "seat-b"));
+        pane.assert_ended();
+        assert_eq!(ledger.refusal(e.seat, None).unwrap().unwrap().coverage, RefusalCoverage::Swapped);
+        assert_eq!(ledger.member(e.seat).unwrap().unwrap().model.as_deref(), Some("alt-model"));
+    }
+
+    // 2. Paused project -> Lead stays held, no swap.
+    {
+        let e = Ends::new(MemberRole::Lead);
+        let pane = e.pane(e.key);
+        fail(&e, &pane, spent());
+        e.rt.set_paused(e.project.id, true);
+        ask(
+            &e,
+            None,
+            Some("B-lead-paused"),
+            BoardCall::MemberBackup {
+                of: "seat".into(),
+                name: Some("seat-b".into()),
+                harness: "stand".into(),
+                model: Some("alt-model".into()),
+                effort: None,
+                read: None,
+                args: vec![],
+            },
+        )
+        .unwrap();
+        let ledger = e.rt.board.ledger();
+        assert_eq!(ledger.refusal(e.seat, None).unwrap().unwrap().coverage, RefusalCoverage::Held(HeldWhy::NoBackup));
+        assert_eq!(ledger.member(e.seat).unwrap().unwrap().model, None);
+        pane.assert_runs();
+    }
+}
+
+/// `m-6074` (`@r1` P1): adding a backup MUST NOT terminate a Lead's newer active/retrying turn.
+/// A fresh message retries a held Lead without ending its `Held(NoBackup)` fact until
+/// `standing_success`; starting the retry clears `refused_through` (and an active turn has
+/// `telling.in_turn() == true`). Adding a backup in either state must leave the Lead's pane
+/// running untouched.
+#[tokio::test]
+async fn m6074_new_backup_does_not_cut_held_lead_during_message_retry() {
+    // 1. Fresh message starts a retry pane (`refused_through` cleared, `Held(NoBackup)` still in SQLite).
+    {
+        let e = Ends::new(MemberRole::Lead);
+        let pane = e.pane(e.key);
+        fail(&e, &pane, spent());
+        let ledger = e.rt.board.ledger();
+        assert_eq!(ledger.refusal(e.seat, None).unwrap().unwrap().coverage, RefusalCoverage::Held(HeldWhy::NoBackup));
+        assert!(e.slot(e.key, |s| s.refused_through.is_some()));
+
+        // Chief writes a fresh note to the held Lead, triggering the normal message-retry path.
+        let chief_pass = pass_of(&e, chief(&e));
+        ask(
+            &e,
+            Some(&chief_pass),
+            None,
+            BoardCall::Say { to: "seat".into(), body: "Try again.".into(), task_id: None },
+        )
+        .unwrap();
+        e.passes();
+        e.until(|e| e.slot(e.key, |s| s.live.as_ref().is_some_and(|live| live.pane_id != pane.id))).await;
+        pane.assert_ended();
+        let retry_pane_id = e.slot(e.key, |s| s.live.as_ref().unwrap().pane_id.clone());
+        // Retry launched: `refused_through` is cleared while `Held(NoBackup)` still stands until `standing_success`.
+        assert!(e.slot(e.key, |s| s.refused_through.is_none()));
+        assert_eq!(ledger.refusal(e.seat, None).unwrap().unwrap().coverage, RefusalCoverage::Held(HeldWhy::NoBackup));
+
+        // Adding a backup now MUST NOT cut the retrying Lead pane or swap runs!
+        let reply = ask(
+            &e,
+            None,
+            Some("B-lead-retry"),
+            BoardCall::MemberBackup {
+                of: "seat".into(),
+                name: Some("seat-b".into()),
+                harness: "stand".into(),
+                model: Some("alt-model".into()),
+                effort: None,
+                read: None,
+                args: vec![],
+            },
+        )
+        .unwrap();
+        assert!(matches!(reply, BoardReply::Member { ref member } if member.name == "seat-b"));
+        assert_eq!(
+            e.slot(e.key, |s| s.live.as_ref().map(|l| l.pane_id.clone())),
+            Some(retry_pane_id),
+            "retrying Lead pane must stay alive and uncut"
+        );
+        assert_eq!(ledger.refusal(e.seat, None).unwrap().unwrap().coverage, RefusalCoverage::Held(HeldWhy::NoBackup));
+        assert_eq!(ledger.member(e.seat).unwrap().unwrap().model, None);
+    }
+
+    // 2. Active in-turn Lead pane (`telling.in_turn() == true`) even if `refused_through` is set -> must not cut.
+    {
+        let e = Ends::new(MemberRole::Lead);
+        let pane = e.pane(e.key);
+        fail(&e, &pane, spent());
+        e.live(e.key, |live| {
+            live.telling.status(2, Some(ProgramState::Working));
+        });
+        assert!(e.slot(e.key, |s| s.live.as_ref().is_some_and(|l| l.telling.in_turn())));
+        ask(
+            &e,
+            None,
+            Some("B-lead-busy"),
+            BoardCall::MemberBackup {
+                of: "seat".into(),
+                name: Some("seat-b".into()),
+                harness: "stand".into(),
+                model: Some("alt-model".into()),
+                effort: None,
+                read: None,
+                args: vec![],
+            },
+        )
+        .unwrap();
+        pane.assert_runs();
+        assert_eq!(
+            e.rt.board.ledger().refusal(e.seat, None).unwrap().unwrap().coverage,
+            RefusalCoverage::Held(HeldWhy::NoBackup)
+        );
+    }
+}
+
+/// `m-6074` (`@r1` P2): if a joined new-backup transfer fails inside SQLite (e.g. an aborted
+/// message insert while writing the moved brief), the rollback must NOT strand the earlier
+/// committed `pending_handoffs` stage — the stage is settled cleanly so `Start`, a fresh note,
+/// or `task_assign` can still recover the held task.
+#[tokio::test]
+async fn m6074_new_backup_joined_transfer_abort_settles_stage_without_stranding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut e = Ends::new(MemberRole::Worker);
+    let (rt, db) = file_runtime_at(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    e.rt = rt;
+    Arc::get_mut(&mut e.rt).unwrap().harnesses.insert(e.stand.id(), e.stand.clone());
+    Arc::get_mut(&mut e.rt).unwrap().began = Instant::now() - Duration::from_secs(300);
+    e.project = project_of(&e.rt, tmp.path(), "p");
+    let [_, owner] = [("chief", MemberRole::Chief), ("owner", MemberRole::Lead)].map(|(name, role)| {
+        let id = member_on(&e.rt, &e.project, name, role, "stand", None, None).id;
+        let live = dummy_live_pane(name, name, Telling::new(Way::Typed { enter_after_ms: 250 }, 0, 0));
+        e.rt.slots().entry(PaneKey::own(id)).or_default().live = Some(live);
+        id
+    });
+    e.owner = owner;
+    let seat = member_on(&e.rt, &e.project, "seat", MemberRole::Worker, "stand", None, None);
+    e.seat = seat.id;
+    e.key = routed_task_on(&e.rt, &e.project, &seat);
+    let task_id = e.key.task.unwrap();
+    e.rt.board.ledger().task_set_given_by(task_id, Some(owner)).unwrap();
+
+    let pane = e.pane(e.key);
+    let mut reply_rx = None;
+    let trigger_conn = rusqlite::Connection::open(&db).unwrap();
+    during_hold(&e, &pane, |scope| {
+        reply_rx = Some(asked(
+            scope,
+            &e,
+            |h| h.is_some_and(|h| !h.blocked && h.asked_by == Party::Board),
+            || ask(&e, None, Some("B-abort"), add_backup_call("seat", "seat-b", "stand", vec![])),
+        ));
+        // Abort any insert into `messages` while the joined transfer tries to write the moved brief.
+        trigger_conn
+            .execute_batch(
+                "CREATE TRIGGER test_abort_brief_insert BEFORE INSERT ON messages
+                 BEGIN SELECT RAISE(ABORT, 'simulated brief insert failure'); END;",
+            )
+            .unwrap();
+    });
+    let reply = reply_rx.unwrap().recv_timeout(PATIENCE).unwrap().unwrap();
+    assert!(matches!(reply, BoardReply::Member { ref member } if member.name == "seat-b"));
+    trigger_conn.execute_batch("DROP TRIGGER test_abort_brief_insert;").unwrap();
+
+    let ledger = e.rt.board.ledger();
+    // Stage MUST be settled (never left stranded), task stays cleanly held on primary.
+    assert!(ledger.pending_handoff_get(task_id).unwrap().is_none(), "joined stage must not be stranded");
+    assert_eq!(ledger.task(task_id).unwrap().unwrap().assignee, Some(e.seat));
+    assert_eq!(
+        ledger.refusal(e.seat, Some(task_id)).unwrap().unwrap().coverage,
+        RefusalCoverage::Held(HeldWhy::NoBackup)
+    );
+    assert_eq!(ledger.refusal(e.seat, Some(task_id)).unwrap().unwrap().stage_id, None);
+    let backup_id = ledger.member_by_name(e.project.id, "seat-b").unwrap().unwrap().id;
+    assert!(ledger.unread_for_member(backup_id).unwrap().is_empty());
+
+    // Subsequent recovery is NOT wedged: a fresh note or `task_assign` can recover the held task.
+    assert!(e.rt.held_restart(e.key, super::super::held_recovery::Relaunch::Message).is_some());
+    assert!(e.rt.held_restart(e.key, super::super::held_recovery::Relaunch::Start).is_some());
+    let _w4 = target(&e);
+    let moved = ask(&e, None, Some("A-recover"), assign(&e, "w4")).unwrap();
+    assert_eq!(view(&moved).assignee.as_deref(), Some("w4"));
+}
