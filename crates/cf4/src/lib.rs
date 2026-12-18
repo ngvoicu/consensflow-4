@@ -3889,6 +3889,23 @@ mod tests {
             ),
             (&["desktop", "status"][..], &[("CF4_SOCKET", "/tmp/x.sock")][..], "MEMBER_CONTEXT_MISSING"),
             (&["desktop", "done"][..], &[("CF4_MEMBER", "g-1")][..], "MEMBER_CONTEXT_MISSING"),
+            // The concise aliases are the same commands, refused the same way.
+            (
+                &["--machine", "devbox", "desktop", "inspect", "win-1"][..],
+                &[("CF4_SOCKET", "/tmp/x.sock"), ("CF4_MEMBER", "g-1")][..],
+                "INVALID_ARGUMENT",
+            ),
+            (
+                &["desktop", "invoke", "el-1"][..],
+                &[("CF4_SOCKET", "/tmp/x.sock"), ("CF4_MEMBER", "g-1"), ("CF4_MACHINE", "devbox")][..],
+                "INVALID_ARGUMENT",
+            ),
+            (
+                &["--socket", "/tmp/other.sock", "desktop", "inspect", "win-1"][..],
+                &[("CF4_SOCKET", "/tmp/x.sock"), ("CF4_MEMBER", "g-1")][..],
+                "INVALID_ARGUMENT",
+            ),
+            (&["desktop", "invoke", "el-1"][..], &[("CF4_SOCKET", "/tmp/x.sock")][..], "MEMBER_CONTEXT_MISSING"),
         ] {
             let (code, stderr) = run(argv, vars);
             assert_eq!(code, 1, "{argv:?} {vars:?}: {stderr}");

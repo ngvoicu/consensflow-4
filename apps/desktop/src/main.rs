@@ -17,7 +17,8 @@ use cf_host::desktop_feed::ProtocolRange;
 use cf_host::machines::{proxy_socket_path, MachineProfile, MachineRegistry, MachineRunMode};
 use cf_host::proxy::LocalCliProxy;
 use cf_host::session::{
-    ConnectionHealth, HelloOptions, HostSession, SessionError, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_HEARTBEAT_MAX_MISSES,
+    ConnectionHealth, HelloOptions, HostHelloInfo, HostSession, SessionError, DEFAULT_HEARTBEAT_INTERVAL,
+    DEFAULT_HEARTBEAT_MAX_MISSES,
 };
 use cf_host::ssh::SshConfig;
 use cf_proto::{HostEvent, HostRequest, HostResponse};
@@ -48,7 +49,7 @@ use machines::{
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum FromHost {
     /// Something the host said by itself, in the order it said it.
-    Event { event: HostEvent },
+    Event { event: Box<HostEvent> },
     /// Some of what the host said was missed here: whatever the pages show is asked for again.
     Behind,
     /// Active heartbeat liveness update (`connected`, `degraded`, `unreachable`, `RM-04`/`RM-13`).
@@ -61,6 +62,21 @@ enum FromHost {
     },
     /// The host is gone. Nothing more comes until the pages ask to be connected again.
     Gone,
+}
+
+/// What the active connection proved itself to be when it connected: the host and boot its
+/// `Hello` named, and the machine switch it was made for (`BCU-09`, `RM-13`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionIdentity {
+    host_id: String,
+    boot_id: String,
+    connection_gen: u64,
+}
+
+/// The one active connection and its identity, set and cleared together.
+struct ActiveSession {
+    session: Arc<HostSession>,
+    identity: SessionIdentity,
 }
 
 /// Where the host is, and the one active connection to it (local or remote SSH).
@@ -77,7 +93,7 @@ struct Shell {
     active_machine_id: Mutex<String>,
     /// Monotonically increasing generation bumped on every machine switch (`RM-13`/`RM-14`).
     connection_gen: AtomicU64,
-    session: Mutex<Option<Arc<HostSession>>>,
+    session: Mutex<Option<ActiveSession>>,
     /// Active event-pump task handle; aborted before spawning a replacement pump (`ARCH-28`).
     pump: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     /// Local authenticated CLI proxy serving `cf4 --machine <name>` over the active SSH session (`RM-05`/`RM-13`).
@@ -101,7 +117,7 @@ impl Shell {
         }
         self.stop_proxy().await;
         if let Some(old) = self.session.lock().await.take() {
-            old.close();
+            old.session.close();
         }
     }
 
@@ -112,8 +128,12 @@ impl Shell {
             return;
         }
         if let Some(old) = self.session.lock().await.take() {
-            old.close();
+            old.session.close();
         }
+    }
+
+    async fn active_session(&self) -> Option<Arc<HostSession>> {
+        self.session.lock().await.as_ref().map(|active| Arc::clone(&active.session))
     }
 }
 
@@ -197,7 +217,7 @@ fn start_host(program: &Path, socket: &Path, env: &Env, login: &cf_host::login::
         .map_err(|why| format!("the host ({}) could not be started: {why}", program.display()))
 }
 
-async fn connect_local_host(shell: &Shell) -> Result<(HostSession, cf_host::session::HostHelloInfo), String> {
+async fn connect_local_host(shell: &Shell) -> Result<(HostSession, HostHelloInfo), String> {
     let connect = || HostSession::connect_local(&shell.socket, HelloOptions::local("the window").with_events(true));
     match connect().await {
         Ok(pair) => Ok(pair),
@@ -251,7 +271,7 @@ async fn connect_local_host(shell: &Shell) -> Result<(HostSession, cf_host::sess
 async fn connect_remote_host(
     shell: &Shell,
     machine_id: &str,
-) -> Result<(HostSession, cf_host::session::HostHelloInfo, MachineProfile), String> {
+) -> Result<(HostSession, HostHelloInfo, MachineProfile), String> {
     let Some(cf_home) = &shell.cf_home else {
         return Err("no home folder is known (HOME or CONSENSFLOW4_HOME)".to_owned());
     };
@@ -260,8 +280,35 @@ async fn connect_remote_host(
     let cfg = SshConfig::for_relay(&profile.ssh_target, profile.relay_command());
     let (session, hello) =
         HostSession::connect_ssh(&cfg, HelloOptions::remote_desktop("the window")).await.map_err(|e| e.to_string())?;
-    record_machine_seen(cf_home, &profile.id, &hello);
+    if let Err(why) = accept_remote_hello(cf_home, &profile, &hello) {
+        session.close();
+        return Err(why);
+    }
     Ok((session, hello, profile))
+}
+
+/// Takes a saved machine's `Hello` only when it answers as the host saved for it (or none was
+/// saved yet), and only then records what it said.
+fn accept_remote_hello(cf_home: &Path, profile: &MachineProfile, hello: &HostHelloInfo) -> Result<(), String> {
+    verify_remote_host_identity(profile, &hello.host_id)?;
+    record_machine_seen(cf_home, &profile.id, hello);
+    Ok(())
+}
+
+/// Refuses a saved machine that answers as another host than the one it was saved with: the
+/// person reviews a changed identity before the window connects to or controls that machine
+/// (`eval-bcu-05.md` §Four targets). A machine not seen before is taken as it answers.
+fn verify_remote_host_identity(profile: &MachineProfile, observed_host_id: &str) -> Result<(), String> {
+    match profile.last_host_id.as_deref().filter(|pinned| !pinned.is_empty()) {
+        Some(pinned) if pinned != observed_host_id => Err(format!(
+            "the machine '{}' answered as host '{observed_host_id}', not as host '{pinned}' it was saved \
+             with: its identity changed, so the window did not connect to it and kept the saved identity. \
+             Review it in Machine Settings; if the change is expected (its host was reinstalled), add the \
+             machine again to accept the new identity",
+            profile.label
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn health_message(health: &ConnectionHealth) -> FromHost {
@@ -320,8 +367,15 @@ async fn host_connect(
         *shell.proxy_task.lock().await = Some(task);
     }
 
-    if let Some(old) = shell.session.lock().await.replace(Arc::clone(&session)) {
-        old.close();
+    let identity = SessionIdentity {
+        host_id: hello.host_id.clone(),
+        boot_id: hello.boot_id.clone(),
+        // Steady while `connect_lock` is held: only machine switches, which hold it too, move it.
+        connection_gen: shell.connection_gen.load(Ordering::Relaxed),
+    };
+    let active = ActiveSession { session: Arc::clone(&session), identity };
+    if let Some(old) = shell.session.lock().await.replace(active) {
+        old.session.close();
     }
 
     let handle = tauri::async_runtime::spawn(async move {
@@ -335,7 +389,7 @@ async fn host_connect(
             let next = match &mut health_rx {
                 Some(rx) => tokio::select! {
                     got = said.recv() => match got {
-                        Ok(event) => FromHost::Event { event },
+                        Ok(event) => FromHost::Event { event: Box::new(event) },
                         Err(RecvError::Lagged(_)) => FromHost::Behind,
                         Err(RecvError::Closed) => FromHost::Gone,
                     },
@@ -347,7 +401,7 @@ async fn host_connect(
                 },
                 None => tokio::select! {
                     got = said.recv() => match got {
-                        Ok(event) => FromHost::Event { event },
+                        Ok(event) => FromHost::Event { event: Box::new(event) },
                         Err(RecvError::Lagged(_)) => FromHost::Behind,
                         Err(RecvError::Closed) => FromHost::Gone,
                     },
@@ -364,7 +418,7 @@ async fn host_connect(
         previous.abort();
     }
     if target == "local" {
-        if let (Some(cf_home), Some(session)) = (&shell.cf_home, shell.session.lock().await.clone()) {
+        if let (Some(cf_home), Some(session)) = (&shell.cf_home, shell.active_session().await) {
             resume_after_update(&app, session, cf_home);
         }
     }
@@ -413,14 +467,66 @@ fn resume_after_update(app: &tauri::AppHandle, session: Arc<HostSession>, cf_hom
     });
 }
 
-/// One request to the active host, and its answer.
+/// One request to the active host, and its answer. A request the pages made for an earlier
+/// connection (`expected_connection_gen`), or desktop control not pinned to the active connection,
+/// host and boot, is refused here and never sent.
 #[tauri::command]
-async fn host_request(shell: tauri::State<'_, Shell>, request: HostRequest) -> Result<HostResponse, String> {
-    let session = shell.session.lock().await.clone();
-    let Some(session) = session else {
-        return Err("this window is not connected to the host".to_owned());
+async fn host_request(
+    shell: tauri::State<'_, Shell>,
+    request: HostRequest,
+    expected_connection_gen: Option<u64>,
+) -> Result<HostResponse, String> {
+    let (session, identity) = match shell.session.lock().await.as_ref() {
+        Some(active) => (Arc::clone(&active.session), active.identity.clone()),
+        None => return Err("this window is not connected to the host".to_owned()),
     };
+    validate_host_request_target(&request, &identity, expected_connection_gen)?;
     session.request(request).await.map_err(|why| why.to_string())
+}
+
+/// Checks a request against the active connection before it is routed: the connection the pages
+/// made it for, and, for desktop control (Arm, Renew and Stop), the host and boot it names
+/// (`BCU-09`, `eval-bcu-05.md` §Four targets). Desktop control must name its connection; other
+/// requests may name none. A stale click after a machine switch, a restart of the host or a fall
+/// back to Local is refused here, as the host refuses it too.
+fn validate_host_request_target(
+    request: &HostRequest,
+    active: &SessionIdentity,
+    expected_connection_gen: Option<u64>,
+) -> Result<(), String> {
+    let desktop_target = match request {
+        HostRequest::DesktopSuperviseArm { expected_host_id, expected_boot_id, .. }
+        | HostRequest::DesktopSuperviseRenew { expected_host_id, expected_boot_id, .. }
+        | HostRequest::DesktopLeaseForceStop { expected_host_id, expected_boot_id } => {
+            Some((expected_host_id.as_deref(), expected_boot_id.as_deref()))
+        }
+        _ => None,
+    };
+    match expected_connection_gen {
+        Some(wanted) if wanted != active.connection_gen => {
+            return Err(format!(
+                "this request was made for connection {wanted}, and the window is now on connection {}; \
+                 it was not sent",
+                active.connection_gen
+            ));
+        }
+        None if desktop_target.is_some() => {
+            return Err("desktop control must name the connection it is meant for; it was not sent".to_owned());
+        }
+        _ => {}
+    }
+    let Some((expected_host_id, expected_boot_id)) = desktop_target else {
+        return Ok(());
+    };
+    match (expected_host_id.filter(|id| !id.is_empty()), expected_boot_id.filter(|id| !id.is_empty())) {
+        (Some(host_id), Some(boot_id)) if host_id == active.host_id && boot_id == active.boot_id => Ok(()),
+        (Some(host_id), Some(boot_id)) => Err(format!(
+            "desktop control was meant for host '{host_id}' (boot '{boot_id}'), and the window is connected \
+             to host '{}' (boot '{}'); it was not sent",
+            active.host_id, active.boot_id
+        )),
+        _ => Err("desktop control must name the host and boot it is meant for; it was not sent".to_owned()),
+    }
 }
 
 /// Lists saved machines plus active target & connection generation (`RM-13`).
@@ -560,7 +666,7 @@ async fn machine_update_host(
     let previous_boot_id = {
         let active = shell.active_machine_id.lock().await.clone();
         if active == machine_id {
-            shell.session.lock().await.as_ref().and_then(|s| s.hello_info().map(|h| h.boot_id.clone()))
+            shell.session.lock().await.as_ref().map(|current| current.identity.boot_id.clone())
         } else {
             None
         }
@@ -743,7 +849,7 @@ fn prune_clipboard_images(dir: &Path) {
 /// starting one. `None` when no local host answers.
 async fn local_host_protocol(shell: &Shell) -> Option<ProtocolRange> {
     if *shell.active_machine_id.lock().await == "local" {
-        let session = shell.session.lock().await.clone();
+        let session = shell.active_session().await;
         if let Some(hello) = session.as_deref().filter(|s| !s.is_closed()).and_then(HostSession::hello_info) {
             return Some(ProtocolRange { min: hello.min_protocol, max: hello.max_protocol });
         }
@@ -896,8 +1002,7 @@ async fn updates_readiness(
             WantedRelease { version: own_version.to_owned(), min_protocol: own_range.0, max_protocol: own_range.1 }
         }
     };
-    let active =
-        if *shell.active_machine_id.lock().await == "local" { shell.session.lock().await.clone() } else { None };
+    let active = if *shell.active_machine_id.lock().await == "local" { shell.active_session().await } else { None };
     Ok(handoff::local_host_readiness(active.as_deref(), &shell.socket, &wanted).await)
 }
 
@@ -1076,8 +1181,8 @@ fn close_connections(handle: &tauri::AppHandle) {
         }
     }
     if let Ok(mut guard) = shell_state.session.try_lock() {
-        if let Some(session) = guard.take() {
-            session.close();
+        if let Some(active) = guard.take() {
+            active.session.close();
         }
     };
 }
@@ -1124,11 +1229,8 @@ fn open_projects_at_session_end(handle: &tauri::AppHandle) -> Result<Vec<String>
     tauri::async_runtime::spawn(async move {
         let shell = app.state::<Shell>();
         let asked = async {
-            let active = if *shell.active_machine_id.lock().await == "local" {
-                shell.session.lock().await.clone()
-            } else {
-                None
-            };
+            let active =
+                if *shell.active_machine_id.lock().await == "local" { shell.active_session().await } else { None };
             handoff::open_local_projects(active.as_deref(), &shell.socket).await
         };
         let listed = tokio::time::timeout(SAVE_BUDGET, asked)
@@ -1390,6 +1492,168 @@ mod tests {
         assert_eq!(dir.read_dir().unwrap().count(), 0);
         std::fs::remove_file(link).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    fn hello_from(host_id: &str) -> HostHelloInfo {
+        HostHelloInfo {
+            protocol_version: cf_proto::PROTOCOL_VERSION,
+            min_protocol: cf_proto::MIN_PROTOCOL_VERSION,
+            max_protocol: cf_proto::PROTOCOL_VERSION,
+            host_id: host_id.to_owned(),
+            boot_id: "boot-1".to_owned(),
+            host_version: "4.0.0".to_owned(),
+            host_pid: 1,
+            os: "linux".to_owned(),
+            arch: "x86_64".to_owned(),
+            hostname: "box".to_owned(),
+            home_dir: "/home/me".to_owned(),
+            path_sep: "/".to_owned(),
+            capabilities: Vec::new(),
+            max_frame_bytes: 1024,
+        }
+    }
+
+    /// A home folder whose `machines.json` saves one machine, pinned to `pinned` when given.
+    fn home_with_machine(pinned: Option<&str>) -> (PathBuf, MachineProfile) {
+        let home = std::env::temp_dir().join(format!("cf4-machine-pin-{}", uuid::Uuid::new_v4()));
+        let profile = MachineProfile {
+            id: "box".to_owned(),
+            label: "Box".to_owned(),
+            ssh_target: "me@box".to_owned(),
+            remote_home: None,
+            remote_cf4: None,
+            remote_shell: None,
+            run_mode: MachineRunMode::User,
+            last_host_id: pinned.map(str::to_owned),
+            last_os: None,
+            last_arch: None,
+            last_seen_ms: None,
+        };
+        let mut registry = MachineRegistry::load(&home).unwrap();
+        registry.upsert(profile.clone()).unwrap();
+        registry.save(&home).unwrap();
+        (home, profile)
+    }
+
+    fn saved_machine(home: &Path) -> MachineProfile {
+        MachineRegistry::load(home).unwrap().find("box").unwrap().clone()
+    }
+
+    #[test]
+    fn a_saved_machine_answering_as_another_host_is_refused_before_its_identity_is_overwritten() {
+        let (home, profile) = home_with_machine(Some("host-a"));
+        let saved = std::fs::read(home.join("machines.json")).unwrap();
+        let why = accept_remote_hello(&home, &profile, &hello_from("host-b")).unwrap_err();
+        assert!(why.contains("'host-a'") && why.contains("'host-b'") && why.contains("Machine Settings"), "{why}");
+        assert_eq!(std::fs::read(home.join("machines.json")).unwrap(), saved);
+        // A host that names no identity is not the saved one either.
+        assert!(accept_remote_hello(&home, &profile, &hello_from("")).is_err());
+        assert_eq!(std::fs::read(home.join("machines.json")).unwrap(), saved);
+        // An update's activation records what the new host said; the pin is not moved either.
+        record_machine_seen(&home, &profile.id, &hello_from("host-b"));
+        assert_eq!(std::fs::read(home.join("machines.json")).unwrap(), saved);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_saved_machine_is_pinned_when_first_seen_and_taken_while_it_matches() {
+        for pinned in [None, Some("")] {
+            let (home, profile) = home_with_machine(pinned);
+            accept_remote_hello(&home, &profile, &hello_from("host-a")).unwrap();
+            let seen = saved_machine(&home);
+            assert_eq!(seen.last_host_id.as_deref(), Some("host-a"));
+            assert!(seen.last_seen_ms.is_some());
+            std::fs::remove_dir_all(home).unwrap();
+        }
+        let (home, profile) = home_with_machine(Some("host-a"));
+        accept_remote_hello(&home, &profile, &hello_from("host-a")).unwrap();
+        let seen = saved_machine(&home);
+        assert_eq!(seen.last_host_id.as_deref(), Some("host-a"));
+        assert_eq!(seen.last_os.as_deref(), Some("linux"));
+        assert!(seen.last_seen_ms.is_some());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    fn active_identity() -> SessionIdentity {
+        SessionIdentity { host_id: "host-a".to_owned(), boot_id: "boot-1".to_owned(), connection_gen: 3 }
+    }
+
+    /// Arm, Renew and Stop, each pinned to `host_id` and `boot_id`.
+    fn desktop_controls(host_id: Option<&str>, boot_id: Option<&str>) -> [HostRequest; 3] {
+        let (expected_host_id, expected_boot_id) = (host_id.map(str::to_owned), boot_id.map(str::to_owned));
+        [
+            HostRequest::DesktopSuperviseArm {
+                expected_host_id: expected_host_id.clone(),
+                expected_boot_id: expected_boot_id.clone(),
+                ttl_ms: Some(3_000),
+            },
+            HostRequest::DesktopSuperviseRenew {
+                expected_host_id: expected_host_id.clone(),
+                expected_boot_id: expected_boot_id.clone(),
+                ttl_ms: Some(3_000),
+            },
+            HostRequest::DesktopLeaseForceStop { expected_host_id, expected_boot_id },
+        ]
+    }
+
+    #[test]
+    fn desktop_control_not_pinned_to_the_active_host_and_boot_is_refused_at_the_shell() {
+        let active = active_identity();
+        let unpinned = [
+            (None, None),
+            (None, Some("boot-1")),
+            (Some("host-a"), None),
+            (Some(""), Some("boot-1")),
+            (Some("host-a"), Some("")),
+            (Some("host-b"), Some("boot-1")),
+            (Some("host-a"), Some("boot-2")),
+        ];
+        for (host_id, boot_id) in unpinned {
+            for request in desktop_controls(host_id, boot_id) {
+                for gen in [None, Some(3)] {
+                    let why = validate_host_request_target(&request, &active, gen).unwrap_err();
+                    assert!(why.contains("desktop control") && why.contains("not sent"), "{request:?}: {why}");
+                }
+            }
+        }
+        for request in desktop_controls(Some("host-a"), Some("boot-1")) {
+            assert_eq!(validate_host_request_target(&request, &active, Some(3)), Ok(()));
+            for stale in [2, 4] {
+                let why = validate_host_request_target(&request, &active, Some(stale)).unwrap_err();
+                assert!(why.contains(&format!("connection {stale}")) && why.contains("connection 3"), "{why}");
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_control_that_names_no_connection_is_refused_at_the_shell() {
+        let active = active_identity();
+        for request in desktop_controls(Some("host-a"), Some("boot-1")) {
+            let why = validate_host_request_target(&request, &active, None).unwrap_err();
+            assert!(why.contains("desktop control") && why.contains("connection") && why.contains("not sent"), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_connection_that_proved_no_identity_takes_no_desktop_control() {
+        let blank = SessionIdentity { host_id: String::new(), boot_id: String::new(), connection_gen: 1 };
+        for request in desktop_controls(None, None).into_iter().chain(desktop_controls(Some(""), Some(""))) {
+            for gen in [None, Some(1)] {
+                assert!(validate_host_request_target(&request, &blank, gen).is_err(), "{request:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn other_requests_pass_the_shell_unless_made_for_another_connection() {
+        let active = active_identity();
+        for request in [HostRequest::Ping, HostRequest::DesktopLeaseStatus, HostRequest::HostCapabilitiesGet] {
+            assert_eq!(validate_host_request_target(&request, &active, None), Ok(()));
+            assert_eq!(validate_host_request_target(&request, &active, Some(3)), Ok(()));
+            for stale in [2, 4] {
+                assert!(validate_host_request_target(&request, &active, Some(stale)).is_err(), "{request:?}");
+            }
+        }
     }
 
     #[test]

@@ -3,6 +3,7 @@ import type { BrowserRuntimeState } from "../../bindings/BrowserRuntimeState";
 import type { BrowserRuntimeStatusView } from "../../bindings/BrowserRuntimeStatusView";
 import type { CapabilityKind } from "../../bindings/CapabilityKind";
 import type { CapabilityMode } from "../../bindings/CapabilityMode";
+import type { DesktopReadinessView } from "../../bindings/DesktopReadinessView";
 import type { HarnessCapabilityRow } from "../../bindings/HarnessCapabilityRow";
 import type { HarnessCapabilityState } from "../../bindings/HarnessCapabilityState";
 import type { HarnessEffectiveIntegration } from "../../bindings/HarnessEffectiveIntegration";
@@ -304,6 +305,144 @@ function BrowserRuntimeSummary({
   );
 }
 
+/** The desktop sessions a host tells of, in plain words, and whether there is a desktop in them to control. */
+const SESSIONS: Record<string, { label: string; desktop: boolean }> = {
+  "macos-aqua": { label: "Interactive macOS (Aqua)", desktop: true },
+  "macos-headless": { label: "Headless macOS (no GUI session)", desktop: false },
+  "windows-interactive": { label: "Interactive Windows session", desktop: true },
+  "windows-session-0": { label: "Windows Session 0 (no desktop)", desktop: false },
+  "linux-x11": { label: "Interactive Linux (X11)", desktop: true },
+  "linux-wayland": { label: "Interactive Linux (Wayland)", desktop: true },
+  "linux-headless": { label: "Headless Linux (no display)", desktop: false },
+};
+
+const ENGINE_STATES = { ready: "Ready", notInstalled: "Not installed", unavailable: "Unavailable" } as const;
+
+/**
+ * Whether ConsensFlow's desktop engine can be used on this host. Ready only where it is there, can
+ * act, the session has a desktop, and macOS has not refused it Accessibility: an engine that
+ * merely answers is not one that works.
+ */
+function engineState(runtime: DesktopReadinessView): keyof typeof ENGINE_STATES {
+  if (!runtime.engineAvailable) {
+    // A host with no engine names none.
+    return runtime.engineName === "" || runtime.engineName === "none" ? "notInstalled" : "unavailable";
+  }
+  const canAct = (runtime.semanticSupported || runtime.inputSupported) && runtime.accessibilityGranted !== false;
+  return canAct && SESSIONS[runtime.sessionClass]?.desktop !== false ? "ready" : "unavailable";
+}
+
+/**
+ * ConsensFlow's desktop control on this host, as its local probe found it: the session there is
+ * to control, the engine, and on macOS the two permissions, kept apart. Accessibility is what
+ * semantic control needs; Screen Recording is only for reading the screen as an image, and its
+ * absence takes nothing from the rest. Nothing here asks the OS for anything.
+ */
+function ComputerRuntimeSummary({
+  runtime,
+  chosen,
+  hostLabel,
+}: {
+  runtime: DesktopReadinessView;
+  /** Whether Computer Use is set to ConsensFlow: only then does what is missing stand in the way. */
+  chosen: boolean;
+  hostLabel: string;
+}) {
+  const titleId = useId();
+  const session = SESSIONS[runtime.sessionClass];
+  const engine = engineState(runtime);
+  const missing = chosen ? "warn" : undefined;
+  const named = runtime.engineName !== "" && runtime.engineName !== "none";
+  const supports = (
+    [
+      ["Semantic control", runtime.semanticSupported],
+      ["Input", runtime.inputSupported],
+      ["Screen images", runtime.imageSupported],
+    ] as const
+  ).map(([what, supported]) => `${what} ${supported ? "supported" : "not supported"}`);
+  const { accessibilityGranted: accessibility, screenRecordingGranted: screenRecording } = runtime;
+  return (
+    <section className="capability-runtime" aria-labelledby={titleId}>
+      <div className="capability-runtime-head">
+        <h4 id={titleId}>ConsensFlow desktop</h4>
+      </div>
+      <dl className="capability-runtime-facts">
+        <div>
+          <dt>Session</dt>
+          <dd>
+            <p>
+              {session ? (
+                <span className="capability-runtime-state" data-tone={session.desktop ? "ok" : missing}>
+                  {session.desktop ? "Interactive" : "No desktop"}
+                </span>
+              ) : null}{" "}
+              {/* A session a newer host names, which this window has no words for, is shown as the host wrote it. */}
+              {session?.label ?? runtime.sessionClass}
+            </p>
+          </dd>
+        </div>
+        <div>
+          <dt>Desktop engine</dt>
+          <dd>
+            <p>
+              <span className="capability-runtime-state" data-state={engine} data-tone={engine === "ready" ? "ok" : missing}>
+                {ENGINE_STATES[engine]}
+              </span>{" "}
+              {named ? `${runtime.engineName}${runtime.engineVersion === undefined ? "" : ` ${runtime.engineVersion}`}` : null}
+            </p>
+            {runtime.reason !== undefined ? <p className="capability-runtime-means">{runtime.reason}</p> : null}
+            {runtime.remediation !== undefined ? (
+              <p className="capability-prerequisite">
+                <b>What to do on {hostLabel}:</b> {runtime.remediation}
+              </p>
+            ) : null}
+            {runtime.relaunchRequired ? (
+              <p className="capability-prerequisite">
+                <b>Relaunch needed.</b> Quit and reopen {runtime.responsibleApp ?? "ConsensFlow"} on {hostLabel} for the change to take effect.
+              </p>
+            ) : null}
+            <p className="capability-runtime-pinned">
+              {supports.join(" · ")} · Evidence: {runtime.evidenceLevel}
+            </p>
+          </dd>
+        </div>
+        {accessibility !== undefined || screenRecording !== undefined ? (
+          <div>
+            <dt>Permissions</dt>
+            <dd>
+              {accessibility !== undefined ? (
+                <p>
+                  <span className="capability-runtime-state" data-permission="accessibility" data-tone={accessibility ? "ok" : missing}>
+                    {accessibility ? "Granted" : "Not granted"}
+                  </span>{" "}
+                  Accessibility: reading and pressing controls by what they are (semantic control).
+                </p>
+              ) : null}
+              {screenRecording !== undefined ? (
+                <p>
+                  {/* Optional: its absence is never a warning. */}
+                  <span className="capability-runtime-state" data-permission="screenRecording" data-tone={screenRecording ? "ok" : undefined}>
+                    {screenRecording ? "Granted" : "Not granted (optional)"}
+                  </span>{" "}
+                  Screen Recording: only for reading the screen as an image.
+                </p>
+              ) : null}
+              {accessibility === true && screenRecording === false ? (
+                <p className="capability-runtime-note">Semantic Accessibility control works without Screen Recording.</p>
+              ) : null}
+              {runtime.responsibleApp !== undefined ? (
+                <p className="capability-runtime-note">
+                  macOS grants these to <code>{runtime.responsibleApp}</code>, the app responsible for ConsensFlow's host on {hostLabel}.
+                </p>
+              ) : null}
+            </dd>
+          </div>
+        ) : null}
+      </dl>
+    </section>
+  );
+}
+
 function StatusTable({ rows }: { rows: readonly HarnessCapabilityRow[] }) {
   return (
     // Reached by keyboard, to be scrolled sideways where the dialog is narrow.
@@ -377,7 +516,10 @@ function StatusTable({ rows }: { rows: readonly HarnessCapabilityRow[] }) {
  * runs, and offered again as Install or Repair where it is still not right. What must be
  * installed by hand first is said in the host's words, and nothing is started.
  *
- * Under the choices, the host's own account of each harness and capability: which integration
+ * Then what the host's local probes found of ConsensFlow's own two runtimes, the browser and the
+ * desktop, each in a card of its own. Neither is a third choice: there is no engine to pick.
+ *
+ * Under them, the host's own account of each harness and capability: which integration
  * a terminal started now gets, on which machine, whether it is usable and why, and what to do
  * where it is not. One Verify runs the host's local probes and brings the table up to date.
  *
@@ -392,6 +534,7 @@ export function CapabilitiesSection({
   onOpenMachineSettings,
   onSaid,
   onSaveState,
+  onCapabilitiesView,
 }: {
   bridge: Bridge;
   /** Whether the host knows capability settings. */
@@ -403,6 +546,8 @@ export function CapabilitiesSection({
   onSaid?: ((words: string) => void) | undefined;
   /** Told of each save: sent, refused, or over. */
   onSaveState?: ((state: SaveState) => void) | undefined;
+  /** Told of the capabilities each time the host answers with them: read, saved, verified or installed. */
+  onCapabilitiesView?: ((view: HostCapabilitiesView) => void) | undefined;
 }) {
   const [view, setView] = useState<HostCapabilitiesView | null>(null);
   /** Why the capabilities could not be read. */
@@ -413,6 +558,11 @@ export function CapabilitiesSection({
   /** What the last save, install or Verify came to. */
   const [outcome, setOutcome] = useState<{ ok: boolean; words: string } | null>(null);
   const probesId = useId();
+  /** Shows what the host answered, and tells whoever else goes by it. */
+  const took = (answered: HostCapabilitiesView) => {
+    setView(answered);
+    onCapabilitiesView?.(answered);
+  };
   const here = useRef(true);
   useEffect(() => {
     here.current = true;
@@ -432,7 +582,7 @@ export function CapabilitiesSection({
         return;
       }
       if (answer.ok) {
-        setView(answer.view);
+        took(answer.view);
       } else {
         setProblem(answer.why);
       }
@@ -510,7 +660,7 @@ export function CapabilitiesSection({
     }
     setBusy(null);
     if (now.ok) {
-      setView(now.view);
+      took(now.view);
     }
     const state = now.ok ? now.view.browserRuntime?.state : undefined;
     if (state === "ready") {
@@ -541,7 +691,7 @@ export function CapabilitiesSection({
       onSaveState?.("refused");
       return;
     }
-    setView(answer.view);
+    took(answer.view);
     onSaveState?.("idle");
     const words = `${titleOf(capability)} on ${hostLabel} is now ${INTEGRATIONS[answer.view.settings[capability]]}.`;
     setOutcome({ ok: true, words: `Saved. ${words}` });
@@ -567,7 +717,7 @@ export function CapabilitiesSection({
       setOutcome({ ok: false, words: `Not verified: ${answer.why}` });
       return;
     }
-    setView(answer.view);
+    took(answer.view);
     const counted = tally(answer.view.rows);
     setOutcome({ ok: true, words: counted === "" ? "Verified." : `Verified: ${counted}.` });
   };
@@ -629,6 +779,10 @@ export function CapabilitiesSection({
             />
           ) : null}
 
+          {view.computerRuntime ? (
+            <ComputerRuntimeSummary runtime={view.computerRuntime} chosen={view.settings.computerUse === "consensflow"} hostLabel={hostLabel} />
+          ) : null}
+
           {relaunching.length > 0 ? (
             <p className="capability-relaunch-note" role="status">
               <strong>Relaunch needed.</strong> Running terminals keep the integration they started with. Relaunch the {listed(relaunching)} terminals
@@ -669,7 +823,10 @@ export function CapabilitiesSection({
           </p>
           {!connected ? <p className="dialog-note">Not connected to the host. Nothing can be saved or verified until it is back.</p> : null}
           <p className="dialog-note capability-verified">
-            <span id={probesId}>Verify checks disposable browser automation and harness launch surfaces. Local probes only — no model calls, no tab inspection.</span>{" "}
+            <span id={probesId}>
+              Verify checks disposable browser automation, desktop readiness and harness launch surfaces. Local probes only — no model calls, no tab
+              inspection, no OS prompts.
+            </span>{" "}
             {verifiedAt ? (
               <span>
                 Last verified <time dateTime={verifiedAt.toISOString()}>{verifiedAt.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "medium" })}</time>.

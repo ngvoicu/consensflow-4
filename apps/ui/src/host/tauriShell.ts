@@ -20,6 +20,9 @@ import type { LocalHostReadinessView, ResumeNoticeView, UpdateSnapshot, UpdatesA
 
 type Message = Parameters<Parameters<ShellCalls["connect"]>[0]>[0];
 
+/** Desktop control: what acts on a machine's desktop, and so goes out on the connection it names only. */
+const DESKTOP_CONTROLS: ReadonlySet<HostRequest["op"]> = new Set(["desktopSuperviseArm", "desktopSuperviseRenew", "desktopLeaseForceStop"]);
+
 export const tauriShell: ShellCalls = {
   async connect(onMessage) {
     // A channel hands its messages over in the order they were sent.
@@ -27,8 +30,13 @@ export const tauriShell: ShellCalls = {
     events.onmessage = onMessage;
     return invoke<HostResponse>("host_connect", { events });
   },
-  request(request: HostRequest) {
-    return invoke<HostResponse>("host_request", { request });
+  request(request: HostRequest, expectedConnectionGen?: number) {
+    if (expectedConnectionGen === undefined && DESKTOP_CONTROLS.has(request.op)) {
+      // As the shell refuses it too: never on whichever connection the shell happens to be on.
+      return Promise.reject(new Error("desktop control must name the connection it is meant for; it was not sent"));
+    }
+    // With none named, the shell holds any other request to no connection but the one it is on.
+    return invoke<HostResponse>("host_request", { request, expectedConnectionGen: expectedConnectionGen ?? null });
   },
 };
 

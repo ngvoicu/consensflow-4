@@ -480,6 +480,10 @@ impl BoardRuntime {
             let slot = slots.get_mut(&key).ok_or(StaleHandoff)?;
             match prepared {
                 Ok(operation) => {
+                    // Fence desktop control under `self.turn` BEFORE dropping run identity;
+                    // `end_protected_run` confirms driver teardown off-turn (`BCU-09`).
+                    let _ = self.desktop.fence_run(key.member, grant.run_gen, "run detached");
+                    let _ = self.desktop.fence_member(key.member, key.task, "run detached");
                     slot.live = None;
                     slot.pending_exit = None;
                     slot.reported_run = None;
@@ -1032,6 +1036,9 @@ impl BoardRuntime {
                 }
             }
         }
+        // Fence desktop control under `self.turn` BEFORE clearing launched capabilities; callers
+        // confirm teardown strictly off-turn (`BCU-09`).
+        let _ = self.desktop.fence_member(member_id, key.task, "pane detached");
         self.clear_launched_capabilities(key);
         let _ = self.browser.stop_member_sessions(member_id, key.task);
         live.map(|live| live.pane_id)
@@ -1099,7 +1106,9 @@ impl BoardRuntime {
     /// unique to the launch, even if a different observer has already confirmed its end and
     /// released its slot. A prior confirmation may still leave its old registry entry to remove.
     pub(super) fn end_detached_run(&self, key: PaneKey, pane_id: &str) -> bool {
-        self.end_detached(key, pane_id) == Some(true)
+        let pane_gone = self.end_detached(key, pane_id) == Some(true);
+        let desktop_gone = self.desktop.revoke_member_sync(Some(&self.rt), key.member, key.task, "detached run ended");
+        pane_gone && desktop_gone
     }
 
     /// `f`, with the board's turn let go meanwhile and taken again after: how a run taken under
@@ -1126,11 +1135,15 @@ impl BoardRuntime {
     /// no end, and neither is a read that fails.
     pub(super) fn end_protected_run(&self, run: &cf_ledger::StopRun) -> bool {
         let key = PaneKey { member: run.member_id, task: run.task_id };
-        self.end_detached(key, &run.pane_id).unwrap_or_else(|| {
+        let pane_gone = self.end_detached(key, &run.pane_id).unwrap_or_else(|| {
             let ledger = self.board.ledger();
             run.host_open == ledger.host_open()
                 && matches!(ledger.stop_protection(run), Ok(Some(proof)) if proof.proven_at_ms.is_some())
-        })
+        });
+        let desktop_gone =
+            self.desktop.revoke_run_sync(Some(&self.rt), run.member_id, run.run_gen, "protected run ended")
+                && self.desktop.revoke_member_sync(Some(&self.rt), run.member_id, run.task_id, "protected run ended");
+        pane_gone && desktop_gone
     }
 
     /// What ending the detached run of `pane_id` came to: `None` where nothing of it was left
@@ -1566,6 +1579,7 @@ impl BoardRuntime {
             return Err(refused("the Switch was superseded"));
         }
         warn_err("revoke_slot_grants_switch", ledger.run_grant_revoke_for(member.id, None, self.board.now()));
+        let _ = self.desktop.fence_member(member.id, None, "member switched");
         let inherited = prior_ps.filter(|ps| ps.request == request || ps.had_terminal);
         {
             let mut slots = self.slots();
@@ -1594,7 +1608,7 @@ impl BoardRuntime {
     /// for a detached `!swap` person Switch (`SW-01`/`SW-03`). Must NEVER be called with
     /// `self.turn` or `slots()` held.
     pub(super) fn end_person_switch(&self, taken: &TakenPersonSwitch) -> PersonSwitchOutcome {
-        let gone = match &taken.stop {
+        let mut gone = match &taken.stop {
             SwitchStop::Protected(run) => self.end_protected_run(run),
             SwitchStop::DetachedPane(pane_id) => {
                 self.end_taken_pane(taken.key, pane_id.clone()) && self.start_blocked(taken.key).is_none()
@@ -1603,6 +1617,7 @@ impl BoardRuntime {
                 self.end_taken_pane(taken.key, None) && self.start_blocked(taken.key).is_none()
             }
         };
+        gone &= self.desktop.revoke_member_sync(Some(&self.rt), taken.member_id, taken.key.task, "member switch ended");
         let mut synced_copy = false;
         let mut active_specs = None;
         if gone {
@@ -3723,10 +3738,7 @@ mod tests {
             "unrelated host env vars stay intact"
         );
         assert!(
-            disabled
-                .env
-                .iter()
-                .all(|(k, _)| k != "CF4_BROWSER_USE" && k != "CF4_COMPUTER_USE" && k != "CF4_MACHINE"),
+            disabled.env.iter().all(|(k, _)| k != "CF4_BROWSER_USE" && k != "CF4_COMPUTER_USE" && k != "CF4_MACHINE"),
             "disabled launch must not keep capability or machine overrides in config.env: {:?}",
             disabled.env
         );

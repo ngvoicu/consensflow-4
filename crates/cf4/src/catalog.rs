@@ -2088,7 +2088,17 @@ mod tests {
             (
                 "spec_import_preview",
                 MemberRole::Chief,
-                vec!["spec", "import", "--preview", "--folder", ".specs", "--collision", "overwrite", "--slug", "alpha"],
+                vec![
+                    "spec",
+                    "import",
+                    "--preview",
+                    "--folder",
+                    ".specs",
+                    "--collision",
+                    "overwrite",
+                    "--slug",
+                    "alpha",
+                ],
                 json!({ "folder": ".specs", "collision": "overwrite", "slugs": ["alpha"] }),
             ),
             (
@@ -2112,8 +2122,20 @@ mod tests {
             ),
             (
                 "desktop",
+                MemberRole::Worker,
+                vec!["desktop", "inspect", "win-1", "--max-depth", "4", "--max-nodes", "50"],
+                json!({ "op": "inspectWindow", "windowHandle": "win-1", "maxDepth": 4, "maxNodes": 50 }),
+            ),
+            (
+                "desktop",
                 MemberRole::Chief,
                 vec!["desktop", "invoke-control", "el-2"],
+                json!({ "op": "invokeControl", "elementHandle": "el-2" }),
+            ),
+            (
+                "desktop",
+                MemberRole::Lead,
+                vec!["desktop", "invoke", "el-2"],
                 json!({ "op": "invokeControl", "elementHandle": "el-2" }),
             ),
             (
@@ -2150,8 +2172,9 @@ mod tests {
                 crate::args::Command::Board { watch: false, tasks } => BoardCall::Show { tasks },
                 other => panic!("unexpected command for {mcp_name}: {other:?}"),
             };
-            let mcp_call = call_for_capabilities(role, mcp_name == "browser", mcp_name == "desktop", mcp_name, &mcp_args)
-                .unwrap_or_else(|e| panic!("MCP call_for failed for {mcp_name}: {e:?}"));
+            let mcp_call =
+                call_for_capabilities(role, mcp_name == "browser", mcp_name == "desktop", mcp_name, &mcp_args)
+                    .unwrap_or_else(|e| panic!("MCP call_for failed for {mcp_name}: {e:?}"));
             assert_eq!(cli_call, mcp_call, "CLI vs MCP mismatch for {mcp_name}");
         }
 
@@ -3050,16 +3073,14 @@ mod tests {
         for role in all_roles {
             assert!(!tool_names_for(role).contains(&"desktop"), "{role:?} must hide desktop by default");
             assert!(!tool_names_for_capabilities(role, true, false).contains(&"desktop"), "{role:?}");
-            let err =
-                call_for_capabilities(role, false, false, "desktop", &json!({ "op": "status" })).unwrap_err();
+            let err = call_for_capabilities(role, false, false, "desktop", &json!({ "op": "status" })).unwrap_err();
             assert_eq!(err.code, CatalogError::UNKNOWN_TOOL, "{role:?}: {err:?}");
 
             let names = tool_names_for_capabilities(role, false, true);
             let desktop_tools: Vec<&str> = names.iter().copied().filter(|name| name.contains("desktop")).collect();
             if role.is_counsel() {
                 assert!(desktop_tools.is_empty(), "Counsel must never see desktop tool: {desktop_tools:?}");
-                let err =
-                    call_for_capabilities(role, false, true, "desktop", &json!({ "op": "status" })).unwrap_err();
+                let err = call_for_capabilities(role, false, true, "desktop", &json!({ "op": "status" })).unwrap_err();
                 assert_eq!(err.code, CatalogError::UNKNOWN_TOOL, "{err:?}");
             } else {
                 assert_eq!(desktop_tools, vec!["desktop"], "{role:?} must see strictly one `desktop` tool");

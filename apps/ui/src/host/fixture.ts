@@ -5,6 +5,7 @@
 import type { BoardView } from "../bindings/BoardView";
 import type { BrowserRuntimeStatusView } from "../bindings/BrowserRuntimeStatusView";
 import type { DesktopLeaseSnapshot } from "../bindings/DesktopLeaseSnapshot";
+import type { DesktopReadinessView } from "../bindings/DesktopReadinessView";
 import type { GlobalRulesView } from "../bindings/GlobalRulesView";
 import type { HostCapabilitiesView } from "../bindings/HostCapabilitiesView";
 import type { HostEvent } from "../bindings/HostEvent";
@@ -157,6 +158,37 @@ const PERSISTENT_BROWSER = {
   persistentBrowserNotice: "Using Google Chrome with ConsensFlow's isolated host profile directory (never touches personal browser profiles).",
 } as const;
 
+/**
+ * ConsensFlow's desktop control on the made-up host, as a Mac at its screen tells it: Accessibility
+ * granted, Screen Recording not, which semantic control does not need.
+ */
+const COMPUTER_RUNTIME: DesktopReadinessView = {
+  sessionClass: "macos-aqua",
+  engineAvailable: true,
+  engineName: "made-up engine",
+  engineVersion: "0.0.0",
+  semanticSupported: true,
+  imageSupported: false,
+  inputSupported: true,
+  accessibilityGranted: true,
+  screenRecordingGranted: false,
+  responsibleApp: "ConsensFlow.app",
+  evidenceLevel: "probe-only",
+  relaunchRequired: false,
+};
+
+/** The made-up host's identity: what it says in its Hello, and what every desktop control is pinned to. */
+const HOST_ID = "made-up";
+const BOOT_ID = "made-up";
+type DesktopControl = Extract<HostRequest, { op: "desktopSuperviseArm" | "desktopSuperviseRenew" | "desktopLeaseForceStop" }>;
+const leaseRefused = (message: string): HostResponse => ({ kind: "error", code: "lease-failed", message });
+
+/** How the made-up host starts where a test or a preview wants it otherwise than at rest. */
+export interface FixtureSeed {
+  /** What its Desktop Lease says from the start: another host on its desktop, say. */
+  desktopLease?: Partial<DesktopLeaseSnapshot>;
+}
+
 class FixtureLink implements Link {
   private listeners = new Set<(event: HostEvent) => void>();
   private readonly connected: LinkState = {
@@ -164,8 +196,8 @@ class FixtureLink implements Link {
     hostVersion: "made up",
     since: 1,
     host: {
-      hostId: "made-up",
-      bootId: "made-up",
+      hostId: HOST_ID,
+      bootId: BOOT_ID,
       os: "macos",
       arch: "aarch64",
       hostname: "demo",
@@ -190,18 +222,23 @@ class FixtureLink implements Link {
   /** ConsensFlow's browser runtime is not on the made-up host until it is asked for. */
   private runtimeInstalled = false;
   private verifiedAtMs: number | undefined;
-  private desktopLease: DesktopLeaseSnapshot = {
-    hostId: "made-up",
-    bootId: "made-up",
-    controllerEpoch: 0,
-    stateRevision: 0,
-    state: "idle",
-    armed: false,
-    stopLatched: false,
-    cleanupPending: false,
-    holder: null,
-    queue: [],
-  };
+  private desktopLease: DesktopLeaseSnapshot;
+
+  constructor(seed: FixtureSeed = {}) {
+    this.desktopLease = {
+      hostId: HOST_ID,
+      bootId: BOOT_ID,
+      controllerEpoch: 0,
+      stateRevision: 0,
+      state: "idle",
+      armed: false,
+      stopLatched: false,
+      cleanupPending: false,
+      holder: null,
+      queue: [],
+      ...seed.desktopLease,
+    };
+  }
 
   /** The made-up host's capabilities as they now are: its choices, and whether its browser runtime is installed. */
   private capabilitiesView(): HostCapabilitiesView {
@@ -225,7 +262,38 @@ class FixtureLink implements Link {
       isHeadless: false,
       authBrowserSupported: true,
       browserRuntime,
+      computerRuntime: COMPUTER_RUNTIME,
     };
+  }
+
+  /**
+   * Why a desktop control is refused before it is looked at: it names another host or boot, or
+   * none. The host itself lets one that names none through; the made-up one does not, so a
+   * window that forgets to pin is told at once.
+   */
+  private unpinned(request: DesktopControl): HostResponse | null {
+    const { hostId, bootId } = this.desktopLease;
+    const why =
+      !request.expected_host_id || !request.expected_boot_id
+        ? "the control names no host and boot"
+        : request.expected_host_id !== hostId
+          ? `expected host_id ${request.expected_host_id}, active host is ${hostId}`
+          : request.expected_boot_id !== bootId
+            ? `expected boot_id ${request.expected_boot_id}, active boot is ${bootId}`
+            : null;
+    return why === null ? null : { kind: "error", code: "scope-mismatch", message: `desktop host identity mismatch: ${why}` };
+  }
+
+  /** The lease as it becomes, one revision on and under a new controller epoch, said to every listener as the host says it. */
+  private leaseBecomes(change: Partial<DesktopLeaseSnapshot>): DesktopLeaseSnapshot {
+    // What the last change was for is not said of this one.
+    const { detail: _, ...was } = this.desktopLease;
+    const snapshot: DesktopLeaseSnapshot = { ...was, ...change, controllerEpoch: was.controllerEpoch + 1, stateRevision: was.stateRevision + 1 };
+    this.desktopLease = snapshot;
+    queueMicrotask(() => {
+      for (const listener of this.listeners) listener({ event: "desktopLeaseChanged", snapshot });
+    });
+    return snapshot;
   }
 
   /** The board of a made-up project: the recorded one while it is at work, and its team at rest otherwise. */
@@ -429,29 +497,32 @@ class FixtureLink implements Link {
       case "desktopLeaseStatus":
         return { kind: "desktopLeaseStatus", snapshot: this.desktopLease };
       case "desktopSuperviseArm":
-        this.desktopLease = {
-          ...this.desktopLease,
-          controllerEpoch: this.desktopLease.controllerEpoch + 1,
-          stateRevision: this.desktopLease.stateRevision + 1,
-          state: "idle",
-          armed: true,
-          stopLatched: false,
-        };
-        return { kind: "desktopLeaseStatus", snapshot: this.desktopLease };
+        // Arming clears a Stop's latch: only the person does either.
+        return this.unpinned(request) ?? { kind: "desktopLeaseStatus", snapshot: this.leaseBecomes({ state: "idle", armed: true, stopLatched: false }) };
       case "desktopSuperviseRenew":
-        return { kind: "desktopLeaseStatus", snapshot: this.desktopLease };
-      case "desktopLeaseForceStop":
-        this.desktopLease = {
-          ...this.desktopLease,
-          controllerEpoch: this.desktopLease.controllerEpoch + 1,
-          stateRevision: this.desktopLease.stateRevision + 1,
-          state: "stoppedLatched",
-          armed: false,
-          stopLatched: true,
-          holder: null,
-          queue: [],
-        };
-        return { kind: "desktopStopAck", received: true, completed: true, snapshot: this.desktopLease };
+        // Renewing never arms: what was stopped, or never armed, stays so.
+        return (
+          this.unpinned(request) ??
+          (this.desktopLease.stopLatched
+            ? leaseRefused("desktop control is stop-latched until explicitly re-armed by the person")
+            : this.desktopLease.armed
+              ? { kind: "desktopLeaseStatus", snapshot: this.desktopLease }
+              : leaseRefused("desktop supervision is not armed on this host"))
+        );
+      case "desktopLeaseForceStop": {
+        const refused = this.unpinned(request);
+        if (refused) {
+          return refused;
+        }
+        if (this.desktopLease.state === "externalBusy") {
+          // Another host's desktop: this one disarms, and neither latches nor says it stopped what is not its own.
+          const { detail } = this.desktopLease;
+          const snapshot = this.leaseBecomes({ armed: false, queue: [], ...(detail === undefined ? {} : { detail }) });
+          return { kind: "desktopStopAck", received: true, completed: false, snapshot };
+        }
+        const snapshot = this.leaseBecomes({ state: "stoppedLatched", armed: false, stopLatched: true, holder: null, queue: [], detail: "stopped by person" });
+        return { kind: "desktopStopAck", received: true, completed: true, snapshot };
+      }
       case "browserViewerStop":
         return { kind: "browserViewerStopped" };
       default:
@@ -460,6 +531,6 @@ class FixtureLink implements Link {
   }
 }
 
-export function fixtureLink(): Link {
-  return new FixtureLink();
+export function fixtureLink(seed?: FixtureSeed): Link {
+  return new FixtureLink(seed);
 }

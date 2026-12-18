@@ -341,7 +341,7 @@ describe("Remote Machines Phase 4 UI (RM-14)", () => {
           appVersion="4.0.0-alpha.2"
           hasActiveAgents={true}
           onUpdated={() => undefined}
-          onRemoved={() => undefined}
+          onRemove={async (machineId) => void (await api.remove(machineId))}
           onClose={() => undefined}
         />,
       );
@@ -365,6 +365,57 @@ describe("Remote Machines Phase 4 UI (RM-14)", () => {
     expect(confirmBtn).toBeTruthy();
     await act(async () => confirmBtn?.click());
     expect(removeSpy).toHaveBeenCalledWith("zeewin2");
+  });
+
+  it("MachineSettingsDialog has the window remove the machine, waits for it, and closes only once it is removed", async () => {
+    const order: string[] = [];
+    let answer = { done: () => undefined as void, refuse: (_why: Error) => undefined as void };
+    const bridge = { onEvent: () => () => undefined, request: async (): Promise<HostResponse> => ({ kind: "ok" }) };
+    const at = document.createElement("div");
+    document.body.append(at);
+    root = createRoot(at);
+    await act(async () => {
+      root?.render(
+        <MachineSettingsDialog
+          bridge={bridge}
+          machines={stubMachines({
+            remove: async () => {
+              throw new Error("the window removes the machine it is on, not the dialog");
+            },
+          })}
+          activeMachineId="zeewin2"
+          profile={zeewin2}
+          linkState={{ kind: "connected", hostVersion: "4.0.0-alpha.2", since: 1 }}
+          appVersion="4.0.0-alpha.2"
+          hasActiveAgents={false}
+          onUpdated={() => undefined}
+          onRemove={(machineId) => {
+            order.push(`remove ${machineId}`);
+            return new Promise<void>((done, refuse) => {
+              answer = { done, refuse };
+            });
+          }}
+          onClose={() => order.push("close")}
+        />,
+      );
+    });
+    const button = (words: string) => [...at.querySelectorAll("button")].find((b) => b.textContent === words);
+    await act(async () => button("Remove machine…")?.click());
+    await act(async () => button("Yes, remove machine")?.click());
+    // Waited for, as long as the window takes over it: it can be neither pressed twice nor taken back.
+    expect(order).toEqual(["remove zeewin2"]);
+    expect(button("Removing…")?.disabled).toBe(true);
+    expect(button("Keep it")?.disabled).toBe(true);
+
+    // Not removed: the dialog stays, with why, and it can be asked again.
+    await act(async () => answer.refuse(new Error("could not save machines.json: read-only file system")));
+    expect(order).toEqual(["remove zeewin2"]);
+    expect(at.querySelector('[role="alert"]')?.textContent).toBe("could not save machines.json: read-only file system");
+    expect(button("Yes, remove machine")?.disabled).toBe(false);
+
+    await act(async () => button("Yes, remove machine")?.click());
+    await act(async () => answer.done());
+    expect(order).toEqual(["remove zeewin2", "remove zeewin2", "close"]);
   });
 
   it("MachineSettingsDialog offers Restart local host when the local host runs another version, pausing reconnects around it", async () => {
@@ -396,7 +447,7 @@ describe("Remote Machines Phase 4 UI (RM-14)", () => {
           appVersion="4.0.0-alpha.2"
           hasActiveAgents={true}
           onUpdated={updated}
-          onRemoved={() => undefined}
+          onRemove={async () => undefined}
           onClose={() => undefined}
           onPauseReconnect={() => order.push("pause")}
           onResumeReconnect={() => order.push("resume")}
@@ -440,7 +491,7 @@ describe("Remote Machines Phase 4 UI (RM-14)", () => {
           appVersion="4.0.0-alpha.2"
           hasActiveAgents={false}
           onUpdated={() => order.push("updated")}
-          onRemoved={() => undefined}
+          onRemove={async () => undefined}
           onClose={() => undefined}
           onPauseReconnect={() => order.push("pause")}
           onResumeReconnect={() => order.push("resume")}

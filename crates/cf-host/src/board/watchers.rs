@@ -511,6 +511,7 @@ impl BoardRuntime {
                 }
                 live.session_used = true;
                 slot.dismissed = None;
+                slot.desktop_turn_seq = slot.desktop_turn_seq.wrapping_add(1);
                 if std::mem::take(&mut slot.rate_limited) {
                     slot.refused_through = None;
                 }
@@ -617,6 +618,10 @@ impl BoardRuntime {
         if turn_ended_row {
             warn_err("turn_ended", self.finish_reported_turn(key, submitted_after));
         }
+        // Fence desktop control under `self.turn` at the very first turn-end signal; await
+        // teardown confirmation strictly after releasing `turn` (`BCU-09`).
+        let desktop_rev = (turn_ended_row || completed.is_some())
+            .then(|| self.desktop.fence_member(key.member, key.task, "turn ended"));
         // All ledger / board mutations run strictly outside `self.slots()` (canonical lock order).
         if let Some((of_task, harness, name, model, effort)) = to_keep_record {
             let ledger = self.board.ledger();
@@ -656,6 +661,9 @@ impl BoardRuntime {
             self.name_from_its_record_soon(key, of_task, harness, (model, effort), NamedIn::Record);
         }
         drop(turn);
+        if let Some(rev) = desktop_rev {
+            let _ = rev.wait_sync(Some(&self.rt));
+        }
         if fresh_proven {
             self.announce(member_id);
         }
@@ -935,7 +943,11 @@ impl BoardRuntime {
             // A lead holding a feature gets the same reminder as at a normal turn's end.
             warn_err("board_turn_ended_on_error", self.board.turn_ended(key.member, None));
         }
+        let desktop_rev = ended_turn.then(|| self.desktop.fence_member(key.member, key.task, "turn ended on error"));
         drop(turn);
+        if let Some(rev) = desktop_rev {
+            let _ = rev.wait_sync(Some(&self.rt));
+        }
         self.finish_pending_exit(key, pane_id);
         self.announce(key.member);
         // Whoever was written to (and this member, if a new message waits) is told in turn.
@@ -1066,7 +1078,9 @@ impl BoardRuntime {
             }
             self.turn_ended_saying_what_is_known(key, pane_id, from_record, end.line.as_deref());
         }
+        let desktop_rev = self.desktop.fence_member(key.member, key.task, "turn ended");
         drop(turn);
+        let _ = desktop_rev.wait_sync(Some(&self.rt));
         if let Some(refusal) = refusal {
             let now_ms = self.wall_now();
             let refused = self.refused(key.member, &refusal, now_ms);
@@ -1489,8 +1503,10 @@ impl BoardRuntime {
                     }
                 }
                 warn_err("revoke_grant_during_review", revoked);
+                let desktop_rev = self.desktop.fence_member(key.member, key.task, "pane exited during review");
                 // Its terminal has ended: shown now, not once what it ended on is looked at.
                 drop(turn);
+                let _ = desktop_rev.wait_sync(Some(&self.rt));
                 self.announce_ended(member_id);
                 return;
             }
@@ -1502,6 +1518,8 @@ impl BoardRuntime {
             let Some(live) = slot.live.take_if(|live| live.pane_id == pane_id) else {
                 return;
             };
+            // Fence desktop control under `self.turn` before dropping live pane identity.
+            let _ = self.desktop.fence_member(key.member, key.task, "pane exited");
             // Ended before it got as far as idle: what its line said first of what was left
             // alone is said again, once, by the start that follows.
             unsaid = if live.telling.idle_seen() { Vec::new() } else { live.left_alone_newly };
@@ -1595,7 +1613,9 @@ impl BoardRuntime {
                     slot.note = Some(NEW_CONVERSATION.to_owned());
                 }
             }
+            let desktop_rev = self.desktop.fence_member(key.member, key.task, "pane exited");
             drop(turn);
+            let _ = desktop_rev.wait_sync(Some(&self.rt));
             warn_err("conversation_retire_restart", retired);
             warn_err(
                 "revoke_grant_restart",
@@ -1607,7 +1627,9 @@ impl BoardRuntime {
             self.announce(member_id);
             return;
         }
+        let desktop_rev = self.desktop.fence_member(key.member, key.task, "pane exited");
         drop(turn);
+        let _ = desktop_rev.wait_sync(Some(&self.rt));
         warn_err(
             "revoke_grant_on_pane_end",
             self.board.ledger().run_grant_revoke_token(&revoked_grant, self.board.now()),

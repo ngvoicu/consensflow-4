@@ -82,11 +82,12 @@ For an agent on the team
                                       default target is isolated)
   cf4 desktop list-apps
   cf4 desktop list-windows [--app <name>]
-  cf4 desktop inspect-window <window-handle> [--max-depth <n>] [--max-nodes <n>]
-  cf4 desktop invoke-control <element-handle>
+  cf4 desktop inspect-window|inspect <window-handle> [--max-depth <n>] [--max-nodes <n>]
+  cf4 desktop invoke-control|invoke <element-handle>
   cf4 desktop set-text <element-handle> (<text>|--text <text>|-) [--mode replace|insert]
   cf4 desktop scroll <element-handle> <up|down|left|right> [--amount <n>]
-  cf4 desktop status | done
+  cf4 desktop status
+  cf4 desktop done
                                       control this host's interactive desktop session under the host
                                       desktop lease (when Computer Use is set to ConsensFlow; not Counsel
                                       or blind; never accepts --machine, CF4_MACHINE, or --socket)
@@ -621,10 +622,13 @@ fn spec_shape(verb: &[&str]) -> Shape {
     Shape { said_as: Some(said_as), ..shape }
 }
 
-/// What `cf4 desktop <command>` takes. Named back as written only when it is one of
-/// [`desktop_cmd::DESKTOP_COMMANDS`]; as `desktop` otherwise, so no input word is echoed.
+/// What `cf4 desktop <command>` takes, an alias as the subcommand it stands for. Named back only
+/// as one of [`desktop_cmd::DESKTOP_COMMANDS`]; as `desktop` otherwise, so no input word is echoed.
 fn desktop_shape(verb: &[&str]) -> Shape {
-    let written = verb.join(" ");
+    let written = match verb {
+        [desktop, command] => format!("{desktop} {}", desktop_cmd::subcommand_of(command)),
+        _ => verb.join(" "),
+    };
     let said_as =
         desktop_cmd::DESKTOP_COMMANDS.iter().copied().find(|command| *command == written).unwrap_or("desktop");
     let shape = match said_as {
@@ -998,7 +1002,7 @@ impl Line {
     /// the command's name. Never run as the command with "--help" for its text.
     fn asks_for_help(&self) -> bool {
         let named = match self.words.first().map(String::as_str) {
-            Some("project" | "team" | "task" | "host" | "memory" | "spec" | "browser") => 2,
+            Some("project" | "team" | "task" | "host" | "memory" | "spec" | "browser" | "desktop") => 2,
             _ => 1,
         };
         self.help
@@ -1239,7 +1243,10 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
     let all = line.all();
     let words = line.words.clone();
     let after = line.after.clone();
-    let verb: Vec<&str> = all.iter().take(2).map(String::as_str).collect();
+    let mut verb: Vec<&str> = all.iter().take(2).map(String::as_str).collect();
+    if let ["desktop", command] = verb.as_mut_slice() {
+        *command = desktop_cmd::subcommand_of(command);
+    }
     let command = match verb.as_slice() {
         [] if line.switch("--version") => Command::Version,
         ["-V", ..] => {
@@ -2313,7 +2320,8 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         ["desktop", "scroll"] => {
             no_more_of_a_spec(&all, 4, &written)?;
             let element_handle = desktop_cmd::handle_of(one(&all, 2, "the element handle")?, "an element handle")?;
-            let direction = desktop_cmd::direction_of(one(&all, 3, "the scroll direction (up, down, left, or right)")?)?;
+            let direction =
+                desktop_cmd::direction_of(one(&all, 3, "the scroll direction (up, down, left, or right)")?)?;
             let amount = line.option("--amount").map(|w| desktop_cmd::scroll_amount_of(&w)).transpose()?;
             Command::Call(BoardCall::DesktopRun { op: DesktopOp::Scroll { element_handle, direction, amount } })
         }
@@ -4171,6 +4179,93 @@ mod tests {
         ] {
             let why = parse(&line.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), Path::new("/tmp")).unwrap_err();
             assert!(!why.contains(CANARY), "{line:?} echoed canary: {why}");
+        }
+    }
+
+    /// `[BCU-09]`: every `cf4 desktop` subcommand parses, and `inspect` and `invoke` as the very
+    /// calls of `inspect-window` and `invoke-control`, their options too. Refusals never echo what
+    /// was given: not a handle, an unknown subcommand, an option's value, or an unknown option.
+    #[test]
+    fn desktop_commands_and_their_aliases_parse_alike_and_never_echo_inputs() {
+        use cf_proto::{DesktopOp, DesktopScrollDirection, DesktopTextMode};
+        let run = |op| BoardCall::DesktopRun { op };
+        let inspect = run(DesktopOp::InspectWindow {
+            window_handle: "win-1".to_owned(),
+            max_depth: Some(4),
+            max_nodes: Some(50),
+        });
+        let invoke = run(DesktopOp::InvokeControl { element_handle: "el-2".to_owned() });
+        for (line, expected) in [
+            (&["desktop", "list-apps"][..], run(DesktopOp::ListApps)),
+            (
+                &["desktop", "list-windows", "--app", "Notes"],
+                run(DesktopOp::ListWindows { app: Some("Notes".to_owned()) }),
+            ),
+            (&["desktop", "inspect-window", "win-1", "--max-depth", "4", "--max-nodes", "50"], inspect.clone()),
+            (&["desktop", "inspect", "win-1", "--max-depth", "4", "--max-nodes", "50"], inspect),
+            (&["desktop", "invoke-control", "el-2"], invoke.clone()),
+            (&["desktop", "invoke", "el-2"], invoke),
+            (
+                &["desktop", "set-text", "el-3", "hello", "--mode", "insert"],
+                run(DesktopOp::SetText {
+                    element_handle: "el-3".to_owned(),
+                    text: "hello".to_owned(),
+                    mode: DesktopTextMode::Insert,
+                }),
+            ),
+            (
+                &["desktop", "scroll", "el-4", "down", "--amount", "3"],
+                run(DesktopOp::Scroll {
+                    element_handle: "el-4".to_owned(),
+                    direction: DesktopScrollDirection::Down,
+                    amount: Some(3),
+                }),
+            ),
+            (&["desktop", "status"], BoardCall::DesktopStatus),
+            (&["desktop", "done"], BoardCall::DesktopDone),
+        ] {
+            assert_eq!(call(line), expected, "{line:?}");
+        }
+        for line in [
+            &["desktop", "-h"][..],
+            &["desktop", "inspect", "--help"],
+            &["desktop", "invoke", "-h"],
+            &["desktop", "invoke-control", "-h"],
+            &["desktop", "status", "-h"],
+        ] {
+            assert_eq!(parsed(line).unwrap().command, Command::Help, "{line:?}");
+        }
+
+        const CANARY: &str = "SECRET_DESKTOP_CANARY";
+        for line in [
+            &["desktop"][..],
+            &["desktop", CANARY],
+            &["desktop", "inspect"],
+            &["desktop", "inspect", "win-1", CANARY],
+            &["desktop", "inspect", "bad SECRET_DESKTOP_CANARY"],
+            &["desktop", "inspect", "win-1", "--max-depth", CANARY],
+            &["desktop", "inspect", "win-1", "--SECRET_DESKTOP_CANARY=1"],
+            &["desktop", "invoke"],
+            &["desktop", "invoke", "el-1", CANARY],
+            &["desktop", "invoke", "bad SECRET_DESKTOP_CANARY"],
+            &["desktop", "invoke", "el-1", "--max-depth", CANARY],
+            &["desktop", "list-windows", "--app", "bad\u{7}SECRET_DESKTOP_CANARY"],
+            &["desktop", "set-text", "el-1", CANARY, "extra"],
+            &["desktop", "set-text", "el-1", CANARY, "--mode", CANARY],
+            &["desktop", "scroll", "el-1", CANARY],
+            &["desktop", "status", CANARY],
+        ] {
+            let why = parsed(line).unwrap_err();
+            assert!(!why.contains(CANARY), "{line:?} echoed canary: {why}");
+        }
+
+        // Every subcommand is in USAGE, each alias beside the subcommand it stands for.
+        let usage = USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
+        for cmd in desktop_cmd::DESKTOP_COMMANDS {
+            assert!(usage.contains(&format!("cf4 {cmd}")), "USAGE lacks `cf4 {cmd}`");
+        }
+        for alias in ["inspect-window|inspect", "invoke-control|invoke"] {
+            assert!(usage.contains(&format!("cf4 desktop {alias}")), "USAGE lacks `{alias}`");
         }
     }
 }

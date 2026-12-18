@@ -392,6 +392,56 @@ const outcome = (pending: Promise<HostResponse>) =>
     (error: unknown) => ({ answer: undefined, error }),
   );
 
+describe("a request made for one connection of the shell's", () => {
+  it("is handed to the shell with that connection, and with none where none was named", async () => {
+    const asked: Array<[HostRequest, number | undefined]> = [];
+    const calls: ShellCalls = {
+      async connect() {
+        return { ...hello, host_id: "h-1", boot_id: "b-1", capabilities: ["computer-use"] };
+      },
+      async request(request, expectedConnectionGen) {
+        asked.push([request, expectedConnectionGen]);
+        return { kind: "ok" };
+      },
+    };
+    const link = new ShellLink(calls, 10);
+    await settle();
+    const stop: HostRequest = { op: "desktopLeaseForceStop", expected_host_id: "h-1", expected_boot_id: "b-1" };
+    await link.request(stop, 7);
+    await link.request(stop);
+    expect(asked).toEqual([
+      [stop, 7],
+      [stop, undefined],
+    ]);
+    link.dispose();
+  });
+
+  it("keeps its connection when it is sent again after a drop", async () => {
+    const drop = new Error("host connection closed");
+    const asked: Array<number | undefined> = [];
+    let say: ((message: Message) => void) | null = null;
+    const calls: ShellCalls = {
+      async connect(onMessage) {
+        say = onMessage;
+        return { ...hello, host_id: "h-1", boot_id: "b-1" };
+      },
+      async request(_request, expectedConnectionGen) {
+        asked.push(expectedConnectionGen);
+        if (asked.length === 1) {
+          say?.({ kind: "gone" });
+          throw drop;
+        }
+        return { kind: "ok" };
+      },
+    };
+    const link = new ShellLink(calls, 5);
+    await settle();
+    await link.request({ op: "board", member: null, project: "demo", session: null, call: { call: "taskAccept", task_id: "T-1" } }, 7);
+    expect(asked).toEqual([7, 7]);
+    link.dispose();
+  });
+});
+
 describe("a board change cut off by a dropped connection", () => {
   afterEach(() => {
     vi.useRealTimers();

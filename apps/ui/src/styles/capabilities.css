@@ -3,7 +3,8 @@
    wins by coming later, only by naming more. Every colour is one of tokens.css's, or a tint
    mixed from one, so a change of theme there is a change here. */
 
-/* A state: a mark and a word in the state's colour. The mark differs by shape, not by colour alone. */
+/* A state: a mark and a word in the state's colour. The mark differs by shape, not by colour alone.
+   The desktop bar's state (desktop.css) is one of these too. */
 .capability-state, .capability-runtime-state, .browser-auth-state {
   --state: var(--muted);
   display: inline-flex;
@@ -175,6 +176,8 @@
 .capability-runtime-means { white-space: pre-wrap; user-select: text; }
 .capability-runtime-pinned { font: 11px/1.6 var(--mono); color: var(--muted); }
 .capability-runtime-note { font-size: 12px; color: var(--muted); }
+/* A name the host wrote: an app, to be found in the system's settings. */
+.capability-runtime-facts code { padding: 0 5px; border: 1px solid var(--line); border-radius: 4px; font: 11px/1.6 var(--mono); color: var(--text); }
 
 /* Which browser signed-in sessions run in, said the same in Settings and beside the CF4 browser:
    plainly where it is the vendor's own, and as a warning (by its mark and its words, not its

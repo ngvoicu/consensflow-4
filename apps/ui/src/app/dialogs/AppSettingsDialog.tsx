@@ -1,4 +1,5 @@
 import { type KeyboardEvent, useEffect, useRef, useState } from "react";
+import type { HostCapabilitiesView } from "../../bindings/HostCapabilitiesView";
 import type { Bridge } from "../../host/bridge";
 import type { HostIdentityInfo } from "../../host/link";
 import { Dialog } from "../parts";
@@ -55,6 +56,7 @@ export function AppSettingsDialog({
   initialSection = "rules",
   onOpenMachineSettings,
   onSaid,
+  onCapabilitiesView,
   onClose,
 }: {
   bridge: Bridge;
@@ -68,6 +70,8 @@ export function AppSettingsDialog({
   initialSection?: SettingsSection | undefined;
   onOpenMachineSettings?: (() => void) | undefined;
   onSaid?: ((words: string) => void) | undefined;
+  /** Told of the host's capabilities each time it answers with them in Capabilities: read, saved, verified or installed. */
+  onCapabilitiesView?: ((view: HostCapabilitiesView) => void) | undefined;
   onClose: () => void;
 }) {
   const [section, setSection] = useState<SettingsSection>(initialSection);
@@ -271,6 +275,7 @@ export function AppSettingsDialog({
             onOpenMachineSettings={openMachineSettings}
             onSaid={onSaid}
             onSaveState={setCapabilitiesSave}
+            onCapabilitiesView={onCapabilitiesView}
           />
         ) : null}
       </div>

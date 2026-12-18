@@ -1,4 +1,6 @@
 import { type CSSProperties, Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
+import type { CapabilityMode } from "../bindings/CapabilityMode";
 import type { DesktopLeaseSnapshot } from "../bindings/DesktopLeaseSnapshot";
 import type { MemberView } from "../bindings/MemberView";
 import type { ProjectView } from "../bindings/ProjectView";
@@ -18,7 +20,16 @@ import { InboxRead, type InboxShown } from "../state/inboxRead";
 import { BoardPage, BoardRailAttention, BoardRailLinks, useApprovalReviews } from "./Board";
 import { ChiefColumn } from "./ChiefColumn";
 import { BoardRailReports } from "./Cooldowns";
-import { DesktopControlBar } from "./desktop";
+import {
+  departDesktop,
+  DesktopControlBar,
+  type DesktopLeaseTold,
+  desktopLeaseTold,
+  desktopReached,
+  desktopTargetLabel,
+  type PriorTargetWarning,
+  showsDesktopControlBar,
+} from "./desktop";
 import { InboxDialog, StackDialog } from "./Dialogs";
 import { AddMachineDialog } from "./dialogs/AddMachineDialog";
 import { MachineSettingsDialog } from "./dialogs/MachineSettingsDialog";
@@ -98,6 +109,37 @@ function useHostCould(state: LinkState, scope: string, capability: string): bool
 }
 
 /**
+ * What stands for the shell's machines until it has told them: Local, on a connection not yet
+ * known. Its `connectionGen` only keys what is read from the host: no desktop control is pinned to it.
+ */
+const MACHINES_NOT_TOLD: MachinesState = {
+  activeMachineId: "local",
+  connectionGen: 1,
+  appVersion: "",
+  minProtocol: PROTOCOL_VERSION,
+  maxProtocol: PROTOCOL_VERSION,
+  machines: [],
+};
+
+/**
+ * The host as desktop control reaches it: a count that is one more each time the host is reached
+ * anew (a machine or a connection come to, events missed, a heartbeat back after it was lost),
+ * and `null` while it is not reached. What the host told on an earlier reach is unconfirmed, and
+ * an answer asked for on one is not taken on the next.
+ */
+function useDesktopReach(state: LinkState, connection: string): number | null {
+  const of = state.kind === "connected" && desktopReached(state) ? `${connection}:${state.since}` : null;
+  const [kept, setKept] = useState({ of, reach: 0 });
+  let next = kept;
+  if (kept.of !== of) {
+    next = { of, reach: kept.reach + 1 };
+    // Adjusted while rendering, as `useHostCould` is: what is returned is already the new one.
+    setKept(next);
+  }
+  return of === null ? null : next.reach;
+}
+
+/**
  * The window: projects sidebar on the left and a resizable, collapsible workspace:
  *   [Counsel (0..3)] | [Chief (always)] | [Board (always)] | [Terminals (closed until clicked)]
  * Columns collapse via CSS `display: none` so mounted terminals never unmount or replay (`#17`).
@@ -117,15 +159,9 @@ export function App({
   updates?: UpdatesApi | undefined;
 }) {
   const state = useLinkState(link);
-  const [machinesState, setMachinesState] = useState<MachinesState>({
-    activeMachineId: "local",
-    connectionGen: 1,
-    appVersion: "",
-    minProtocol: PROTOCOL_VERSION,
-    maxProtocol: PROTOCOL_VERSION,
-    machines: [],
-  });
-  const [switchingMachine, setSwitchingMachine] = useState(false);
+  const [machinesState, setMachinesState] = useState(MACHINES_NOT_TOLD);
+  // Whether the window is leaving the machine it is on, by a switch or by removing it.
+  const [leavingMachine, setLeavingMachine] = useState(false);
   const [stagedUpdateByMachine, setStagedUpdateByMachine] = useState<Record<string, boolean>>({});
   const connectedHost = state.kind === "connected" ? state.host : undefined;
   const activeMachineId = machinesState.activeMachineId;
@@ -142,45 +178,52 @@ export function App({
   const canBrowserUse = useHostCould(state, connection, "browser-use");
   const canComputerUse = useHostCould(state, connection, "computer-use");
   const canHostCapabilities = useHostCould(state, connection, "host-capabilities");
-  const [desktopLease, setDesktopLease] = useState<DesktopLeaseSnapshot | null>(null);
+  const since = state.kind === "connected" ? state.since : null;
+  // The host's Desktop Lease, and the reach it was told on: one from before a drop or a lost heartbeat is unconfirmed.
+  const desktopReach = useDesktopReach(state, connection);
+  // Desktop control goes out pinned to the shell's connection it was pressed on, as to its host
+  // and boot. Where a shell is there (`machines`), none goes out before it has told which
+  // connection that is; a browser's preview has no shell, and no connection to name.
+  const desktopConnection = {
+    connectionGen: machinesState === MACHINES_NOT_TOLD ? undefined : machinesState.connectionGen,
+    requireConnectionGen: machines !== undefined,
+  };
+  const desktopReachNow = useRef(desktopReach);
+  desktopReachNow.current = desktopReach;
+  const [desktopLease, setDesktopLease] = useState<DesktopLeaseTold | null>(null);
   useEffect(() => {
     setDesktopLease(null);
   }, [sessionScope]);
+  const activeHostId = connectedHost?.hostId;
+  const activeBootId = connectedHost?.bootId;
+  /**
+   * Takes a snapshot the host told on the reach it was asked for, or listened for, on: never one
+   * that lands on a later reach or while the host is not reached, never one that does not name
+   * the host and boot the window is on, and never one older than what is held.
+   */
+  const tellDesktopLease = useCallback(
+    (next: DesktopLeaseSnapshot) => {
+      if (desktopReach === null || desktopReach !== desktopReachNow.current || !activeHostId || !activeBootId || next.hostId !== activeHostId || next.bootId !== activeBootId) {
+        return;
+      }
+      setDesktopLease((was) => desktopLeaseTold(was, next, desktopReach));
+    },
+    [desktopReach, activeHostId, activeBootId],
+  );
+  // Asked for on each reach: a connection, events missed, a heartbeat back after it was lost.
   useEffect(() => {
-    const activeHostId = connectedHost?.hostId;
-    const activeBootId = connectedHost?.bootId;
-    const applySnapshot = (next: DesktopLeaseSnapshot) => {
-      if (activeHostId && next.hostId && next.hostId !== activeHostId) {
-        return;
-      }
-      if (activeBootId && next.bootId && next.bootId !== activeBootId) {
-        return;
-      }
-      setDesktopLease((prev) => {
-        if (
-          prev !== null &&
-          prev.hostId === next.hostId &&
-          prev.bootId === next.bootId &&
-          (next.controllerEpoch < prev.controllerEpoch ||
-            (next.controllerEpoch === prev.controllerEpoch && next.stateRevision < prev.stateRevision))
-        ) {
-          return prev;
-        }
-        return next;
-      });
-    };
     const off = link.onEvent((event) => {
       if (event.event === "desktopLeaseChanged") {
-        applySnapshot(event.snapshot);
+        tellDesktopLease(event.snapshot);
       }
     });
     let live = true;
-    if (state.kind === "connected" && canComputerUse) {
+    if (desktopReach !== null && canComputerUse) {
       void link
         .request({ op: "desktopLeaseStatus" })
         .then((answer) => {
           if (live && answer.kind === "desktopLeaseStatus") {
-            applySnapshot(answer.snapshot);
+            tellDesktopLease(answer.snapshot);
           }
         })
         .catch(() => undefined);
@@ -189,14 +232,47 @@ export function App({
       live = false;
       off();
     };
-  }, [link, sessionScope, state.kind, canComputerUse, connectedHost?.hostId, connectedHost?.bootId]);
-  const since = state.kind === "connected" ? state.since : null;
+  }, [link, sessionScope, desktopReach, canComputerUse, tellDesktopLease]);
+  // What Computer Use is set to on this host: ConsensFlow puts the desktop bar there to arm from.
+  // Read once the host is reached. Settings tells of each answer the host gives it there after.
+  const [computerUse, setComputerUse] = useState<CapabilityMode | null>(null);
+  useEffect(() => {
+    setComputerUse(null);
+  }, [sessionScope]);
+  useEffect(() => {
+    if (since === null || !canComputerUse || !canHostCapabilities) {
+      return;
+    }
+    let live = true;
+    void link
+      .request({ op: "hostCapabilitiesGet" })
+      .then((answer) => {
+        if (live && answer.kind === "hostCapabilities") {
+          setComputerUse(answer.view.settings.computerUse);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [link, sessionScope, since, canComputerUse, canHostCapabilities]);
+  // Machines left with desktop control live on them. Kept on the machine come to, until dismissed.
+  const [priorTargets, setPriorTargets] = useState<PriorTargetWarning[]>([]);
+  const priorTargetIds = useRef(0);
+  // The desktop this window is on, as it is at a press: a machine may be left from a dialog drawn earlier.
+  const desktopHere = useRef({ connection: desktopConnection, snapshot: desktopLease?.snapshot ?? null, target: "", tell: tellDesktopLease });
+  desktopHere.current = {
+    connection: desktopConnection,
+    snapshot: desktopLease?.snapshot ?? null,
+    target: desktopTargetLabel(isRemote, activeMachineLabel, desktopLease?.snapshot.sessionLabel),
+    tell: tellDesktopLease,
+  };
   const { projects, problem: projectsProblem } = useProjects(link, since, sessionScope);
   const [project, setProject] = useState<string | null>(null);
   const { board: loadedBoard, problem: boardProblem, refresh } = useBoard(link, project, since, sessionScope);
   // A project selection renders once before the previous watch is cleared.
   const board = loadedBoard?.project.slug === project ? loadedBoard : null;
-  const approvals = useApprovalReviews(link, sessionScope, state, board, switchingMachine || boardProblem !== null);
+  const approvals = useApprovalReviews(link, sessionScope, state, board, leavingMachine || boardProblem !== null);
   // Shown worker terminals per project: persists across project switching.
   const [shownIn, setShownIn] = useState<Record<string, string[]>>({});
   const [reveal, setReveal] = useState<{ member: string; task: string | null; n: number } | null>(null);
@@ -296,6 +372,12 @@ export function App({
   const updateDot = updates ? updateBadge(updateSnapshot) : null;
   const showBanners = Boolean(updates && updateSnapshot && showsUpdatesBanners(updateSnapshot, dismissedUpdate));
   const hostLine = state.kind === "noHost" || state.kind === "connecting" || Boolean(state.health && state.health.status !== "connected");
+  const desktopBar = showsDesktopControlBar({
+    supported: canComputerUse,
+    computerUseConsensFlow: computerUse === "consensflow",
+    snapshot: desktopLease?.snapshot ?? null,
+    priorTargets,
+  });
   const inboxItems = activeInboxItems(projects, board, state.kind === "connected");
   // Archived projects stay folded under their count until asked for, anew on each host.
   const [archivedOpen, setArchivedOpen] = useState(false);
@@ -350,7 +432,8 @@ export function App({
       const next = await machines.list();
       setMachinesState(next);
     } catch {
-      // Non-fatal: switcher keeps Local until registry loads.
+      // Non-fatal: the switcher keeps Local until the registry loads. The connection stays not
+      // told, so desktop control stays withheld: none is pinned to a guess.
     }
   }, [machines]);
 
@@ -374,18 +457,48 @@ export function App({
     setInboxShown(null);
   };
 
-  const selectMachine = async (machineId: string) => {
-    if (!machines) return;
-    setSwitchingMachine(true);
+  /**
+   * Leaves the machine the window is on, by `leave`: a switch to another, or its own removal.
+   * Rejects, with the window still on the machine, where `leave` does.
+   *
+   * Desktop control live on the machine is stopped first, while the link still leads to it. One
+   * Stop, pinned to that host and boot and to the connection being left, and never sent again, so
+   * nothing of it can land on the machine the window comes to. From before the Stop goes out the
+   * machine's supervision is not renewed: a Stop not answered yet is never outlasted by a Renew
+   * sent after it.
+   */
+  const leaveMachine = async (leave: () => Promise<MachinesState>) => {
+    // Drawn before anything is sent, wherever this is called from: the desktop bar's renewing ends with it.
+    flushSync(() => setLeavingMachine(true));
     try {
-      const next = await machines.select(machineId);
+      const { connection, snapshot, target, tell } = desktopHere.current;
+      const departure = await departDesktop(link, snapshot, desktopReached(link.state()), connection);
+      if (departure?.first.snapshot) {
+        tell(departure.first.snapshot);
+      }
+      const next = await leave();
+      if (departure) {
+        const id = ++priorTargetIds.current;
+        setPriorTargets((list) => [...list, { id, target, result: departure.first }]);
+        // An answer that comes after the machine is left only changes what is said of it.
+        void departure.late?.then((result) => setPriorTargets((list) => list.map((one) => (one.id === id ? { ...one, result } : one))));
+      }
+      // Nothing that was the machine's is kept to act on where the window now is.
       resetSessionView();
+      setDesktopLease(null);
       setMachinesState(next);
       link.retryNow?.();
+    } finally {
+      setLeavingMachine(false);
+    }
+  };
+
+  const selectMachine = async (machineId: string) => {
+    if (!machines) return;
+    try {
+      await leaveMachine(() => machines.select(machineId));
     } catch (err) {
       setSaid(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSwitchingMachine(false);
     }
   };
 
@@ -650,7 +763,7 @@ export function App({
             linkState={state}
             appVersion={machinesState.appVersion}
             stagedUpdate={Boolean(stagedUpdateByMachine[activeMachineId])}
-            switching={switchingMachine}
+            switching={leavingMachine}
             onSelect={(id) => void selectMachine(id)}
             onAddMachine={() => setDialog({ kind: "addMachine" })}
             onOpenSettings={() => setDialog({ kind: "machineSettings" })}
@@ -709,21 +822,27 @@ export function App({
         </button>
       </header>
 
-      <DesktopControlBar
-        bridge={link}
-        hostId={connectedHost?.hostId ?? latched.hostId}
-        bootId={connectedHost?.bootId ?? latched.bootId}
-        hostLabel={activeMachineLabel}
-        isRemote={isRemote}
-        connected={state.kind === "connected"}
-        supported={canComputerUse}
-        snapshot={desktopLease}
-        onSnapshot={setDesktopLease}
-        onSaid={setSaid}
-      />
-
-      {hostLine || showBanners || inboxItems.length > 0 ? (
+      {desktopBar || hostLine || showBanners || inboxItems.length > 0 ? (
         <div className="shell-banners">
+          {/* First in the stack: its Stop keeps its place whatever else is said here. */}
+          <DesktopControlBar
+            bridge={link}
+            hostId={connectedHost?.hostId ?? latched.hostId}
+            bootId={connectedHost?.bootId ?? latched.bootId}
+            {...desktopConnection}
+            hostLabel={activeMachineLabel}
+            isRemote={isRemote}
+            connected={desktopReach !== null}
+            supported={canComputerUse}
+            leaving={leavingMachine}
+            computerUseConsensFlow={computerUse === "consensflow"}
+            snapshot={desktopLease?.snapshot ?? null}
+            confirmed={desktopLease !== null && desktopLease.reach === desktopReach}
+            priorTargets={priorTargets}
+            onDismissPriorTarget={(id) => setPriorTargets((list) => list.filter((one) => one.id !== id))}
+            onSnapshot={tellDesktopLease}
+            onSaid={setSaid}
+          />
           {state.kind === "noHost" ? (
             <p className="host-down" role="alert">
               <strong>
@@ -1081,12 +1200,8 @@ export function App({
               link.retryNow?.();
             }
           }}
-          onRemoved={() => {
-            resetSessionView();
-            void refreshMachines().then(() => {
-              link.retryNow?.();
-            });
-          }}
+          // The machine removed is the one the window is on: removing it leaves it, as a switch does.
+          onRemove={(machineId) => leaveMachine(() => machines.remove(machineId))}
           onPauseReconnect={() => link.pauseReconnect?.()}
           onResumeReconnect={() => link.resumeReconnect?.()}
           onClose={closeDialog}
@@ -1157,6 +1272,8 @@ export function App({
           initialSection={dialog.section}
           onOpenMachineSettings={machines ? () => setDialog({ kind: "machineSettings" }) : undefined}
           onSaid={setSaid}
+          // A save here may be of Computer Use: the desktop bar goes by what the host answered, at once.
+          onCapabilitiesView={(view) => setComputerUse(view.settings.computerUse)}
           onClose={() => {
             setDialog(null);
             refresh();
