@@ -193,13 +193,17 @@ For the Chief, a lead, and for you
   cf4 spec resume <slug>              its held tasks start once their needs are met and no
                                       other linked spec is paused; cancelled work stays so
   cf4 spec status <slug> <active|paused|completed|archived>
-  cf4 spec accept <slug> <n> [--undo|--unaccept]
-                                      accept criterion n explicitly (--undo withdraws it);
+  cf4 spec accept <slug> <n[,n...]> [--undo|--unaccept]
+                                      accept criteria explicitly (--undo withdraws them);
                                       finishing a task never accepts one
-  cf4 spec link-task <slug> <T-n>     link a task (a paused spec holds it); unlink-task
-                                      takes it off
-  cf4 spec link-memory <slug> <M-n>   link a CF4 Memory decision or evidence; unlink-memory
-                                      takes it off
+  cf4 spec link-task <slug> <T-n[,T-n...]>
+                                      link tasks (a paused spec holds them); unlink-task
+                                      takes them off
+  cf4 spec link-memory <slug> <M-n[,M-n...]>
+                                      link CF4 Memory decisions or evidence; unlink-memory
+                                      takes them off. A list is applied in order and stops
+                                      at the first refusal, saying what was applied. Each
+                                      change prints a two-line summary; spec get shows all
   cf4 spec export [<slug>] [--out <dir>]
                                       one spec, or all, as portable Markdown: printed, or
                                       written under <dir> once every path in it is checked;
@@ -451,6 +455,11 @@ pub enum Command {
         from: PathBuf,
         collision: SpecImportCollisionPolicy,
         slugs: Vec<String>,
+    },
+    /// `cf4 spec accept|link-task|unlink-task|link-memory|unlink-memory <slug> <a,b,...>` with two
+    /// or more items: one call each, sent in turn, stopping at the first that fails.
+    SpecBatch {
+        calls: Vec<BoardCall>,
     },
     Call(BoardCall),
 }
@@ -1191,6 +1200,17 @@ fn desktop_commands() -> String {
 /// The spec a `cf4 spec` command names after its verb.
 fn spec_slug(words: &[String]) -> Result<String, String> {
     specs_cmd::slug_of(one(words, 2, "the spec's slug")?)
+}
+
+/// One spec call per item of a list ([`specs_cmd::list_of`] reads at least one): a single one as
+/// it always was, more as a batch sent in turn.
+fn spec_calls<T>(items: Vec<T>, call: impl Fn(T) -> BoardCall) -> Command {
+    let mut calls: Vec<BoardCall> = items.into_iter().map(call).collect();
+    if calls.len() == 1 {
+        Command::Call(calls.remove(0))
+    } else {
+        Command::SpecBatch { calls }
+    }
 }
 
 /// Each of a repeatable option's values read by `read`; `None` when it was not given at all.
@@ -2107,27 +2127,36 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             let undo = line.switch("--undo");
             let unaccept = line.switch("--unaccept");
             let slug = spec_slug(&all)?;
-            let seq = specs_cmd::seq_of(one(&all, 3, "the criterion's number")?)?;
-            Command::Call(BoardCall::NativeSpecCriterionAccept { slug, seq, accepted: !(undo || unaccept) })
+            let seqs = specs_cmd::seqs_of(one(&all, 3, "the criterion's number")?)?;
+            let accepted = !(undo || unaccept);
+            spec_calls(seqs, |seq| BoardCall::NativeSpecCriterionAccept { slug: slug.clone(), seq, accepted })
         }
         ["spec", "link-task" | "unlink-task"] => {
             no_more_of_a_spec(&all, 4, &written)?;
             let slug = spec_slug(&all)?;
-            let task_id = specs_cmd::task_id_of(one(&all, 3, "which task (T-<n>)")?)?;
-            Command::Call(if verb[1] == "link-task" {
-                BoardCall::NativeSpecLinkTask { slug, task_id }
-            } else {
-                BoardCall::NativeSpecUnlinkTask { slug, task_id }
+            let task_ids = specs_cmd::list_of(one(&all, 3, "which task (T-<n>)")?, specs_cmd::task_id_of)?;
+            let link = verb[1] == "link-task";
+            spec_calls(task_ids, |task_id| {
+                let slug = slug.clone();
+                if link {
+                    BoardCall::NativeSpecLinkTask { slug, task_id }
+                } else {
+                    BoardCall::NativeSpecUnlinkTask { slug, task_id }
+                }
             })
         }
         ["spec", "link-memory" | "unlink-memory"] => {
             no_more_of_a_spec(&all, 4, &written)?;
             let slug = spec_slug(&all)?;
-            let handle = specs_cmd::memory_handle_of(one(&all, 3, "which memory entry (M-<n>)")?)?;
-            Command::Call(if verb[1] == "link-memory" {
-                BoardCall::NativeSpecLinkMemory { slug, handle }
-            } else {
-                BoardCall::NativeSpecUnlinkMemory { slug, handle }
+            let handles = specs_cmd::list_of(one(&all, 3, "which memory entry (M-<n>)")?, specs_cmd::memory_handle_of)?;
+            let link = verb[1] == "link-memory";
+            spec_calls(handles, |handle| {
+                let slug = slug.clone();
+                if link {
+                    BoardCall::NativeSpecLinkMemory { slug, handle }
+                } else {
+                    BoardCall::NativeSpecUnlinkMemory { slug, handle }
+                }
             })
         }
         ["spec", "export"] => {
@@ -4020,6 +4049,44 @@ mod tests {
             let named = usage.contains(&written)
                 || verb.cli_verb[1].starts_with("unlink-") && usage.contains(&verb.cli_verb[1].to_owned());
             assert!(named, "USAGE lacks {written}");
+        }
+    }
+
+    /// `T-1819`: `accept`, `link-task`, `unlink-task`, `link-memory` and `unlink-memory` take a list
+    /// `a,b,…`: read whole, each item once in its first place; one item is the call it always was,
+    /// more a batch of them in order. A list that does not read whole is refused, unsent.
+    #[test]
+    fn spec_lists_read_whole_into_one_call_or_a_batch_in_order() {
+        let batch = |line: &[&str]| match parsed(line).unwrap().command {
+            Command::SpecBatch { calls } => calls,
+            other => panic!("{line:?}: {other:?}"),
+        };
+        let slug = || "s".to_owned();
+        let accept = |seq, accepted| BoardCall::NativeSpecCriterionAccept { slug: slug(), seq, accepted };
+        assert_eq!(batch(&["spec", "accept", "s", "1,2,3"]), [accept(1, true), accept(2, true), accept(3, true)]);
+        assert_eq!(batch(&["spec", "accept", "s", "3, 1,3", "--undo"]), [accept(3, false), accept(1, false)]);
+        assert_eq!(call(&["spec", "accept", "s", "2,2"]), accept(2, true), "one item, once: the call as ever");
+        let task = |id: &str| BoardCall::NativeSpecLinkTask { slug: slug(), task_id: id.to_owned() };
+        assert_eq!(batch(&["spec", "link-task", "s", "t-1,T-2,1"]), [task("T-1"), task("T-2")]);
+        let untask = |id: &str| BoardCall::NativeSpecUnlinkTask { slug: slug(), task_id: id.to_owned() };
+        assert_eq!(batch(&["spec", "unlink-task", "s", "T-2,T-1"]), [untask("T-2"), untask("T-1")]);
+        let memory = |handle: &str| BoardCall::NativeSpecLinkMemory { slug: slug(), handle: handle.to_owned() };
+        assert_eq!(batch(&["spec", "link-memory", "s", "M-1,m-2"]), [memory("M-1"), memory("M-2")]);
+        let unmemory = |handle: &str| BoardCall::NativeSpecUnlinkMemory { slug: slug(), handle: handle.to_owned() };
+        assert_eq!(batch(&["spec", "unlink-memory", "s", "M-2,M-1", "--json"]), [unmemory("M-2"), unmemory("M-1")]);
+        assert!(parsed(&["spec", "link-memory", "s", "M-1,M-2", "--json"]).unwrap().json);
+
+        for (line, says) in [
+            (&["spec", "accept", "s", "1,,2"][..], "none of them empty"),
+            (&["spec", "accept", "s", ","], "none of them empty"),
+            (&["spec", "accept", "s", "1,0"], "positive integer"),
+            (&["spec", "link-task", "s", "T-1,PRIVATE_CANARY"], "like T-12"),
+            (&["spec", "unlink-task", "s", "T-1,"], "none of them empty"),
+            (&["spec", "link-memory", "s", "M-1,T-2"], "like M-3"),
+            (&["spec", "unlink-memory", "s", "PRIVATE_CANARY,M-1"], "like M-3"),
+        ] {
+            let why = parsed(line).unwrap_err();
+            assert!(why.contains(says) && !why.contains("PRIVATE_CANARY"), "{line:?}: {why}");
         }
     }
 

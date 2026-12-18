@@ -7,8 +7,10 @@
 //! reason. Criteria arrive unaccepted, and no Board task or CF4 Memory travels with a spec.
 //!
 //! How a spec file reads:
-//! - Frontmatter `id`, `title`, `status` and `priority`; a root `registry.md` table fills in what
-//!   it leaves out. The title falls back to the first `# Heading`, then the registry, then the slug.
+//! - Frontmatter `id`, `title`, `status`, `priority`, `created` and `updated`; a root `registry.md`
+//!   table fills in what it leaves out but `created`. The title falls back to the first
+//!   `# Heading`, then the registry, then the slug. A time is a date (its midnight in UTC) or an
+//!   RFC 3339 time; either one alone stands for both, and with neither the spec is dated now.
 //! - `## Objective` or `## Overview`: its first paragraph is the objective; the rest opens the body.
 //! - `## Milestones` in the portable form (`- **Title** (id) [status]: summary`) gives milestones;
 //!   without it, Specmint `## Phase N: Title [status]` headings (or `### Phase` headings under
@@ -32,6 +34,7 @@ use cf_proto::{
 };
 
 use super::{refused, require_spec_importer, Board, BoardError, Caller, BLIND_SPEC_DENIED};
+use crate::history::utc_ms;
 
 /// Deepest folder level read below the source root.
 pub const MAX_IMPORT_DEPTH: usize = 6;
@@ -144,6 +147,8 @@ pub(super) struct ImportedSpec {
     pub body_md: String,
     pub milestones: Vec<SpecMilestoneView>,
     pub criteria: Vec<SpecCriterionInputRow>,
+    pub created_at_ms: Option<u64>,
+    pub updated_at_ms: Option<u64>,
     pub related_files: Vec<String>,
     pub source_path: String,
     pub warnings: Vec<String>,
@@ -186,6 +191,7 @@ struct RegistryRow {
     title: Option<String>,
     status: Option<String>,
     priority: Option<String>,
+    updated: Option<String>,
 }
 
 /// Reads `source` as specs. Files are admitted by path, kind, size and the source's limits;
@@ -365,6 +371,7 @@ fn parse_registry(text: &str) -> HashMap<String, RegistryRow> {
                     "title" | "name" => "title",
                     "status" => "status",
                     "priority" => "priority",
+                    "updated" => "updated",
                     _ => continue,
                 };
                 found.entry(key).or_insert(index);
@@ -385,6 +392,7 @@ fn parse_registry(text: &str) -> HashMap<String, RegistryRow> {
             title: cell("title").map(str::to_owned),
             status: cell("status").map(str::to_owned),
             priority: cell("priority").map(str::to_owned),
+            updated: cell("updated").map(str::to_owned),
         };
         rows.entry(slug).or_insert(row);
     }
@@ -904,6 +912,17 @@ fn parse_spec(
             NativeSpecStatus::Active
         }
     };
+    let mut time = |key: &str, value: Option<&str>| {
+        let value = value?;
+        let at_ms = utc_ms(value);
+        if at_ms.is_none() {
+            warnings.push(format!("{key} {value:?} is not a date or an RFC 3339 time: left out"));
+        }
+        at_ms
+    };
+    let created_at_ms = time("created", field("created"));
+    let updated_at_ms = time("updated", field("updated"))
+        .or_else(|| time("registry.md's Updated", registry.and_then(|row| row.updated.as_deref())));
     let priority_word = field("priority").map(str::to_owned).or_else(|| registry.and_then(|row| row.priority.clone()));
     let priority = match priority_word.as_deref().map(str::to_ascii_lowercase).as_deref() {
         Some("high") => NativeSpecPriority::High,
@@ -994,6 +1013,8 @@ fn parse_spec(
         body_md,
         milestones: if listed_milestones.is_empty() { phase_milestones } else { listed_milestones },
         criteria: criteria.rows,
+        created_at_ms,
+        updated_at_ms,
         related_files: related.iter().map(|(path, _)| (*path).to_owned()).collect(),
         source_path: source_path.to_owned(),
         warnings,
@@ -1395,6 +1416,8 @@ impl Board {
                     body_md: &spec.body_md,
                     milestones_json,
                     criteria: &spec.criteria,
+                    created_at_ms: spec.created_at_ms,
+                    updated_at_ms: spec.updated_at_ms,
                     now_ms: self.now(),
                 };
                 result.warnings.extend(spec.warnings.iter().map(|warning| format!("{}: {warning}", spec.slug)));
@@ -1475,6 +1498,11 @@ mod tests {
         assert_eq!(auth.title, "Auth: \"tokens\" é");
         assert_eq!(auth.status, NativeSpecStatus::Active, "frontmatter wins over the registry");
         assert_eq!(auth.priority, NativeSpecPriority::High);
+        assert_eq!(
+            (auth.created_at_ms, auth.updated_at_ms),
+            (utc_ms("2026-12-01"), None),
+            "the registry has no Updated"
+        );
         assert_eq!(auth.objective, "Rotate tokens\nsafely.");
         assert_eq!(auth.related_files, ["auth/archive/old.md", "auth/notes.md"]);
         assert_eq!(auth.source_path, "auth/SPEC.md");

@@ -282,27 +282,27 @@ pub fn commands_for_capabilities(
             },
             Command {
                 op: "spec_accept",
-                cli: "cf4 spec accept <slug> <n> [--undo]",
+                cli: "cf4 spec accept <slug> <n[,n...]> [--undo]",
                 what: "Accept/withdraw a criterion (task finish never accepts).",
             },
             Command {
                 op: "spec_link_task",
-                cli: "cf4 spec link-task <slug> <T-n>",
+                cli: "cf4 spec link-task <slug> <T-n[,T-n...]>",
                 what: "Link a task to a spec (a paused spec holds it).",
             },
             Command {
                 op: "spec_unlink_task",
-                cli: "cf4 spec unlink-task <slug> <T-n>",
+                cli: "cf4 spec unlink-task <slug> <T-n[,T-n...]>",
                 what: "Unlink a task from a spec.",
             },
             Command {
                 op: "spec_link_memory",
-                cli: "cf4 spec link-memory <slug> <M-n>",
+                cli: "cf4 spec link-memory <slug> <M-n[,M-n...]>",
                 what: "Link a CF4 Memory entry to a spec.",
             },
             Command {
                 op: "spec_unlink_memory",
-                cli: "cf4 spec unlink-memory <slug> <M-n>",
+                cli: "cf4 spec unlink-memory <slug> <M-n[,M-n...]>",
                 what: "Unlink a CF4 Memory entry from a spec.",
             },
             Command {

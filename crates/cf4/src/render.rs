@@ -1457,6 +1457,10 @@ fn reply_at(
                 message.to
             )
         }
+        // A spec changed: what changed and its progress, in two lines; `spec get` shows it whole.
+        (call, BoardReply::NativeSpec { spec }) if !matches!(call, BoardCall::NativeSpecGet { .. }) => {
+            crate::specs_cmd::render_spec_change(std::slice::from_ref(call), spec)
+        }
         _ => render(channel, Reader::of(caller_role, channel), !changes_a_task(call), reply, now_ms),
     };
     // A Counsel's draft, first written or written again: how it is changed while it waits.
@@ -3737,6 +3741,60 @@ mod tests {
         let person = reply_at(Channel::Cli, None, &call, &reply, 0);
         assert!(person.ends_with("Checked by chief: ran it\n"), "{person}");
         assert!(!person.contains("was told"), "{person}");
+    }
+
+    /// `T-1819`: every call that changes a spec is answered in two lines, on the command line and
+    /// over MCP, for the person and the Chief alike; `spec get` alone shows the spec whole.
+    #[test]
+    fn a_spec_change_is_two_lines_and_only_a_get_shows_the_spec_whole() {
+        use cf_proto::{NativeSpecPriority, NativeSpecStatus, NativeSpecView, SpecProgressView};
+        let spec = NativeSpecView {
+            slug: "s".to_owned(),
+            title: "Spec".to_owned(),
+            status: NativeSpecStatus::Active,
+            priority: NativeSpecPriority::Low,
+            objective: "OBJECTIVE".to_owned(),
+            body_md: "BODY_MD of many kilobytes".to_owned(),
+            milestones: Vec::new(),
+            criteria: Vec::new(),
+            linked_tasks: Vec::new(),
+            linked_memory: Vec::new(),
+            progress: SpecProgressView { criteria_total: 2, criteria_accepted: 1, ..SpecProgressView::default() },
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            blind_projected: false,
+        };
+        let reply = BoardReply::NativeSpec { spec };
+        let slug = || "s".to_owned();
+        let changes = [
+            BoardCall::NativeSpecUpdate {
+                slug: slug(),
+                title: None,
+                priority: None,
+                objective: Some("OBJECTIVE".to_owned()),
+                body_md: None,
+                milestones: None,
+                criteria: None,
+                recheck_seqs: Vec::new(),
+            },
+            BoardCall::NativeSpecSetStatus { slug: slug(), status: NativeSpecStatus::Archived },
+            BoardCall::NativeSpecCriterionAccept { slug: slug(), seq: 2, accepted: true },
+            BoardCall::NativeSpecLinkTask { slug: slug(), task_id: "T-3".to_owned() },
+            BoardCall::NativeSpecUnlinkMemory { slug: slug(), handle: "M-4".to_owned() },
+        ];
+        for channel in [Channel::Cli, Channel::Mcp] {
+            for role in [None, Some(MemberRole::Chief)] {
+                for call in &changes {
+                    let said = reply_at(channel, role, call, &reply, 0);
+                    assert_eq!(said.lines().count(), 2, "{channel:?} {call:?}: {said}");
+                    assert!(said.starts_with("s [active · low] — "), "{said}");
+                    assert!(said.ends_with("\nProgress: 1/2 criteria accepted · 0/0 tasks finished\n"), "{said}");
+                    assert!(!said.contains("BODY_MD") && !said.contains("OBJECTIVE"), "{said}");
+                }
+                let got = reply_at(channel, role, &BoardCall::NativeSpecGet { slug: slug() }, &reply, 0);
+                assert!(got.starts_with("s — Spec [active · low]\n") && got.contains("Body:\nBODY_MD"), "{got}");
+            }
+        }
     }
 
     #[test]

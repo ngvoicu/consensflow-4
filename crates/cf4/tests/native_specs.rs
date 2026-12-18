@@ -104,6 +104,12 @@ async fn every_spec_subcommand_runs_against_a_real_host() {
         "## Design\n\n```mermaid\ngraph TD; A-->B\n```\n",
     )
     .await;
+    // `T-1819`: a change says what it did and the progress in two lines; `spec get` shows it all.
+    assert_eq!(
+        created,
+        "native-specs [active · high] — created\nProgress: 0/2 criteria accepted · 0/0 tasks finished\n"
+    );
+    let created = ok(&host, &slug, person, &["spec", "get", "native-specs"], "").await;
     for says in [
         "native-specs — Native Specs [active · high]\n",
         "Objective: Host-stored specs\n",
@@ -118,6 +124,11 @@ async fn every_spec_subcommand_runs_against_a_real_host() {
     let other =
         ok(&host, &slug, person, &["spec", "create", "export-guard", "--title", "Guard", "--file", "body.md"], "")
             .await;
+    assert!(
+        other.starts_with("export-guard [active · medium] — created\n") && !other.contains("Second body"),
+        "{other}"
+    );
+    let other = ok(&host, &slug, person, &["spec", "get", "export-guard"], "").await;
     assert!(other.contains("export-guard — Guard [active · medium]") && other.contains("Second body"), "{other}");
     let (code, _, err) = cf4(&host, &slug, person, &["spec", "create", "native-specs", "--title", "Again"], "").await;
     assert!(code != 0 && err.starts_with("cf4: "), "{code} {err}");
@@ -132,7 +143,17 @@ async fn every_spec_subcommand_runs_against_a_real_host() {
 
     // Acceptance is explicit; a changed criterion is flagged, an unchanged accepted one kept.
     let accepted = ok(&host, &slug, person, &["spec", "accept", "native-specs", "2"], "").await;
-    assert!(accepted.contains("  [x] (2) Ratio 3:1 holds  (accepted"), "{accepted}");
+    assert_eq!(
+        accepted,
+        "native-specs [active · high] — accepted criterion (2)\nProgress: 1/2 criteria accepted · 0/0 tasks finished\n"
+    );
+    // With `--json`, a change is its whole reply, as ever.
+    let as_json: Value =
+        serde_json::from_str(&ok(&host, &slug, person, &["spec", "accept", "native-specs", "2", "--json"], "").await)
+            .unwrap();
+    assert_eq!(as_json["reply"], "nativeSpec");
+    assert_eq!(as_json["spec"]["criteria"][1]["accepted"], true);
+    assert!(as_json["spec"]["bodyMd"].as_str().unwrap().contains("mermaid"), "{as_json}");
     let updated = ok(
         &host,
         &slug,
@@ -151,6 +172,11 @@ async fn every_spec_subcommand_runs_against_a_real_host() {
         "",
     )
     .await;
+    assert_eq!(
+        updated,
+        "native-specs [active · high] — updated\nProgress: 1/3 criteria accepted, 1 to recheck · 0/0 tasks finished\n"
+    );
+    let updated = ok(&host, &slug, person, &["spec", "get", "native-specs"], "").await;
     for says in [
         "  [ ] (1) Isolated per project and folder  [recheck]\n",
         "  [x] (2) Ratio 3:1 holds  (accepted",
@@ -158,14 +184,22 @@ async fn every_spec_subcommand_runs_against_a_real_host() {
     ] {
         assert!(updated.contains(says), "missing {says:?} in:\n{updated}");
     }
-    let rechecked = ok(&host, &slug, person, &["spec", "update", "native-specs", "--recheck", "2"], "").await;
+    ok(&host, &slug, person, &["spec", "update", "native-specs", "--recheck", "2"], "").await;
+    let rechecked = ok(&host, &slug, person, &["spec", "get", "native-specs"], "").await;
     assert!(rechecked.contains("  [ ] (2) Ratio 3:1 holds  [recheck]  (accepted"), "{rechecked}");
     let undone = ok(&host, &slug, person, &["spec", "accept", "native-specs", "2", "--undo"], "").await;
+    assert!(undone.starts_with("native-specs [active · high] — withdrew criterion (2)\n"), "{undone}");
+    let undone = ok(&host, &slug, person, &["spec", "get", "native-specs"], "").await;
     assert!(undone.contains("  [ ] (2) Ratio 3:1 holds\n"), "{undone}");
 
     // Linked tasks and memory show in the spec, and go when unlinked.
     ok(&host, &slug, person, &["task", "new", "Build the guard", "--brief", "Hold paused work"], "").await;
     let linked = ok(&host, &slug, person, &["spec", "link-task", "native-specs", "t-1"], "").await;
+    assert_eq!(
+        linked,
+        "native-specs [active · high] — linked T-1\nProgress: 0/3 criteria accepted, 1 to recheck · 0/1 tasks finished, 1 active\n"
+    );
+    let linked = ok(&host, &slug, person, &["spec", "get", "native-specs"], "").await;
     assert!(linked.contains("Linked tasks:\n  T-1  backlog  Build the guard"), "{linked}");
     let chief = host.live_grant(&slug, "chief", None).await;
     let chief_env = [("CF4_MEMBER", chief.as_str()), ("CF4_ROLE", "chief")];
@@ -178,18 +212,23 @@ async fn every_spec_subcommand_runs_against_a_real_host() {
     )
     .await;
     let remembered = ok(&host, &slug, person, &["spec", "link-memory", "native-specs", "M-1"], "").await;
+    assert!(remembered.starts_with("native-specs [active · high] — linked M-1\n"), "{remembered}");
+    let remembered = ok(&host, &slug, person, &["spec", "get", "native-specs"], "").await;
     assert!(remembered.contains("Linked memory:\n  M-1  decision/choice"), "{remembered}");
     let unlinked = ok(&host, &slug, person, &["spec", "unlink-task", "native-specs", "T-1"], "").await;
-    assert!(!unlinked.contains("Linked tasks:"), "{unlinked}");
+    assert!(unlinked.starts_with("native-specs [active · high] — unlinked T-1\n"), "{unlinked}");
     let forgotten = ok(&host, &slug, person, &["spec", "unlink-memory", "native-specs", "M-1"], "").await;
-    assert!(!forgotten.contains("Linked memory:"), "{forgotten}");
+    assert!(forgotten.starts_with("native-specs [active · high] — unlinked M-1\n"), "{forgotten}");
+    let forgotten = ok(&host, &slug, person, &["spec", "get", "native-specs"], "").await;
+    assert!(!forgotten.contains("Linked tasks:") && !forgotten.contains("Linked memory:"), "{forgotten}");
 
     // Pause, resume, and any status.
     let paused = ok(&host, &slug, person, &["spec", "pause", "native-specs"], "").await;
-    assert!(paused.starts_with("native-specs — Native Specs [paused · high]"), "{paused}");
+    assert!(paused.starts_with("native-specs [paused · high] — paused\nProgress: "), "{paused}");
     let resumed = ok(&host, &slug, person, &["spec", "resume", "native-specs"], "").await;
-    assert!(resumed.starts_with("native-specs — Native Specs [active · high]"), "{resumed}");
-    ok(&host, &slug, person, &["spec", "status", "export-guard", "completed"], "").await;
+    assert!(resumed.starts_with("native-specs [active · high] — resumed\nProgress: "), "{resumed}");
+    let completed = ok(&host, &slug, person, &["spec", "status", "export-guard", "completed"], "").await;
+    assert!(completed.starts_with("export-guard [completed · medium] — status completed\n"), "{completed}");
     let completed = ok(&host, &slug, person, &["spec", "list", "--status", "completed"], "").await;
     assert!(
         completed.starts_with("export-guard  [completed · medium]") && !completed.contains("native-specs"),
@@ -333,9 +372,17 @@ async fn the_spec_tools_over_a_real_mcp_server_are_each_roles_own() {
     assert_eq!(spec_tools(&answers[0]), expected);
     let text = |answer: &Value| answer["result"]["content"][0]["text"].as_str().unwrap().to_owned();
     assert_eq!(answers[1]["result"]["isError"], false, "{}", answers[1]);
-    assert!(text(&answers[1]).starts_with("mcp-spec — Over MCP [active · medium]"), "{}", text(&answers[1]));
-    assert!(text(&answers[2]).contains("  [x] (1) Reads back  (accepted"), "{}", text(&answers[2]));
-    assert!(text(&answers[3]).contains("  [x] (1) Reads back"), "{}", text(&answers[3]));
+    // `T-1819`: over MCP too, a change is two lines and `spec_get` the whole spec.
+    assert_eq!(
+        text(&answers[1]),
+        "mcp-spec [active · medium] — created\nProgress: 0/1 criteria accepted · 0/0 tasks finished\n"
+    );
+    assert_eq!(
+        text(&answers[2]),
+        "mcp-spec [active · medium] — accepted criterion (1)\nProgress: 1/1 criteria accepted · 0/0 tasks finished\n"
+    );
+    assert!(text(&answers[3]).starts_with("mcp-spec — Over MCP [active · medium]\n"), "{}", text(&answers[3]));
+    assert!(text(&answers[3]).contains("  [x] (1) Reads back  (accepted"), "{}", text(&answers[3]));
     // A bad argument is refused before the host is asked, and its value is never repeated.
     assert_eq!(answers[4]["result"]["isError"], true);
     assert_eq!(answers[4]["result"]["_meta"]["errorCode"], "INVALID_ARGUMENT");
@@ -379,6 +426,117 @@ async fn the_spec_tools_over_a_real_mcp_server_are_each_roles_own() {
     assert_eq!(answers[2]["result"]["_meta"]["errorCode"], "UNKNOWN_TOOL");
     let (_, listed, _) = cf4(&host, &slug, &[], &["spec", "list"], "").await;
     assert!(!listed.contains("not-mine"), "{listed}");
+    host.stop().await;
+}
+
+/// `cf4 spec get <spec> --json`: the spec as the host gives it.
+async fn spec_json(host: &MiniHost, slug: &str, spec: &str) -> Value {
+    let got = ok(host, slug, &[], &["spec", "get", spec, "--json"], "").await;
+    serde_json::from_str::<Value>(&got).unwrap()["spec"].clone()
+}
+
+/// `T-1819`: `accept`, `link-task`, `unlink-task`, `link-memory` and `unlink-memory` take a list
+/// `a,b,…`, read whole before anything is sent: each item once, in order, then one summary. A list
+/// that does not read changes nothing; one the host refuses part of stops there and says what was
+/// applied.
+#[tokio::test]
+async fn spec_lists_apply_in_turn_and_stop_at_the_first_refusal() {
+    let (host, slug) = host_with_project().await;
+    let person: &[(&str, &str)] = &[];
+    let chief = host.live_grant(&slug, "chief", None).await;
+    let chief_env = [("CF4_MEMBER", chief.as_str()), ("CF4_ROLE", "chief")];
+    let line = ["spec", "create", "batch", "--title", "Batch", "--body", "BODY_NEVER_ON_A_CHANGE"];
+    let criteria = ["--criterion", "One", "--criterion", "Two", "--criterion", "Three", "--criterion", "Four"];
+    ok(&host, &slug, person, &[&line[..], &criteria[..]].concat(), "").await;
+    for title in ["First", "Second"] {
+        ok(&host, &slug, person, &["task", "new", title, "--brief", "Do it"], "").await;
+    }
+    for summary in ["One way", "Another"] {
+        let save = ["memory", "save", "--kind", "decision", "--topic", "choice", "--summary", summary];
+        ok(&host, &slug, &chief_env, &save, "").await;
+    }
+    let accepted = |spec: &Value| -> Vec<u64> {
+        let criteria = spec["criteria"].as_array().unwrap();
+        criteria.iter().filter(|c| c["accepted"] == true).map(|c| c["seq"].as_u64().unwrap()).collect()
+    };
+    let linked = |spec: &Value, key: &str, field: &str| -> Vec<String> {
+        spec[key].as_array().unwrap().iter().map(|item| item[field].as_str().unwrap().to_owned()).collect()
+    };
+
+    // Many at once, each once, in the order given; one alone as it always was.
+    let said = ok(&host, &slug, person, &["spec", "accept", "batch", "1,2,3"], "").await;
+    assert_eq!(said, "batch [active · medium] — accepted criteria (1), (2), (3)\nProgress: 3/4 criteria accepted · 0/0 tasks finished\n");
+    let said = ok(&host, &slug, person, &["spec", "accept", "batch", " 3 ,1,3", "--undo"], "").await;
+    assert_eq!(
+        said,
+        "batch [active · medium] — withdrew criteria (3), (1)\nProgress: 1/4 criteria accepted · 0/0 tasks finished\n"
+    );
+    let said = ok(&host, &slug, person, &["spec", "accept", "batch", "4"], "").await;
+    assert_eq!(
+        said,
+        "batch [active · medium] — accepted criterion (4)\nProgress: 2/4 criteria accepted · 0/0 tasks finished\n"
+    );
+    assert_eq!(accepted(&spec_json(&host, &slug, "batch").await), [2, 4]);
+
+    let said = ok(&host, &slug, person, &["spec", "link-task", "batch", "t-1,T-2,1"], "").await;
+    assert_eq!(
+        said,
+        "batch [active · medium] — linked T-1, T-2\nProgress: 2/4 criteria accepted · 0/2 tasks finished, 2 active\n"
+    );
+    let said = ok(&host, &slug, person, &["spec", "link-memory", "batch", "M-1,m-2"], "").await;
+    assert!(said.starts_with("batch [active · medium] — linked M-1, M-2\nProgress: "), "{said}");
+    let got = spec_json(&host, &slug, "batch").await;
+    assert_eq!(
+        (linked(&got, "linkedTasks", "id"), linked(&got, "linkedMemory", "handle")),
+        (vec!["T-1".to_owned(), "T-2".to_owned()], vec!["M-1".to_owned(), "M-2".to_owned()])
+    );
+    // With `--json`, the last reply, whole.
+    let as_json: Value = serde_json::from_str(
+        &ok(&host, &slug, person, &["spec", "unlink-memory", "batch", "M-2,M-1", "--json"], "").await,
+    )
+    .unwrap();
+    assert_eq!(as_json["reply"], "nativeSpec");
+    assert_eq!(as_json["spec"]["linkedMemory"], json!([]));
+    assert_eq!(as_json["spec"]["bodyMd"], "BODY_NEVER_ON_A_CHANGE");
+    let said = ok(&host, &slug, person, &["spec", "unlink-task", "batch", "T-2,T-1"], "").await;
+    assert_eq!(
+        said,
+        "batch [active · medium] — unlinked T-2, T-1\nProgress: 2/4 criteria accepted · 0/0 tasks finished\n"
+    );
+
+    // A list that does not read whole is refused before anything is sent.
+    let before = spec_json(&host, &slug, "batch").await;
+    for line in [
+        &["spec", "accept", "batch", "1,,3"][..],
+        &["spec", "accept", "batch", "1,0"],
+        &["spec", "accept", "batch", ","],
+        &["spec", "link-task", "batch", "T-1,PRIVATE_CANARY"],
+        &["spec", "link-memory", "batch", "M-1,T-2"],
+        &["spec", "unlink-task", "batch", "T-1,"],
+    ] {
+        let (code, out, err) = cf4(&host, &slug, person, line, "").await;
+        assert!(code == 2 && out.is_empty() && err.starts_with("cf4: "), "{line:?}: {code} {out} {err}");
+        assert!(!err.contains("PRIVATE_CANARY"), "{line:?} is repeated: {err}");
+    }
+    assert_eq!(spec_json(&host, &slug, "batch").await, before, "a refused list changed the spec");
+
+    // The host refuses one: those before it stay applied, the rest are not tried.
+    let (code, out, err) = cf4(&host, &slug, person, &["spec", "link-task", "batch", "T-1,T-99,T-2"], "").await;
+    assert!(code == 1 && out.is_empty(), "{code} {out} {err}");
+    assert!(
+        err.starts_with("cf4: stopped at T-99: ") && err.ends_with(". Already applied: T-1. Not tried: T-2.\n"),
+        "{err}"
+    );
+    assert_eq!(linked(&spec_json(&host, &slug, "batch").await, "linkedTasks", "id"), ["T-1"]);
+    let (code, out, err) = cf4(&host, &slug, person, &["spec", "accept", "batch", "9,1", "--json"], "").await;
+    assert!(code == 1 && out.is_empty(), "{code} {out} {err}");
+    let failed: Value = serde_json::from_str(&err).unwrap();
+    let message = failed["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("stopped at (9): ") && message.ends_with(". Already applied: none. Not tried: (1)."),
+        "{err}"
+    );
+    assert_eq!(accepted(&spec_json(&host, &slug, "batch").await), [2, 4], "nothing after the refusal was tried");
     host.stop().await;
 }
 
