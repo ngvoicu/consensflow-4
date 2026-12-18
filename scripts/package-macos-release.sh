@@ -136,11 +136,14 @@ if [ "$UNSIGNED_ONLY" -eq 1 ]; then
 fi
 
 NATIVE_ARCH=$(uname -m)
-if [ "$ARCH" = "arm64" ] && [ "$NATIVE_ARCH" = "arm64" ] || [ "$ARCH" = "x64" ] && [ "$NATIVE_ARCH" = "x86_64" ]; then
-    set -- --smoke-native
-else
-    set --
-fi
+case "$ARCH/$NATIVE_ARCH" in
+    arm64/arm64|x64/x86_64)
+        set -- --smoke-native
+        ;;
+    *)
+        set --
+        ;;
+esac
 if [ "$ADHOC" -eq 1 ]; then
     set -- "$@" --adhoc
 fi

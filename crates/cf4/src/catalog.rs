@@ -309,12 +309,6 @@ pub const OPERATIONS: &[Operation] = &[
     Operation { mcp_name: "desktop", cli_verb: &["desktop"], visibility: Visibility::NotCounsel },
 ];
 
-/// Returns every operation visible to `role` (excluding conditional `browser` and `desktop`; see
-/// [`operations_for_capabilities`]).
-pub fn operations_for(role: MemberRole) -> Vec<Operation> {
-    operations_for_capabilities(role, false, false)
-}
-
 /// Returns every operation visible to `role`, including the single `browser` tool ONLY when
 /// `browser_use` is `true` and `!role.is_counsel()` (with `desktop` disabled).
 pub fn operations_for_with(role: MemberRole, browser_use: bool) -> Vec<Operation> {

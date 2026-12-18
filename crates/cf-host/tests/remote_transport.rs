@@ -21,7 +21,7 @@ use cf_host::release::{
     ReleaseManifest,
 };
 use cf_host::server::{HostServer, WireFrame};
-use cf_host::service::stage_activate;
+use cf_host::service::{stage_activate, ServiceError};
 use cf_host::session::{ConnectionHealth, HelloOptions, HostSession, SessionError};
 use cf_host::ssh::{SshConfig, SshError};
 use cf_host::wire::{self, LineRead};
@@ -573,10 +573,14 @@ async fn rm15_ed25519_tamper_rejection_and_stage_activate_rollback() {
         }
         std::os::unix::fs::symlink(&prev, home.join("current")).unwrap();
     }
-    let err = stage_activate(&home, &bad, Duration::from_millis(350)).await.unwrap_err();
-    assert!(err.to_string().contains("rolled back"), "unexpected error: {err}");
+    let err = stage_activate(&home, &bad, "4.0.0-bad", Duration::from_millis(350)).await.unwrap_err();
     #[cfg(unix)]
-    assert_eq!(std::fs::read_link(home.join("current")).unwrap(), prev);
+    {
+        assert!(matches!(err, ServiceError::RollbackPointerOnly { .. }), "unexpected error: {err:?}");
+        assert_eq!(std::fs::read_link(home.join("current")).unwrap(), prev);
+    }
+    #[cfg(not(unix))]
+    assert!(matches!(err, ServiceError::ActivationFailed { .. }), "unexpected error: {err:?}");
 }
 
 #[tokio::test]

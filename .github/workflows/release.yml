@@ -219,6 +219,7 @@ jobs:
       - name: Sign, smoke-test & notarize macOS .app + .dmg, pack .app.tar.gz (${{ matrix.arch }})
         id: sign_macos
         env:
+          ARCH: ${{ matrix.arch }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
@@ -231,11 +232,13 @@ jobs:
           TAR="$RUNNER_TEMP/out/ConsensFlow4-${{ needs.verify-tag.outputs.version }}-macos-${{ matrix.arch }}.app.tar.gz"
           set --
           NATIVE_ARCH=$(uname -m)
-          if [ "${{ matrix.arch }}" = "arm64" ] && [ "$NATIVE_ARCH" = "arm64" ] || [ "${{ matrix.arch }}" = "x64" ] && [ "$NATIVE_ARCH" = "x86_64" ]; then
-            # On the native leg the bundle's own signed cf-host checks the archive early; publish checks both again.
-            set -- --smoke-native --check-bin "$APP/Contents/MacOS/cf-host" --arch "${{ matrix.arch }}" \
-              --expect-version "${{ needs.verify-tag.outputs.version }}"
-          fi
+          case "$ARCH/$NATIVE_ARCH" in
+            arm64/arm64|x64/x86_64)
+              # On the native leg the bundle's own signed cf-host checks the archive early; publish checks both again.
+              set -- --smoke-native --check-bin "$APP/Contents/MacOS/cf-host" --arch "$ARCH" \
+                --expect-version "${{ needs.verify-tag.outputs.version }}"
+              ;;
+          esac
           # Publishing tag pushes NEVER fall back to ad-hoc signing (`#20`).
           DEVELOPER_ID=true
           if [ "${{ github.event_name }}" != "push" ] && [ -z "${APPLE_CERTIFICATE:-}" ]; then

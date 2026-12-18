@@ -137,29 +137,6 @@ impl Shell {
     }
 }
 
-/// What the pages are told of the shell itself, for a page that says why nothing is shown.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ShellFacts {
-    socket: String,
-    can_start_host: bool,
-    active_machine_id: String,
-    connection_gen: u64,
-    app_version: String,
-}
-
-#[tauri::command]
-async fn shell_facts(shell: tauri::State<'_, Shell>) -> Result<ShellFacts, String> {
-    let active_machine_id = shell.active_machine_id.lock().await.clone();
-    Ok(ShellFacts {
-        socket: shell.socket.to_string_lossy().into_owned(),
-        can_start_host: shell.host_program.is_some(),
-        active_machine_id,
-        connection_gen: shell.connection_gen.load(Ordering::Relaxed),
-        app_version: env!("CARGO_PKG_VERSION").to_owned(),
-    })
-}
-
 /// The host's program in `dir`, by its name with the system's own ending for a program
 /// (`exe_suffix`: `.exe` on Windows, none elsewhere).
 fn host_beside(dir: &Path, exe_suffix: &str) -> Option<PathBuf> {
@@ -1304,7 +1281,6 @@ fn main() -> ExitCode {
         builder
             .manage(std::sync::Arc::clone(&door))
             .invoke_handler(tauri::generate_handler![
-                shell_facts,
                 host_connect,
                 host_request,
                 choose_folder,
@@ -1349,7 +1325,6 @@ fn main() -> ExitCode {
     #[cfg(not(feature = "test-door"))]
     let builder = builder
         .invoke_handler(tauri::generate_handler![
-            shell_facts,
             host_connect,
             host_request,
             choose_folder,

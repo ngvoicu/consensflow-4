@@ -139,6 +139,43 @@ pub async fn assess_local_host_update(
     (plan, readiness)
 }
 
+/// Builds the remote shell command for `cf-host stage-activate` with `--expect-version`.
+fn stage_activate_remote_command(probe_os: &str, version: &str, custom_home: Option<&str>) -> String {
+    if probe_os == "windows" {
+        let home_expr = match custom_home {
+            Some(h) => format!("'{}'", h.replace('\'', "''")),
+            None => "Join-Path $env:USERPROFILE '.consensflow4'".to_owned(),
+        };
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'\n\
+             $h = {home_expr}\n\
+             $d = Join-Path $h 'releases\\{version}'\n\
+             & (Join-Path $d 'cf-host.exe') @('stage-activate', '--from', $d, '--home', $h, '--timeout-secs', '5', '--expect-version', '{version}')\n\
+             if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n"
+        );
+        powershell_encoded_command(&script)
+    } else {
+        let home_expr = match custom_home {
+            Some(h) => format!("'{}'", h.replace('\'', "'\\''")),
+            None => "\"$HOME/.consensflow4\"".to_owned(),
+        };
+        format!(
+            "h={home_expr}; \"$h/releases/{version}/cf-host\" stage-activate --from \"$h/releases/{version}\" --home \"$h\" --timeout-secs 5 --expect-version '{version}'"
+        )
+    }
+}
+
+/// Verifies that the reconnected remote host after `stage-activate` is running
+/// `expected_version` and rotated its `boot_id` whenever `previous_boot_id` was known (`RM-12`).
+pub fn verify_remote_activation(
+    info: &HostHelloInfo,
+    expected_version: &str,
+    previous_boot_id: Option<&str>,
+) -> Result<(), BootstrapError> {
+    crate::service::verify_activation_hello(info, expected_version, previous_boot_id)
+        .map_err(BootstrapError::RemoteCommand)
+}
+
 /// Activates a previously staged release on `ssh_target` via `cf-host stage-activate --from ...`,
 /// reconnects over SSH, and verifies the new `boot_id` and `host_version` (`RM-12`).
 pub async fn activate_staged_remote_release(
@@ -152,28 +189,7 @@ pub async fn activate_staged_remote_release(
         return Err(BootstrapError::RemoteCommand(format!("invalid release version {version:?}")));
     }
     let custom_home = ssh_opts.remote_home.map(str::trim).filter(|s| !s.is_empty());
-    let cmd = if probe.os == "windows" {
-        let home_expr = match custom_home {
-            Some(h) => format!("'{}'", h.replace('\'', "''")),
-            None => "Join-Path $env:USERPROFILE '.consensflow4'".to_owned(),
-        };
-        let script = format!(
-            "$ErrorActionPreference = 'Stop'\n\
-             $h = {home_expr}\n\
-             $d = Join-Path $h 'releases\\{version}'\n\
-             & (Join-Path $d 'cf-host.exe') @('stage-activate', '--from', $d, '--home', $h, '--timeout-secs', '5')\n\
-             if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n"
-        );
-        powershell_encoded_command(&script)
-    } else {
-        let home_expr = match custom_home {
-            Some(h) => format!("'{}'", h.replace('\'', "'\\''")),
-            None => "\"$HOME/.consensflow4\"".to_owned(),
-        };
-        format!(
-            "h={home_expr}; \"$h/releases/{version}/cf-host\" stage-activate --from \"$h/releases/{version}\" --home \"$h\" --timeout-secs 5"
-        )
-    };
+    let cmd = stage_activate_remote_command(&probe.os, version, custom_home);
     let _ = run_ssh_command(ssh_target, &cmd, None, ssh_opts.extra_env, ssh_opts.batch_mode)?;
 
     let relay_cmd = match (probe.os.as_str(), probe.shell, custom_home) {
@@ -195,11 +211,7 @@ pub async fn activate_staged_remote_release(
     ssh_cfg.batch_mode = ssh_opts.batch_mode;
     ssh_cfg.extra_env = ssh_opts.extra_env.to_vec();
     let (_session, info) = HostSession::connect_ssh(&ssh_cfg, HelloOptions::remote_desktop("updater")).await?;
-    if let Some(prev) = previous_boot_id {
-        if info.boot_id == prev {
-            return Err(BootstrapError::RemoteCommand("host boot_id did not rotate after stage-activate".to_owned()));
-        }
-    }
+    verify_remote_activation(&info, version, previous_boot_id)?;
     Ok(info)
 }
 
@@ -381,5 +393,38 @@ mod tests {
         // Incompatible protocol ranges: reports exact running & wanted versions without stopping agents.
         let incompat = assess_update(&sample_hello("4.0.0-alpha.0", 13, 14), "4.0.0-alpha.2", 15, 16, 1);
         assert!(matches!(incompat, UpdatePlan::Incompatible { running_max_protocol: 14, wanted_min_protocol: 15, .. }));
+    }
+
+    #[test]
+    fn verify_remote_activation_enforces_expected_version_and_boot_rotation() {
+        // Fresh boot running the wrong version must fail with no prior boot ID.
+        let mut wrong = sample_hello("4.0.0-alpha.38", MIN_PROTOCOL_VERSION, PROTOCOL_VERSION);
+        wrong.boot_id = "boot-fresh".into();
+        let err = verify_remote_activation(&wrong, "4.0.0-alpha.39", None).unwrap_err();
+        assert!(err.to_string().contains("4.0.0-alpha.38") && err.to_string().contains("4.0.0-alpha.39"), "{err}");
+
+        // Fresh boot running the wrong version must also fail when boot ID rotated.
+        let err = verify_remote_activation(&wrong, "4.0.0-alpha.39", Some("boot-old")).unwrap_err();
+        assert!(err.to_string().contains("4.0.0-alpha.38"), "{err}");
+
+        // Matching version without boot rotation must fail when prior boot ID was known.
+        let mut unrotated = sample_hello("4.0.0-alpha.39", MIN_PROTOCOL_VERSION, PROTOCOL_VERSION);
+        unrotated.boot_id = "boot-old".into();
+        let err = verify_remote_activation(&unrotated, "4.0.0-alpha.39", Some("boot-old")).unwrap_err();
+        assert!(err.to_string().contains("did not rotate"), "{err}");
+
+        // Matching version with no prior boot ID succeeds.
+        assert!(verify_remote_activation(&unrotated, "4.0.0-alpha.39", None).is_ok());
+
+        // Matching version with rotated boot ID succeeds.
+        let mut rotated = sample_hello("4.0.0-alpha.39", MIN_PROTOCOL_VERSION, PROTOCOL_VERSION);
+        rotated.boot_id = "boot-new".into();
+        assert!(verify_remote_activation(&rotated, "4.0.0-alpha.39", Some("boot-old")).is_ok());
+
+        // Remote stage-activate commands pass `--expect-version` on both Unix and Windows.
+        let posix_cmd = stage_activate_remote_command("linux", "4.0.0-alpha.39", None);
+        assert!(posix_cmd.contains("--expect-version '4.0.0-alpha.39'"), "{posix_cmd}");
+        let win_cmd = stage_activate_remote_command("windows", "4.0.0-alpha.39", Some(r"C:\cf"));
+        assert!(win_cmd.starts_with("powershell -NoProfile -EncodedCommand "), "{win_cmd}");
     }
 }

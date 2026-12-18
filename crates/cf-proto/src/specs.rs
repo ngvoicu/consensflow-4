@@ -46,46 +46,6 @@ impl SpecVariant {
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|variant| variant.as_str() == name)
     }
-
-    /// Frontmatter `name` in `SKILL.md` and folder name (`specmint-core`, etc.).
-    pub const fn skill_name(self) -> &'static str {
-        match self {
-            Self::Core => "specmint-core",
-            Self::CoreHtml => "specmint-core-html",
-            Self::Tdd => "specmint-tdd",
-            Self::TddHtml => "specmint-tdd-html",
-        }
-    }
-
-    /// Short label shown beside the variant name.
-    pub const fn about(self) -> &'static str {
-        match self {
-            Self::Core => "Markdown specs",
-            Self::CoreHtml => "Interactive HTML spec pages",
-            Self::Tdd => "Test-first Markdown specs",
-            Self::TddHtml => "Test-first HTML spec pages",
-        }
-    }
-
-    /// Plain-language guidance helping the person choose between the 2×2 variants.
-    pub const fn details(self) -> &'static str {
-        match self {
-            Self::Core => "Writes phased SPEC.md files and a registry.md table. Lightest in git diffs and token cost; best default for general coding.",
-            Self::CoreHtml => "Writes rich SPEC.html pages with shared CSS/JS assets, wireframes, mockups, and interactive phase navigation.",
-            Self::Tdd => "Like core (Markdown), plus red-green-refactor rules, test-first phase contracts, and verification requirements.",
-            Self::TddHtml => "Combines test-first TDD contracts with interactive SPEC.html pages, wireframes, and shared CSS/JS assets.",
-        }
-    }
-
-    /// Whether this variant outputs interactive `SPEC.html` files (vs `SPEC.md`).
-    pub const fn is_html(self) -> bool {
-        matches!(self, Self::CoreHtml | Self::TddHtml)
-    }
-
-    /// Whether this variant enforces test-first TDD workflow rules.
-    pub const fn is_tdd(self) -> bool {
-        matches!(self, Self::Tdd | Self::TddHtml)
-    }
 }
 
 /// Validates and normalizes a relative specs folder path inside a project (`/` separators,

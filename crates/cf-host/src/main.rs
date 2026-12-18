@@ -226,6 +226,7 @@ async fn main() -> ExitCode {
         Some("stage-activate") => {
             let mut from_dir: Option<PathBuf> = None;
             let mut home_override: Option<PathBuf> = None;
+            let mut expect_version: Option<String> = None;
             let mut timeout_secs: u64 = 5;
             let mut i = 1;
             while i < raw_args.len() {
@@ -237,6 +238,13 @@ async fn main() -> ExitCode {
                     "--home" => {
                         i += 1;
                         home_override = raw_args.get(i).map(PathBuf::from);
+                    }
+                    "--expect-version" => {
+                        i += 1;
+                        let Some(val) = raw_args.get(i).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                            return refuse("missing value for --expect-version");
+                        };
+                        expect_version = Some(val.to_owned());
                     }
                     "--timeout-secs" => {
                         i += 1;
@@ -251,12 +259,21 @@ async fn main() -> ExitCode {
                 i += 1;
             }
             let Some(from_dir) = from_dir else {
-                return refuse("usage: cf-host stage-activate --from <dir> [--home <dir>] [--timeout-secs 5]");
+                return refuse(
+                    "usage: cf-host stage-activate --from <dir> [--home <dir>] [--timeout-secs 5] [--expect-version <version>]",
+                );
             };
             let Some(cf_home) = home_override.or_else(|| env.cf_home()) else {
                 return refuse("no home folder is known (HOME or CONSENSFLOW4_HOME)");
             };
-            return match cf_host::service::stage_activate(&cf_home, &from_dir, Duration::from_secs(timeout_secs)).await
+            let expected_version = expect_version.as_deref().unwrap_or(env!("CARGO_PKG_VERSION"));
+            return match cf_host::service::stage_activate(
+                &cf_home,
+                &from_dir,
+                expected_version,
+                Duration::from_secs(timeout_secs),
+            )
+            .await
             {
                 Ok(outcome) => {
                     let _ = writeln!(

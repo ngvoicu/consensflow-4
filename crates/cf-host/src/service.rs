@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cf_process::Program;
-use cf_proto::HostRequest;
+use cf_proto::{HostErrorCode, HostRequest, HostResponse};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::client::HostClient;
+use crate::client::{ClientError, HostClient};
 use crate::machines::MachineRunMode;
 use crate::session::HostHelloInfo;
 
@@ -29,9 +29,18 @@ pub enum ServiceError {
     Command { cmd: String, detail: String },
     #[error("invalid release directory {path}: {why}")]
     InvalidRelease { path: PathBuf, why: String },
-    #[error("new release failed health check within {timeout:?} and was rolled back to previous release: {why}")]
+    #[error("existing host did not stop within {timeout:?}; active release pointer was not changed: {why}")]
+    StopTimeout { timeout: Duration, why: String },
+    #[error("new release failed activation within {timeout:?} and was rolled back to serving previous release: {why}")]
     RolledBack { timeout: Duration, why: String },
-    #[error("new release failed health check within {timeout:?} (no previous release to roll back to): {why}")]
+    #[error(
+        "new release failed activation within {timeout:?}; previous release pointer was restored, \
+         but previous host is not serving ({restore_why}): {why}"
+    )]
+    RollbackPointerOnly { timeout: Duration, why: String, restore_why: String },
+    #[error("new release failed activation within {timeout:?} and rollback failed ({restore_why}): {why}")]
+    RollbackFailed { timeout: Duration, why: String, restore_why: String },
+    #[error("new release failed activation within {timeout:?} (no previous release to roll back to): {why}")]
     ActivationFailed { timeout: Duration, why: String },
     #[error("{0}")]
     Unsupported(&'static str),
@@ -263,15 +272,6 @@ pub fn release_binaries(release_dir: &Path) -> (PathBuf, PathBuf) {
 /// Installs the background service for the current OS in `User` (default) or `Boot` mode (`RM-10`).
 /// When `register_os_service` is `false`, updates the `current` pointer and starts a detached host
 /// directly without registering a machine/user OS service (used by isolated test runs).
-pub fn install_service(
-    cf_home: &Path,
-    release_dir: &Path,
-    mode: MachineRunMode,
-    env: &cf_base::env::Env,
-) -> Result<ServiceStatus, ServiceError> {
-    install_service_with_options(cf_home, release_dir, mode, env, true)
-}
-
 pub fn install_service_with_options(
     cf_home: &Path,
     release_dir: &Path,
@@ -538,14 +538,47 @@ pub fn service_status(cf_home: &Path, mode: MachineRunMode, env: &cf_base::env::
     ServiceStatus { installed, running, mode, current_release, detail }
 }
 
+/// Verifies that an activated host's `Hello` matches `expected_version` and rotated its
+/// `boot_id` whenever a previous boot ID was known.
+pub fn verify_activation_hello(
+    info: &HostHelloInfo,
+    expected_version: &str,
+    previous_boot_id: Option<&str>,
+) -> Result<(), String> {
+    if info.host_version != expected_version {
+        return Err(format!(
+            "activated host reported version {:?}, expected {:?}",
+            info.host_version, expected_version
+        ));
+    }
+    if info.boot_id.trim().is_empty() {
+        return Err("activated host reported empty boot_id".to_owned());
+    }
+    if let Some(prev) = previous_boot_id.filter(|id| !id.is_empty()) {
+        if info.boot_id == prev {
+            return Err(format!("host boot_id did not rotate after stage-activate (still {prev:?})"));
+        }
+    }
+    Ok(())
+}
+
 /// Atomically switches `cf_home/current` to `from_dir`, starts the new `cf-host`, verifies
-/// `Hello` within `health_timeout`, and automatically rolls back to the previous release if
-/// the new release fails health check (`RM-10`/`RM-12`/`RM-15`).
+/// `Hello` matches `expected_version` (and rotated `boot_id` when a prior host was running)
+/// within `health_timeout`, and automatically rolls back to the previous release on any
+/// post-stop failure (`RM-10`/`RM-12`/`RM-15`).
 pub async fn stage_activate(
     cf_home: &Path,
     from_dir: &Path,
+    expected_version: &str,
     health_timeout: Duration,
 ) -> Result<ActivationOutcome, ServiceError> {
+    let expected_version = expected_version.trim();
+    if expected_version.is_empty() {
+        return Err(ServiceError::InvalidRelease {
+            path: from_dir.to_path_buf(),
+            why: "expected version must not be empty".to_owned(),
+        });
+    }
     let (new_host, new_cf4) = release_binaries(from_dir);
     if !new_host.is_file() {
         return Err(ServiceError::InvalidRelease {
@@ -553,19 +586,51 @@ pub async fn stage_activate(
             why: format!("{} is missing", new_host.display()),
         });
     }
+    if !new_cf4.is_file() {
+        return Err(ServiceError::InvalidRelease {
+            path: from_dir.to_path_buf(),
+            why: format!("{} is missing", new_cf4.display()),
+        });
+    }
     let previous = read_current_release(cf_home);
     let socket = cf_home.join("host.sock");
 
-    // Politely stop any currently running host first.
-    stop_host_if_running(&socket).await;
+    // Politely stop any currently running host first. Abort before mutating the active
+    // release pointer if the old host refuses to stop within `health_timeout`.
+    let prior_boot_id = match stop_host_if_running(&socket, health_timeout).await {
+        Ok(boot_id) => boot_id,
+        Err(why) => return Err(ServiceError::StopTimeout { timeout: health_timeout, why }),
+    };
 
-    // Atomically swap current release pointer to `from_dir`.
-    set_current_release(cf_home, from_dir)?;
+    // Every step after stopping the old host must trigger recovery on error.
+    if let Err(err) = set_current_release(cf_home, from_dir) {
+        return Err(recover_after_stop(
+            cf_home,
+            &socket,
+            previous.as_deref(),
+            None,
+            health_timeout,
+            format!("failed to update active release pointer to {}: {err}", from_dir.display()),
+        )
+        .await);
+    }
 
-    // Start the candidate host directly (or let an external supervisor bring it up).
-    let mut candidate = spawn_detached_host(&new_host, &new_cf4, cf_home, &socket)?;
+    let mut candidate = match spawn_detached_host(&new_host, &new_cf4, cf_home, &socket) {
+        Ok(child) => child,
+        Err(err) => {
+            return Err(recover_after_stop(
+                cf_home,
+                &socket,
+                previous.as_deref(),
+                None,
+                health_timeout,
+                format!("failed to start candidate host {}: {err}", new_host.display()),
+            )
+            .await);
+        }
+    };
 
-    match wait_for_hello(&socket, health_timeout).await {
+    match wait_for_hello(&socket, expected_version, prior_boot_id.as_deref(), &mut candidate, health_timeout).await {
         Ok(info) => {
             // Detach handle cleanly: candidate is now the live host.
             if let Some(child) = candidate {
@@ -579,43 +644,156 @@ pub async fn stage_activate(
             })
         }
         Err(why) => {
-            // Health check failed: kill broken candidate and roll back immediately.
-            if let Some(child) = candidate.as_mut() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            stop_host_if_running(&socket).await;
-            if let Some(prev) = previous {
-                let _ = set_current_release(cf_home, &prev);
-                let (prev_host, prev_cf4) = release_binaries(&prev);
-                if prev_host.is_file() {
-                    if let Ok(prev_child) = spawn_detached_host(&prev_host, &prev_cf4, cf_home, &socket) {
-                        if wait_for_hello(&socket, health_timeout).await.is_ok() {
-                            if let Some(child) = prev_child {
-                                std::mem::forget(child);
-                            }
-                        }
-                    }
-                }
-                Err(ServiceError::RolledBack { timeout: health_timeout, why })
-            } else {
-                Err(ServiceError::ActivationFailed { timeout: health_timeout, why })
-            }
+            Err(recover_after_stop(cf_home, &socket, previous.as_deref(), candidate, health_timeout, why).await)
         }
     }
 }
 
-async fn stop_host_if_running(socket: &Path) {
-    if let Ok((client, _)) = HostClient::connect_any(socket, "stage-activate-stop").await {
-        let _ = client.request_timeout(HostRequest::Shutdown, Duration::from_secs(2)).await;
-        let _ = tokio::time::timeout(Duration::from_secs(3), client.closed()).await;
+async fn recover_after_stop(
+    cf_home: &Path,
+    socket: &Path,
+    previous: Option<&Path>,
+    mut candidate: Option<std::process::Child>,
+    timeout: Duration,
+    why: String,
+) -> ServiceError {
+    if let Some(child) = candidate.as_mut() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < deadline {
-        if HostClient::connect_any(socket, "stage-activate-check").await.is_err() {
-            break;
+
+    // Restore `current` before stopping any stray candidate so an external OS supervisor
+    // cannot respawn the failed candidate during rollback.
+    let ptr_restore = previous.map(|prev| {
+        if let Err(ptr_err) = set_current_release(cf_home, prev) {
+            if !current_release_points_to(cf_home, prev) {
+                return Err(format!("failed to restore active release pointer to {}: {ptr_err}", prev.display()));
+            }
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        Ok(())
+    });
+
+    let stray_stop = stop_host_if_running(socket, timeout).await;
+
+    let Some(prev) = previous else {
+        let detail = match stray_stop {
+            Ok(_) => why,
+            Err(stop_err) => format!("{why}; failed to stop candidate host ({stop_err})"),
+        };
+        return ServiceError::ActivationFailed { timeout, why: detail };
+    };
+
+    if let Some(Err(restore_why)) = ptr_restore {
+        return ServiceError::RollbackFailed { timeout, why, restore_why };
+    }
+
+    if let Err(stop_err) = stray_stop {
+        return ServiceError::RollbackPointerOnly {
+            timeout,
+            why,
+            restore_why: format!("failed to stop candidate host before restarting previous release: {stop_err}"),
+        };
+    }
+
+    let (prev_host, prev_cf4) = release_binaries(prev);
+    if !prev_host.is_file() {
+        return ServiceError::RollbackPointerOnly {
+            timeout,
+            why,
+            restore_why: format!("previous host binary {} is missing", prev_host.display()),
+        };
+    }
+
+    let mut prev_child = match spawn_detached_host(&prev_host, &prev_cf4, cf_home, socket) {
+        Ok(child) => child,
+        Err(err) => {
+            return ServiceError::RollbackPointerOnly {
+                timeout,
+                why,
+                restore_why: format!("failed to start previous host {}: {err}", prev_host.display()),
+            };
+        }
+    };
+
+    match wait_for_previous_host_serving(socket, &mut prev_child, timeout).await {
+        Ok(()) => {
+            if let Some(child) = prev_child {
+                std::mem::forget(child);
+            }
+            ServiceError::RolledBack { timeout, why }
+        }
+        Err(restore_why) => {
+            if let Some(child) = prev_child.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            ServiceError::RollbackPointerOnly { timeout, why, restore_why }
+        }
+    }
+}
+
+fn current_release_points_to(cf_home: &Path, expected: &Path) -> bool {
+    if read_current_release(cf_home).as_deref() != Some(expected) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        cf_home.join("current").exists()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+async fn stop_host_if_running(socket: &Path, timeout: Duration) -> Result<Option<String>, String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut prior_boot_id = None;
+    let mut shutdown_sent = false;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            if !probe_host_running(socket) {
+                return Ok(prior_boot_id);
+            }
+            return Err(format!("existing host on {} is still serving after {timeout:?}", socket.display()));
+        }
+
+        let probe_wait = remaining.min(Duration::from_secs(2));
+        match tokio::time::timeout(probe_wait, HostClient::connect_any(socket, "stage-activate-stop")).await {
+            Ok(Err(ClientError::Io(_))) => return Ok(prior_boot_id),
+            Ok(Ok((client, hello))) => {
+                if prior_boot_id.is_none() {
+                    prior_boot_id =
+                        HostHelloInfo::from_response(&hello).map(|info| info.boot_id).filter(|id| !id.is_empty());
+                }
+                if !shutdown_sent {
+                    shutdown_sent = true;
+                    let req_wait =
+                        deadline.saturating_duration_since(tokio::time::Instant::now()).min(Duration::from_secs(2));
+                    if !req_wait.is_zero() {
+                        let _ = client.request_timeout(HostRequest::Shutdown, req_wait).await;
+                    }
+                    let close_wait =
+                        deadline.saturating_duration_since(tokio::time::Instant::now()).min(Duration::from_secs(2));
+                    if !close_wait.is_zero() {
+                        let _ = tokio::time::timeout(close_wait, client.closed()).await;
+                    }
+                }
+                drop(client);
+            }
+            Ok(Err(_)) | Err(_) => {}
+        }
+
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            if !probe_host_running(socket) {
+                return Ok(prior_boot_id);
+            }
+            return Err(format!("existing host on {} is still serving after {timeout:?}", socket.display()));
+        }
+        tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
     }
 }
 
@@ -694,25 +872,117 @@ fn spawn_windows_wmi_host(host_bin: &Path, cf4_bin: &Path, cf_home: &Path, socke
     Ok(())
 }
 
-async fn wait_for_hello(socket: &Path, timeout: Duration) -> Result<HostHelloInfo, String> {
+async fn wait_for_hello(
+    socket: &Path,
+    expected_version: &str,
+    prior_boot_id: Option<&str>,
+    candidate: &mut Option<std::process::Child>,
+    timeout: Duration,
+) -> Result<HostHelloInfo, String> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut last_err = "timed out waiting for host Hello".to_owned();
-    while tokio::time::Instant::now() < deadline {
-        match HostClient::connect(socket, "stage-activate-probe").await {
-            Ok((client, hello)) => {
-                if let Some(info) = HostHelloInfo::from_response(&hello) {
-                    drop(client);
-                    return Ok(info);
+    let mut last_probe_err = "timed out waiting for host Hello".to_owned();
+    let mut child_exit = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(match child_exit {
+                Some(status) => format!("candidate host exited ({status}); {last_probe_err}"),
+                None => last_probe_err,
+            });
+        }
+        let probe_wait = remaining.min(Duration::from_secs(2));
+        match tokio::time::timeout(probe_wait, HostClient::connect(socket, "stage-activate-probe")).await {
+            Ok(Ok((client, hello))) => {
+                drop(client);
+                match HostHelloInfo::from_response(&hello) {
+                    Some(info) => match verify_activation_hello(&info, expected_version, prior_boot_id) {
+                        Ok(()) => return Ok(info),
+                        Err(why) => last_probe_err = why,
+                    },
+                    None => last_probe_err = format!("unexpected hello reply: {hello:?}"),
                 }
-                last_err = format!("unexpected hello reply: {hello:?}");
             }
-            Err(err) => {
-                last_err = err.to_string();
+            Ok(Err(err)) => {
+                last_probe_err = err.to_string();
+            }
+            Err(_) => {
+                last_probe_err = "timed out waiting for host Hello".to_owned();
             }
         }
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        if child_exit.is_none() {
+            if let Some(child) = candidate.as_mut() {
+                if let Ok(Some(status)) = child.try_wait() {
+                    child_exit = Some(status);
+                }
+            }
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(match child_exit {
+                Some(status) => format!("candidate host exited ({status}); {last_probe_err}"),
+                None => last_probe_err,
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
     }
-    Err(last_err)
+}
+
+fn previous_host_reply_is_serving(reply: &HostResponse) -> bool {
+    match reply {
+        HostResponse::Hello { .. } => true,
+        HostResponse::Error { code, .. } => code == HostErrorCode::ProtocolMismatch.as_str(),
+        _ => false,
+    }
+}
+
+async fn wait_for_previous_host_serving(
+    socket: &Path,
+    prev_child: &mut Option<std::process::Child>,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_probe_err = "timed out waiting for previous host to answer".to_owned();
+    let mut child_exit = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(match child_exit {
+                Some(status) => format!("previous host exited ({status}); {last_probe_err}"),
+                None => last_probe_err,
+            });
+        }
+        let probe_wait = remaining.min(Duration::from_secs(2));
+        match tokio::time::timeout(probe_wait, HostClient::connect_any(socket, "stage-activate-rollback-probe")).await {
+            Ok(Ok((client, reply))) => {
+                drop(client);
+                if previous_host_reply_is_serving(&reply) {
+                    return Ok(());
+                }
+                last_probe_err = format!("unexpected rollback probe reply: {reply:?}");
+            }
+            Ok(Err(err)) => {
+                last_probe_err = err.to_string();
+            }
+            Err(_) => {
+                last_probe_err = "timed out waiting for previous host to answer".to_owned();
+            }
+        }
+        if child_exit.is_none() {
+            if let Some(child) = prev_child.as_mut() {
+                if let Ok(Some(status)) = child.try_wait() {
+                    child_exit = Some(status);
+                }
+            }
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(match child_exit {
+                Some(status) => format!("previous host exited ({status}); {last_probe_err}"),
+                None => last_probe_err,
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
+    }
 }
 
 #[cfg(test)]
@@ -774,33 +1044,515 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn stage_activate_rolls_back_when_candidate_fails_health_check() {
-        use std::os::unix::fs::PermissionsExt as _;
+    fn sh_quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 
+    #[cfg(unix)]
+    fn write_exec(path: &Path, content: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, content).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn write_dummy_cf4(release_dir: &Path) {
+        write_exec(&release_dir.join("cf4"), "#!/bin/sh\nexit 0\n");
+    }
+
+    #[cfg(unix)]
+    fn write_mock_host(release_dir: &Path, version: &str, boot: &str, mode: &str, pidfile: &Path) {
+        let exe = std::env::current_exe().unwrap();
+        let script = format!(
+            "#!/bin/sh\n\
+             SOCK=\"\"\n\
+             while [ $# -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 --socket) SOCK=\"$2\"; shift 2 ;;\n\
+                 *) shift ;;\n\
+               esac\n\
+             done\n\
+             CF4_MOCK_HOST_SOCKET=\"$SOCK\" \\\n\
+             CF4_MOCK_HOST_VERSION={} \\\n\
+             CF4_MOCK_HOST_BOOT={} \\\n\
+             CF4_MOCK_HOST_MODE={} \\\n\
+             CF4_MOCK_HOST_PIDFILE={} \\\n\
+               exec {} --exact 'service::tests::mock_host_entrypoint' --ignored --test-threads=1\n",
+            sh_quote(version),
+            sh_quote(boot),
+            sh_quote(mode),
+            sh_quote(&pidfile.to_string_lossy()),
+            sh_quote(&exe.to_string_lossy()),
+        );
+        write_exec(&release_dir.join("cf-host"), &script);
+        write_dummy_cf4(release_dir);
+    }
+
+    #[cfg(unix)]
+    struct MockHostGuard {
+        pidfile: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl MockHostGuard {
+        fn new(dir: &Path) -> Self {
+            Self { pidfile: dir.join("mock-pids.txt") }
+        }
+
+        fn pidfile(&self) -> &Path {
+            &self.pidfile
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for MockHostGuard {
+        fn drop(&mut self) {
+            let Ok(text) = std::fs::read_to_string(&self.pidfile) else {
+                return;
+            };
+            let self_pid = std::process::id();
+            for line in text.lines() {
+                let Ok(raw) = line.trim().parse::<i32>() else {
+                    continue;
+                };
+                if raw > 0 && raw as u32 != self_pid {
+                    if let Some(pid) = rustix::process::Pid::from_raw(raw) {
+                        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn start_mock_host(release_dir: &Path, cf_home: &Path, socket: &Path) -> Option<HostHelloInfo> {
+        let (host_bin, cf4_bin) = release_binaries(release_dir);
+        let child = spawn_detached_host(&host_bin, &cf4_bin, cf_home, socket).unwrap();
+        if let Some(c) = child {
+            std::mem::forget(c);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok((client, reply)) = HostClient::connect_any(socket, "test-start-mock").await {
+                let info = HostHelloInfo::from_response(&reply);
+                drop(client);
+                return info;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("mock host in {} failed to bind {}", release_dir.display(), socket.display());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "helper subprocess invoked by stage_activate regression tests"]
+    fn mock_host_entrypoint() {
+        use std::io::Write as _;
+
+        use cf_proto::{MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        use crate::server::WireFrame;
+
+        let env = cf_base::env::Env::from_process();
+        let Some(socket_path) = env.path("CF4_MOCK_HOST_SOCKET") else {
+            return;
+        };
+        let version = env.text("CF4_MOCK_HOST_VERSION").unwrap_or("4.0.0-mock").to_owned();
+        let boot_raw = env.text("CF4_MOCK_HOST_BOOT").unwrap_or("auto");
+        let boot_id = if boot_raw == "auto" { uuid::Uuid::new_v4().to_string() } else { boot_raw.to_owned() };
+        let mode = env.text("CF4_MOCK_HOST_MODE").unwrap_or("hello").to_owned();
+        if let Some(pidfile) = env.path("CF4_MOCK_HOST_PIDFILE") {
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(pidfile) {
+                let _ = writeln!(f, "{}", std::process::id());
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            if let Some(parent) = socket_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::remove_file(&socket_path);
+            let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+            let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+            let safety = tokio::time::sleep(Duration::from_secs(30));
+            tokio::pin!(safety);
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.wait_for(|stopped| *stopped) => break,
+                    _ = &mut safety => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { break };
+                        let version = version.clone();
+                        let boot_id = boot_id.clone();
+                        let mode = mode.clone();
+                        let stop_tx = stop_tx.clone();
+                        tokio::spawn(async move {
+                            let (read, mut write) = tokio::io::split(stream);
+                            let mut lines = BufReader::new(read).lines();
+                            while let Ok(Some(line)) = lines.next_line().await {
+                                let Ok(WireFrame::Request { id, req }) = serde_json::from_str::<WireFrame>(&line) else {
+                                    continue;
+                                };
+                                let (res, should_stop) = match req {
+                                    HostRequest::Hello { .. } if mode == "old-protocol" => (
+                                        HostResponse::Error {
+                                            code: HostErrorCode::ProtocolMismatch.as_str().to_owned(),
+                                            message: format!(
+                                                "expected protocol {}, got {}",
+                                                PROTOCOL_VERSION - 1,
+                                                PROTOCOL_VERSION
+                                            ),
+                                        },
+                                        false,
+                                    ),
+                                    HostRequest::Hello { .. } => (
+                                        HostResponse::Hello {
+                                            protocol_version: PROTOCOL_VERSION,
+                                            min_protocol: MIN_PROTOCOL_VERSION,
+                                            max_protocol: PROTOCOL_VERSION,
+                                            host_id: "mock-host".to_owned(),
+                                            boot_id: boot_id.clone(),
+                                            host_version: version.clone(),
+                                            host_pid: std::process::id(),
+                                            os: std::env::consts::OS.to_owned(),
+                                            arch: std::env::consts::ARCH.to_owned(),
+                                            hostname: "mock".to_owned(),
+                                            home_dir: String::new(),
+                                            path_sep: "/".to_owned(),
+                                            capabilities: Vec::new(),
+                                            max_frame_bytes: 1_048_576,
+                                        },
+                                        false,
+                                    ),
+                                    HostRequest::Shutdown if mode == "ignore-shutdown" => (HostResponse::Ok, false),
+                                    HostRequest::Shutdown => (HostResponse::Ok, true),
+                                    _ => (HostResponse::Ok, false),
+                                };
+                                let mut out = serde_json::to_string(&WireFrame::Response { id, res }).unwrap();
+                                out.push('\n');
+                                if write.write_all(out.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                                let _ = write.flush().await;
+                                if should_stop {
+                                    let _ = write.shutdown().await;
+                                    let _ = stop_tx.send(true);
+                                    return;
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            drop(listener);
+            let _ = std::fs::remove_file(&socket_path);
+        });
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage_activate_reports_pointer_only_when_previous_host_exits_without_serving() {
         let tmp = tempfile::tempdir().unwrap();
-        let cf_home = tmp.path().join("home");
-        let prev_dir = cf_home.join("releases/good");
-        let bad_dir = cf_home.join("releases/bad");
+        let cf_home = tmp.path().join("h");
+        let prev_dir = cf_home.join("r/good");
+        let bad_dir = cf_home.join("r/bad");
         std::fs::create_dir_all(&prev_dir).unwrap();
         std::fs::create_dir_all(&bad_dir).unwrap();
 
-        // Point current to `good` release first (placeholder binary).
-        std::fs::write(prev_dir.join("cf-host"), "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(prev_dir.join("cf-host"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Point current to `good` release first (placeholder binary that exits without serving).
+        write_exec(&prev_dir.join("cf-host"), "#!/bin/sh\nexit 0\n");
+        write_dummy_cf4(&prev_dir);
         set_current_release(&cf_home, &prev_dir).unwrap();
 
         // Broken candidate exits immediately without binding host.sock.
-        std::fs::write(bad_dir.join("cf-host"), "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(bad_dir.join("cf-host"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_exec(&bad_dir.join("cf-host"), "#!/bin/sh\nexit 1\n");
+        write_dummy_cf4(&bad_dir);
 
-        let err = stage_activate(&cf_home, &bad_dir, Duration::from_millis(400)).await.unwrap_err();
-        assert!(matches!(err, ServiceError::RolledBack { .. }), "{err:?}");
+        let err = stage_activate(&cf_home, &bad_dir, "4.0.0-bad", Duration::from_millis(400)).await.unwrap_err();
+        assert!(
+            matches!(err, ServiceError::RollbackPointerOnly { .. }),
+            "dead previous host must report RollbackPointerOnly, not healthy RolledBack: {err:?}"
+        );
         assert_eq!(
             read_current_release(&cf_home).as_deref(),
             Some(prev_dir.as_path()),
             "current pointer must roll back to previous release"
         );
+        assert!(!probe_host_running(&cf_home.join("host.sock")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage_activate_rejects_missing_cf4_without_stopping_running_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = MockHostGuard::new(tmp.path());
+        let cf_home = tmp.path().join("h");
+        let socket = cf_home.join("host.sock");
+        let prev_dir = cf_home.join("r/prev");
+        let bad_dir = cf_home.join("r/missing-cf4");
+
+        write_mock_host(&prev_dir, "4.0.0-prev", "boot-prev-fixed", "hello", guard.pidfile());
+        set_current_release(&cf_home, &prev_dir).unwrap();
+        let running = start_mock_host(&prev_dir, &cf_home, &socket).await.expect("prev hello");
+
+        // Staged release has cf-host but is missing cf4.
+        write_exec(&bad_dir.join("cf-host"), "#!/bin/sh\nexit 0\n");
+
+        let err = stage_activate(&cf_home, &bad_dir, "4.0.0-new", Duration::from_millis(500)).await.unwrap_err();
+        assert!(matches!(err, ServiceError::InvalidRelease { .. }), "{err:?}");
+        assert!(err.to_string().contains("cf4"), "{err}");
+        assert_eq!(read_current_release(&cf_home).as_deref(), Some(prev_dir.as_path()));
+
+        // Existing host must still be serving untouched with the exact same boot_id.
+        let (_client, reply) = HostClient::connect(&socket, "verify-still-up").await.unwrap();
+        let still = HostHelloInfo::from_response(&reply).unwrap();
+        assert_eq!(still.boot_id, running.boot_id);
+        assert_eq!(still.host_version, "4.0.0-prev");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage_activate_aborts_on_stop_timeout_without_mutating_pointer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = MockHostGuard::new(tmp.path());
+        let cf_home = tmp.path().join("h");
+        let socket = cf_home.join("host.sock");
+        let prev_dir = cf_home.join("r/prev");
+        let new_dir = cf_home.join("r/new");
+
+        write_mock_host(&prev_dir, "4.0.0-prev", "boot-stubborn", "ignore-shutdown", guard.pidfile());
+        write_mock_host(&new_dir, "4.0.0-new", "auto", "hello", guard.pidfile());
+        set_current_release(&cf_home, &prev_dir).unwrap();
+        let running = start_mock_host(&prev_dir, &cf_home, &socket).await.expect("stubborn hello");
+
+        let err = stage_activate(&cf_home, &new_dir, "4.0.0-new", Duration::from_millis(300)).await.unwrap_err();
+        assert!(matches!(err, ServiceError::StopTimeout { .. }), "{err:?}");
+        assert_eq!(
+            read_current_release(&cf_home).as_deref(),
+            Some(prev_dir.as_path()),
+            "pointer must NOT mutate when old host fails to stop"
+        );
+        let (_client, reply) = HostClient::connect(&socket, "verify-stubborn").await.unwrap();
+        let still = HostHelloInfo::from_response(&reply).unwrap();
+        assert_eq!(still.boot_id, running.boot_id);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage_activate_rejects_wrong_version_fresh_boot_with_and_without_prior_boot_id() {
+        // Case 1: NO prior host running (prior_boot_id = None), candidate boots fresh with wrong version.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let guard = MockHostGuard::new(tmp.path());
+            let cf_home = tmp.path().join("h");
+            let socket = cf_home.join("host.sock");
+            let bad_dir = cf_home.join("r/wrong-ver");
+            write_mock_host(&bad_dir, "4.0.0-wrong", "auto", "hello", guard.pidfile());
+
+            let err =
+                stage_activate(&cf_home, &bad_dir, "4.0.0-expected", Duration::from_millis(500)).await.unwrap_err();
+            assert!(matches!(err, ServiceError::ActivationFailed { .. }), "{err:?}");
+            assert!(err.to_string().contains("4.0.0-wrong") && err.to_string().contains("4.0.0-expected"), "{err}");
+            assert!(!probe_host_running(&socket), "wrong-version candidate must be stopped after rejection");
+        }
+
+        // Case 2: Prior serving host running (prior_boot_id = Some), candidate boots fresh with a NEW boot_id
+        // but WRONG version -> must reject and roll back to serving previous host.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let guard = MockHostGuard::new(tmp.path());
+            let cf_home = tmp.path().join("h");
+            let socket = cf_home.join("host.sock");
+            let prev_dir = cf_home.join("r/prev");
+            let bad_dir = cf_home.join("r/wrong-ver");
+            write_mock_host(&prev_dir, "4.0.0-prev", "auto", "hello", guard.pidfile());
+            write_mock_host(&bad_dir, "4.0.0-prev", "auto", "hello", guard.pidfile());
+            set_current_release(&cf_home, &prev_dir).unwrap();
+            let before = start_mock_host(&prev_dir, &cf_home, &socket).await.expect("prev hello");
+
+            let err =
+                stage_activate(&cf_home, &bad_dir, "4.0.0-expected", Duration::from_millis(600)).await.unwrap_err();
+            assert!(matches!(err, ServiceError::RolledBack { .. }), "{err:?}");
+            assert!(err.to_string().contains("4.0.0-prev") && err.to_string().contains("4.0.0-expected"), "{err}");
+            assert_eq!(read_current_release(&cf_home).as_deref(), Some(prev_dir.as_path()));
+
+            let (_client, reply) = HostClient::connect(&socket, "verify-rollback").await.unwrap();
+            let restored = HostHelloInfo::from_response(&reply).unwrap();
+            assert_eq!(restored.host_version, "4.0.0-prev");
+            assert_ne!(restored.boot_id, before.boot_id, "previous host was cleanly restarted");
+        }
+
+        // Case 3: Prior serving host had fixed boot_id; candidate reports matching version but SAME boot_id -> rejected.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let guard = MockHostGuard::new(tmp.path());
+            let cf_home = tmp.path().join("h");
+            let socket = cf_home.join("host.sock");
+            let prev_dir = cf_home.join("r/prev");
+            let sticky_dir = cf_home.join("r/sticky");
+            write_mock_host(&prev_dir, "4.0.0-prev", "boot-sticky", "hello", guard.pidfile());
+            write_mock_host(&sticky_dir, "4.0.0-expected", "boot-sticky", "hello", guard.pidfile());
+            set_current_release(&cf_home, &prev_dir).unwrap();
+            let _ = start_mock_host(&prev_dir, &cf_home, &socket).await.expect("prev hello");
+
+            let err =
+                stage_activate(&cf_home, &sticky_dir, "4.0.0-expected", Duration::from_millis(600)).await.unwrap_err();
+            assert!(matches!(err, ServiceError::RolledBack { .. }), "{err:?}");
+            assert!(err.to_string().contains("did not rotate"), "{err}");
+            assert_eq!(read_current_release(&cf_home).as_deref(), Some(prev_dir.as_path()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage_activate_recovers_serving_previous_host_on_failed_spawn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = MockHostGuard::new(tmp.path());
+        let cf_home = tmp.path().join("h");
+        let socket = cf_home.join("host.sock");
+        let prev_dir = cf_home.join("r/prev");
+        let bad_dir = cf_home.join("r/bad-spawn");
+
+        write_mock_host(&prev_dir, "4.0.0-prev", "auto", "hello", guard.pidfile());
+        set_current_release(&cf_home, &prev_dir).unwrap();
+        let before = start_mock_host(&prev_dir, &cf_home, &socket).await.expect("prev hello");
+
+        // Nonexistent shebang interpreter guarantees execve ENOENT (even as root).
+        write_exec(&bad_dir.join("cf-host"), "#!/nonexistent/cf4-missing-interpreter\n");
+        write_dummy_cf4(&bad_dir);
+
+        let err = stage_activate(&cf_home, &bad_dir, "4.0.0-new", Duration::from_millis(600)).await.unwrap_err();
+        assert!(matches!(err, ServiceError::RolledBack { .. }), "{err:?}");
+        assert!(err.to_string().contains("failed to start candidate host"), "{err}");
+        assert_eq!(read_current_release(&cf_home).as_deref(), Some(prev_dir.as_path()));
+
+        let (_client, reply) = HostClient::connect(&socket, "verify-spawn-recovery").await.unwrap();
+        let restored = HostHelloInfo::from_response(&reply).unwrap();
+        assert_eq!(restored.host_version, "4.0.0-prev");
+        assert_ne!(restored.boot_id, before.boot_id);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage_activate_recovers_serving_previous_host_on_pointer_update_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = MockHostGuard::new(tmp.path());
+        let cf_home = tmp.path().join("h");
+        let socket = cf_home.join("host.sock");
+        let prev_dir = cf_home.join("r/prev");
+        let new_dir = cf_home.join("r/new");
+
+        write_mock_host(&prev_dir, "4.0.0-prev", "auto", "hello", guard.pidfile());
+        write_mock_host(&new_dir, "4.0.0-new", "auto", "hello", guard.pidfile());
+        set_current_release(&cf_home, &prev_dir).unwrap();
+        let before = start_mock_host(&prev_dir, &cf_home, &socket).await.expect("prev hello");
+
+        // Block `set_current_release`'s temporary symlink path with a directory (fails even as root).
+        let tmp_blocker = cf_home.join(format!("current.{}.tmp", std::process::id()));
+        std::fs::create_dir_all(tmp_blocker.join("keep")).unwrap();
+
+        let err = stage_activate(&cf_home, &new_dir, "4.0.0-new", Duration::from_millis(600)).await.unwrap_err();
+        assert!(matches!(err, ServiceError::RolledBack { .. }), "{err:?}");
+        assert!(err.to_string().contains("failed to update active release pointer"), "{err}");
+        assert_eq!(read_current_release(&cf_home).as_deref(), Some(prev_dir.as_path()));
+
+        let (_client, reply) = HostClient::connect(&socket, "verify-ptr-recovery").await.unwrap();
+        let restored = HostHelloInfo::from_response(&reply).unwrap();
+        assert_eq!(restored.host_version, "4.0.0-prev");
+        assert_ne!(restored.boot_id, before.boot_id);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage_activate_rolls_back_to_serving_older_protocol_previous_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = MockHostGuard::new(tmp.path());
+        let cf_home = tmp.path().join("h");
+        let socket = cf_home.join("host.sock");
+        let prev_dir = cf_home.join("r/old-proto");
+        let bad_dir = cf_home.join("r/bad");
+
+        write_mock_host(&prev_dir, "4.0.0-old", "auto", "old-protocol", guard.pidfile());
+        set_current_release(&cf_home, &prev_dir).unwrap();
+        let _ = start_mock_host(&prev_dir, &cf_home, &socket).await;
+
+        write_exec(&bad_dir.join("cf-host"), "#!/bin/sh\nexit 1\n");
+        write_dummy_cf4(&bad_dir);
+
+        let err = stage_activate(&cf_home, &bad_dir, "4.0.0-new", Duration::from_millis(600)).await.unwrap_err();
+        assert!(
+            matches!(err, ServiceError::RolledBack { .. }),
+            "older-protocol previous host serving via connect_any must confirm RolledBack: {err:?}"
+        );
+        assert_eq!(read_current_release(&cf_home).as_deref(), Some(prev_dir.as_path()));
+
+        let (_client, reply) = HostClient::connect_any(&socket, "verify-old-proto").await.unwrap();
+        assert!(
+            matches!(reply, HostResponse::Error { ref code, .. } if code == HostErrorCode::ProtocolMismatch.as_str()),
+            "{reply:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage_activate_reports_rollback_failed_when_pointer_restore_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cf_home = tmp.path().join("h");
+        let prev_dir = cf_home.join("r/prev");
+        let bad_dir = cf_home.join("r/bad-corrupt-link");
+
+        write_exec(&prev_dir.join("cf-host"), "#!/bin/sh\nexit 0\n");
+        write_dummy_cf4(&prev_dir);
+        set_current_release(&cf_home, &prev_dir).unwrap();
+
+        // Candidate replaces `current` with a non-empty directory so rename() on rollback fails with EISDIR/ENOTEMPTY.
+        let corrupt = format!(
+            "#!/bin/sh\nrm -f {0} && mkdir -p {0}/blocker\nexit 1\n",
+            sh_quote(&cf_home.join("current").to_string_lossy())
+        );
+        write_exec(&bad_dir.join("cf-host"), &corrupt);
+        write_dummy_cf4(&bad_dir);
+
+        let err = stage_activate(&cf_home, &bad_dir, "4.0.0-bad", Duration::from_millis(400)).await.unwrap_err();
+        assert!(
+            matches!(err, ServiceError::RollbackFailed { .. }),
+            "pointer restore failure must report RollbackFailed: {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage_activate_succeeds_with_matching_version_and_rotated_boot_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = MockHostGuard::new(tmp.path());
+        let cf_home = tmp.path().join("h");
+        let socket = cf_home.join("host.sock");
+        let prev_dir = cf_home.join("r/prev");
+        let new_dir = cf_home.join("r/new");
+
+        write_mock_host(&prev_dir, "4.0.0-prev", "auto", "hello", guard.pidfile());
+        write_mock_host(&new_dir, "4.0.0-new", "auto", "hello", guard.pidfile());
+        set_current_release(&cf_home, &prev_dir).unwrap();
+        let before = start_mock_host(&prev_dir, &cf_home, &socket).await.expect("prev hello");
+
+        let outcome = stage_activate(&cf_home, &new_dir, "4.0.0-new", Duration::from_secs(2)).await.unwrap();
+        assert_eq!(outcome.active_release, new_dir);
+        assert_eq!(outcome.previous_release.as_deref(), Some(prev_dir.as_path()));
+        assert_eq!(outcome.host_version, "4.0.0-new");
+        assert_ne!(outcome.boot_id, before.boot_id);
+        assert_eq!(read_current_release(&cf_home).as_deref(), Some(new_dir.as_path()));
+
+        let (_client, reply) = HostClient::connect(&socket, "verify-activated").await.unwrap();
+        let live = HostHelloInfo::from_response(&reply).unwrap();
+        assert_eq!(live.host_version, "4.0.0-new");
+        assert_eq!(live.boot_id, outcome.boot_id);
     }
 
     #[test]

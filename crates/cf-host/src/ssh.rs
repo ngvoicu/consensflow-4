@@ -367,11 +367,6 @@ impl SshStream {
     pub fn stderr_handle(&self) -> Arc<Mutex<String>> {
         Arc::clone(&self.stderr_buf)
     }
-
-    /// Returns the currently captured stderr text.
-    pub fn stderr_snapshot(&self) -> String {
-        self.stderr_buf.lock().map(|b| b.clone()).unwrap_or_default()
-    }
 }
 
 impl Drop for SshStream {
