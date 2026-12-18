@@ -28,13 +28,18 @@ import { App } from "../App";
 import { ComputerUseControl } from "./ComputerUseControl";
 import { ComputerUseWarnings } from "./ComputerUseWarnings";
 import {
+  autoRestoreTerminalRefusal,
   computerUseAct,
+  computerUseBlocker,
   computerUseState,
   departDesktop,
   desktopControlLive,
+  desktopLeaseActive,
   desktopLeaseTold,
   desktopReached,
   type PriorTargetWarning,
+  RECOVERY_INITIAL_MS,
+  RECOVERY_MAX_MS,
   showsComputerUse,
   stopDesktop,
 } from "./desktopLease";
@@ -310,6 +315,11 @@ describe("the one Computer Use control", () => {
     for (const [snapshot, props] of [
       [snap({ sessionLabel: "Aqua" }), {}],
       [snap({ armed: true, sessionLabel: "Aqua" }), {}],
+      [snap({ enabled: true, armed: false, sessionLabel: "Aqua", detail: "supervision renewal deadline expired" }), {}],
+      [snap({ enabled: true, armed: false, sessionLabel: "Aqua", detail: "macOS desktop screen is locked" }), {}],
+      [snap({ enabled: true, armed: false, sessionLabel: "Aqua", detail: "Operating-system Accessibility permission is not granted." }), {}],
+      [snap({ enabled: true, armed: false, sessionLabel: "Console", detail: "Host is running outside a signed-in interactive Windows desktop session." }), {}],
+      [snap({ enabled: true, armed: false, sessionLabel: "Aqua" }), { connected: false }],
       [snap({ armed: true, state: "running", sessionLabel: "Console", holder: holderOf({ sessionLabel: "Console" }) }), {}],
       [STOPPED, {}],
       [snap({ state: "cleanupFailed", cleanupPending: true, stopLatched: true }), {}],
@@ -339,7 +349,7 @@ describe("what the control explains", () => {
     expect(explained?.id).toBeTruthy();
     expect(tip(page)).toEqual([
       "Computer Use is off",
-      "Enabling lets agents in every project on this computer control its apps, mouse and keyboard. It turns off by itself when this window closes or loses the host.",
+      "Enabling lets agents in every project on this computer control its apps, mouse and keyboard. Computer Use stays enabled on this computer until you disable or stop it; active control pauses automatically when supervision is lost and never replays interrupted input.",
     ]);
     // One explanation, and no second one from the browser over it.
     expect(theButton(page)?.hasAttribute("title")).toBe(false);
@@ -355,7 +365,10 @@ describe("what the control explains", () => {
   it("says what is on, what a press ends, and who has the desktop", async () => {
     const { bridge } = hostThat();
     const page = await mount(shown({ bridge, snapshot: ARMED }));
-    expect(tip(page)).toEqual(["Computer Use is on", "Agents in every project on this computer can control its apps, mouse and keyboard. Disable turns that off."]);
+    expect(tip(page)).toEqual([
+      "Computer Use is on",
+      "Agents in every project on this computer can control its apps, mouse and keyboard. Computer Use stays enabled on this computer until you disable or stop it; active control pauses automatically when supervision is lost and never replays interrupted input.",
+    ]);
     await show(shown({ bridge, snapshot: snap({ armed: true, state: "running", holder: holderOf() }) }));
     expect(tip(page)).toEqual([
       "Computer Use is in use by pantry / @w1",
@@ -435,6 +448,7 @@ describe("when the Computer Use control shows", () => {
     expect(shows({ snapshot: null })).toBe(false);
     expect(shows({ computerUseConsensFlow: true, snapshot: null })).toBe(true);
     for (const active of [
+      snap({ enabled: true }),
       snap({ armed: true }),
       snap({ holder: holderOf() }),
       snap({ queue: [QUEUED] }),
@@ -444,6 +458,7 @@ describe("when the Computer Use control shows", () => {
       snap({ state: "externalBusy" }),
       snap({ state: "stoppedLatched" }),
     ]) {
+      expect(desktopLeaseActive(active)).toBe(true);
       expect(shows({ snapshot: active })).toBe(true);
     }
   });
@@ -566,12 +581,17 @@ describe("what is said under the bar", () => {
   it("is one function of the lease, the connection, and whether the lease was told on it", () => {
     expect(computerUseState(null, true, true)).toBe("checking");
     expect(computerUseState(ARMED, true, false)).toBe("checking");
+    expect(computerUseState(snap({ enabled: true }), true, false)).toBe("checking");
     expect(computerUseState(null, false, false)).toBe("disconnected");
     expect(computerUseState(IDLE, false, true)).toBe("disconnected");
     expect(computerUseState(ARMED, false, true)).toBe("unconfirmed");
+    expect(computerUseState(snap({ enabled: true }), false, true)).toBe("unconfirmed");
     expect(computerUseState(snap({ state: "running", cleanupPending: true }), true, true)).toBe("cleanupFailed");
+    expect(computerUseState(snap({ state: "idle", enabled: true, stopLatched: true }), true, true)).toBe("stopped");
     expect(computerUseState(snap({ state: "idle", stopLatched: true }), true, true)).toBe("stopped");
+    expect(computerUseState(snap({ enabled: true, armed: false }), true, true)).toBe("recovering");
     expect(computerUseState(ARMED, true, true)).toBe("enabled");
+    expect(computerUseState(snap({ enabled: true, armed: true }), true, true)).toBe("enabled");
     expect(computerUseState(IDLE, true, true)).toBe("off");
   });
 
@@ -579,14 +599,31 @@ describe("what is said under the bar", () => {
     expect(computerUseAct(null)).toBeNull();
     expect(computerUseAct(IDLE)).toBe("enable");
     expect(computerUseAct(STOPPED)).toBe("enable");
+    expect(computerUseAct(snap({ ...STOPPED, enabled: true }))).toBe("enable");
     expect(computerUseAct(ARMED)).toBe("disable");
-    for (const inUse of [snap({ armed: true, holder: holderOf() }), snap({ state: "held" }), snap({ state: "running" }), snap({ state: "stopping" }), snap({ armed: true, queue: [QUEUED] }), snap({ queue: [QUEUED] })]) {
+    expect(computerUseAct(snap({ enabled: true, armed: false }))).toBe("disable");
+    for (const inUse of [
+      snap({ armed: true, holder: holderOf() }),
+      snap({ enabled: true, armed: false, holder: holderOf() }),
+      snap({ enabled: true, armed: false, queue: [QUEUED] }),
+      snap({ state: "held" }),
+      snap({ state: "running" }),
+      snap({ state: "stopping" }),
+      snap({ armed: true, queue: [QUEUED] }),
+      snap({ queue: [QUEUED] }),
+    ]) {
       expect(computerUseAct(inUse)).toBe("stop");
     }
     // Live while its cleanup is pending: ending it comes first.
     expect(computerUseAct(snap({ armed: true, cleanupPending: true }))).toBe("disable");
     // Not this window's to change: another host's desktop, or a cleanup that failed with nothing live.
-    for (const blocked of [EXTERNAL, snap({ ...EXTERNAL, armed: true }), snap({ cleanupPending: true }), snap({ state: "cleanupFailed" })]) {
+    for (const blocked of [
+      EXTERNAL,
+      snap({ ...EXTERNAL, enabled: true }),
+      snap({ ...EXTERNAL, armed: true }),
+      snap({ cleanupPending: true, enabled: true }),
+      snap({ state: "cleanupFailed", enabled: true }),
+    ]) {
       expect(computerUseAct(blocked)).toBeNull();
     }
   });
@@ -855,9 +892,13 @@ describe("renewing supervision while enabled", () => {
     expect(sent).toEqual([RENEW]);
   });
 
-  it("renews no more where the window did not leave the machine after all: a Stop was sent for what was enabled, and only enabling anew is renewed", async () => {
-    const { bridge, sent } = hostThat(renewed);
-    await mount(shown({ bridge, snapshot: ARMED }));
+  it("renews no more where the window did not leave the machine after all: a Stop was sent for what was enabled, and only explicitly enabling anew is renewed", async () => {
+    const { bridge, sent } = hostThat((request) =>
+      request.op === "desktopSuperviseArm"
+        ? { kind: "desktopLeaseStatus", snapshot: snap({ enabled: true, armed: true, controllerEpoch: 3, stateRevision: 3 }) }
+        : renewed(),
+    );
+    const page = await mount(shown({ bridge, snapshot: ARMED }));
     await tick(1000);
     expect(sent).toEqual([RENEW]);
     await show(shown({ bridge, snapshot: ARMED, leaving: true }));
@@ -866,15 +907,30 @@ describe("renewing supervision while enabled", () => {
     await show(shown({ bridge, snapshot: ARMED }));
     await tick(5000);
     expect(sent).toEqual([RENEW]);
-    // Enabled anew by the person: a new controller epoch.
+    // A newer armed broadcast alone never lifts post-leave suppression: only explicit Enable does.
     await show(shown({ bridge, snapshot: snap({ armed: true, controllerEpoch: 2, stateRevision: 2 }) }));
+    await tick(5000);
+    expect(sent).toEqual([RENEW]);
+    // Once the host turns it off and the person explicitly enables anew, renewal resumes.
+    await show(shown({ bridge, snapshot: IDLE }));
+    await settled();
+    await press(button(page, ENABLE));
+    await show(shown({ bridge, snapshot: snap({ enabled: true, armed: true, controllerEpoch: 3, stateRevision: 3 }) }));
     await tick(1000);
-    expect(sent).toEqual([RENEW, RENEW]);
+    expect(sent).toEqual([RENEW, ARM, RENEW]);
   });
 
-  it("sends none while its own Stop is not answered, and none after it where the host refused the Stop: only enabling anew is renewed", async () => {
+  it("sends none while its own Stop is not answered, and none after it where the host refused the Stop: only explicitly enabling anew is renewed", async () => {
     const answer = later<HostResponse>();
-    const { bridge, sent } = hostThat((request) => (request.op === "desktopLeaseForceStop" ? answer.promise : renewed()));
+    const { bridge, sent } = hostThat((request) => {
+      if (request.op === "desktopLeaseForceStop") {
+        return answer.promise;
+      }
+      if (request.op === "desktopSuperviseArm") {
+        return { kind: "desktopLeaseStatus", snapshot: snap({ enabled: true, armed: true, controllerEpoch: 3, stateRevision: 3 }) };
+      }
+      return renewed();
+    });
     const page = await mount(shown({ bridge, snapshot: ARMED }));
     await tick(1000);
     expect(sent).toEqual([RENEW]);
@@ -891,14 +947,17 @@ describe("renewing supervision while enabled", () => {
     // Never renewed again for what was enabled, however long the host says it is: the host turns it off by itself.
     await tick(5000);
     expect(sent).toEqual([RENEW, STOP]);
-    // The host turned it off, which enables nothing and renews nothing.
+    // The host turned it off, which enables nothing, renews nothing, and clears the sticky warning.
     await show(shown({ bridge, snapshot: snap({ controllerEpoch: 2, stateRevision: 2, detail: "supervision renewal deadline expired" }) }));
     await tick(5000);
+    expect(alerts(page)).toEqual([]);
     expect(sent).toEqual([RENEW, STOP]);
-    // Enabled anew by the person, under a new controller epoch: renewed again.
-    await show(shown({ bridge, snapshot: snap({ armed: true, controllerEpoch: 3, stateRevision: 3 }) }));
+    // Explicitly enabled anew by the person: renewed again.
+    await settled();
+    await press(button(page, ENABLE));
+    await show(shown({ bridge, snapshot: snap({ enabled: true, armed: true, controllerEpoch: 3, stateRevision: 3 }) }));
     await tick(1000);
-    expect(sent).toEqual([RENEW, STOP, RENEW]);
+    expect(sent).toEqual([RENEW, STOP, ARM, RENEW]);
   });
 
   it.each([
@@ -1125,21 +1184,28 @@ describe("disabling and stopping Computer Use", () => {
     expect(alerts(page)).toEqual([]);
   });
 
-  it("says cleanup failed, and takes no Enable, where the host received the Stop and did not complete it", async () => {
+  it("warns honestly without claiming cleanup failed when Stop stopped control but failed to persist the disabled setting", async () => {
     const onSaid = vi.fn();
-    const unfinished = snap({ controllerEpoch: 2, stateRevision: 2, state: "stoppedLatched", stopLatched: true });
-    const { bridge, sent } = hostThat(() => ({ kind: "desktopStopAck", received: true, completed: false, snapshot: unfinished }));
+    const unpersisted = snap({
+      controllerEpoch: 2,
+      stateRevision: 2,
+      state: "stoppedLatched",
+      stopLatched: true,
+      detail: "stopped by person, but failed to persist disabled state: database or disk is full",
+    });
+    const { bridge, sent } = hostThat(() => ({ kind: "desktopStopAck", received: true, completed: false, snapshot: unpersisted }));
     const page = await mount(<Kept bridge={bridge} first={ARMED} onSaid={onSaid} />);
     await press(button(page, DISABLE));
-    expect(alerts(page)).toEqual([CLEANUP_FAILED]);
-    expect(tones(page)).toEqual(["danger"]);
-    // Never said to be stopped, and not to be enabled again until the host says it is reconciled.
+    expect(alerts(page)).toEqual([
+      "Computer Use stopped on Local, but the disabled setting was not saved: stopped by person, but failed to persist disabled state: database or disk is full. Control is off now, but it may revert to enabled if Local restarts.Dismiss",
+    ]);
+    expect(tones(page)).toEqual(["warn"]);
+    // Never falsely claims cleanup failed or confirmed, and does not promise continued cleanup blocking.
+    expect(alerts(page)[0]).not.toContain("cleanup failed");
     expect(onSaid).not.toHaveBeenCalled();
-    expect(button(page, "Dismiss")).toBeUndefined();
+    expect(stateOf(page)).toBe("stopped");
     await settled();
-    expect(off(button(page, ENABLE))).toBe(true);
-    expect(tipLine(page, "why")).toBe("It cannot be enabled until the host has reconciled its cleanup.");
-    await press(button(page, ENABLE));
+    expect(off(button(page, ENABLE))).toBe(false);
     expect(sent).toEqual([STOP]);
   });
 
@@ -1329,21 +1395,33 @@ describe("a machine left with Computer Use on", () => {
   const BLOCKED: PriorTargetWarning = { id: 3, host: "Local", result: { stop: "cleanupFailed" } };
 
   it("is named on the machine now selected, with what its Stop came to, until dismissed", async () => {
+    const PERSIST_FAILED: PriorTargetWarning = {
+      id: 4,
+      host: "Studio Mac",
+      result: { stop: "persistFailed", why: "stopped by person, but failed to persist disabled state: disk full" },
+    };
     const dismissed: number[] = [];
     const { bridge } = hostThat();
-    const page = await mount(shown({ bridge, priorTargets: [CONFIRMED, UNCONFIRMED, BLOCKED], onDismissPriorTarget: (id) => dismissed.push(id) }));
+    const page = await mount(
+      shown({
+        bridge,
+        priorTargets: [CONFIRMED, UNCONFIRMED, BLOCKED, PERSIST_FAILED],
+        onDismissPriorTarget: (id) => dismissed.push(id),
+      }),
+    );
     expect(alerts(page)).toEqual([
       "You left Windows Box. Computer Use was on there, and was stopped before you left.Dismiss",
       "You left Build Mac. Its Stop was not confirmed (the host had not answered after 2 s). Computer Use may still be going on there: check on that machine.Dismiss",
       "You left Local. Stop reached it, but cleanup failed: Computer Use stays blocked there until the host has reconciled it.Dismiss",
+      "You left Studio Mac. Computer Use stopped there, but the disabled setting was not saved (stopped by person, but failed to persist disabled state: disk full). It may turn back on if that host restarts.Dismiss",
     ]);
-    expect(tones(page)).toEqual(["warn", "danger", "danger"]);
+    expect(tones(page)).toEqual(["warn", "danger", "danger", "warn"]);
     // The control says of this machine only, and is not coloured by a machine that was left.
     expect(stateOf(page)).toBe("off");
     expect(control(page)?.dataset.tone).toBeUndefined();
 
     const dismiss = [...page.querySelectorAll<HTMLButtonElement>(".computer-use-warning button")];
-    expect(dismiss.map((one) => one.textContent)).toEqual(["Dismiss", "Dismiss", "Dismiss"]);
+    expect(dismiss.map((one) => one.textContent)).toEqual(["Dismiss", "Dismiss", "Dismiss", "Dismiss"]);
     await press(dismiss[1]);
     expect(dismissed).toEqual([2]);
     await show(shown({ bridge, priorTargets: [CONFIRMED, BLOCKED] }));
@@ -1451,10 +1529,22 @@ describe("the Stop a machine is sent before the window leaves it", () => {
     expect(sent).toEqual([]);
   });
 
-  it("says cleanup failed where the host received it and did not complete it", async () => {
+  it("says cleanup failed where the host received it and did not complete it, and persistFailed where only saving failed", async () => {
     const pending = snap({ state: "cleanupFailed", cleanupPending: true });
     const { bridge } = hostThat(() => ({ kind: "desktopStopAck", received: true, completed: false, snapshot: pending }));
     expect((await departDesktop(bridge, ARMED, true))?.first).toEqual({ stop: "cleanupFailed", snapshot: pending });
+
+    const unpersisted = snap({
+      state: "stoppedLatched",
+      stopLatched: true,
+      detail: "stopped by person, but failed to persist disabled state: disk full",
+    });
+    const { bridge: persistBridge } = hostThat(() => ({ kind: "desktopStopAck", received: true, completed: false, snapshot: unpersisted }));
+    expect((await departDesktop(persistBridge, ARMED, true))?.first).toEqual({
+      stop: "persistFailed",
+      why: "stopped by person, but failed to persist disabled state: disk full",
+      snapshot: unpersisted,
+    });
   });
 
   it("is unconfirmed, and no cleanup is said to have failed, where the host answers that another host holds the desktop", async () => {
@@ -1489,6 +1579,353 @@ describe("the Stop a machine is sent before the window leaves it", () => {
   });
 });
 
+describe("persistent enable, recovering supervision, blockers and bounded backoff", () => {
+  const AUTO_ARM: HostRequest = { op: "desktopSuperviseArm", expected_host_id: HOST, expected_boot_id: BOOT, ttl_ms: 3000, auto_restore: true };
+  const RECOVERING = snap({ enabled: true, armed: false, controllerEpoch: 2, stateRevision: 2, detail: "supervision renewal deadline expired" });
+  const RESTORED = snap({ enabled: true, armed: true, controllerEpoch: 3, stateRevision: 3 });
+
+  it("exports the 1s..15s recovery backoff bounds and classifies OS blockers and terminal refusals", () => {
+    expect(RECOVERY_INITIAL_MS).toBe(1000);
+    expect(RECOVERY_MAX_MS).toBe(15000);
+
+    expect(computerUseBlocker("supervision renewal deadline expired")).toBeNull();
+    expect(computerUseBlocker("supervising connection closed")).toBeNull();
+    expect(computerUseBlocker("desktop control is blocked")).toBeNull();
+    expect(computerUseBlocker("macOS desktop screen is locked; unlock the desktop before using Computer Use.")).toBe("screenLocked");
+    expect(computerUseBlocker("Windows desktop is locked or showing a secure prompt.")).toBe("screenLocked");
+    expect(computerUseBlocker("interactive desktop session lost (macos-locked)")).toBe("screenLocked");
+    expect(computerUseBlocker("desktop interactive session unavailable: macOS desktop screen is locked.")).toBe("screenLocked");
+    expect(computerUseBlocker("Operating-system Accessibility permission is not granted.")).toBe("missingPermissions");
+    expect(computerUseBlocker("desktop OS permission missing: Accessibility permission is not granted on this host.")).toBe("missingPermissions");
+    expect(computerUseBlocker("macOS Accessibility permission is not granted for ConsensFlow.app.")).toBe("missingPermissions");
+    expect(computerUseBlocker("Host is running in headless boot mode without an interactive macOS GUI session.")).toBe("noDesktopSession");
+    expect(computerUseBlocker("desktop interactive session unavailable: interactive desktop session unavailable (linux-unknown)")).toBe("noDesktopSession");
+    expect(computerUseBlocker("Windows Session 0 service has no interactive desktop.")).toBe("noDesktopSession");
+    expect(computerUseBlocker("interactive desktop session lost (windows-disconnected)")).toBe("noDesktopSession");
+
+    expect(autoRestoreTerminalRefusal("lease-failed", "desktop control is stop-latched until explicitly re-armed by the person")).toBe(true);
+    expect(autoRestoreTerminalRefusal("lease-failed", "desktop control is not enabled on this host")).toBe(true);
+    expect(autoRestoreTerminalRefusal("not-allowed", "desktop supervision belongs to another connection")).toBe(true);
+    expect(autoRestoreTerminalRefusal("lease-failed", "desktop is held by another host on this physical session")).toBe(true);
+    expect(autoRestoreTerminalRefusal("lease-failed", "desktop cleanup is still pending; control is blocked until reconciled")).toBe(true);
+    expect(autoRestoreTerminalRefusal("scope-mismatch", "desktop host identity mismatch: expected boot_id b1")).toBe(true);
+    expect(autoRestoreTerminalRefusal("lease-failed", "macOS desktop screen is locked")).toBe(false);
+    expect(autoRestoreTerminalRefusal("not-allowed", "Accessibility permission is not granted")).toBe(false);
+    expect(autoRestoreTerminalRefusal("lease-failed", "desktop teardown is currently in progress")).toBe(false);
+  });
+
+  it("recovers automatically from idle supervision expiry (with no active agent) via auto_restore: true and resumes renewal", async () => {
+    const { bridge, sent, pins } = hostThat((request) => {
+      if (request.op === "desktopSuperviseArm") {
+        return {
+          kind: "desktopLeaseStatus",
+          snapshot: request.auto_restore ? RESTORED : snap({ enabled: true, armed: true, controllerEpoch: 1, stateRevision: 1 }),
+        };
+      }
+      return { kind: "desktopLeaseStatus", snapshot: RESTORED };
+    });
+
+    const page = await mount(<Kept bridge={bridge} first={IDLE} connectionGen={4} requireConnectionGen />);
+    await press(button(page, ENABLE));
+    expect(stateOf(page)).toBe("enabled");
+    expect(sent).toEqual([ARM]);
+    expect(pins).toEqual([4]);
+
+    // Idle with no active agent: supervision expires while user choice `enabled: true` stays saved on the host.
+    await show(<Kept key="lapsed" bridge={bridge} first={RECOVERING} connectionGen={4} requireConnectionGen />);
+    // Immediate 0ms auto_restore: true restores supervision and resumes 1s renewals on the new controllerEpoch.
+    expect(sent).toEqual([ARM, AUTO_ARM]);
+    expect(pins).toEqual([4, 4]);
+    expect(stateOf(page)).toBe("enabled");
+    expect(label(page)).toBe(DISABLE);
+    await tick(1000);
+    expect(sent).toEqual([ARM, AUTO_ARM, RENEW]);
+    expect(pins).toEqual([4, 4, 4]);
+  });
+
+  it("renews immediately on visibilitychange/focus while enabled, and refreshes status into auto_restore if a Renew fails after backgrounding", async () => {
+    let hostExpired = false;
+    const { bridge, sent } = hostThat((request) => {
+      if (request.op === "desktopSuperviseRenew") {
+        return hostExpired ? REFUSED : { kind: "desktopLeaseStatus", snapshot: snap({ enabled: true, armed: true }) };
+      }
+      if (request.op === "desktopLeaseStatus") {
+        return { kind: "desktopLeaseStatus", snapshot: RECOVERING };
+      }
+      if (request.op === "desktopSuperviseArm" && request.auto_restore) {
+        hostExpired = false;
+        return { kind: "desktopLeaseStatus", snapshot: RESTORED };
+      }
+      return { kind: "ok" };
+    });
+
+    const page = await mount(<Kept bridge={bridge} first={snap({ enabled: true, armed: true })} />);
+    // Before 1s tick, window focus triggers an immediate Renew.
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await tick();
+    expect(sent).toEqual([RENEW]);
+
+    // Backgrounding throttled timers so the host expired supervision without the broadcast reaching the tab yet.
+    hostExpired = true;
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await tick();
+    // Renew failed -> refreshed desktopLeaseStatus -> saw enabled && !armed -> immediately sent auto_restore: true!
+    expect(sent).toEqual([RENEW, RENEW, { op: "desktopLeaseStatus" }, AUTO_ARM]);
+    expect(stateOf(page)).toBe("enabled");
+    expect(label(page)).toBe(DISABLE);
+  });
+
+  it("shows 'Enabled · Waiting for connection' and specific OS blockers on the single compact button, keeps narrow-width CSS & amber look, and allows one-click Disable", async () => {
+    const pending = later<HostResponse>();
+    const { bridge, sent } = hostThat((request) =>
+      request.op === "desktopLeaseForceStop"
+        ? { kind: "desktopStopAck", received: true, completed: true, snapshot: snap({ ...STOPPED, enabled: false }) }
+        : pending.promise,
+    );
+
+    const page = await mount(shown({ bridge, snapshot: RECOVERING }));
+    expect(stateOf(page)).toBe("recovering");
+    expect(control(page)?.dataset.look).toBe("recovering");
+    expect(control(page)?.dataset.tone).toBe("warn");
+    expect(label(page)).toBe("Enabled · Waiting for connection");
+    expect(page.querySelector(".computer-use-what")?.textContent).toBe(" · Waiting for connection");
+    expect(status(page)).toBe("Computer Use is enabled — waiting for connection");
+    // No noisy warning banner under the bar during recovery, and honest tooltip copy.
+    expect(alerts(page)).toEqual([]);
+    expect(tip(page)[1]).toBe(
+      "Computer Use stays enabled on this computer until you disable or stop it. Active control pauses automatically when supervision is lost and never replays interrupted input. Press to disable Computer Use.",
+    );
+
+    // Stylesheet styles data-look="recovering" in amber and hides .computer-use-what visually at 761px..1320px (including 960px).
+    const sheet = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../../styles/desktop.css"), "utf8").replace(/\s+/g, " ");
+    expect(sheet).toContain('.computer-use[data-look="recovering"] .computer-use-button');
+
+    // Disconnected while persisted-enabled (no active holder) also shows "Enabled · Waiting for connection".
+    await show(shown({ bridge, snapshot: RECOVERING, connected: false }));
+    expect(stateOf(page)).toBe("unconfirmed");
+    expect(label(page)).toBe("Enabled · Waiting for connection");
+    expect(off(theButton(page))).toBe(true);
+
+    // Specific OS blockers from snapshot.detail on the single button.
+    for (const [detail, expectedLabel, expectedWhat, expectedStatus] of [
+      ["macOS desktop screen is locked; unlock the desktop before using Computer Use.", "Enabled · Screen locked", " · Screen locked", "Computer Use is enabled — screen locked"],
+      ["Operating-system Accessibility permission is not granted.", "Enabled · Missing permissions", " · Missing permissions", "Computer Use is enabled — missing permissions"],
+      ["Host is running outside a signed-in interactive Windows desktop session.", "Enabled · No desktop session", " · No desktop session", "Computer Use is enabled — no desktop session"],
+    ] as const) {
+      await show(shown({ bridge, snapshot: snap({ ...RECOVERING, detail }) }));
+      expect(stateOf(page)).toBe("recovering");
+      expect(label(page)).toBe(expectedLabel);
+      expect(page.querySelector(".computer-use-what")?.textContent).toBe(expectedWhat);
+      expect(status(page)).toBe(expectedStatus);
+      expect(off(theButton(page))).toBe(false);
+    }
+
+    // Specific OS blocker reported by the latest auto_restore refusal when snapshot.detail only mentions expiry.
+    const { bridge: lockBridge } = hostThat(() => ({
+      kind: "error",
+      code: "lease-failed",
+      message: "macOS desktop screen is locked; unlock the desktop before using Computer Use.",
+    }));
+    const lockedPage = await mount(shown({ bridge: lockBridge, snapshot: RECOVERING }));
+    expect(label(lockedPage)).toBe("Enabled · Screen locked");
+    expect(tipLine(lockedPage, "said")).toBe("The host says: macOS desktop screen is locked; unlock the desktop before using Computer Use.");
+
+    // externalBusy even with enabled: true keeps "Another host holds this desktop" with zero local Stop and zero auto-retry.
+    const { bridge: extBridge, sent: extSent } = hostThat();
+    const extPage = await mount(shown({ bridge: extBridge, snapshot: snap({ ...EXTERNAL, enabled: true }) }));
+    expect(stateOf(extPage)).toBe("externalBusy");
+    expect(status(extPage)).toBe("Another host holds this desktop");
+    expect(off(theButton(extPage))).toBe(true);
+    await tick(15000);
+    expect(extSent).toEqual([]);
+
+    // One-click Disable while recovering (including right after running -> recovering without any settling trap).
+    const { bridge: stopBridge, sent: stopSent } = hostThat((request) =>
+      request.op === "desktopLeaseForceStop"
+        ? { kind: "desktopStopAck", received: true, completed: true, snapshot: snap({ ...STOPPED, enabled: false, controllerEpoch: 5, stateRevision: 5 }) }
+        : pending.promise,
+    );
+    const liveToRecoverPage = await mount(shown({ bridge: stopBridge, snapshot: snap({ enabled: true, armed: true, state: "running", holder: holderOf() }) }));
+    await show(shown({ bridge: stopBridge, snapshot: RECOVERING }));
+    expect(label(liveToRecoverPage)).toBe("Enabled · Waiting for connection");
+    expect(off(theButton(liveToRecoverPage))).toBe(false);
+    await press(theButton(liveToRecoverPage));
+    expect(stopSent.filter((one) => one.op === "desktopLeaseForceStop")).toEqual([STOP]);
+    expect(sent.filter((one) => one.op === "desktopLeaseForceStop")).toEqual([]);
+  });
+
+  it("backs off exponentially (1s -> 2s -> 4s -> 8s -> 15s cap) with at most one in-flight auto_restore, and wakes immediately on recoveryNeeded, visibility, focus, online and reconnect", async () => {
+    let failMode: "transient" | "inflight" | "ok" = "transient";
+    let inflight = later<HostResponse>();
+    const { bridge, sent } = hostThat((request) => {
+      if (request.op === "desktopSuperviseArm" && request.auto_restore) {
+        if (failMode === "transient") {
+          return Promise.reject(new Error("connection reset"));
+        }
+        if (failMode === "inflight") {
+          return inflight.promise;
+        }
+        return { kind: "desktopLeaseStatus", snapshot: RESTORED };
+      }
+      return { kind: "ok" };
+    });
+
+    const page = await mount(shown({ bridge, snapshot: RECOVERING }));
+    const autoArms = () => sent.filter((one) => one.op === "desktopSuperviseArm");
+
+    // Attempt 1 fired immediately at 0ms.
+    expect(autoArms()).toHaveLength(1);
+
+    // Backoff schedule: 1s -> 2s -> 4s -> 8s -> 15s -> 15s cap.
+    for (const [waitMs, expectedCount] of [
+      [999, 1],
+      [1, 2],
+      [1999, 2],
+      [1, 3],
+      [3999, 3],
+      [1, 4],
+      [7999, 4],
+      [1, 5],
+      [14999, 5],
+      [1, 6],
+      [14999, 6],
+      [1, 7],
+    ] as const) {
+      await tick(waitMs);
+      expect(autoArms()).toHaveLength(expectedCount);
+    }
+
+    // Immediate 0ms wake on host pushing snapshot.recoveryNeeded: true (cancelling the 15s backoff!).
+    const wakeSnap = snap({ ...RECOVERING, stateRevision: 3, recoveryNeeded: true });
+    expect(desktopLeaseTold({ snapshot: RECOVERING, reach: 1 }, snap({ ...RECOVERING, recoveryNeeded: true }), 1).snapshot.recoveryNeeded).toBe(true);
+    await show(shown({ bridge, snapshot: wakeSnap }));
+    expect(autoArms()).toHaveLength(8);
+
+    // While waiting in 1s backoff, hidden visibilitychange does NOT wake, visible visibilitychange wakes at 0ms.
+    await tick(300);
+    const prevVisibility = document.visibilityState;
+    try {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await tick();
+      expect(autoArms()).toHaveLength(8);
+
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await tick();
+      expect(autoArms()).toHaveLength(9);
+    } finally {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: prevVisibility });
+    }
+
+    // Window focus and online events also wake immediately at 0ms, and at most one request is ever in flight at once.
+    await tick(300);
+    failMode = "inflight";
+    inflight = later<HostResponse>();
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      window.dispatchEvent(new Event("online"));
+    });
+    await tick();
+    // Only ONE in-flight auto_restore despite back-to-back focus + online events!
+    expect(autoArms()).toHaveLength(10);
+
+    // Reconnecting after disconnect cancels old state and retries immediately on fresh confirmation.
+    await show(shown({ bridge, snapshot: wakeSnap, connected: false }));
+    inflight.give({ kind: "desktopLeaseStatus", snapshot: RESTORED });
+    await tick();
+    // Dropped because connection dropped while in flight.
+    expect(stateOf(page)).toBe("unconfirmed");
+
+    failMode = "ok";
+    const onSnapshot = vi.fn();
+    await show(shown({ bridge, snapshot: RECOVERING, connected: true, confirmed: true, onSnapshot }));
+    expect(autoArms()).toHaveLength(11);
+    expect(onSnapshot).toHaveBeenCalledWith(RESTORED);
+  });
+
+  it.each([
+    ["stop-latched", "lease-failed", "desktop control is stop-latched until explicitly re-armed by the person", snap({ ...STOPPED, enabled: false })],
+    ["not enabled", "lease-failed", "desktop control is not enabled on this host", IDLE],
+    ["another connection", "not-allowed", "desktop supervision belongs to another connection", RESTORED],
+    ["externalBusy", "lease-failed", "desktop is held by another host on this physical session", EXTERNAL],
+    ["cleanup pending", "lease-failed", "desktop cleanup is still pending; control is blocked until reconciled", snap({ state: "cleanupFailed", cleanupPending: true })],
+    ["scope-mismatch", "scope-mismatch", "desktop host identity mismatch: expected boot_id b1, active boot is b2", IDLE],
+  ])("stops retrying on non-retryable %s refusal and refreshes desktopLeaseStatus", async (_case, code, message, authoritative) => {
+    const { bridge, sent } = hostThat((request) => {
+      if (request.op === "desktopSuperviseArm") {
+        return { kind: "error", code, message };
+      }
+      if (request.op === "desktopLeaseStatus") {
+        return { kind: "desktopLeaseStatus", snapshot: authoritative };
+      }
+      return { kind: "ok" };
+    });
+
+    await mount(<Kept bridge={bridge} first={RECOVERING} />);
+    expect(sent).toEqual([AUTO_ARM, { op: "desktopLeaseStatus" }]);
+    // Never retries after a non-retryable refusal.
+    await tick(30000);
+    expect(sent.filter((one) => one.op === "desktopSuperviseArm")).toHaveLength(1);
+  });
+
+  it("ensures explicit Stop / Disable ALWAYS wins over delayed auto_restore, delayed renewal, and stale events", async () => {
+    const delayedRestore = later<HostResponse>();
+    const delayedStop = later<HostResponse>();
+    const stoppedSnap = snap({ ...STOPPED, enabled: false, controllerEpoch: 4, stateRevision: 4 });
+    const { bridge, sent } = hostThat((request) => {
+      if (request.op === "desktopSuperviseArm" && request.auto_restore) {
+        return delayedRestore.promise;
+      }
+      if (request.op === "desktopLeaseForceStop") {
+        return delayedStop.promise;
+      }
+      return { kind: "desktopLeaseStatus", snapshot: RESTORED };
+    });
+
+    const page = await mount(<Kept bridge={bridge} first={RECOVERING} />);
+    expect(sent).toEqual([AUTO_ARM]);
+    expect(label(page)).toBe("Enabled · Waiting for connection");
+
+    // User clicks Disable while auto_restore: true is in flight!
+    await press(theButton(page));
+    expect(sent).toEqual([AUTO_ARM, STOP]);
+    expect(label(page)).toBe("Disabling…");
+
+    // Delayed auto_restore resolves BEFORE Stop finishes — must be dropped and never revive enabled/armed!
+    delayedRestore.give({ kind: "desktopLeaseStatus", snapshot: RESTORED });
+    await tick();
+    expect(stateOf(page)).toBe("stopping");
+
+    delayedStop.give({ kind: "desktopStopAck", received: true, completed: true, snapshot: stoppedSnap });
+    await tick();
+    expect(stateOf(page)).toBe("stopped");
+    expect(label(page)).toBe(ENABLE);
+
+    // No delayed renewal or auto_restore ever fires after Stop, even on focus/visibility events.
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      window.dispatchEvent(new Event("online"));
+    });
+    await tick(20000);
+    expect(sent).toEqual([AUTO_ARM, STOP]);
+
+    // Stale lower-epoch / lower-revision events never undo Stop in desktopLeaseTold.
+    const held = desktopLeaseTold(null, stoppedSnap, 1);
+    expect(desktopLeaseTold(held, RESTORED, 1)).toBe(held);
+    expect(desktopLeaseTold(held, snap({ ...RESTORED, recoveryNeeded: true }), 1)).toBe(held);
+  });
+});
+
 // ---------------------------------------------------------------------------------------------
 // In the window
 // ---------------------------------------------------------------------------------------------
@@ -1510,6 +1947,7 @@ function twoMachines(
   opts: {
     winCapabilities?: string[];
     winComputerUse?: "native" | "consensflow";
+    persistent?: boolean;
     arm?: Partial<Record<"local" | "win", () => Promise<HostResponse>>>;
     stop?: Partial<Record<"local" | "win", () => HostResponse | Promise<HostResponse>>>;
     start?: "local" | "win";
@@ -1558,14 +1996,33 @@ function twoMachines(
     };
     switch (request.op) {
       case "desktopSuperviseArm":
-        return opts.arm?.[to]?.() ?? { kind: "desktopLeaseStatus", snapshot: next({ armed: true, stopLatched: false, state: "idle" }) };
+        if (request.auto_restore) {
+          if (host.lease.stopLatched || host.lease.state === "stoppedLatched") {
+            return { kind: "error", code: "lease-failed", message: "desktop control is stop-latched until explicitly re-armed by the person" };
+          }
+          if (!host.lease.enabled || host.lease.cleanupPending || host.lease.state === "externalBusy") {
+            return { kind: "error", code: "lease-failed", message: "desktop control is not enabled on this host" };
+          }
+          return opts.arm?.[to]?.() ?? { kind: "desktopLeaseStatus", snapshot: next({ enabled: true, armed: true, state: "idle" }) };
+        }
+        return (
+          opts.arm?.[to]?.() ?? {
+            kind: "desktopLeaseStatus",
+            snapshot: next({ ...(opts.persistent ? { enabled: true } : {}), armed: true, stopLatched: false, state: "idle" }),
+          }
+        );
       case "desktopSuperviseRenew":
         return host.lease.armed ? { kind: "desktopLeaseStatus", snapshot: host.lease } : REFUSED;
       case "desktopLeaseForceStop":
         if (opts.stop?.[to]) {
           return opts.stop[to]();
         }
-        return { kind: "desktopStopAck", received: true, completed: true, snapshot: next({ armed: false, stopLatched: true, state: "stoppedLatched", holder: null, queue: [] }) };
+        return {
+          kind: "desktopStopAck",
+          received: true,
+          completed: true,
+          snapshot: next({ ...(opts.persistent ? { enabled: false } : {}), armed: false, stopLatched: true, state: "stoppedLatched", holder: null, queue: [] }),
+        };
     }
   };
   const link: Link = {
@@ -1658,6 +2115,19 @@ function twoMachines(
       const { detail: _, ...was } = host.lease;
       host.lease = { ...was, ...change, stateRevision: was.stateRevision + 1 };
       for (const listener of eventListeners) listener({ event: "desktopLeaseChanged", snapshot: host.lease });
+    },
+    /** Simulates a host restart onto a new bootId, preserving only its persisted `enabled` choice with `armed: false` and fresh epochs. */
+    reboot: (name: Name, newBootId: string) => {
+      const host = hosts[name];
+      host.identity = { ...host.identity, bootId: newBootId };
+      host.lease = snap({
+        hostId: host.identity.hostId,
+        bootId: newBootId,
+        controllerEpoch: 0,
+        stateRevision: 0,
+        ...(host.lease.enabled !== undefined ? { enabled: host.lease.enabled } : {}),
+        armed: false,
+      });
     },
   };
 }
@@ -2272,6 +2742,106 @@ describe("Computer Use in the window", () => {
     // Settings read the capabilities when it was shown, and each save was answered with them: the window asked for none again.
     expect(capabilityOps()).toEqual(["hostCapabilitiesGet", "hostCapabilitiesGet", "hostCapabilitiesSet", "hostCapabilitiesSet"]);
   });
+
+  it("preserves per-host enabled across app and host restarts (new bootId restores cleanly; disabled never auto-restores)", async () => {
+    const world = twoMachines({ persistent: true });
+    let page = await mount(<App link={world.link} machines={world.machines} />);
+    // Starts with enabled: false — never auto-restores on mount.
+    await tick(3000);
+    expect(stateOf(page)).toBe("off");
+    expect(world.controls).toEqual([]);
+
+    // Person enables Computer Use on Local -> persisted `enabled: true`.
+    await press(button(page, ENABLE));
+    expect(stateOf(page)).toBe("enabled");
+    expect(world.hosts.local.lease.enabled).toBe(true);
+
+    // Host restarts onto a new bootId (`b-loc-2`): starts with `enabled: true, armed: false`, controllerEpoch 0.
+    world.drop();
+    await tick();
+    expect(stateOf(page)).toBe("unconfirmed");
+    expect(label(page)).toBe("Enabled · Waiting for connection");
+    world.reboot("local", "b-loc-2");
+    world.reconnect();
+    await tick();
+
+    // Automatically restores live supervision pinned to the new bootId via auto_restore: true!
+    expect(stateOf(page)).toBe("enabled");
+    expect(label(page)).toBe(DISABLE);
+    expect(world.controls.at(-1)).toEqual({
+      to: "local",
+      request: { op: "desktopSuperviseArm", expected_host_id: "host-local", expected_boot_id: "b-loc-2", ttl_ms: 3000, auto_restore: true },
+    });
+
+    // App restart (unmount and mount a fresh <App> while host has `enabled: true, armed: false`): restores cleanly.
+    act(() => root?.unmount());
+    root = null;
+    world.hosts.local.lease = { ...world.hosts.local.lease, armed: false, controllerEpoch: 5, stateRevision: 5 };
+    page = await mount(<App link={world.link} machines={world.machines} />);
+    expect(stateOf(page)).toBe("enabled");
+    expect(label(page)).toBe(DISABLE);
+
+    // Explicit Disable persists `enabled: false`; subsequent host restart onto `b-loc-3` NEVER auto-restores!
+    await settled();
+    await press(button(page, DISABLE));
+    expect(world.hosts.local.lease.enabled).toBe(false);
+    const controlsBeforeDisabledReboot = world.controls.length;
+    world.drop();
+    await tick();
+    world.reboot("local", "b-loc-3");
+    world.reconnect();
+    await tick(5000);
+    expect(stateOf(page)).toBe("off");
+    expect(label(page)).toBe(ENABLE);
+    expect(world.controls).toHaveLength(controlsBeforeDisabledReboot);
+  });
+
+  it("never transfers consent across hosts on remote host switching: Host B disabled stays off, while independently enabled Host B recovers on Host B only", async () => {
+    const world = twoMachines({ winComputerUse: "consensflow", persistent: true });
+    world.hosts.local.lease = { ...world.hosts.local.lease, enabled: false };
+    world.hosts.win.lease = { ...world.hosts.win.lease, enabled: false };
+
+    const page = await mount(<App link={world.link} machines={world.machines} />);
+    await press(button(page, ENABLE));
+    expect(stateOf(page)).toBe("enabled");
+
+    // Host A (Local) enabled -> switch to Host B (Windows Box, disabled): stops Host A pinned to Host A, Host B stays off!
+    await switchTo(page, "Windows Box");
+    await tick(3000);
+    expect(stateOf(page)).toBe("off");
+    expect(label(page)).toBe(ENABLE);
+    expect(world.controls.filter((one) => one.to === "win")).toEqual([]);
+    expect(world.controls.map((one) => `${one.request.op}:${one.to}`)).toEqual([
+      "desktopSuperviseArm:local",
+      "desktopLeaseForceStop:local",
+    ]);
+
+    // Now suppose Host B independently has persisted `enabled: true, armed: false` while Local remains `enabled: false`.
+    await switchTo(page, "Local");
+    expect(stateOf(page)).toBe("stopped");
+    world.hosts.win.lease = snap({ hostId: "host-win", bootId: "b-win", enabled: true, armed: false, controllerEpoch: 2, stateRevision: 2 });
+
+    await switchTo(page, "Windows Box");
+    await tick();
+    expect(stateOf(page)).toBe("enabled");
+    expect(label(page)).toBe(DISABLE);
+    const winControls = world.controls.filter((one) => one.to === "win");
+    expect(winControls).toEqual([
+      {
+        to: "win",
+        request: { op: "desktopSuperviseArm", expected_host_id: "host-win", expected_boot_id: "b-win", ttl_ms: 3000, auto_restore: true },
+      },
+    ]);
+    // And switching back to Local stops Host B pinned to Host B while keeping Local stopped/disabled!
+    await switchTo(page, "Local");
+    await tick(3000);
+    expect(stateOf(page)).toBe("stopped");
+    expect(label(page)).toBe(ENABLE);
+    expect(world.controls.filter((one) => one.to === "local").map((one) => one.request.op)).toEqual([
+      "desktopSuperviseArm",
+      "desktopLeaseForceStop",
+    ]);
+  });
 });
 
 describe("the preview's made-up host, asked to control its desktop", () => {
@@ -2339,6 +2909,8 @@ describe("the preview's made-up host, asked to control its desktop", () => {
   it.each([
     ["computer-use", ENABLE, "off", null, 0],
     ["computer-use-on", DISABLE, "enabled", null, 0],
+    ["computer-use-recovering", "Enabled · Waiting for connection", "recovering", null, 0],
+    ["computer-use-locked", "Enabled · Screen locked", "recovering", null, 0],
     ["computer-use-active", STOP_IT, "running", "pantry / @w1", 0],
     ["computer-use-external", ENABLE, "externalBusy", null, 1],
     ["computer-use-cleanup-failed", ENABLE, "cleanupFailed", null, 1],
@@ -2355,5 +2927,223 @@ describe("the preview's made-up host, asked to control its desktop", () => {
     expect(stateOf(page)).toBe(state);
     expect(holder(page)).toBe(who);
     expect(page.querySelectorAll(".computer-use-warning")).toHaveLength(warned);
+  });
+
+  it("maintains persisted enabled and honors auto_restore semantics faithfully in fixtureLink", async () => {
+    const link = fixtureLink();
+    // Starts with enabled: false -> rejects auto_restore: true.
+    expect(await link.request({ op: "desktopSuperviseArm", ...PINNED, auto_restore: true })).toMatchObject({
+      kind: "error",
+      code: "lease-failed",
+    });
+
+    // Explicit Enable persists enabled: true and arms.
+    expect(await link.request({ op: "desktopSuperviseArm", ...PINNED, ttl_ms: 3000 })).toMatchObject({
+      kind: "desktopLeaseStatus",
+      snapshot: { enabled: true, armed: true, stopLatched: false },
+    });
+
+    // Seeded lapsed supervision (`enabled: true, armed: false`) accepts `auto_restore: true`.
+    const lapsed = fixtureLink({ desktopLease: { enabled: true, armed: false } });
+    expect(await lapsed.request({ op: "desktopSuperviseArm", ...PINNED, ttl_ms: 3000, auto_restore: true })).toMatchObject({
+      kind: "desktopLeaseStatus",
+      snapshot: { enabled: true, armed: true, stopLatched: false },
+    });
+
+    // ForceStop clears `enabled: false` and sets `stopLatched: true`, after which `auto_restore: true` is rejected.
+    expect(await lapsed.request({ op: "desktopLeaseForceStop", ...PINNED })).toMatchObject({
+      kind: "desktopStopAck",
+      completed: true,
+      snapshot: { enabled: false, armed: false, stopLatched: true },
+    });
+    expect(await lapsed.request({ op: "desktopSuperviseArm", ...PINNED, auto_restore: true })).toMatchObject({
+      kind: "error",
+      code: "lease-failed",
+    });
+
+    // `externalBusy` and `cleanupPending` also reject `auto_restore: true` even if `enabled: true` was seeded.
+    for (const blockedSeed of [
+      { enabled: true, armed: false, state: "externalBusy" as const },
+      { enabled: true, armed: false, state: "cleanupFailed" as const, cleanupPending: true },
+    ]) {
+      const blockedLink = fixtureLink({ desktopLease: blockedSeed });
+      expect(await blockedLink.request({ op: "desktopSuperviseArm", ...PINNED, auto_restore: true })).toMatchObject({
+        kind: "error",
+        code: "lease-failed",
+      });
+    }
+  });
+
+  it("preserves suppression and warning after Disable transport failure when a late armed broadcast from an in-flight auto-restore arrives", async () => {
+    const autoArm = later<HostResponse>();
+    let toldState = desktopLeaseTold(null, snap({ enabled: true, armed: false, controllerEpoch: 2, stateRevision: 2 }), 1);
+    const { bridge, sent } = hostThat((request) => {
+      if (request.op === "desktopSuperviseArm" && request.auto_restore) {
+        return autoArm.promise;
+      }
+      if (request.op === "desktopLeaseForceStop") {
+        return Promise.reject(new Error("transport reset"));
+      }
+      return { kind: "desktopLeaseStatus", snapshot: toldState.snapshot };
+    });
+
+    const applySnapshot = (next: DesktopLeaseSnapshot) => {
+      toldState = desktopLeaseTold(toldState, next, 1);
+      return toldState.snapshot;
+    };
+
+    const page = await mount(shown({ bridge, snapshot: toldState.snapshot, onSnapshot: applySnapshot }));
+    // Auto-restore fired immediately at epoch 2 and is still pending.
+    expect(sent).toEqual([{ ...ARM, auto_restore: true }]);
+
+    // User clicks Disable -> transport fails (unconfirmed Stop).
+    await press(button(page, "Enabled · Waiting for connection"));
+    expect(sent).toEqual([{ ...ARM, auto_restore: true }, STOP]);
+    expect(alerts(page)).toEqual(["Disable was not confirmed by Local: transport reset. Computer Use may still be going on there.Dismiss"]);
+
+    // Late armed broadcast at epoch 3 arrives (from the pre-Disable auto-restore succeeding on host).
+    const lateArmed = applySnapshot(snap({ enabled: true, armed: true, controllerEpoch: 3, stateRevision: 3 }));
+    await show(shown({ bridge, snapshot: lateArmed, onSnapshot: applySnapshot }));
+    autoArm.give({ kind: "desktopLeaseStatus", snapshot: lateArmed });
+    await tick();
+
+    // Window focus and 5s passing MUST send ZERO Renew and ZERO auto-restore, AND keep the danger warning visible!
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await tick(5000);
+    expect(sent).toEqual([{ ...ARM, auto_restore: true }, STOP]);
+    expect(alerts(page)).toEqual(["Disable was not confirmed by Local: transport reset. Computer Use may still be going on there.Dismiss"]);
+  });
+
+  it("keeps recovery retries alive (and honors queued wake) when a stale auto-restore success lands after a newer disarmed epoch", async () => {
+    // 1. Without queued wake: epoch 2 auto-arm pending -> newer disarmed epoch 4 arrives -> stale
+    //    epoch 3 armed response lands (rejected by desktopLeaseTold) -> recovery schedules retry at
+    //    RECOVERY_INITIAL_MS (1s) and arms epoch 5!
+    const staleArm = later<HostResponse>();
+    let armCount = 0;
+    const epoch2 = snap({ enabled: true, armed: false, controllerEpoch: 2, stateRevision: 2 });
+    const epoch3Armed = snap({ enabled: true, armed: true, controllerEpoch: 3, stateRevision: 3 });
+    const epoch4Disarmed = snap({ enabled: true, armed: false, controllerEpoch: 4, stateRevision: 4 });
+    const epoch5Armed = snap({ enabled: true, armed: true, controllerEpoch: 5, stateRevision: 5 });
+
+    let told1 = desktopLeaseTold(null, epoch2, 1);
+    const { bridge: bridge1, sent: sent1 } = hostThat((request) => {
+      if (request.op === "desktopSuperviseArm" && request.auto_restore) {
+        armCount += 1;
+        return armCount === 1 ? staleArm.promise : { kind: "desktopLeaseStatus", snapshot: epoch5Armed };
+      }
+      return { kind: "desktopLeaseStatus", snapshot: told1.snapshot };
+    });
+
+    let push1: (next: DesktopLeaseSnapshot) => void = () => undefined;
+    function Harness1() {
+      const [held, setHeld] = useState(told1);
+      push1 = (next) => {
+        setHeld((was) => {
+          told1 = desktopLeaseTold(was, next, 1);
+          return told1;
+        });
+      };
+      return shown({ bridge: bridge1, snapshot: held.snapshot, onSnapshot: push1 });
+    }
+
+    const page1 = await mount(<Harness1 />);
+    expect(sent1).toEqual([{ ...ARM, auto_restore: true }]);
+
+    // Newer disarmed epoch 4 arrives BEFORE stale epoch 3 armed response lands!
+    await act(async () => push1(epoch4Disarmed));
+    await tick();
+    staleArm.give({ kind: "desktopLeaseStatus", snapshot: epoch3Armed });
+    await tick();
+    // Stale epoch 3 was rejected by desktopLeaseTold, so UI is still recovering at epoch 4.
+    expect(stateOf(page1)).toBe("recovering");
+
+    // Recovery loop MUST NOT stall: after RECOVERY_INITIAL_MS (1s), it retries and arms epoch 5!
+    await tick(1000);
+    expect(sent1).toEqual([
+      { ...ARM, auto_restore: true },
+      { ...ARM, auto_restore: true },
+    ]);
+    expect(stateOf(page1)).toBe("enabled");
+    expect(label(page1)).toBe(DISABLE);
+
+    // 2. With queued wake (`recoveryNeeded: true` on epoch 4 arriving while epoch 3 is in flight):
+    //    retries IMMEDIATELY (0ms) as soon as stale epoch 3 response completes!
+    const staleArm2 = later<HostResponse>();
+    let armCount2 = 0;
+    const epoch4Wake = snap({ enabled: true, armed: false, recoveryNeeded: true, controllerEpoch: 4, stateRevision: 4 });
+    let told2 = desktopLeaseTold(null, epoch2, 1);
+    const { bridge: bridge2, sent: sent2 } = hostThat((request) => {
+      if (request.op === "desktopSuperviseArm" && request.auto_restore) {
+        armCount2 += 1;
+        return armCount2 === 1 ? staleArm2.promise : { kind: "desktopLeaseStatus", snapshot: epoch5Armed };
+      }
+      return { kind: "desktopLeaseStatus", snapshot: told2.snapshot };
+    });
+
+    let push2: (next: DesktopLeaseSnapshot) => void = () => undefined;
+    function Harness2() {
+      const [held, setHeld] = useState(told2);
+      push2 = (next) => {
+        setHeld((was) => {
+          told2 = desktopLeaseTold(was, next, 1);
+          return told2;
+        });
+      };
+      return shown({ bridge: bridge2, snapshot: held.snapshot, onSnapshot: push2 });
+    }
+
+    const page2 = await mount(<Harness2 />);
+    expect(sent2).toEqual([{ ...ARM, auto_restore: true }]);
+    await act(async () => push2(epoch4Wake));
+    await tick();
+    staleArm2.give({ kind: "desktopLeaseStatus", snapshot: epoch3Armed });
+    await tick(0);
+    expect(sent2).toEqual([
+      { ...ARM, auto_restore: true },
+      { ...ARM, auto_restore: true },
+    ]);
+    expect(stateOf(page2)).toBe("enabled");
+
+    // 3. Batched in ONE `act` (no intermediate render between newer disarmed epoch 4 and stale
+    //    armed epoch 3 response): `now.current.snapshot` is still epoch 2 when the promise settles,
+    //    `desktopLeaseTold` rejects 3, and the fallback retry MUST still recover epoch 5!
+    const staleArm3 = later<HostResponse>();
+    let armCount3 = 0;
+    let told3 = desktopLeaseTold(null, epoch2, 1);
+    const { bridge: bridge3, sent: sent3 } = hostThat((request) => {
+      if (request.op === "desktopSuperviseArm" && request.auto_restore) {
+        armCount3 += 1;
+        return armCount3 === 1 ? staleArm3.promise : { kind: "desktopLeaseStatus", snapshot: epoch5Armed };
+      }
+      return { kind: "desktopLeaseStatus", snapshot: told3.snapshot };
+    });
+
+    let push3: (next: DesktopLeaseSnapshot) => void = () => undefined;
+    function Harness3() {
+      const [held, setHeld] = useState(told3);
+      push3 = (next) => {
+        setHeld((was) => {
+          told3 = desktopLeaseTold(was, next, 1);
+          return told3;
+        });
+      };
+      return shown({ bridge: bridge3, snapshot: held.snapshot, onSnapshot: push3 });
+    }
+
+    const page3 = await mount(<Harness3 />);
+    expect(sent3).toEqual([{ ...ARM, auto_restore: true }]);
+    await act(async () => {
+      push3(epoch4Disarmed);
+      staleArm3.give({ kind: "desktopLeaseStatus", snapshot: epoch3Armed });
+    });
+    expect(stateOf(page3)).toBe("recovering");
+    await tick(1000);
+    expect(sent3).toEqual([
+      { ...ARM, auto_restore: true },
+      { ...ARM, auto_restore: true },
+    ]);
+    expect(stateOf(page3)).toBe("enabled");
   });
 });

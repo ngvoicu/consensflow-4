@@ -53,7 +53,7 @@ use super::process::{
 use super::session_lock::DesktopSessionLock;
 use super::{
     bound_desktop_reply, format_target_label, is_headless_session_class, is_mutating_op, op_action_name, ActionContext,
-    BoxFuture, Desktop, DesktopEngineError, ProbeContext,
+    BoxFuture, Desktop, DesktopEngineError, ProbeContext, SessionEligibility,
 };
 
 /// Environment override naming an explicit reviewed `agent-desktop` executable path (must be
@@ -220,11 +220,23 @@ impl AgentDesktopEngine {
         }
     }
 
-    /// Lightweight session-only preflight check calling ONLY `probe_os_preflight` with ZERO helper
-    /// binary discovery and ZERO SHA-256 hashing (`[BCU-09]`, Perf #10).
+    /// Lightweight session-only preflight helper (delegates to [`Self::probe_eligibility_sync`],
+    /// calling ONLY `probe_os_preflight` with ZERO helper discovery and ZERO SHA-256 hashing).
+    #[cfg(test)]
     pub(crate) fn probe_session_only_sync(&self, cx: &ProbeContext) -> (String, Option<String>) {
+        let elig = self.probe_eligibility_sync(cx);
+        (elig.session_class, elig.reason)
+    }
+
+    /// Lightweight OS session & permission eligibility probe calling ONLY `probe_os_preflight`
+    /// with ZERO helper binary discovery and ZERO SHA-256 hashing (`m-6098`, Perf #10).
+    pub(crate) fn probe_eligibility_sync(&self, cx: &ProbeContext) -> SessionEligibility {
         let preflight = probe_os_preflight(&cx.os, &cx.env, self.config.preflight_override.as_ref());
-        (preflight.session_class, preflight.reason)
+        SessionEligibility {
+            session_class: preflight.session_class,
+            accessibility_granted: preflight.accessibility_granted,
+            reason: preflight.reason,
+        }
     }
 
     /// Computes a non-secret fingerprint of the resolved helper binary (path + size + mtime +
@@ -296,8 +308,8 @@ impl Desktop for AgentDesktopEngine {
         Box::pin(async move { Ok(self.probe_sync(&cx)) })
     }
 
-    fn probe_session_only(&self, cx: ProbeContext) -> BoxFuture<'_, (String, Option<String>)> {
-        Box::pin(async move { self.probe_session_only_sync(&cx) })
+    fn probe_eligibility(&self, cx: ProbeContext) -> BoxFuture<'_, SessionEligibility> {
+        Box::pin(async move { self.probe_eligibility_sync(&cx) })
     }
 
     fn runtime_fingerprint(&self, env: &Env) -> String {

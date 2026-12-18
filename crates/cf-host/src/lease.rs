@@ -23,6 +23,9 @@ pub const MAX_SUPERVISE_TTL_MS: u64 = 5_000;
 pub const DEFAULT_OP_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_QUEUE_WAIT: Duration = Duration::from_secs(30);
 pub const DEFAULT_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Default bounded window `DesktopRun` waits for a connected supervising UI to restore supervision
+/// when per-host Computer Use is persisted `enabled = true` (`m-6098`).
+pub const DEFAULT_RECOVERY_WAIT: Duration = Duration::from_secs(2);
 pub const MAX_QUEUE_LEN: usize = 64;
 
 /// Default bounded poll period used by `HostServer` to expire stale supervision/leases (`[BCU-09]`).
@@ -40,6 +43,18 @@ pub enum LeaseError {
     IdentityMismatch(String),
     #[error("desktop supervision is not armed on this host")]
     NotArmed,
+    #[error("desktop control is not enabled on this host")]
+    NotEnabled,
+    #[error(
+        "Computer Use is enabled on this host and waiting for UI supervision/connection to recover; retry shortly"
+    )]
+    SupervisionRecovering,
+    #[error("desktop interactive session unavailable: {0}")]
+    SessionUnavailable(String),
+    #[error("desktop OS permission missing: {0}")]
+    PermissionDenied(String),
+    #[error("failed to persist desktop enabled state: {0}")]
+    PersistenceFailed(String),
     #[error("desktop control is stop-latched until explicitly re-armed by the person")]
     StopLatched,
     #[error("desktop supervision belongs to another connection")]
@@ -67,6 +82,11 @@ impl LeaseError {
             | Self::UnknownLease(_)
             | Self::Poisoned
             | Self::NotArmed
+            | Self::NotEnabled
+            | Self::SupervisionRecovering
+            | Self::SessionUnavailable(_)
+            | Self::PermissionDenied(_)
+            | Self::PersistenceFailed(_)
             | Self::StopLatched
             | Self::CleanupPending
             | Self::Stopping
@@ -82,13 +102,19 @@ impl LeaseError {
             Self::Revoked
             | Self::UnknownLease(_)
             | Self::NotArmed
+            | Self::NotEnabled
+            | Self::PersistenceFailed(_)
             | Self::StopLatched
             | Self::SameTurnStopped
             | Self::ShuttingDown
             | Self::NotSupervisingOwner
             | Self::IdentityMismatch(_) => DesktopErrorCode::Revoked,
+            Self::SessionUnavailable(_) => DesktopErrorCode::NoSession,
+            Self::PermissionDenied(_) => DesktopErrorCode::Permission,
             Self::CleanupPending | Self::Poisoned => DesktopErrorCode::CleanupPending,
-            Self::Stopping | Self::ExternalBusy(_) | Self::Busy(_) => DesktopErrorCode::Busy,
+            Self::Stopping | Self::ExternalBusy(_) | Self::Busy(_) | Self::SupervisionRecovering => {
+                DesktopErrorCode::Busy
+            }
         }
     }
 }
@@ -102,6 +128,7 @@ pub struct DesktopLeaseConfig {
     pub queue_wait: Duration,
     pub op_timeout: Duration,
     pub teardown_timeout: Duration,
+    pub recovery_wait: Duration,
     pub session_lock: Option<DesktopSessionLock>,
 }
 
@@ -113,6 +140,7 @@ impl Default for DesktopLeaseConfig {
             queue_wait: DEFAULT_QUEUE_WAIT,
             op_timeout: DEFAULT_OP_TIMEOUT,
             teardown_timeout: DEFAULT_TEARDOWN_TIMEOUT,
+            recovery_wait: DEFAULT_RECOVERY_WAIT,
             session_lock: None,
         }
     }
@@ -306,16 +334,22 @@ pub struct ActiveOpPermit {
     pub deadline: Instant,
 }
 
-/// Two-phase non-blocking revocation handle returned by `fence_*` methods (safe to invoke under
-/// `BoardRuntime`'s `self.turn` lock). Awaiting [`Self::wait`] or [`Self::wait_sync`] strictly
-/// OUTSIDE `self.turn` confirms worker teardown before returning whether cleanup succeeded.
+/// Two-phase non-blocking revocation handle returned by `fence_*` / `begin_force_stop` methods
+/// (safe to invoke under `BoardRuntime`'s `self.turn` lock with ZERO blocking disk/SQLite I/O).
+/// Awaiting [`Self::wait`] or [`Self::wait_sync`] strictly OUTSIDE all locks confirms both active
+/// worker teardown AND off-lock disable durability persistence (`m-6098`).
 pub struct DesktopRevocation {
     inner: RevocationState,
 }
 
 enum RevocationState {
     Done(bool),
-    Pending { mgr: Arc<DesktopLeaseManager>, op_id: String, finished_rx: watch::Receiver<Option<CleanupOutcome>> },
+    Pending {
+        mgr: Arc<DesktopLeaseManager>,
+        op: Option<(String, watch::Receiver<Option<CleanupOutcome>>)>,
+        persist_disable_gen: Option<u64>,
+        base_ok: bool,
+    },
 }
 
 impl DesktopRevocation {
@@ -323,19 +357,45 @@ impl DesktopRevocation {
         Self { inner: RevocationState::Done(ok) }
     }
 
-    /// Awaits active worker teardown confirmation asynchronously (outside all locks).
-    /// Returns `true` iff teardown confirmed cleanly (or no matching active work existed).
+    fn pending(
+        mgr: Arc<DesktopLeaseManager>,
+        op: Option<PendingOpRef>,
+        persist_disable_gen: Option<u64>,
+        base_ok: bool,
+    ) -> Self {
+        let op = op.map(|p| (p.op_id, p.finished_rx));
+        if op.is_none() && persist_disable_gen.is_none() {
+            return Self::done(base_ok);
+        }
+        Self { inner: RevocationState::Pending { mgr, op, persist_disable_gen, base_ok } }
+    }
+
+    /// Awaits active worker teardown AND off-lock disable persistence confirmation asynchronously
+    /// (strictly outside all locks). Returns `true` iff teardown AND persistence both succeeded.
     pub async fn wait(self) -> bool {
         match self.inner {
             RevocationState::Done(ok) => ok,
-            RevocationState::Pending { mgr, op_id, finished_rx } => {
-                mgr.await_teardown_completion(&op_id, finished_rx).await
+            RevocationState::Pending { mgr, op, persist_disable_gen, base_ok } => {
+                let teardown_fut = async {
+                    match op {
+                        Some((op_id, finished_rx)) => mgr.await_teardown_completion(&op_id, finished_rx).await,
+                        None => true,
+                    }
+                };
+                let persist_fut = async {
+                    match persist_disable_gen {
+                        Some(target_gen) => mgr.persist_disable_for_gen_async(target_gen).await,
+                        None => true,
+                    }
+                };
+                let (teardown_ok, persist_ok) = tokio::join!(teardown_fut, persist_fut);
+                base_ok && teardown_ok && persist_ok
             }
         }
     }
 
-    /// Awaits active worker teardown confirmation from synchronous off-turn code.
-    /// Fast-paths `Done` with zero runtime interaction.
+    /// Awaits active worker teardown and disable persistence confirmation from synchronous
+    /// off-turn code. Fast-paths `Done` with zero runtime interaction.
     pub fn wait_sync(self, rt: Option<&tokio::runtime::Handle>) -> bool {
         match self.inner {
             RevocationState::Done(ok) => ok,
@@ -458,6 +518,33 @@ struct PromotedLease {
 /// (`cleanup_pending = true`), retains the OS session lock, and blocks further admission!
 pub type LeaseCleanupCallback = Arc<dyn Fn(&str, u64) -> Result<(), String> + Send + Sync>;
 
+/// Invoked synchronously under `DesktopLeaseManager::inner` whenever persisted per-host
+/// `enabled` transitions (`app_settings['desktop_control_enabled']`, `m-6098`).
+pub type EnabledPersistenceCallback = Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
+
+/// Non-transient OS blocker reported during an `auto_restore: true` attempt while a `DesktopRun`
+/// is waiting for supervision recovery (`m-6098`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryBlocker {
+    SessionUnavailable(String),
+    PermissionDenied(String),
+}
+
+impl RecoveryBlocker {
+    fn reason(&self) -> &str {
+        match self {
+            Self::SessionUnavailable(r) | Self::PermissionDenied(r) => r,
+        }
+    }
+
+    fn into_lease_error(self) -> LeaseError {
+        match self {
+            Self::SessionUnavailable(r) => LeaseError::SessionUnavailable(r),
+            Self::PermissionDenied(r) => LeaseError::PermissionDenied(r),
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) type BeforeOsUnlockHook = Arc<dyn Fn() + Send + Sync>;
 
@@ -471,6 +558,16 @@ struct Inner {
     lease_generation: u64,
     state: DesktopLeaseState,
     armed: bool,
+    enabled: bool,
+    /// Monotonic generation bumped on every in-memory transition of `enabled` (`true`/`false`)
+    /// so off-lock SQLite writes serialize safely and stale writes never clobber newer intent.
+    enabled_write_gen: u64,
+    /// Generation of a disabled state awaiting off-lock persistence (or retry after a failure).
+    pending_disable_persist_gen: Option<u64>,
+    /// Last persistence error while `pending_disable_persist_gen` remains unconfirmed on disk.
+    disable_persist_error: Option<String>,
+    recovery_waiters: usize,
+    recovery_blocker: Option<RecoveryBlocker>,
     stop_latched: bool,
     cleanup_pending: bool,
     shutting_down: bool,
@@ -492,6 +589,8 @@ struct Inner {
     /// Per-generation private state cleanup callback invoked before dropping the OS lock or
     /// promoting any queued successor (`[BCU-09]`, Blocker #11).
     on_lease_retire: Option<LeaseCleanupCallback>,
+    /// Per-host persistence hook for `app_settings['desktop_control_enabled']` (`m-6098`).
+    on_enabled_change: Option<EnabledPersistenceCallback>,
     /// Test-only hook invoked right before dropping `active.os_lock` on clean retirement so
     /// contract tests can prove workers/held input are completely released BEFORE OS unlock.
     #[cfg(test)]
@@ -651,8 +750,12 @@ struct PendingOpRef {
 }
 
 pub struct DesktopLeaseManager {
+    /// Serializes off-lock SQLite writes (`on_enabled_change`) strictly OUTSIDE `inner`.
+    /// Global lock order: `persist_lock` -> `inner` (never `inner` -> `persist_lock`).
+    persist_lock: Arc<Mutex<()>>,
     inner: Mutex<Inner>,
     events: broadcast::Sender<DesktopLeaseSnapshot>,
+    supervision_watch: watch::Sender<u64>,
     wall_clock: Arc<dyn Clock>,
     ticks: TickSource,
     config: DesktopLeaseConfig,
@@ -673,11 +776,14 @@ impl DesktopLeaseManager {
     /// A lease manager with explicit configuration (bounds, timeouts, optional isolated lock path).
     pub fn with_config(config: DesktopLeaseConfig) -> Self {
         let (events, _) = broadcast::channel(64);
+        let (supervision_watch, _) = watch::channel(0u64);
         let explicit_lock = config.session_lock.is_some();
         let inner = Inner { session_lock: config.session_lock.clone(), explicit_lock, ..Inner::default() };
         Self {
+            persist_lock: Arc::new(Mutex::new(())),
             inner: Mutex::new(inner),
             events,
+            supervision_watch,
             wall_clock: Arc::new(SystemClock),
             ticks: TickSource::Monotonic(Instant::now()),
             config,
@@ -692,15 +798,22 @@ impl DesktopLeaseManager {
     /// A lease manager with a caller-supplied clock and explicit config (deterministic tests).
     pub fn with_clock_and_config(clock: Arc<dyn Clock>, config: DesktopLeaseConfig) -> Self {
         let (events, _) = broadcast::channel(64);
+        let (supervision_watch, _) = watch::channel(0u64);
         let explicit_lock = config.session_lock.is_some();
         let inner = Inner { session_lock: config.session_lock.clone(), explicit_lock, ..Inner::default() };
         Self {
+            persist_lock: Arc::new(Mutex::new(())),
             inner: Mutex::new(inner),
             events,
+            supervision_watch,
             wall_clock: Arc::clone(&clock),
             ticks: TickSource::Clock(clock),
             config,
         }
+    }
+
+    fn notify_supervision_change(&self) {
+        self.supervision_watch.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// Pins an isolated session lock path (primarily for tests).
@@ -750,6 +863,121 @@ impl DesktopLeaseManager {
         }
     }
 
+    /// Registers the per-host SQLite persistence hook for `app_settings['desktop_control_enabled']`
+    /// (`m-6098`). Invoked under `inner` so in-memory `enabled` and SQLite stay strictly serialized.
+    pub fn set_enabled_persistence(&self, cb: EnabledPersistenceCallback) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.on_enabled_change = Some(cb);
+        }
+    }
+
+    /// Loads the host's persisted `enabled` preference on startup while keeping `armed = false`
+    /// until a live supervising client connects and restores supervision (`m-6098`).
+    pub fn load_persisted_enabled(&self, enabled: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.pending_disable_persist_gen = None;
+            guard.disable_persist_error = None;
+            if guard.enabled != enabled {
+                guard.enabled = enabled;
+                guard.enabled_write_gen = guard.enabled_write_gen.saturating_add(1);
+                guard.recovery_blocker = None;
+                guard.bump_revision();
+                guard.sync_state();
+                let (snap, _) = make_snapshot_with_probe(&mut guard);
+                let _ = self.events.send(snap);
+                self.notify_supervision_change();
+            }
+        }
+    }
+
+    /// Persists `desktop_control_enabled = false` strictly OUTSIDE `inner`, serialized under
+    /// `persist_lock`, and guarded by `enabled_write_gen` so a stale disable write never clobbers
+    /// a newer explicit `Enable`. Records any durability error on `Inner` (keeping
+    /// `pending_disable_persist_gen` set for safe retry) and returns `false` on error.
+    fn persist_disable_for_gen_sync(&self, target_gen: u64) -> bool {
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (current_gen, persist_cb) = {
+            let Ok(guard) = self.inner.lock() else {
+                return false;
+            };
+            // A newer explicit Enable superseded this disable: never overwrite disk with `false`.
+            if guard.enabled || guard.enabled_write_gen < target_gen {
+                return true;
+            }
+            let Some(cb) = guard.on_enabled_change.clone() else {
+                return true;
+            };
+            (guard.enabled_write_gen, cb)
+        };
+
+        let result = persist_cb(false);
+
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        if guard.enabled || guard.enabled_write_gen != current_gen {
+            return result.is_ok();
+        }
+        match result {
+            Ok(()) => {
+                let was_failed = guard.disable_persist_error.take().is_some();
+                guard.pending_disable_persist_gen = None;
+                if was_failed && guard.stop_latched && guard.active.is_none() && !guard.cleanup_pending {
+                    guard.detail = Some("stopped by person".to_owned());
+                    guard.bump_revision();
+                    let (snap, _) = make_snapshot_with_probe(&mut guard);
+                    let _ = self.events.send(snap);
+                    self.notify_supervision_change();
+                }
+                true
+            }
+            Err(err) => {
+                let msg = format!("stopped by person, but failed to persist disabled state: {err}");
+                let changed =
+                    guard.disable_persist_error.as_deref() != Some(&err) || guard.detail.as_deref() != Some(&msg);
+                guard.pending_disable_persist_gen = Some(current_gen);
+                guard.disable_persist_error = Some(err);
+                if !guard.cleanup_pending && guard.active.is_none() {
+                    guard.detail = Some(msg);
+                }
+                if changed {
+                    guard.bump_revision();
+                    let (snap, _) = make_snapshot_with_probe(&mut guard);
+                    let _ = self.events.send(snap);
+                    self.notify_supervision_change();
+                }
+                false
+            }
+        }
+    }
+
+    async fn persist_disable_for_gen_async(self: &Arc<Self>, target_gen: u64) -> bool {
+        let mgr = Arc::clone(self);
+        tokio::task::spawn_blocking(move || mgr.persist_disable_for_gen_sync(target_gen)).await.unwrap_or(false)
+    }
+
+    /// Records a non-transient OS blocker observed during `auto_restore: true` (locked screen or
+    /// missing OS permissions) so connected UI clients see the specific blocker and any pending
+    /// on-demand `DesktopRun` recovery fails fast instead of waiting out the full recovery window.
+    pub fn note_recovery_blocker(&self, blocker: RecoveryBlocker) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.enabled && !guard.armed && !guard.stop_latched && !guard.cleanup_pending {
+                let reason = blocker.reason().to_owned();
+                let changed =
+                    guard.recovery_blocker.as_ref() != Some(&blocker) || guard.detail.as_deref() != Some(&reason);
+                guard.recovery_blocker = Some(blocker);
+                guard.detail = Some(reason);
+                if changed {
+                    guard.bump_revision();
+                    guard.sync_state();
+                    let (snap, _) = make_snapshot_with_probe(&mut guard);
+                    let _ = self.events.send(snap);
+                }
+                self.notify_supervision_change();
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn set_before_os_unlock_hook(&self, hook: Option<BeforeOsUnlockHook>) {
         if let Ok(mut guard) = self.inner.lock() {
@@ -787,12 +1015,14 @@ impl DesktopLeaseManager {
         let (snap, external_changed) = make_snapshot_with_probe(&mut guard);
         if reaped || external_changed {
             let _ = self.events.send(snap.clone());
+            self.notify_supervision_change();
         }
         snap
     }
 
     /// Resets controller state on host open (starts disarmed, clears prior epochs/stopped turns),
-    /// and updates `cleanup_pending` according to the host reconciler outcome.
+    /// and updates `cleanup_pending` according to the host reconciler outcome. Preserves any
+    /// already-loaded persisted `enabled` flag while ALWAYS starting with `armed = false`.
     pub fn reconcile_on_open(&self, env: &Env, reconcile_result: Result<(), String>) -> bool {
         let Ok(mut guard) = self.inner.lock() else {
             return false;
@@ -803,6 +1033,8 @@ impl DesktopLeaseManager {
         guard.shutting_down = false;
         guard.armed = false;
         guard.stop_latched = false;
+        guard.recovery_waiters = 0;
+        guard.recovery_blocker = None;
         guard.supervising_conn_id = None;
         guard.supervise_expires_at_tick_ms = None;
         guard.stopped_turns.clear();
@@ -827,22 +1059,20 @@ impl DesktopLeaseManager {
         guard.sync_state();
         let (snap, _) = make_snapshot_with_probe(&mut guard);
         let _ = self.events.send(snap);
+        self.notify_supervision_change();
         ok
     }
 
-    /// Arms person-supervised desktop control bound to `conn_id`, clearing any prior stop latch
-    /// (while keeping same-turn human-Stop fences intact).
-    ///
-    /// Requires explicit non-empty `(expected_host_id, expected_boot_id)` pins and refuses silent
-    /// takeover while already armed by another connection OR while a lease is `Held`/`Running`/
-    /// `Stopping` (`[BCU-09]`, Blocker #4).
-    pub fn supervise_arm(
+    /// Fast pre-check run before OS eligibility probing on `DesktopSuperviseArm { auto_restore: true }`:
+    /// rejects identity mismatch, shutdown, cleanup pending, stopping, stop latch, disabled host,
+    /// other supervising owner, active lease, or `ExternalBusy` without probing OS APIs.
+    /// Returns `Ok(true)` if `conn_id` already supervises this host (idempotent refresh eligible).
+    pub fn precheck_auto_restore(
         &self,
         conn_id: u64,
         expected_host_id: Option<&str>,
         expected_boot_id: Option<&str>,
-        ttl_ms: Option<u64>,
-    ) -> Result<DesktopLeaseSnapshot, LeaseError> {
+    ) -> Result<bool, LeaseError> {
         let mut guard = self.inner.lock().map_err(|_| LeaseError::Poisoned)?;
         let now_wall = self.wall_clock.now_ms();
         let now_tick = self.ticks.now_tick_ms();
@@ -850,7 +1080,304 @@ impl DesktopLeaseManager {
         if reaped {
             let (snap, _) = make_snapshot_with_probe(&mut guard);
             let _ = self.events.send(snap);
+            self.notify_supervision_change();
         }
+        guard.verify_expected_identity(expected_host_id, expected_boot_id)?;
+        if guard.shutting_down {
+            return Err(LeaseError::ShuttingDown);
+        }
+        if guard.cleanup_pending {
+            return Err(LeaseError::CleanupPending);
+        }
+        if guard.active.as_ref().is_some_and(|a| a.stopping) {
+            return Err(LeaseError::Stopping);
+        }
+        if guard.stop_latched {
+            return Err(LeaseError::StopLatched);
+        }
+        if !guard.enabled {
+            return Err(LeaseError::NotEnabled);
+        }
+        if guard.armed && guard.supervising_conn_id != Some(conn_id) {
+            return Err(LeaseError::NotSupervisingOwner);
+        }
+        if guard.active.is_none() {
+            // Probe physical OS lock BEFORE treating same-connection idle arm as refresh-eligible
+            // so a competing host holding the physical desktop is always reported as `ExternalBusy`
+            // and never masked by a duplicate `auto_restore` (`m-6098`).
+            match guard.session_lock_for_use().probe() {
+                SessionLockProbe::Free => {}
+                SessionLockProbe::ExternalBusy(meta) => {
+                    let (snap, external_changed) = make_snapshot_with_probe(&mut guard);
+                    if external_changed {
+                        let _ = self.events.send(snap);
+                        self.notify_supervision_change();
+                    }
+                    return Err(LeaseError::ExternalBusy(meta.map(Box::new)));
+                }
+                SessionLockProbe::Unknown(err) => {
+                    let (snap, external_changed) = make_snapshot_with_probe(&mut guard);
+                    if external_changed {
+                        let _ = self.events.send(snap);
+                        self.notify_supervision_change();
+                    }
+                    return Err(LeaseError::Busy(format!("physical desktop session lock unavailable: {err}")));
+                }
+            }
+        }
+        if guard.armed && guard.supervising_conn_id == Some(conn_id) {
+            return Ok(true);
+        }
+        if guard.active.is_some() {
+            return Err(if guard.supervising_conn_id != Some(conn_id) {
+                LeaseError::NotSupervisingOwner
+            } else {
+                LeaseError::Busy(
+                    "desktop lease is currently active; renew supervision or stop before re-arming".to_owned(),
+                )
+            });
+        }
+        Ok(false)
+    }
+
+    /// Explicit person arm (`auto_restore = false`): persists `enabled = true`, clears any prior
+    /// stop latch, and arms live supervision bound to `conn_id`.
+    pub fn supervise_arm(
+        &self,
+        conn_id: u64,
+        expected_host_id: Option<&str>,
+        expected_boot_id: Option<&str>,
+        ttl_ms: Option<u64>,
+    ) -> Result<DesktopLeaseSnapshot, LeaseError> {
+        self.supervise_arm_with_mode(conn_id, expected_host_id, expected_boot_id, ttl_ms, false)
+    }
+
+    /// Arms person-supervised desktop control bound to `conn_id`.
+    ///
+    /// - `auto_restore == false` (explicit user click): requires exact `(expected_host_id,
+    ///   expected_boot_id)`, rejects `ExternalBusy` / `Stopping` / `CleanupPending` / `ShuttingDown`
+    ///   / already-armed-by-other-conn / active-lease, persists `enabled = true` strictly off-lock
+    ///   under `persist_lock` (never blocking `begin_force_stop` cancellation), clears
+    ///   `stop_latched`, and arms live supervision.
+    /// - `auto_restore == true` (automatic reconnect/recovery): succeeds ONLY when persisted
+    ///   `enabled == true` AND `!stop_latched` AND no other active controller (`!ExternalBusy`,
+    ///   not armed by another conn); NEVER sets `enabled = true` and NEVER clears `stop_latched`.
+    ///   When already armed by the same `conn_id` (and not `ExternalBusy`), refreshes TTL
+    ///   idempotently without bumping `controller_epoch`.
+    pub fn supervise_arm_with_mode(
+        &self,
+        conn_id: u64,
+        expected_host_id: Option<&str>,
+        expected_boot_id: Option<&str>,
+        ttl_ms: Option<u64>,
+        auto_restore: bool,
+    ) -> Result<DesktopLeaseSnapshot, LeaseError> {
+        if !auto_restore {
+            return self.supervise_arm_explicit(conn_id, expected_host_id, expected_boot_id, ttl_ms);
+        }
+
+        let mut guard = self.inner.lock().map_err(|_| LeaseError::Poisoned)?;
+        let now_wall = self.wall_clock.now_ms();
+        let now_tick = self.ticks.now_tick_ms();
+        let (reaped, _) = reap_expired(&mut guard, now_wall, now_tick);
+        if reaped {
+            let (snap, _) = make_snapshot_with_probe(&mut guard);
+            let _ = self.events.send(snap);
+            self.notify_supervision_change();
+        }
+        guard.verify_expected_identity(expected_host_id, expected_boot_id)?;
+        if guard.shutting_down {
+            return Err(LeaseError::ShuttingDown);
+        }
+        if guard.cleanup_pending {
+            return Err(LeaseError::CleanupPending);
+        }
+        if guard.active.as_ref().is_some_and(|a| a.stopping) {
+            return Err(LeaseError::Stopping);
+        }
+        if guard.stop_latched {
+            return Err(LeaseError::StopLatched);
+        }
+        if !guard.enabled {
+            return Err(LeaseError::NotEnabled);
+        }
+        if guard.armed && guard.supervising_conn_id != Some(conn_id) {
+            return Err(LeaseError::NotSupervisingOwner);
+        }
+        if guard.active.is_none() {
+            // Probe physical OS lock BEFORE refreshing an idle same-connection arm so a competing
+            // host holding the physical desktop is always refused with `ExternalBusy` (`m-6098`).
+            match guard.session_lock_for_use().probe() {
+                SessionLockProbe::Free => {}
+                SessionLockProbe::ExternalBusy(meta) => {
+                    let (snap, external_changed) = make_snapshot_with_probe(&mut guard);
+                    if external_changed {
+                        let _ = self.events.send(snap);
+                        self.notify_supervision_change();
+                    }
+                    return Err(LeaseError::ExternalBusy(meta.map(Box::new)));
+                }
+                SessionLockProbe::Unknown(err) => {
+                    let (snap, external_changed) = make_snapshot_with_probe(&mut guard);
+                    if external_changed {
+                        let _ = self.events.send(snap);
+                        self.notify_supervision_change();
+                    }
+                    return Err(LeaseError::Busy(format!("physical desktop session lock unavailable: {err}")));
+                }
+            }
+        }
+        // Raced duplicate `auto_restore: true` from the SAME active supervising connection:
+        // refresh supervision deadline idempotently without bumping `controller_epoch` (preserving
+        // any live handles and active lease).
+        if guard.armed && guard.supervising_conn_id == Some(conn_id) {
+            let ttl = ttl_ms
+                .unwrap_or(DEFAULT_SUPERVISE_TTL_MS)
+                .clamp(self.config.min_supervise_ttl_ms, self.config.max_supervise_ttl_ms);
+            guard.supervise_expires_at_tick_ms = Some(now_tick.saturating_add(ttl));
+            guard.recovery_blocker = None;
+            let (snap, external_changed) = make_snapshot_with_probe(&mut guard);
+            if external_changed {
+                let _ = self.events.send(snap.clone());
+                self.notify_supervision_change();
+            }
+            return Ok(snap);
+        }
+        if guard.active.is_some() {
+            return Err(if guard.supervising_conn_id != Some(conn_id) {
+                LeaseError::NotSupervisingOwner
+            } else {
+                LeaseError::Busy(
+                    "desktop lease is currently active; renew supervision or stop before re-arming".to_owned(),
+                )
+            });
+        }
+        let ttl = ttl_ms
+            .unwrap_or(DEFAULT_SUPERVISE_TTL_MS)
+            .clamp(self.config.min_supervise_ttl_ms, self.config.max_supervise_ttl_ms);
+        guard.armed = true;
+        guard.recovery_blocker = None;
+        guard.supervising_conn_id = Some(conn_id);
+        guard.supervise_expires_at_tick_ms = Some(now_tick.saturating_add(ttl));
+        guard.detail = None;
+        guard.bump_epoch();
+        guard.bump_revision();
+        guard.sync_state();
+        let (snap, _) = make_snapshot_with_probe(&mut guard);
+        let _ = self.events.send(snap.clone());
+        self.notify_supervision_change();
+        Ok(snap)
+    }
+
+    fn supervise_arm_explicit(
+        &self,
+        conn_id: u64,
+        expected_host_id: Option<&str>,
+        expected_boot_id: Option<&str>,
+        ttl_ms: Option<u64>,
+    ) -> Result<DesktopLeaseSnapshot, LeaseError> {
+        // Serialize SQLite persistence strictly OUTSIDE `inner` (`persist_lock` -> `inner`) so a
+        // slow/locked DB during explicit Enable can NEVER block `begin_force_stop` cancellation!
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (gen_before, persist_cb) = {
+            let mut guard = self.inner.lock().map_err(|_| LeaseError::Poisoned)?;
+            let now_wall = self.wall_clock.now_ms();
+            let now_tick = self.ticks.now_tick_ms();
+            let (reaped, _) = reap_expired(&mut guard, now_wall, now_tick);
+            if reaped {
+                let (snap, _) = make_snapshot_with_probe(&mut guard);
+                let _ = self.events.send(snap);
+                self.notify_supervision_change();
+            }
+            self.validate_explicit_arm_locked(&mut guard, conn_id, expected_host_id, expected_boot_id)?;
+            (guard.enabled_write_gen, guard.on_enabled_change.clone())
+        };
+
+        if let Some(persist) = persist_cb.as_ref() {
+            persist(true).map_err(LeaseError::PersistenceFailed)?;
+        }
+
+        let mut guard = self.inner.lock().map_err(|_| LeaseError::Poisoned)?;
+        let now_wall = self.wall_clock.now_ms();
+        let now_tick = self.ticks.now_tick_ms();
+        let (reaped, _) = reap_expired(&mut guard, now_wall, now_tick);
+        if reaped {
+            let (snap, _) = make_snapshot_with_probe(&mut guard);
+            let _ = self.events.send(snap);
+            self.notify_supervision_change();
+        }
+        // If a concurrent `begin_force_stop` or `fence_capability_change` ran while `persist(true)`
+        // was executing off-lock, Stop/Disable MUST win — refuse to arm and ensure disk is rolled
+        // back to `false` under `persist_lock`!
+        let raced_disable = guard.enabled_write_gen != gen_before;
+        let check_res = if raced_disable {
+            Err(if guard.stop_latched { LeaseError::StopLatched } else { LeaseError::Revoked })
+        } else {
+            self.validate_explicit_arm_locked(&mut guard, conn_id, expected_host_id, expected_boot_id)
+        };
+        if let Err(err) = check_res {
+            let rollback_gen = if !guard.enabled && persist_cb.is_some() {
+                guard.enabled_write_gen = guard.enabled_write_gen.saturating_add(1);
+                let g = guard.enabled_write_gen;
+                guard.pending_disable_persist_gen = Some(g);
+                guard.disable_persist_error = None;
+                Some(g)
+            } else {
+                None
+            };
+            drop(guard);
+            if let (Some(g), Some(persist)) = (rollback_gen, persist_cb.as_ref()) {
+                let rollback_res = persist(false);
+                if let Ok(mut guard) = self.inner.lock() {
+                    if !guard.enabled && guard.enabled_write_gen == g {
+                        match rollback_res {
+                            Ok(()) => {
+                                guard.pending_disable_persist_gen = None;
+                                guard.disable_persist_error = None;
+                            }
+                            Err(rollback_err) => {
+                                // Keep `pending_disable_persist_gen` + `disable_persist_error` set
+                                // so `expire_stale()` / `shutdown_drain()` / subsequent Stop retry
+                                // persisting `false` before restart (`m-6098`).
+                                guard.pending_disable_persist_gen = Some(g);
+                                guard.disable_persist_error = Some(rollback_err);
+                            }
+                        }
+                    }
+                }
+            }
+            return Err(err);
+        }
+
+        let ttl = ttl_ms
+            .unwrap_or(DEFAULT_SUPERVISE_TTL_MS)
+            .clamp(self.config.min_supervise_ttl_ms, self.config.max_supervise_ttl_ms);
+        guard.enabled = true;
+        guard.enabled_write_gen = guard.enabled_write_gen.saturating_add(1);
+        guard.pending_disable_persist_gen = None;
+        guard.disable_persist_error = None;
+        guard.stop_latched = false;
+        guard.armed = true;
+        guard.recovery_blocker = None;
+        guard.supervising_conn_id = Some(conn_id);
+        guard.supervise_expires_at_tick_ms = Some(now_tick.saturating_add(ttl));
+        guard.detail = None;
+        guard.bump_epoch();
+        guard.bump_revision();
+        guard.sync_state();
+        let (snap, _) = make_snapshot_with_probe(&mut guard);
+        let _ = self.events.send(snap.clone());
+        self.notify_supervision_change();
+        Ok(snap)
+    }
+
+    fn validate_explicit_arm_locked(
+        &self,
+        guard: &mut Inner,
+        conn_id: u64,
+        expected_host_id: Option<&str>,
+        expected_boot_id: Option<&str>,
+    ) -> Result<(), LeaseError> {
         guard.verify_expected_identity(expected_host_id, expected_boot_id)?;
         if guard.shutting_down {
             return Err(LeaseError::ShuttingDown);
@@ -873,20 +1400,197 @@ impl DesktopLeaseManager {
                 )
             });
         }
-        let ttl = ttl_ms
-            .unwrap_or(DEFAULT_SUPERVISE_TTL_MS)
-            .clamp(self.config.min_supervise_ttl_ms, self.config.max_supervise_ttl_ms);
-        guard.armed = true;
-        guard.stop_latched = false;
-        guard.supervising_conn_id = Some(conn_id);
-        guard.supervise_expires_at_tick_ms = Some(now_tick.saturating_add(ttl));
-        guard.detail = None;
-        guard.bump_epoch();
-        guard.bump_revision();
-        guard.sync_state();
-        let (snap, _) = make_snapshot_with_probe(&mut guard);
-        let _ = self.events.send(snap.clone());
-        Ok(snap)
+        match guard.session_lock_for_use().probe() {
+            SessionLockProbe::Free => Ok(()),
+            SessionLockProbe::ExternalBusy(meta) => {
+                let (snap, external_changed) = make_snapshot_with_probe(guard);
+                if external_changed {
+                    let _ = self.events.send(snap);
+                    self.notify_supervision_change();
+                }
+                Err(LeaseError::ExternalBusy(meta.map(Box::new)))
+            }
+            SessionLockProbe::Unknown(err) => {
+                let (snap, external_changed) = make_snapshot_with_probe(guard);
+                if external_changed {
+                    let _ = self.events.send(snap);
+                    self.notify_supervision_change();
+                }
+                Err(LeaseError::Busy(format!("physical desktop session lock unavailable: {err}")))
+            }
+        }
+    }
+
+    /// Bounded on-demand supervision recovery for `BoardCall::DesktopRun` (`m-6098`).
+    ///
+    /// - Returns `Ok(())` immediately if supervision is already `armed`.
+    /// - Fails fast on any non-transient blocker (`ShuttingDown`, `CleanupPending`, `StopLatched`,
+    ///   `SameTurnStopped`, `!enabled`, or `ExternalBusy`).
+    /// - When `enabled == true && !armed && !stop_latched`: sets `recovery_needed = true`,
+    ///   broadcasts a `DesktopLeaseChanged` event to wake connected supervising UI clients, and
+    ///   awaits supervision restore up to `config.recovery_wait` (or caller disconnect / fail-fast
+    ///   blocker).
+    /// - Returns `Err(LeaseError::SupervisionRecovering)` (retryable, `NotDelivered`) if the
+    ///   bounded window elapses without supervision restoring — never hanging and never executing
+    ///   unsupervised.
+    pub async fn wait_for_supervision_recovery(
+        self: &Arc<Self>,
+        holder_key: &HolderKey,
+        conn_closed: &mut Option<watch::Receiver<bool>>,
+    ) -> Result<(), LeaseError> {
+        let mut watch_rx = {
+            let mut guard = self.inner.lock().map_err(|_| LeaseError::Poisoned)?;
+            let now_wall = self.wall_clock.now_ms();
+            let now_tick = self.ticks.now_tick_ms();
+            let (reaped, _) = reap_expired(&mut guard, now_wall, now_tick);
+            if reaped {
+                let (snap, _) = make_snapshot_with_probe(&mut guard);
+                let _ = self.events.send(snap);
+                self.notify_supervision_change();
+            }
+            if guard.shutting_down {
+                return Err(LeaseError::ShuttingDown);
+            }
+            if guard.cleanup_pending {
+                return Err(LeaseError::CleanupPending);
+            }
+            if guard.stop_latched {
+                return Err(LeaseError::StopLatched);
+            }
+            if guard.stopped_turns.contains(&holder_key.turn_key()) {
+                return Err(LeaseError::SameTurnStopped);
+            }
+            if !guard.enabled {
+                return Err(LeaseError::NotArmed);
+            }
+            if guard.armed {
+                return Ok(());
+            }
+            if guard.active.is_none() {
+                match guard.session_lock_for_use().probe() {
+                    SessionLockProbe::Free => {}
+                    SessionLockProbe::ExternalBusy(meta) => {
+                        let (snap, external_changed) = make_snapshot_with_probe(&mut guard);
+                        if external_changed {
+                            let _ = self.events.send(snap);
+                            self.notify_supervision_change();
+                        }
+                        return Err(LeaseError::ExternalBusy(meta.map(Box::new)));
+                    }
+                    SessionLockProbe::Unknown(err) => {
+                        let (snap, external_changed) = make_snapshot_with_probe(&mut guard);
+                        if external_changed {
+                            let _ = self.events.send(snap);
+                            self.notify_supervision_change();
+                        }
+                        return Err(LeaseError::Busy(format!("physical desktop session lock unavailable: {err}")));
+                    }
+                }
+            }
+            // Clear any earlier stale blocker before broadcasting this fresh recovery wake.
+            guard.recovery_blocker = None;
+            guard.recovery_waiters = guard.recovery_waiters.saturating_add(1);
+            guard.bump_revision();
+            let (snap, _) = make_snapshot_with_probe(&mut guard);
+            let _ = self.events.send(snap);
+            // Subscribe while holding `guard` so a concurrent `supervise_arm` cannot slip between
+            // dropping the lock and awaiting `watch_rx.changed()`.
+            self.supervision_watch.subscribe()
+        };
+
+        struct RecoveryWaiterGuard {
+            mgr: Arc<DesktopLeaseManager>,
+        }
+        impl Drop for RecoveryWaiterGuard {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.mgr.inner.lock() {
+                    guard.recovery_waiters = guard.recovery_waiters.saturating_sub(1);
+                    if guard.recovery_waiters == 0 && guard.enabled && !guard.armed {
+                        guard.bump_revision();
+                        let (snap, _) = make_snapshot_with_probe(&mut guard);
+                        let _ = self.mgr.events.send(snap);
+                    }
+                }
+            }
+        }
+        let _waiter_guard = RecoveryWaiterGuard { mgr: Arc::clone(self) };
+
+        let deadline = tokio::time::Instant::now() + self.config.recovery_wait;
+        loop {
+            {
+                let mut guard = self.inner.lock().map_err(|_| LeaseError::Poisoned)?;
+                let now_wall = self.wall_clock.now_ms();
+                let now_tick = self.ticks.now_tick_ms();
+                let (reaped, _) = reap_expired(&mut guard, now_wall, now_tick);
+                if reaped {
+                    let (snap, _) = make_snapshot_with_probe(&mut guard);
+                    let _ = self.events.send(snap);
+                    self.notify_supervision_change();
+                }
+                if guard.shutting_down {
+                    return Err(LeaseError::ShuttingDown);
+                }
+                if guard.cleanup_pending {
+                    return Err(LeaseError::CleanupPending);
+                }
+                if guard.stop_latched {
+                    return Err(LeaseError::StopLatched);
+                }
+                if guard.stopped_turns.contains(&holder_key.turn_key()) {
+                    return Err(LeaseError::SameTurnStopped);
+                }
+                if !guard.enabled {
+                    return Err(LeaseError::NotArmed);
+                }
+                if guard.armed {
+                    return Ok(());
+                }
+                if let Some(blocker) = guard.recovery_blocker.clone() {
+                    return Err(blocker.into_lease_error());
+                }
+                if guard.active.is_none() {
+                    match guard.session_lock_for_use().probe() {
+                        SessionLockProbe::Free => {}
+                        SessionLockProbe::ExternalBusy(meta) => {
+                            let (snap, external_changed) = make_snapshot_with_probe(&mut guard);
+                            if external_changed {
+                                let _ = self.events.send(snap);
+                                self.notify_supervision_change();
+                            }
+                            return Err(LeaseError::ExternalBusy(meta.map(Box::new)));
+                        }
+                        SessionLockProbe::Unknown(err) => {
+                            let (snap, external_changed) = make_snapshot_with_probe(&mut guard);
+                            if external_changed {
+                                let _ = self.events.send(snap);
+                                self.notify_supervision_change();
+                            }
+                            return Err(LeaseError::Busy(format!("physical desktop session lock unavailable: {err}")));
+                        }
+                    }
+                }
+            }
+
+            let wait_disconnect = async {
+                match conn_closed.as_mut() {
+                    Some(rx) => {
+                        let _ = rx.wait_for(|&closed| closed).await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = wait_disconnect => return Err(LeaseError::Revoked),
+                waited = tokio::time::timeout_at(deadline, watch_rx.changed()) => {
+                    match waited {
+                        Ok(Ok(())) => continue,
+                        Ok(Err(_)) => return Err(LeaseError::ShuttingDown),
+                        Err(_) => return Err(LeaseError::SupervisionRecovering),
+                    }
+                }
+            }
+        }
     }
 
     /// Renews the active person-supervised desktop control deadline on `conn_id`.
@@ -929,14 +1633,20 @@ impl DesktopLeaseManager {
         Ok(snap)
     }
 
-    /// Phase 1 (synchronous, atomic) of human Stop (`DesktopLeaseForceStop`).
-    /// Validates mandatory host/boot identity, disarms supervision, rejects queued waiters,
-    /// bumps epoch + revision, and cancels/cleans any local active lease.
+    /// Phase 1 (synchronous, atomic, ZERO blocking SQLite/disk I/O) of human Stop
+    /// (`DesktopLeaseForceStop`). Validates mandatory host/boot identity, immediately clears
+    /// in-memory `enabled = false`, disarms supervision, rejects queued waiters, bumps epoch +
+    /// revision, and cancels active input FIRST before any persistence I/O runs.
+    ///
+    /// Phase 2 (`DesktopRevocation::wait`) awaits worker teardown AND persists `enabled = false`
+    /// off-lock; if SQLite persistence fails, `completed` returns `false`, `snapshot.detail`
+    /// surfaces the durability failure, and `expire_stale` / subsequent Stop / `shutdown_drain`
+    /// safely retry persistence (`m-6098`).
     ///
     /// When this host has NO local active lease and the physical OS lock reports another host owns
     /// the desktop (`ExternalBusy` or `Unknown`), NEVER transitions to `StoppedLatched` or reports
-    /// `completed: true`: preserves `ExternalBusy` with `stop_latched == false` and returns
-    /// `DesktopRevocation::done(false)` (`[BCU-09]`, Blocker #5).
+    /// `completed: true`: preserves `ExternalBusy` with `stop_latched == false` while still
+    /// persisting local `enabled = false` off-lock (`[BCU-09]`, Blocker #5).
     pub fn begin_force_stop(
         self: &Arc<Self>,
         expected_host_id: Option<&str>,
@@ -944,6 +1654,19 @@ impl DesktopLeaseManager {
     ) -> Result<DesktopRevocation, LeaseError> {
         let mut guard = self.inner.lock().map_err(|_| LeaseError::Poisoned)?;
         guard.verify_expected_identity(expected_host_id, expected_boot_id)?;
+        // Manual Stop / Disable ALWAYS fences & cancels immediately in memory FIRST (zero SQLite
+        // I/O under `inner` so a locked/full DB can NEVER delay live input cancellation!).
+        guard.enabled = false;
+        guard.enabled_write_gen = guard.enabled_write_gen.saturating_add(1);
+        let target_gen = guard.enabled_write_gen;
+        let persist_disable_gen = if guard.on_enabled_change.is_some() {
+            guard.pending_disable_persist_gen = Some(target_gen);
+            guard.disable_persist_error = None;
+            Some(target_gen)
+        } else {
+            None
+        };
+        guard.recovery_blocker = None;
         guard.armed = false;
         guard.supervising_conn_id = None;
         guard.supervise_expires_at_tick_ms = None;
@@ -956,20 +1679,23 @@ impl DesktopLeaseManager {
             guard.sync_state();
             let (snap, _) = make_snapshot_with_probe(&mut guard);
             let _ = self.events.send(snap);
-            return Ok(DesktopRevocation::done(false));
+            self.notify_supervision_change();
+            return Ok(DesktopRevocation::pending(Arc::clone(self), None, persist_disable_gen, false));
         }
 
         if guard.active.is_none() {
             match guard.session_lock_for_use().probe() {
                 SessionLockProbe::ExternalBusy(_) | SessionLockProbe::Unknown(_) => {
                     // Another host holds the physical desktop session lock: do NOT falsely latch
-                    // `StoppedLatched` or confirm completion!
+                    // `StoppedLatched` or confirm completion! Still persist local `enabled = false`
+                    // in Phase 2 so this host never auto-restores once the other host releases.
                     guard.stop_latched = false;
                     guard.detail = None;
                     guard.sync_state();
                     let (snap, _) = make_snapshot_with_probe(&mut guard);
                     let _ = self.events.send(snap);
-                    return Ok(DesktopRevocation::done(false));
+                    self.notify_supervision_change();
+                    return Ok(DesktopRevocation::pending(Arc::clone(self), None, persist_disable_gen, false));
                 }
                 SessionLockProbe::Free => {
                     guard.stop_latched = true;
@@ -977,7 +1703,8 @@ impl DesktopLeaseManager {
                     guard.sync_state();
                     let (snap, _) = make_snapshot_with_probe(&mut guard);
                     let _ = self.events.send(snap);
-                    return Ok(DesktopRevocation::done(true));
+                    self.notify_supervision_change();
+                    return Ok(DesktopRevocation::pending(Arc::clone(self), None, persist_disable_gen, true));
                 }
             }
         }
@@ -1010,16 +1737,13 @@ impl DesktopLeaseManager {
             }
         };
 
+        let base_ok = !guard.cleanup_pending;
         guard.sync_state();
         let (snap, _) = make_snapshot_with_probe(&mut guard);
         let _ = self.events.send(snap);
+        self.notify_supervision_change();
 
-        Ok(match pending {
-            Some(p) => DesktopRevocation {
-                inner: RevocationState::Pending { mgr: Arc::clone(self), op_id: p.op_id, finished_rx: p.finished_rx },
-            },
-            None => DesktopRevocation::done(!guard.cleanup_pending),
-        })
+        Ok(DesktopRevocation::pending(Arc::clone(self), pending, persist_disable_gen, base_ok))
     }
 
     /// Full async human Stop (`DesktopLeaseForceStop`): fences immediately and awaits active worker
@@ -1067,12 +1791,8 @@ impl DesktopLeaseManager {
         guard.sync_state();
         let (snap, _) = make_snapshot_with_probe(&mut guard);
         let _ = self.events.send(snap);
-        Some(match pending {
-            Some(p) => DesktopRevocation {
-                inner: RevocationState::Pending { mgr: Arc::clone(self), op_id: p.op_id, finished_rx: p.finished_rx },
-            },
-            None => DesktopRevocation::done(!guard.cleanup_pending),
-        })
+        self.notify_supervision_change();
+        Some(DesktopRevocation::pending(Arc::clone(self), pending, None, !guard.cleanup_pending))
     }
 
     /// Full disconnect handler: fences immediately if `conn_id` is the supervising owner and awaits
@@ -1092,35 +1812,40 @@ impl DesktopLeaseManager {
             reason,
             false,
             false,
+            false,
         )
     }
 
     /// Synchronous non-blocking fence strictly scoped to `project_id` — NEVER interrupts an
     /// unrelated project's desktop hold!
     pub fn fence_project(self: &Arc<Self>, project_id: i64, reason: &str) -> DesktopRevocation {
-        self.fence_matching(|k| k.project_id == project_id, reason, false, false)
+        self.fence_matching(|k| k.project_id == project_id, reason, false, false, false)
     }
 
     /// Synchronous non-blocking fence for one specific `(member_id, run_gen)`.
     pub fn fence_run(self: &Arc<Self>, member_id: i64, run_gen: i64, reason: &str) -> DesktopRevocation {
-        self.fence_matching(|k| k.member_id == member_id && k.run_gen == run_gen, reason, false, false)
+        self.fence_matching(|k| k.member_id == member_id && k.run_gen == run_gen, reason, false, false, false)
     }
 
-    /// Synchronous non-blocking fence when `computer_use` changes away from `ConsensFlow`.
+    /// Synchronous non-blocking fence when `computer_use` changes away from `ConsensFlow`: clears
+    /// and persists `enabled = false` in addition to disarming and revoking active control so
+    /// switching back to `ConsensFlow` later never grants implicit access (`m-6098`).
     pub fn fence_capability_change(self: &Arc<Self>, reason: &str) -> DesktopRevocation {
-        self.fence_matching(|_| true, reason, true, false)
+        self.fence_matching(|_| true, reason, true, true, false)
     }
 
     /// Synchronous non-blocking fence when the interactive OS session becomes locked, disconnected,
-    /// or headless (`[BCU-09]`, Blocker #10): cancels any active worker, cleans retiring state dir,
-    /// drops OS lock, disarms supervision, bumps epoch + revision, and requires a fresh `Arm`.
+    /// headless, or loses required OS permissions (`[BCU-09]`, Blocker #10): cancels any active
+    /// worker, cleans retiring state dir, drops OS lock, disarms supervision, bumps epoch +
+    /// revision, while preserving persisted `enabled` (`m-6098`).
     pub fn fence_session_lost(self: &Arc<Self>, reason: &str) -> DesktopRevocation {
-        self.fence_matching(|_| true, reason, true, false)
+        self.fence_matching(|_| true, reason, true, false, false)
     }
 
-    /// Synchronous non-blocking fence closing all admissions on host shutdown.
+    /// Synchronous non-blocking fence closing all admissions on host shutdown (preserves persisted
+    /// `enabled` across host restart).
     pub fn fence_shutdown(self: &Arc<Self>) -> DesktopRevocation {
-        self.fence_matching(|_| true, "host shutting down", true, true)
+        self.fence_matching(|_| true, "host shutting down", true, false, true)
     }
 
     fn fence_matching(
@@ -1128,6 +1853,7 @@ impl DesktopLeaseManager {
         matches: impl Fn(&HolderKey) -> bool,
         reason: &str,
         disarm_supervision: bool,
+        clear_enabled: bool,
         mark_shutting_down: bool,
     ) -> DesktopRevocation {
         let Ok(mut guard) = self.inner.lock() else {
@@ -1140,6 +1866,24 @@ impl DesktopLeaseManager {
         if mark_shutting_down && !guard.shutting_down {
             guard.shutting_down = true;
             changed = true;
+        }
+        let mut persist_disable_gen = None;
+        if clear_enabled {
+            if guard.enabled {
+                guard.enabled = false;
+                changed = true;
+            }
+            guard.enabled_write_gen = guard.enabled_write_gen.saturating_add(1);
+            let target_gen = guard.enabled_write_gen;
+            guard.recovery_blocker = None;
+            if guard.on_enabled_change.is_some() {
+                guard.pending_disable_persist_gen = Some(target_gen);
+                guard.disable_persist_error = None;
+                persist_disable_gen = Some(target_gen);
+            }
+        } else if mark_shutting_down && !guard.enabled && guard.pending_disable_persist_gen.is_some() {
+            // Make one final off-lock attempt to flush any unpersisted disable before host exit.
+            persist_disable_gen = guard.pending_disable_persist_gen;
         }
         if disarm_supervision && (guard.armed || guard.supervising_conn_id.is_some()) {
             guard.armed = false;
@@ -1170,7 +1914,7 @@ impl DesktopLeaseManager {
                 let (snap, _) = make_snapshot_with_probe(&mut guard);
                 let _ = self.events.send(snap);
             }
-            return DesktopRevocation::done(!affected);
+            return DesktopRevocation::pending(Arc::clone(self), None, persist_disable_gen, !affected);
         }
 
         let active_matches = guard.active.as_ref().is_some_and(|a| matches(&a.holder_key));
@@ -1193,14 +1937,10 @@ impl DesktopLeaseManager {
             guard.sync_state();
             let (snap, _) = make_snapshot_with_probe(&mut guard);
             let _ = self.events.send(snap);
+            self.notify_supervision_change();
         }
 
-        match pending {
-            Some(p) => DesktopRevocation {
-                inner: RevocationState::Pending { mgr: Arc::clone(self), op_id: p.op_id, finished_rx: p.finished_rx },
-            },
-            None => DesktopRevocation::done(!guard.cleanup_pending),
-        }
+        DesktopRevocation::pending(Arc::clone(self), pending, persist_disable_gen, !guard.cleanup_pending)
     }
 
     /// Revokes the active lease ONLY IF it still matches `(lease_id, lease_generation)` (used when
@@ -1232,16 +1972,7 @@ impl DesktopLeaseManager {
             guard.sync_state();
             let (snap, _) = make_snapshot_with_probe(&mut guard);
             let _ = self.events.send(snap);
-            match pending {
-                Some(p) => DesktopRevocation {
-                    inner: RevocationState::Pending {
-                        mgr: Arc::clone(self),
-                        op_id: p.op_id,
-                        finished_rx: p.finished_rx,
-                    },
-                },
-                None => DesktopRevocation::done(!guard.cleanup_pending),
-            }
+            DesktopRevocation::pending(Arc::clone(self), pending, None, !guard.cleanup_pending)
         };
         rev.wait().await
     }
@@ -1289,16 +2020,7 @@ impl DesktopLeaseManager {
                 let _ = self.events.send(snap);
             }
 
-            match pending {
-                Some(p) => Some(DesktopRevocation {
-                    inner: RevocationState::Pending {
-                        mgr: Arc::clone(self),
-                        op_id: p.op_id,
-                        finished_rx: p.finished_rx,
-                    },
-                }),
-                None => None,
-            }
+            pending.map(|p| DesktopRevocation::pending(Arc::clone(self), Some(p), None, !guard.cleanup_pending))
         };
 
         if let Some(rev) = rev {
@@ -1778,6 +2500,7 @@ impl DesktopLeaseManager {
             guard.enter_cleanup_failed(reason.clone());
             let (snap, _) = make_snapshot_with_probe(&mut guard);
             let _ = self.events.send(snap);
+            self.notify_supervision_change();
             let _ = finished_tx.send(Some(CleanupOutcome::CleanupPending(reason)));
             return true;
         }
@@ -1789,6 +2512,7 @@ impl DesktopLeaseManager {
             if let Err(reason) = guard.retire_active() {
                 let (snap, _) = make_snapshot_with_probe(&mut guard);
                 let _ = self.events.send(snap);
+                self.notify_supervision_change();
                 let _ = finished_tx.send(Some(CleanupOutcome::CleanupPending(reason)));
                 return true;
             }
@@ -1796,16 +2520,11 @@ impl DesktopLeaseManager {
                 promote_next(&mut guard, now_wall, now_tick);
             }
             if guard.active.is_none() {
-                guard.detail =
-                    stop_detail.or_else(
-                        || {
-                            if guard.stop_latched {
-                                Some("stopped by person".to_owned())
-                            } else {
-                                None
-                            }
-                        },
-                    );
+                guard.detail = if let Some(err) = guard.disable_persist_error.as_ref() {
+                    Some(format!("stopped by person, but failed to persist disabled state: {err}"))
+                } else {
+                    stop_detail.or_else(|| if guard.stop_latched { Some("stopped by person".to_owned()) } else { None })
+                };
             } else {
                 guard.detail = None;
             }
@@ -1851,16 +2570,7 @@ impl DesktopLeaseManager {
             guard.sync_state();
             let (snap, _) = make_snapshot_with_probe(&mut guard);
             let _ = self.events.send(snap);
-            match pending {
-                Some(p) => DesktopRevocation {
-                    inner: RevocationState::Pending {
-                        mgr: Arc::clone(self),
-                        op_id: p.op_id,
-                        finished_rx: p.finished_rx,
-                    },
-                },
-                None => DesktopRevocation::done(!guard.cleanup_pending),
-            }
+            DesktopRevocation::pending(Arc::clone(self), pending, None, !guard.cleanup_pending)
         };
         rev.wait().await
     }
@@ -1913,11 +2623,11 @@ impl DesktopLeaseManager {
     }
 
     /// Expires stale supervision renewals and idle/active leases, triggering the EXACT SAME
-    /// cancellation + teardown confirmation + OS-lock-release path as revocation/Stop, and
-    /// broadcasts `ExternalBusy` <-> `Idle`/`StoppedLatched` transitions cleanly (`[BCU-09]`,
-    /// Blocker #5).
+    /// cancellation + teardown confirmation + OS-lock-release path as revocation/Stop, broadcasts
+    /// `ExternalBusy` <-> `Idle`/`StoppedLatched` transitions cleanly (`[BCU-09]`, Blocker #5),
+    /// and safely retries any failed off-lock disable persistence (`m-6098`).
     pub async fn expire_stale(self: &Arc<Self>) -> Option<DesktopLeaseSnapshot> {
-        let (changed, pending) = {
+        let (changed, pending, retry_disable_gen) = {
             let Ok(mut guard) = self.inner.lock() else {
                 return None;
             };
@@ -1926,6 +2636,7 @@ impl DesktopLeaseManager {
             let changed = reaped || external_changed;
             if changed {
                 let _ = self.events.send(snap);
+                self.notify_supervision_change();
             }
             // If an earlier synchronous `snapshot()` already initiated Stopping for a running op,
             // make sure the reaper still awaits teardown and enforces `teardown_timeout`.
@@ -1936,14 +2647,23 @@ impl DesktopLeaseManager {
                     }
                 }
             }
-            (changed, pending)
+            let retry_disable_gen = if !guard.enabled && guard.disable_persist_error.is_some() {
+                guard.pending_disable_persist_gen
+            } else {
+                None
+            };
+            (changed, pending, retry_disable_gen)
         };
 
+        let mut retried_disable = false;
+        if let Some(target_gen) = retry_disable_gen {
+            retried_disable = self.persist_disable_for_gen_async(target_gen).await;
+        }
         if let Some(p) = pending {
             let _ = self.await_teardown_completion(&p.op_id, p.finished_rx).await;
             return Some(self.snapshot());
         }
-        changed.then(|| self.snapshot())
+        (changed || retried_disable).then(|| self.snapshot())
     }
 
     async fn await_teardown_completion(
@@ -1983,6 +2703,7 @@ impl DesktopLeaseManager {
             guard.enter_cleanup_failed(reason.to_owned());
             let (snap, _) = make_snapshot_with_probe(&mut guard);
             let _ = self.events.send(snap);
+            self.notify_supervision_change();
         }
     }
 
@@ -2228,6 +2949,13 @@ fn make_snapshot_with_probe(inner: &mut Inner) -> (DesktopLeaseSnapshot, bool) {
         state_revision: inner.state_revision,
         state: inner.state,
         armed: inner.armed,
+        enabled: inner.enabled,
+        recovery_needed: inner.recovery_waiters > 0
+            && inner.enabled
+            && !inner.armed
+            && !inner.stop_latched
+            && !inner.cleanup_pending
+            && !inner.shutting_down,
         stop_latched: inner.stop_latched,
         cleanup_pending: inner.cleanup_pending,
         session_label: inner.session_label.clone(),
@@ -2251,6 +2979,7 @@ fn make_snapshot_with_probe(inner: &mut Inner) -> (DesktopLeaseSnapshot, bool) {
             }
             SessionLockProbe::ExternalBusy(meta) => {
                 snap.state = DesktopLeaseState::ExternalBusy;
+                snap.recovery_needed = false;
                 if let Some(m) = meta {
                     snap.detail = Some(format!("held by another host ({}, pid {})", m.host_label, m.pid));
                     snap.holder = Some(DesktopLeaseHolder {
@@ -2279,6 +3008,7 @@ fn make_snapshot_with_probe(inner: &mut Inner) -> (DesktopLeaseSnapshot, bool) {
             }
             SessionLockProbe::Unknown(err) => {
                 snap.state = DesktopLeaseState::ExternalBusy;
+                snap.recovery_needed = false;
                 snap.detail = Some(format!("physical desktop session lock unavailable: {err}"));
                 snap.holder = None;
                 let observed = Some(snap.detail.clone());
@@ -2312,6 +3042,7 @@ mod tests {
             queue_wait: Duration::from_secs(5),
             op_timeout: Duration::from_secs(5),
             teardown_timeout: Duration::from_millis(300),
+            recovery_wait: Duration::from_millis(150),
             session_lock: Some(DesktopSessionLock::at(tmp.path().join("desktop.lock"))),
         }));
         mgr.seed_identity("host-a", "boot-1", "Studio");
@@ -2495,6 +3226,7 @@ mod tests {
             queue_wait: Duration::from_secs(5),
             op_timeout: Duration::from_secs(5),
             teardown_timeout: Duration::from_millis(80),
+            recovery_wait: Duration::from_millis(150),
             session_lock: Some(DesktopSessionLock::at(&lock_path)),
         }));
         mgr.seed_identity("host-a", "boot-1", "Studio");
@@ -2575,6 +3307,7 @@ mod tests {
                 queue_wait: Duration::from_secs(5),
                 op_timeout: Duration::from_secs(5),
                 teardown_timeout: Duration::from_millis(300),
+                recovery_wait: Duration::from_millis(150),
                 session_lock: Some(DesktopSessionLock::at(tmp.path().join("desktop.lock"))),
             },
         ));
@@ -2701,6 +3434,7 @@ mod tests {
             queue_wait: Duration::from_millis(60),
             op_timeout: Duration::from_secs(5),
             teardown_timeout: Duration::from_millis(200),
+            recovery_wait: Duration::from_millis(150),
             session_lock: Some(DesktopSessionLock::at(tmp.path().join("desktop.lock"))),
         }));
         mgr.seed_identity("host-a", "boot-1", "Studio");
@@ -2898,6 +3632,7 @@ mod tests {
                 queue_wait: Duration::from_secs(5),
                 op_timeout: Duration::from_secs(5),
                 teardown_timeout: Duration::from_millis(300),
+                recovery_wait: Duration::from_millis(150),
                 session_lock: Some(DesktopSessionLock::at(&lock_path)),
             },
         ));
@@ -2969,6 +3704,7 @@ mod tests {
             queue_wait: Duration::from_secs(5),
             op_timeout: Duration::from_secs(5),
             teardown_timeout: Duration::from_millis(300),
+            recovery_wait: Duration::from_millis(150),
             session_lock: Some(DesktopSessionLock::at(&lock_path)),
         }));
         mgr.seed_identity("host-a", "boot-1", "Studio");
@@ -3092,5 +3828,416 @@ mod tests {
         assert!(gate2.has_spawned());
         assert!(gate2.is_cancelled());
         assert!(*rx2.borrow());
+    }
+
+    /// `m-6098` regression: persistent `enabled` vs live `armed`, `auto_restore: true` gating,
+    /// idle supervision expiry + bounded on-demand recovery, retryable timeout, explicit Stop
+    /// winning over delayed renew/auto_restore/restart, ExternalBusy refusal, and capability change.
+    #[tokio::test]
+    async fn persistent_enable_auto_restore_on_demand_recovery_and_stop_dominance() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::at(10_000));
+        let persisted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lock_path = tmp.path().join("desktop.lock");
+        let mgr = Arc::new(DesktopLeaseManager::with_clock_and_config(
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            DesktopLeaseConfig {
+                min_supervise_ttl_ms: 1_000,
+                max_supervise_ttl_ms: 5_000,
+                queue_wait: Duration::from_secs(5),
+                op_timeout: Duration::from_secs(5),
+                teardown_timeout: Duration::from_millis(200),
+                recovery_wait: Duration::from_millis(120),
+                session_lock: Some(DesktopSessionLock::at(&lock_path)),
+            },
+        ));
+        mgr.seed_identity("host-a", "boot-1", "Studio");
+        let persisted_cb = Arc::clone(&persisted);
+        mgr.set_enabled_persistence(Arc::new(move |val| {
+            persisted_cb.store(val, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }));
+
+        // 1. Default state: enabled=false, armed=false. `auto_restore: true` MUST be rejected and
+        //    MUST NEVER set enabled=true.
+        assert!(!mgr.snapshot().enabled);
+        assert!(!mgr.snapshot().armed);
+        assert!(matches!(
+            mgr.supervise_arm_with_mode(1, Some("host-a"), Some("boot-1"), Some(3_000), true),
+            Err(LeaseError::NotEnabled)
+        ));
+        assert!(!mgr.snapshot().enabled);
+        assert!(!persisted.load(std::sync::atomic::Ordering::SeqCst));
+
+        // 2. Explicit user Enable (`auto_restore: false`) persists enabled=true & arms live supervision.
+        let armed = mgr.supervise_arm_with_mode(1, Some("host-a"), Some("boot-1"), Some(3_000), false).unwrap();
+        assert!(armed.enabled && armed.armed && !armed.stop_latched);
+        assert!(persisted.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Raced duplicate `auto_restore: true` from SAME conn refreshes TTL without bumping epoch.
+        let epoch_before = armed.controller_epoch;
+        let same_conn = mgr.supervise_arm_with_mode(1, Some("host-a"), Some("boot-1"), Some(3_000), true).unwrap();
+        assert_eq!(same_conn.controller_epoch, epoch_before);
+        // Another conn cannot silently take over while armed!
+        assert!(matches!(
+            mgr.supervise_arm_with_mode(2, Some("host-a"), Some("boot-1"), Some(3_000), true),
+            Err(LeaseError::NotSupervisingOwner)
+        ));
+
+        // 3. Idle supervision expiry (no active agent): disarms & bumps epoch while keeping enabled=true!
+        clock.advance(4_000);
+        let expired = mgr.expire_stale().await.expect("supervision expiry must publish snapshot");
+        assert!(expired.enabled, "idle expiry MUST keep persisted enabled=true");
+        assert!(!expired.armed, "idle expiry MUST disarm live supervision");
+        assert!(!expired.stop_latched);
+        assert!(expired.controller_epoch > epoch_before, "expiry MUST bump controller_epoch");
+
+        // 4. On-demand recovery: agent calls wait_for_supervision_recovery -> broadcasts
+        //    recovery_needed=true -> UI sends auto_restore=true -> wakes immediately and succeeds!
+        let mut sub = mgr.subscribe();
+        let mgr_wait = Arc::clone(&mgr);
+        let holder = req(1, "p1", 10, "w1", Some(1), Some("T-1"), 1, None).holder_key();
+        let holder_for_wait = holder.clone();
+        let wait_task = tokio::spawn(async move {
+            let mut none_closed = None;
+            mgr_wait.wait_for_supervision_recovery(&holder_for_wait, &mut none_closed).await
+        });
+        let wake_event = tokio::time::timeout(Duration::from_secs(1), sub.recv()).await.unwrap().unwrap();
+        assert!(wake_event.enabled && !wake_event.armed && wake_event.recovery_needed);
+
+        let restored = mgr.supervise_arm_with_mode(2, Some("host-a"), Some("boot-1"), Some(3_000), true).unwrap();
+        assert!(restored.enabled && restored.armed && !restored.recovery_needed);
+        assert!(restored.controller_epoch > expired.controller_epoch);
+        wait_task.await.unwrap().expect("recovery wait must succeed once UI auto-restores");
+
+        // 5. Bounded timeout when NO UI restores: returns retryable SupervisionRecovering (`Busy`).
+        clock.advance(4_000);
+        let _ = mgr.expire_stale().await;
+        assert!(mgr.snapshot().enabled && !mgr.snapshot().armed);
+        let mut none_closed = None;
+        let err = mgr.wait_for_supervision_recovery(&holder, &mut none_closed).await.unwrap_err();
+        assert!(matches!(err, LeaseError::SupervisionRecovering), "{err:?}");
+        assert_eq!(err.desktop_error_code(), DesktopErrorCode::Busy);
+        assert!(!mgr.snapshot().recovery_needed, "recovery_needed must clear after waiter exits");
+
+        // 6. Non-transient OS blocker reported during recovery fails fast (never waits out full window).
+        let mgr_block = Arc::clone(&mgr);
+        let holder_b = holder.clone();
+        let mut sub2 = mgr.subscribe();
+        let wait_blocked = tokio::spawn(async move {
+            let mut none_closed = None;
+            mgr_block.wait_for_supervision_recovery(&holder_b, &mut none_closed).await
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(1), sub2.recv()).await.unwrap().unwrap();
+        mgr.note_recovery_blocker(RecoveryBlocker::PermissionDenied("Accessibility permission missing".into()));
+        let block_err = wait_blocked.await.unwrap().unwrap_err();
+        assert!(matches!(block_err, LeaseError::PermissionDenied(_)), "{block_err:?}");
+
+        // 7. ExternalBusy refuses BOTH explicit arm AND auto_restore, and fails fast in recovery wait!
+        let ext_lock = DesktopSessionLock::at(&lock_path);
+        let ext_guard = ext_lock
+            .try_acquire(&SessionLockMetadata {
+                host_id: "host-ext".into(),
+                boot_id: "boot-ext".into(),
+                host_label: "Other".into(),
+                pid: 99999,
+                session_label: None,
+                project_slug: "ext".into(),
+                member: "w9".into(),
+                acquired_at_ms: 1,
+            })
+            .unwrap();
+        assert!(matches!(
+            mgr.supervise_arm_with_mode(3, Some("host-a"), Some("boot-1"), Some(3_000), true),
+            Err(LeaseError::ExternalBusy(_))
+        ));
+        assert!(matches!(
+            mgr.supervise_arm_with_mode(3, Some("host-a"), Some("boot-1"), Some(3_000), false),
+            Err(LeaseError::ExternalBusy(_))
+        ));
+        let mut none_closed = None;
+        assert!(matches!(
+            mgr.wait_for_supervision_recovery(&holder, &mut none_closed).await,
+            Err(LeaseError::ExternalBusy(_))
+        ));
+        drop(ext_guard);
+
+        // 8. Explicit Stop / Disable ALWAYS wins: persists enabled=false, latches stop, rejects
+        //    delayed renew AND delayed auto_restore=true!
+        mgr.supervise_arm_with_mode(4, Some("host-a"), Some("boot-1"), Some(3_000), true).unwrap();
+        let (received, completed, stopped) = mgr.force_stop_async(Some("host-a"), Some("boot-1")).await.unwrap();
+        assert!(received && completed);
+        assert!(!stopped.enabled && !stopped.armed && stopped.stop_latched);
+        assert!(!persisted.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(matches!(
+            mgr.supervise_renew(4, Some("host-a"), Some("boot-1"), Some(3_000)),
+            Err(LeaseError::StopLatched)
+        ));
+        assert!(matches!(
+            mgr.supervise_arm_with_mode(4, Some("host-a"), Some("boot-1"), Some(3_000), true),
+            Err(LeaseError::StopLatched)
+        ));
+
+        // 9. Host restart simulation: after Stop, loading enabled=false rejects auto_restore;
+        //    after Enable, loading enabled=true starts disarmed and allows auto_restore!
+        let env = Env::from_pairs([(
+            crate::desktop::session_lock::DESKTOP_LOCK_PATH_ENV,
+            lock_path.to_string_lossy().as_ref(),
+        )]);
+        assert!(mgr.reconcile_on_open(&env, Ok(())));
+        mgr.load_persisted_enabled(false);
+        assert!(matches!(
+            mgr.supervise_arm_with_mode(5, Some("host-a"), Some("boot-1"), Some(3_000), true),
+            Err(LeaseError::NotEnabled)
+        ));
+        mgr.load_persisted_enabled(true);
+        assert!(mgr.snapshot().enabled && !mgr.snapshot().armed);
+        let after_restart = mgr.supervise_arm_with_mode(5, Some("host-a"), Some("boot-1"), Some(3_000), true).unwrap();
+        assert!(after_restart.enabled && after_restart.armed);
+
+        // 10. Switching computer_use away from ConsensFlow clears & persists enabled=false!
+        assert!(mgr.fence_capability_change("switched to native").wait().await);
+        assert!(!mgr.snapshot().enabled && !mgr.snapshot().armed);
+        assert!(!persisted.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(matches!(
+            mgr.supervise_arm_with_mode(6, Some("host-a"), Some("boot-1"), Some(3_000), true),
+            Err(LeaseError::NotEnabled)
+        ));
+    }
+
+    /// Blocker #1 & #3 regressions (`m-6098`):
+    /// 1. Blocked SQLite write during Stop NEVER delays immediate Phase-1 input cancellation.
+    /// 2. Failed SQLite write during Stop returns `completed = false`, surfaces durability failure
+    ///    in `snapshot.detail`, and safely retries on `expire_stale()` / subsequent Stop until durable.
+    /// 3. Same-connection duplicate `auto_restore: true` while idle MUST probe OS physical lock and
+    ///    refuse with `ExternalBusy` without extending supervision TTL.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stop_cancels_before_blocked_db_surfaces_durability_failure_retries_and_duplicate_auto_restore_checks_external_busy(
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::at(10_000));
+        let lock_path = tmp.path().join("desktop.lock");
+        let mgr = Arc::new(DesktopLeaseManager::with_clock_and_config(
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            DesktopLeaseConfig {
+                min_supervise_ttl_ms: 1_000,
+                max_supervise_ttl_ms: 5_000,
+                queue_wait: Duration::from_secs(5),
+                op_timeout: Duration::from_secs(5),
+                teardown_timeout: Duration::from_millis(400),
+                recovery_wait: Duration::from_millis(120),
+                session_lock: Some(DesktopSessionLock::at(&lock_path)),
+            },
+        ));
+        mgr.seed_identity("host-a", "boot-1", "Studio");
+
+        let persisted = Arc::new(AtomicBool::new(false));
+        let db_path = tmp.path().join("durability.sqlite3");
+        let ledger = Arc::new(cf_ledger::Ledger::open(&db_path).unwrap());
+        let fail_writes = Arc::new(AtomicBool::new(false));
+        let block_disable_write = Arc::new(AtomicBool::new(false));
+        let (db_entered_tx, db_entered_rx) = std::sync::mpsc::channel::<()>();
+        let (db_release_tx, db_release_rx) = std::sync::mpsc::channel::<()>();
+        let db_entered_tx = Arc::new(Mutex::new(db_entered_tx));
+        let db_release_rx = Arc::new(Mutex::new(db_release_rx));
+
+        {
+            let persisted = Arc::clone(&persisted);
+            let ledger = Arc::clone(&ledger);
+            let fail_writes = Arc::clone(&fail_writes);
+            let block_disable_write = Arc::clone(&block_disable_write);
+            let db_entered_tx = Arc::clone(&db_entered_tx);
+            let db_release_rx = Arc::clone(&db_release_rx);
+            mgr.set_enabled_persistence(Arc::new(move |val| {
+                if !val && block_disable_write.swap(false, Ordering::SeqCst) {
+                    let _ = db_entered_tx.lock().unwrap().send(());
+                    let _ = db_release_rx.lock().unwrap().recv();
+                }
+                if fail_writes.load(Ordering::SeqCst) {
+                    return Err("database or disk is full".to_owned());
+                }
+                ledger.desktop_control_enabled_set(val).map_err(|e| e.to_string())?;
+                persisted.store(val, Ordering::SeqCst);
+                Ok(())
+            }));
+        }
+
+        // --- Part 1: Same-conn idle duplicate `auto_restore: true` MUST probe `ExternalBusy` ---
+        let armed = mgr.supervise_arm_with_mode(1, Some("host-a"), Some("boot-1"), Some(2_000), false).unwrap();
+        assert!(armed.enabled && armed.armed);
+        assert!(persisted.load(Ordering::SeqCst));
+
+        // External host acquires physical session lock while Host A is armed & idle (`active = None`).
+        let ext_guard = DesktopSessionLock::at(&lock_path)
+            .try_acquire(&SessionLockMetadata {
+                host_id: "host-b".into(),
+                boot_id: "boot-b".into(),
+                host_label: "Host B".into(),
+                pid: 88888,
+                session_label: None,
+                project_slug: "ext".into(),
+                member: "wb".into(),
+                acquired_at_ms: 1,
+            })
+            .unwrap();
+        clock.advance(1_500); // 500 ms remaining on Host A's initial 2,000 ms supervision TTL.
+        assert!(matches!(
+            mgr.precheck_auto_restore(1, Some("host-a"), Some("boot-1")),
+            Err(LeaseError::ExternalBusy(_))
+        ));
+        assert!(matches!(
+            mgr.supervise_arm_with_mode(1, Some("host-a"), Some("boot-1"), Some(5_000), true),
+            Err(LeaseError::ExternalBusy(_))
+        ));
+        // Prove TTL was NOT extended: advancing 600 ms expires the original 2,000 ms TTL!
+        drop(ext_guard);
+        clock.advance(600);
+        let expired = mgr.expire_stale().await.expect("original TTL must expire because ExternalBusy refused refresh");
+        assert!(!expired.armed && expired.enabled);
+
+        // --- Part 2: Blocked SQLite write NEVER delays immediate input cancellation on Stop ---
+        mgr.supervise_arm_with_mode(1, Some("host-a"), Some("boot-1"), Some(5_000), true).unwrap();
+        let slot = mgr.acquire_op_slot(req(1, "p1", 10, "w1", Some(1), Some("T-1"), 1, Some(5_000))).await.unwrap();
+        let permit = mgr.begin_op(slot, "invokeControl", true).unwrap();
+        let spawn_gate = Arc::clone(&permit.spawn_gate);
+        let cancel_rx = permit.cancel;
+        let lease_id = permit.lease_id.clone();
+        let op_id = permit.operation_id.clone();
+
+        block_disable_write.store(true, Ordering::SeqCst);
+        let rev = mgr.begin_force_stop(Some("host-a"), Some("boot-1")).unwrap();
+        // Phase 1 MUST have cancelled the worker & spawn gate IMMEDIATELY without touching SQLite!
+        assert!(spawn_gate.is_cancelled(), "Phase 1 must cancel spawn_gate before any DB I/O");
+        assert!(*cancel_rx.borrow(), "Phase 1 must signal cancel watch before any DB I/O");
+        assert!(!mgr.snapshot().enabled && !mgr.snapshot().armed && mgr.snapshot().stop_latched);
+
+        // Complete worker teardown cleanly while DB write is still blocked.
+        assert!(mgr.complete_op(&lease_id, &op_id, CleanupOutcome::Clean));
+        assert_eq!(mgr.snapshot().state, DesktopLeaseState::StoppedLatched);
+
+        // Start Phase 2 (`rev.wait()`) and verify it enters blocked SQLite and does NOT finish early!
+        let wait_task = tokio::spawn(async move { rev.wait().await });
+        db_entered_rx.recv_timeout(Duration::from_secs(2)).expect("Phase 2 must invoke persist(false)");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!wait_task.is_finished(), "Phase 2 must not report completed=true before SQLite commits");
+
+        // Unblock DB -> Phase 2 completes with `true` and disk reflects `false`!
+        db_release_tx.send(()).unwrap();
+        assert!(wait_task.await.unwrap());
+        assert!(!persisted.load(Ordering::SeqCst));
+
+        // --- Part 3: Failed SQLite write on Stop returns `completed = false`, surfaces error, and
+        //             safely retries via `expire_stale()` until durable! ---
+        mgr.supervise_arm_with_mode(2, Some("host-a"), Some("boot-1"), Some(5_000), false).unwrap();
+        assert!(persisted.load(Ordering::SeqCst));
+
+        fail_writes.store(true, Ordering::SeqCst);
+        let (received, completed, failed_snap) = mgr.force_stop_async(Some("host-a"), Some("boot-1")).await.unwrap();
+        assert!(received);
+        assert!(!completed, "Stop MUST return completed=false when persisting enabled=false fails");
+        assert!(!failed_snap.enabled && !failed_snap.armed && failed_snap.stop_latched);
+        assert!(
+            failed_snap.detail.as_deref().is_some_and(|d| d.contains("failed to persist disabled state")),
+            "durability failure must be surfaced in snapshot.detail: {:?}",
+            failed_snap.detail
+        );
+        // Disk still has stale `true` because write failed!
+        assert!(persisted.load(Ordering::SeqCst));
+
+        // Transient DB issue clears -> reaper `expire_stale()` safely retries `persist(false)`!
+        fail_writes.store(false, Ordering::SeqCst);
+        let healed = mgr.expire_stale().await.expect("reaper retry must broadcast healed snapshot");
+        assert!(!persisted.load(Ordering::SeqCst), "safe retry must persist enabled=false to disk");
+        assert_eq!(healed.detail.as_deref(), Some("stopped by person"));
+        assert!(!healed.enabled && healed.stop_latched);
+
+        // Reopen real SQLite database from disk: disabled state MUST be durable across restart!
+        drop(mgr);
+        drop(ledger);
+        let reopened = cf_ledger::Ledger::open(&db_path).unwrap();
+        assert!(
+            !reopened.desktop_control_enabled().unwrap(),
+            "reopened SQLite must see enabled=false after safe retry"
+        );
+    }
+
+    /// Blocker #1 rollback regression (`m-6098`): from disabled, explicit Enable persists `true`,
+    /// a competing OS lock arrives before commit so the second validation rejects Enable with
+    /// `ExternalBusy`, AND rollback `persist(false)` fails once. The failed rollback MUST be
+    /// recorded on the same safe retry path so `expire_stale()` persists `false` once recovered
+    /// and reopening SQLite never loads the stale `true`!
+    #[tokio::test]
+    async fn refused_explicit_enable_records_failed_rollback_for_safe_reaper_retry_and_reopen() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lock_path = tmp.path().join("rollback.lock");
+        let db_path = tmp.path().join("rollback.sqlite3");
+        let ledger = Arc::new(cf_ledger::Ledger::open(&db_path).unwrap());
+
+        let mgr = Arc::new(DesktopLeaseManager::with_config(DesktopLeaseConfig {
+            min_supervise_ttl_ms: 1_000,
+            max_supervise_ttl_ms: 5_000,
+            session_lock: Some(DesktopSessionLock::at(&lock_path)),
+            ..DesktopLeaseConfig::default()
+        }));
+        mgr.seed_identity("host-a", "boot-1", "Studio");
+
+        let external_holder: Arc<Mutex<Option<SessionLockGuard>>> = Arc::new(Mutex::new(None));
+        let fail_first_rollback = Arc::new(AtomicBool::new(true));
+        {
+            let ledger = Arc::clone(&ledger);
+            let lock_path = lock_path.clone();
+            let external_holder = Arc::clone(&external_holder);
+            let fail_first_rollback = Arc::clone(&fail_first_rollback);
+            mgr.set_enabled_persistence(Arc::new(move |val| {
+                if val {
+                    ledger.desktop_control_enabled_set(true).map_err(|e| e.to_string())?;
+                    // Acquire a competing host's OS lock right after `persist(true)` succeeds so
+                    // `supervise_arm_explicit`'s second validation refuses Enable with ExternalBusy!
+                    let ext = DesktopSessionLock::at(&lock_path)
+                        .try_acquire(&SessionLockMetadata {
+                            host_id: "host-b".into(),
+                            boot_id: "boot-b".into(),
+                            host_label: "Host B".into(),
+                            pid: 77777,
+                            session_label: None,
+                            project_slug: "ext".into(),
+                            member: "wb".into(),
+                            acquired_at_ms: 1,
+                        })
+                        .unwrap();
+                    *external_holder.lock().unwrap() = Some(ext);
+                    Ok(())
+                } else {
+                    if fail_first_rollback.swap(false, Ordering::SeqCst) {
+                        return Err("simulated rollback SQLITE_FULL".to_owned());
+                    }
+                    ledger.desktop_control_enabled_set(false).map_err(|e| e.to_string())
+                }
+            }));
+        }
+
+        // Enable fails with ExternalBusy, and the first rollback write fails.
+        let err = mgr.supervise_arm_with_mode(1, Some("host-a"), Some("boot-1"), Some(3_000), false).unwrap_err();
+        assert!(matches!(err, LeaseError::ExternalBusy(_)), "{err:?}");
+        assert!(!mgr.snapshot().enabled && !mgr.snapshot().armed);
+        assert!(ledger.desktop_control_enabled().unwrap(), "disk temporarily holds stale true after failed rollback");
+
+        // Release competing lock and run reaper `expire_stale()` -> retries rollback `persist(false)`!
+        *external_holder.lock().unwrap() = None;
+        let _ = mgr.expire_stale().await;
+        assert!(!mgr.snapshot().enabled);
+
+        // Reopen SQLite from disk: stale `true` MUST have been rolled back cleanly!
+        drop(mgr);
+        drop(ledger);
+        let reopened = cf_ledger::Ledger::open(&db_path).unwrap();
+        assert!(
+            !reopened.desktop_control_enabled().unwrap(),
+            "reopened SQLite MUST NOT load true after a refused Enable whose rollback retried"
+        );
     }
 }

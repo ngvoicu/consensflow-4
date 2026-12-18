@@ -1166,6 +1166,7 @@ async fn global_host_events_never_leak_to_blind_cli_or_member_sessions_including
             expected_host_id: Some(host_id.clone()),
             expected_boot_id: Some(boot_id.clone()),
             ttl_ms: Some(15_000),
+            auto_restore: false,
         })
         .await
         .unwrap()

@@ -1,12 +1,22 @@
 import { useEffect, useId, useState } from "react";
 import { Icon } from "../parts";
-import type { ComputerUseAct } from "./desktopLease";
+import type { ComputerUseAct, ComputerUseBlocker } from "./desktopLease";
 import type { ComputerUse } from "./useComputerUse";
 import "../../styles/desktop.css";
 
 /** What a press does, in a word, and the same while it is under way. */
 const VERBS: Record<ComputerUseAct, string> = { enable: "Enable", disable: "Disable", stop: "Stop" };
 const UNDER_WAY: Record<ComputerUseAct, string> = { enable: "Enabling…", disable: "Disabling…", stop: "Stopping…" };
+const RECOVERY_WHAT: Record<ComputerUseBlocker, string> = {
+  screenLocked: " · Screen locked",
+  missingPermissions: " · Missing permissions",
+  noDesktopSession: " · No desktop session",
+};
+const RECOVERY_STATUS: Record<ComputerUseBlocker, string> = {
+  screenLocked: "Computer Use is enabled — screen locked",
+  missingPermissions: "Computer Use is enabled — missing permissions",
+  noDesktopSession: "Computer Use is enabled — no desktop session",
+};
 
 /** A screen on its stand, a pointer on it once agents may use it, and a square for Stop: told apart by shape, not by colour alone. */
 const SCREEN = ["M4 5h16a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Z", "M9 20h6", "M12 16v4"] as const;
@@ -17,7 +27,7 @@ const GLYPHS: Record<ComputerUseAct, readonly string[]> = {
 };
 
 /** The state in a few words: read out when it changes, and the first line of what the control explains. */
-function statusOf({ state, fresh }: ComputerUse, holder: string | null): string {
+function statusOf({ state, blocker, fresh }: ComputerUse, holder: string | null): string {
   switch (state) {
     case "checking":
       return "Checking Computer Use";
@@ -34,6 +44,8 @@ function statusOf({ state, fresh }: ComputerUse, holder: string | null): string 
     case "running":
     case "held":
       return holder && fresh ? `Computer Use is in use by ${holder}` : "Computer Use is in use";
+    case "recovering":
+      return blocker ? RECOVERY_STATUS[blocker] : "Computer Use is enabled — waiting for connection";
     case "enabled":
       return "Computer Use is on";
     case "stopped":
@@ -44,14 +56,24 @@ function statusOf({ state, fresh }: ComputerUse, holder: string | null): string 
 
 /**
  * What Computer Use lets agents do on the machine, and what a press on the control does about it.
- * Without an `act` only the first: the host has not said how things stand, or nothing is the window's to do.
+ * Without a fresh `act` only the machine's capability (or its persisted-enabled pause state): the
+ * host has not said how things stand, or nothing is the window's to do.
  */
-function meaningOf(act: ComputerUseAct | null, where: string, holder: string | null): string {
-  switch (act) {
+function meaningOf(use: ComputerUse, where: string, holder: string | null): string {
+  if (!use.fresh) {
+    if (!use.connected && use.snapshot?.enabled && !use.snapshot.stopLatched && use.snapshot.state !== "stoppedLatched" && use.snapshot.state !== "externalBusy") {
+      return `Computer Use stays enabled on ${where} until you disable or stop it. Active control pauses automatically when supervision is lost and never replays interrupted input.`;
+    }
+    return `Computer Use lets agents in every project on ${where} control its apps, mouse and keyboard.`;
+  }
+  if (use.state === "recovering") {
+    return `Computer Use stays enabled on ${where} until you disable or stop it. Active control pauses automatically when supervision is lost and never replays interrupted input. Press to disable Computer Use.`;
+  }
+  switch (use.act) {
     case "enable":
-      return `Enabling lets agents in every project on ${where} control its apps, mouse and keyboard. It turns off by itself when this window closes or loses the host.`;
+      return `Enabling lets agents in every project on ${where} control its apps, mouse and keyboard. Computer Use stays enabled on ${where} until you disable or stop it; active control pauses automatically when supervision is lost and never replays interrupted input.`;
     case "disable":
-      return `Agents in every project on ${where} can control its apps, mouse and keyboard. Disable turns that off.`;
+      return `Agents in every project on ${where} can control its apps, mouse and keyboard. Computer Use stays enabled on ${where} until you disable or stop it; active control pauses automatically when supervision is lost and never replays interrupted input.`;
     case "stop":
       return `${holder ?? "An agent"} can control the apps, mouse and keyboard of ${where}. Stop ends that at once, and turns Computer Use off for every project.`;
     case null:
@@ -101,10 +123,31 @@ export function ComputerUseControl({ use, isRemote }: { use: ComputerUse; isRemo
   const queue = snapshot?.queue ?? [];
   // What the host is already stopping is said as that, and can still be pressed to stop.
   const stopping = busy === null && act === "stop" && snapshot?.state === "stopping";
-  const [verb, what] = busy ? [UNDER_WAY[busy]] : stopping ? [UNDER_WAY.stop] : ending ? [VERBS[act], " Computer Use"] : state === "checking" ? ["Checking…"] : [VERBS.enable, " Computer Use"];
+  const waitingEnabled =
+    act !== "stop" &&
+    (state === "recovering" ||
+      (!use.connected &&
+        Boolean(snapshot?.enabled) &&
+        !snapshot?.stopLatched &&
+        snapshot?.state !== "stoppedLatched" &&
+        snapshot?.state !== "externalBusy" &&
+        !snapshot?.cleanupPending &&
+        snapshot?.state !== "cleanupFailed" &&
+        snapshot?.holder === null));
+  const [verb, what] = busy
+    ? [UNDER_WAY[busy]]
+    : stopping
+      ? [UNDER_WAY.stop]
+      : waitingEnabled
+        ? ["Enabled", use.blocker ? RECOVERY_WHAT[use.blocker] : " · Waiting for connection"]
+        : ending
+          ? [VERBS[act], " Computer Use"]
+          : state === "checking"
+            ? ["Checking…"]
+            : [VERBS.enable, " Computer Use"];
   // Lit only on the host's word as it now stands: what was told before a drop is not shown as on or in use.
-  const look = !use.fresh ? "off" : act === "stop" ? "active" : act === "disable" ? "on" : "off";
-  const tone = state === "cleanupFailed" ? "danger" : state === "unconfirmed" || state === "externalBusy" ? "warn" : undefined;
+  const look = !use.fresh ? "off" : act === "stop" ? "active" : state === "recovering" ? "recovering" : act === "disable" ? "on" : "off";
+  const tone = state === "cleanupFailed" ? "danger" : state === "recovering" || state === "unconfirmed" || state === "externalBusy" ? "warn" : undefined;
   const status = statusOf(use, holder);
   const facts = [held?.taskId ? `Task ${held.taskId}` : null, held?.actionMode ?? null, queue.length > 0 ? `${queue.length} waiting: ${queue.map((one) => `${one.projectSlug} / @${one.member}`).join(", ")}` : null].filter(Boolean);
 
@@ -151,7 +194,7 @@ export function ComputerUseControl({ use, isRemote }: { use: ComputerUse; isRemo
       </span>
       <div className="computer-use-tip" id={tipId} role="tooltip">
         <strong>{status}</strong>
-        <span>{meaningOf(use.fresh ? act : null, where, holder)}</span>
+        <span>{meaningOf(use, where, holder)}</span>
         {facts.length > 0 ? <span className="computer-use-tip-facts">{facts.join(" · ")}</span> : null}
         {use.why && !busy ? <span className="computer-use-tip-why">{use.why}</span> : null}
         {use.said ? <span className="computer-use-tip-said">The host says: {use.said}</span> : null}

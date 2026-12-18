@@ -285,6 +285,8 @@ export interface FixtureSeed {
   ready?: boolean;
   /** No desktop engine is on it. */
   noDesktopEngine?: boolean;
+  /** Optional refusal returned for automatic `auto_restore: true` attempts so recovering/locked previews stay visible. */
+  autoRestoreRefusal?: string;
   /** Agents waiting for the owner to sign in. */
   loginRequests?: BrowserLoginRequestView[];
 }
@@ -315,10 +317,20 @@ const PREVIEWS: Record<string, FixtureSeed> = {
   "login-request": { loginRequests: [LOGIN_REQUEST] },
   // The one Computer Use control in each thing it does, and the two states only a warning under the bar tells.
   "computer-use": COMPUTER_USE,
-  "computer-use-on": { ...COMPUTER_USE, desktopLease: { armed: true } },
+  "computer-use-on": { ...COMPUTER_USE, desktopLease: { enabled: true, armed: true } },
+  "computer-use-recovering": {
+    ...COMPUTER_USE,
+    desktopLease: { enabled: true, armed: false, detail: "supervision renewal deadline expired" },
+    autoRestoreRefusal: "waiting for host connection",
+  },
+  "computer-use-locked": {
+    ...COMPUTER_USE,
+    desktopLease: { enabled: true, armed: false, detail: "macOS desktop screen is locked; unlock the desktop before using Computer Use." },
+    autoRestoreRefusal: "macOS desktop screen is locked; unlock the desktop before using Computer Use.",
+  },
   "computer-use-active": {
     ...COMPUTER_USE,
-    desktopLease: { armed: true, state: "running", holder: DESKTOP_HOLDER, queue: [{ projectId: 2, projectSlug: "ledger", member: "w2", taskId: "T-9", queuedAtMs: Date.now() }] },
+    desktopLease: { enabled: true, armed: true, state: "running", holder: DESKTOP_HOLDER, queue: [{ projectId: 2, projectSlug: "ledger", member: "w2", taskId: "T-9", queuedAtMs: Date.now() }] },
   },
   "computer-use-external": {
     ...COMPUTER_USE,
@@ -372,6 +384,7 @@ class FixtureLink implements Link {
   private runtimeInstalled: boolean;
   private verifiedAtMs: number | undefined;
   private readonly computerRuntime: DesktopReadinessView;
+  private readonly autoRestoreRefusal: string | undefined;
   private desktopLease: DesktopLeaseSnapshot;
   /** The host's one CF4 browser, and who waits for a sign-in in it. */
   private browserAuth: BrowserAuthSessionView;
@@ -381,6 +394,7 @@ class FixtureLink implements Link {
     this.runtimeInstalled = seed.ready === true;
     this.verifiedAtMs = seed.ready ? Date.now() : undefined;
     this.computerRuntime = seed.noDesktopEngine ? NO_DESKTOP_ENGINE : COMPUTER_RUNTIME;
+    this.autoRestoreRefusal = seed.autoRestoreRefusal;
     this.browserAuth = {
       state: "idle",
       ...PERSISTENT_BROWSER,
@@ -389,18 +403,20 @@ class FixtureLink implements Link {
       updatedAtMs: Date.now(),
       ...(seed.loginRequests?.length ? { pendingLoginRequests: seed.loginRequests } : {}),
     };
+    const seeded = seed.desktopLease ?? {};
     this.desktopLease = {
       hostId: HOST_ID,
       bootId: BOOT_ID,
       controllerEpoch: 0,
       stateRevision: 0,
       state: "idle",
+      enabled: seeded.enabled ?? Boolean(seeded.armed && !seeded.stopLatched && seeded.state !== "externalBusy" && !seeded.cleanupPending),
       armed: false,
       stopLatched: false,
       cleanupPending: false,
       holder: null,
       queue: [],
-      ...seed.desktopLease,
+      ...seeded,
     };
   }
 
@@ -520,7 +536,7 @@ class FixtureLink implements Link {
   /** The lease as it becomes, one revision on and under a new controller epoch, said to every listener as the host says it. */
   private leaseBecomes(change: Partial<DesktopLeaseSnapshot>): DesktopLeaseSnapshot {
     // What the last change was for is not said of this one.
-    const { detail: _, ...was } = this.desktopLease;
+    const { detail: _, recoveryNeeded: __, ...was } = this.desktopLease;
     const snapshot: DesktopLeaseSnapshot = { ...was, ...change, controllerEpoch: was.controllerEpoch + 1, stateRevision: was.stateRevision + 1 };
     this.desktopLease = snapshot;
     queueMicrotask(() => {
@@ -761,9 +777,38 @@ class FixtureLink implements Link {
         return { kind: "browserViewerAck" };
       case "desktopLeaseStatus":
         return { kind: "desktopLeaseStatus", snapshot: this.desktopLease };
-      case "desktopSuperviseArm":
-        // Arming clears a Stop's latch: only the person does either.
-        return this.unpinned(request) ?? { kind: "desktopLeaseStatus", snapshot: this.leaseBecomes({ state: "idle", armed: true, stopLatched: false }) };
+      case "desktopSuperviseArm": {
+        const refused = this.unpinned(request);
+        if (refused) {
+          return refused;
+        }
+        if (this.desktopLease.cleanupPending || this.desktopLease.state === "cleanupFailed") {
+          return leaseRefused("desktop cleanup is still pending; control is blocked until reconciled");
+        }
+        if (this.desktopLease.state === "externalBusy") {
+          return leaseRefused("desktop is held by another host on this physical session");
+        }
+        if (this.desktopLease.state === "stopping") {
+          return leaseRefused("desktop teardown is currently in progress");
+        }
+        if (request.auto_restore) {
+          if (this.desktopLease.stopLatched || this.desktopLease.state === "stoppedLatched") {
+            return leaseRefused("desktop control is stop-latched until explicitly re-armed by the person");
+          }
+          if (!this.desktopLease.enabled) {
+            return leaseRefused("desktop control is not enabled on this host");
+          }
+          if (this.autoRestoreRefusal !== undefined) {
+            return leaseRefused(this.autoRestoreRefusal);
+          }
+          return {
+            kind: "desktopLeaseStatus",
+            snapshot: this.leaseBecomes({ state: this.desktopLease.holder ? this.desktopLease.state : "idle", enabled: true, armed: true }),
+          };
+        }
+        // Explicit Enable persists `enabled: true` and clears a Stop's latch: only the person does either.
+        return { kind: "desktopLeaseStatus", snapshot: this.leaseBecomes({ state: "idle", enabled: true, armed: true, stopLatched: false }) };
+      }
       case "desktopSuperviseRenew":
         // Renewing never arms: what was stopped, or never armed, stays so.
         return (
@@ -780,12 +825,12 @@ class FixtureLink implements Link {
           return refused;
         }
         if (this.desktopLease.state === "externalBusy") {
-          // Another host's desktop: this one disarms, and neither latches nor says it stopped what is not its own.
+          // Another host's desktop: this one disarms and clears local `enabled`, and neither latches nor says it stopped what is not its own.
           const { detail } = this.desktopLease;
-          const snapshot = this.leaseBecomes({ armed: false, queue: [], ...(detail === undefined ? {} : { detail }) });
+          const snapshot = this.leaseBecomes({ enabled: false, armed: false, queue: [], ...(detail === undefined ? {} : { detail }) });
           return { kind: "desktopStopAck", received: true, completed: false, snapshot };
         }
-        const snapshot = this.leaseBecomes({ state: "stoppedLatched", armed: false, stopLatched: true, holder: null, queue: [], detail: "stopped by person" });
+        const snapshot = this.leaseBecomes({ state: "stoppedLatched", enabled: false, armed: false, stopLatched: true, holder: null, queue: [], detail: "stopped by person" });
         return { kind: "desktopStopAck", received: true, completed: true, snapshot };
       }
       case "browserViewerStop":

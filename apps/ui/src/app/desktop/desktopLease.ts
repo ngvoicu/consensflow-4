@@ -18,6 +18,9 @@ export const SUPERVISE_TTL_MS = 3000;
 export const SUPERVISE_RENEW_MS = 1000;
 /** How long leaving a machine waits for the Stop it sends first: a host that does not answer does not hold the window there. */
 export const DEPARTING_STOP_WAIT_MS = 2000;
+/** Bounded exponential backoff while restoring live supervision for a host where Computer Use stays enabled. */
+export const RECOVERY_INITIAL_MS = 1000;
+export const RECOVERY_MAX_MS = 15000;
 
 /** The shell's connection a desktop control goes out on, as far as the window was told it. */
 export interface DesktopConnection {
@@ -40,7 +43,13 @@ export function desktopConnectionKnown({ connectionGen, requireConnectionGen }: 
 export function desktopLeaseActive(snapshot: DesktopLeaseSnapshot | null): boolean {
   return (
     snapshot !== null &&
-    (snapshot.state !== "idle" || snapshot.armed || snapshot.stopLatched || snapshot.cleanupPending || snapshot.holder !== null || snapshot.queue.length > 0)
+    (snapshot.state !== "idle" ||
+      Boolean(snapshot.enabled) ||
+      snapshot.armed ||
+      snapshot.stopLatched ||
+      snapshot.cleanupPending ||
+      snapshot.holder !== null ||
+      snapshot.queue.length > 0)
   );
 }
 
@@ -89,16 +98,32 @@ export interface DesktopLeaseTold {
 }
 
 /**
+ * Whether `next` is strictly older than `current` on the same `(hostId, bootId)` (an earlier
+ * `controllerEpoch`, or the same epoch with an earlier `stateRevision`). Shared by
+ * {@link desktopLeaseTold} and recovery response handling so stale answers never stall recovery.
+ */
+export function isSnapshotOlder(current: DesktopLeaseSnapshot | null, next: DesktopLeaseSnapshot): boolean {
+  if (current === null || current.hostId !== next.hostId || current.bootId !== next.bootId) {
+    return false;
+  }
+  return (
+    next.controllerEpoch < current.controllerEpoch ||
+    (next.controllerEpoch === current.controllerEpoch && next.stateRevision < current.stateRevision)
+  );
+}
+
+/**
  * The lease once the host has told `next` on the reach `reach`. One older than what is held
  * (the same boot, an earlier controller epoch or state revision) changes nothing: a late answer
  * never undoes a newer event. The same one told again on the same reach changes nothing either.
  */
 export function desktopLeaseTold(was: DesktopLeaseTold | null, next: DesktopLeaseSnapshot, reach: number): DesktopLeaseTold {
   if (was !== null && was.snapshot.hostId === next.hostId && was.snapshot.bootId === next.bootId) {
-    const older =
-      next.controllerEpoch < was.snapshot.controllerEpoch ||
-      (next.controllerEpoch === was.snapshot.controllerEpoch && next.stateRevision < was.snapshot.stateRevision);
-    const same = next.controllerEpoch === was.snapshot.controllerEpoch && next.stateRevision === was.snapshot.stateRevision;
+    const older = isSnapshotOlder(was.snapshot, next);
+    const same =
+      next.controllerEpoch === was.snapshot.controllerEpoch &&
+      next.stateRevision === was.snapshot.stateRevision &&
+      Boolean(next.recoveryNeeded) === Boolean(was.snapshot.recoveryNeeded);
     if (older || (same && was.reach === reach)) {
       return was;
     }
@@ -116,6 +141,7 @@ export type ComputerUseState =
   | "stopping"
   | "running"
   | "held"
+  | "recovering"
   | "stopped"
   | "enabled"
   | "off";
@@ -143,8 +169,62 @@ export function computerUseState(snapshot: DesktopLeaseSnapshot | null, connecte
     case "held":
       return snapshot.state;
     default:
-      return snapshot.stopLatched || snapshot.state === "stoppedLatched" ? "stopped" : snapshot.armed ? "enabled" : "off";
+      if (snapshot.stopLatched || snapshot.state === "stoppedLatched") {
+        return "stopped";
+      }
+      if (snapshot.armed) {
+        return "enabled";
+      }
+      return snapshot.enabled ? "recovering" : "off";
   }
+}
+
+/** Specific OS session or permission blocker preventing live supervision while Computer Use stays enabled on the host. */
+export type ComputerUseBlocker = "screenLocked" | "missingPermissions" | "noDesktopSession";
+
+/**
+ * Classifies an OS blocker from `snapshot.detail` or a host `auto_restore` refusal message,
+ * returning `null` when supervision is waiting for connection/restoration without a known OS blocker.
+ */
+export function computerUseBlocker(detail: string | null | undefined): ComputerUseBlocker | null {
+  if (!detail) {
+    return null;
+  }
+  if (/\blocked\b|screen lock|secure prompt/i.test(detail)) {
+    return "screenLocked";
+  }
+  if (/accessibility|\bpermissions?\b/i.test(detail)) {
+    return "missingPermissions";
+  }
+  if (
+    /\bheadless\b|session[\s-]*0|no (?:interactive )?(?:[a-z0-9]+ )*(?:desktop|gui|display|x11|wayland)\b|outside a signed-in interactive|interactive (?:desktop )?session (?:lost|unavailable)|desktop interactive session unavailable|windows-disconnected|(?:os|desktop|user|rdp) session (?:is )?disconnected|disconnected (?:os|desktop|user|rdp) session|no desktop session/i.test(
+      detail,
+    )
+  ) {
+    return "noDesktopSession";
+  }
+  return null;
+}
+
+/**
+ * Whether an `auto_restore: true` refusal from the host is non-retryable and should halt recovery
+ * retries while refreshing authoritative `desktopLeaseStatus`.
+ */
+export function autoRestoreTerminalRefusal(code: string | undefined, message: string): boolean {
+  if (computerUseBlocker(message) !== null) {
+    return false;
+  }
+  if (code === "scope-mismatch") {
+    return true;
+  }
+  if (
+    /stop-latched|stop latched|explicitly re-arm|not enabled|is disabled|another connection|belongs to another|supervising owner|another host|external[\s_-]*busy|cleanup|poisoned|identity mismatch|scope[\s_-]*mismatch/i.test(
+      message,
+    )
+  ) {
+    return true;
+  }
+  return code === "not-allowed";
 }
 
 /** What a press on the one Computer Use control does. */
@@ -152,9 +232,9 @@ export type ComputerUseAct = "enable" | "disable" | "stop";
 
 /**
  * What the lease leaves to do about it, ending what is live first: Stop while an agent has the
- * desktop, waits for it, or is being stopped; Disable while it is only enabled; Enable while
- * nothing stands in its way. Nothing while another host holds the desktop or its cleanup failed
- * with nothing live: neither is this window's to change.
+ * desktop, waits for it, or is being stopped; Disable while it is enabled (live or recovering);
+ * Enable while nothing stands in its way. Nothing while another host holds the desktop or its
+ * cleanup failed with nothing live: neither is this window's to change.
  */
 export function computerUseAct(snapshot: DesktopLeaseSnapshot | null): ComputerUseAct | null {
   if (snapshot === null) {
@@ -165,18 +245,25 @@ export function computerUseAct(snapshot: DesktopLeaseSnapshot | null): ComputerU
     return inUse ? "stop" : "disable";
   }
   const blocked = snapshot.cleanupPending || snapshot.state === "stopping" || snapshot.state === "externalBusy" || snapshot.state === "cleanupFailed";
-  return blocked ? null : "enable";
+  if (blocked) {
+    return null;
+  }
+  if (snapshot.enabled && !snapshot.stopLatched && snapshot.state !== "stoppedLatched") {
+    return "disable";
+  }
+  return "enable";
 }
 
 /** What a Stop came to. */
 export interface DesktopStopResult {
   /**
-   * `confirmed`: the host stopped and cleaned up. `cleanupFailed`: it received the Stop, and control
-   * stays blocked there until it is reconciled. `unconfirmed`: nothing says either, or the desktop
-   * is held by another host, which this one cannot stop.
+   * `confirmed`: the host stopped, cleaned up, and persisted the disabled setting.
+   * `cleanupFailed`: it received the Stop, and control stays blocked there until reconciled.
+   * `persistFailed`: active control stopped, but the disabled setting was not saved and may revert on restart.
+   * `unconfirmed`: nothing says either, or the desktop is held by another host, which this one cannot stop.
    */
-  stop: "confirmed" | "cleanupFailed" | "unconfirmed";
-  /** Why it is unconfirmed, in the host's words or the link's. */
+  stop: "confirmed" | "cleanupFailed" | "persistFailed" | "unconfirmed";
+  /** Why it is unconfirmed or not persisted, in the host's words or the link's. */
   why?: string;
   /** The lease as the host answered it. */
   snapshot?: DesktopLeaseSnapshot;
@@ -206,7 +293,17 @@ export async function stopDesktop(
         // Whatever this host says it completed: the control going on is not its own, and was not stopped.
         return { stop: "unconfirmed", why: `the desktop is not this host's to stop — ${externalOwner(answer.snapshot)}`, snapshot: answer.snapshot };
       }
-      return { stop: answer.completed && !answer.snapshot.cleanupPending ? "confirmed" : "cleanupFailed", snapshot: answer.snapshot };
+      if (answer.snapshot.cleanupPending || answer.snapshot.state === "cleanupFailed") {
+        return { stop: "cleanupFailed", snapshot: answer.snapshot };
+      }
+      if (answer.completed) {
+        return { stop: "confirmed", snapshot: answer.snapshot };
+      }
+      return {
+        stop: "persistFailed",
+        why: answer.snapshot.detail ?? "the disabled setting could not be saved on the host",
+        snapshot: answer.snapshot,
+      };
     }
     return { stop: "unconfirmed", why: answer.kind === "error" ? answer.message : `the host answered ${answer.kind}` };
   } catch (error) {

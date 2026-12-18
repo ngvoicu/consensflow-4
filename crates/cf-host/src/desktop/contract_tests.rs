@@ -747,8 +747,8 @@ impl Desktop for CountingAgentDesktopAdapter {
         self.inner.probe(cx)
     }
 
-    fn probe_session_only(&self, cx: ProbeContext) -> BoxFuture<'_, (String, Option<String>)> {
-        self.inner.probe_session_only(cx)
+    fn probe_eligibility(&self, cx: ProbeContext) -> BoxFuture<'_, crate::desktop::SessionEligibility> {
+        self.inner.probe_eligibility(cx)
     }
 
     fn self_test(&self, cx: ProbeContext) -> BoxFuture<'_, Result<DesktopReadinessView, DesktopEngineError>> {
@@ -1283,6 +1283,7 @@ fn build_service(spec: ServiceSpec<'_>) -> Arc<DesktopService> {
         queue_wait: Duration::from_secs(5),
         op_timeout: spec.op_timeout,
         teardown_timeout: spec.teardown_timeout,
+        recovery_wait: Duration::from_millis(250),
         session_lock: Some(DesktopSessionLock::at(spec.lock_path)),
     }));
     let svc = Arc::new(DesktopService::with_adapter_and_controller(
@@ -2498,4 +2499,111 @@ async fn gate_serialized_stop_never_mismatches_disposition_or_writes_cancelled_s
         }
         backend.assert_zero_surviving_descendants();
     }
+}
+
+/// `m-6098` contract regression with real `AgentDesktopEngine` + `HandleStore`:
+/// real supervision expiry while idle (no active agent) + new `DesktopRun` triggers bounded
+/// on-demand recovery -> UI sends `auto_restore: true` -> supervision restores automatically,
+/// stale element/window handles from the prior epoch FAIL CLOSED with `StaleTarget` (zero worker
+/// execution, forcing fresh observation), and freshly observed handles succeed cleanly!
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_expiry_on_demand_recovery_rejects_stale_handles_and_requires_fresh_observation() {
+    let backend = MockAgentDesktopBackend::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let shared_lock = tmp.path().join("recovery-contract.lock");
+    let env = backend.env_with_lock(&shared_lock);
+    let clock = Arc::new(cf_base::time::ManualClock::at(100_000));
+    let mgr = Arc::new(DesktopLeaseManager::with_clock_and_config(
+        Arc::clone(&clock) as Arc<dyn cf_base::time::Clock>,
+        DesktopLeaseConfig {
+            min_supervise_ttl_ms: 100,
+            max_supervise_ttl_ms: 30_000,
+            queue_wait: Duration::from_secs(5),
+            op_timeout: Duration::from_secs(5),
+            teardown_timeout: Duration::from_secs(2),
+            recovery_wait: Duration::from_millis(500),
+            session_lock: Some(DesktopSessionLock::at(&shared_lock)),
+        },
+    ));
+    let svc = Arc::new(DesktopService::with_adapter_and_controller(
+        backend.adapter(),
+        Arc::new(DesktopLeaseController::with_manager(mgr)),
+    ));
+    svc.seed_identity("host-rec", "boot-rec", "Mac-Recovery");
+    svc.set_state_root(tmp.path().join("state-rec"));
+    assert!(svc.reconcile_on_open(&env));
+
+    // 1. Explicit Enable (`auto_restore: false`) and discover window + element handles.
+    let armed1 = svc.supervise_arm_async(1, Some("host-rec"), Some("boot-rec"), Some(3_000), false).await.unwrap();
+    assert!(armed1.enabled && armed1.armed);
+    let (stale_win, stale_btn, _stale_txt, _stale_scroll) =
+        discover_handles(&svc, || make_ctx(1, "alpha", 10, "w1", 1, 0)).await;
+    // Release lease so the host goes truly idle with NO active agent.
+    let _ = svc.handle_call_async(make_ctx(1, "alpha", 10, "w1", 1, 0), BoardCall::DesktopDone).await.unwrap();
+    assert_eq!(svc.snapshot().state, DesktopLeaseState::Idle);
+    assert!(svc.snapshot().holder.is_none());
+
+    // 2. Real supervision expiry while idle (no active agent): disarms & bumps epoch, keeps enabled=true.
+    clock.advance(4_000);
+    let expired = svc.controller().expire_stale().await.expect("idle expiry must publish snapshot");
+    assert!(expired.enabled && !expired.armed);
+    assert!(expired.controller_epoch > armed1.controller_epoch);
+
+    // 3. Agent attempts to reuse stale element handle from prior epoch -> triggers bounded on-demand
+    //    recovery -> UI sends `auto_restore: true` -> supervision restores automatically, AND the
+    //    stale handle MUST fail closed with `StaleTarget` (`NotDelivered`) with ZERO worker invocations!
+    let calls_before_stale = backend.total_invocations();
+    let mut sub = svc.subscribe();
+    let svc_stale = Arc::clone(&svc);
+    let stale_task = tokio::spawn(async move {
+        svc_stale
+            .execute_desktop_run(
+                make_ctx(1, "alpha", 10, "w1", 1, 0),
+                DesktopOp::InvokeControl { element_handle: stale_btn },
+            )
+            .await
+    });
+    let wake = tokio::time::timeout(Duration::from_secs(1), sub.recv()).await.unwrap().unwrap();
+    assert!(wake.enabled && !wake.armed && wake.recovery_needed);
+
+    let restored = svc.supervise_arm_async(2, Some("host-rec"), Some("boot-rec"), Some(3_000), true).await.unwrap();
+    assert!(restored.enabled && restored.armed && !restored.recovery_needed);
+    assert!(restored.controller_epoch > expired.controller_epoch);
+
+    let stale_reply = stale_task.await.unwrap().unwrap();
+    assert!(!stale_reply.ok);
+    assert_eq!(stale_reply.error_code, Some(DesktopErrorCode::StaleTarget));
+    assert_eq!(stale_reply.disposition, DesktopActionDisposition::NotDelivered);
+    assert_eq!(
+        backend.total_invocations(),
+        calls_before_stale,
+        "stale handle across supervision expiry MUST fail closed before spawning any worker!"
+    );
+
+    // Stale window handle from prior epoch also fails closed!
+    let stale_win_reply = svc
+        .execute_desktop_run(
+            make_ctx(1, "alpha", 10, "w1", 1, 0),
+            DesktopOp::InspectWindow { window_handle: stale_win, max_depth: None, max_nodes: None },
+        )
+        .await
+        .unwrap();
+    assert!(!stale_win_reply.ok);
+    assert_eq!(stale_win_reply.error_code, Some(DesktopErrorCode::StaleTarget));
+    assert_eq!(stale_win_reply.disposition, DesktopActionDisposition::NotDelivered);
+
+    // 4. Fresh observation (`listWindows` -> `inspectWindow` -> `invokeControl`) succeeds cleanly!
+    let (_fresh_win, fresh_btn, _fresh_txt, _fresh_scroll) =
+        discover_handles(&svc, || make_ctx(1, "alpha", 10, "w1", 1, 0)).await;
+    let invoke_ok = svc
+        .execute_desktop_run(
+            make_ctx(1, "alpha", 10, "w1", 1, 0),
+            DesktopOp::InvokeControl { element_handle: fresh_btn },
+        )
+        .await
+        .unwrap();
+    assert!(invoke_ok.ok, "freshly observed handle after auto-restore must succeed: {invoke_ok:?}");
+    assert_eq!(invoke_ok.disposition, DesktopActionDisposition::DeliveredVerified);
+    backend.assert_zero_surviving_descendants();
 }

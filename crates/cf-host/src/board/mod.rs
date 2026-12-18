@@ -1833,6 +1833,25 @@ impl BoardRuntime {
             login_notifier.notify(requests, resolution);
         }));
 
+        // Wire per-host Computer Use enable/disable persistence (`app_settings['desktop_control_enabled']`)
+        // using a weak board handle so `DesktopService` never keeps `Board` alive past shutdown,
+        // and load the persisted preference while keeping live supervision `armed = false` (`m-6098`).
+        let board_for_desktop = Arc::downgrade(&board);
+        desktop.set_enabled_persistence(Arc::new(move |enabled| {
+            let Some(board) = board_for_desktop.upgrade() else {
+                return Err("host board is closed".to_owned());
+            };
+            board.ledger().desktop_control_enabled_set(enabled).map_err(|e| e.to_string())
+        }));
+        let computer_use_consensflow = board
+            .ledger()
+            .host_capabilities()
+            .ok()
+            .is_some_and(|caps| caps.computer_use == cf_proto::CapabilityMode::ConsensFlow);
+        let persisted_desktop_enabled =
+            computer_use_consensflow && board.ledger().desktop_control_enabled().unwrap_or(false);
+        desktop.load_persisted_enabled(persisted_desktop_enabled);
+
         let runtime = Self {
             board,
             cfg,

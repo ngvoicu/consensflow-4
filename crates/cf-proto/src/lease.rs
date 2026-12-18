@@ -61,6 +61,11 @@ pub struct DesktopLeaseWaiter {
 
 /// Authoritative host-scoped snapshot of desktop supervision, active lease ownership, stop latch,
 /// and admission queue (`[BCU-09]`).
+///
+/// `enabled` reflects the saved per-host user choice (`app_settings['desktop_control_enabled']`,
+/// default `false`), distinct from live supervision (`armed`). `recovery_needed` is a transient
+/// wake hint set while an agent `DesktopRun` waits for a connected supervising UI to restore
+/// supervision (`DesktopSuperviseArm { auto_restore: true }`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -79,6 +84,12 @@ pub struct DesktopLeaseSnapshot {
     pub state: DesktopLeaseState,
     #[serde(default)]
     pub armed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub recovery_needed: bool,
     #[serde(default)]
     pub stop_latched: bool,
     #[serde(default)]
@@ -122,6 +133,8 @@ mod tests {
             state_revision: 17,
             state: DesktopLeaseState::Running,
             armed: true,
+            enabled: true,
+            recovery_needed: false,
             stop_latched: false,
             cleanup_pending: false,
             session_label: Some("Aqua".into()),
@@ -150,7 +163,29 @@ mod tests {
         assert_eq!(encoded["controllerEpoch"], 3);
         assert_eq!(encoded["stateRevision"], 17);
         assert_eq!(encoded["state"], "running");
+        assert_eq!(encoded["enabled"], true);
+        assert!(encoded.get("recoveryNeeded").is_none());
         assert_eq!(encoded["holder"]["projectSlug"], "demo");
         assert_eq!(serde_json::from_value::<DesktopLeaseSnapshot>(encoded).unwrap(), snap);
+
+        // Backward-compatible defaults: omitted `enabled` and `recoveryNeeded` decode as `false`,
+        // and `false` values are omitted on serialization.
+        let default_snap = DesktopLeaseSnapshot::default();
+        let default_json = serde_json::to_value(&default_snap).unwrap();
+        assert!(default_json.get("enabled").is_none());
+        assert!(default_json.get("recoveryNeeded").is_none());
+        assert_eq!(serde_json::from_value::<DesktopLeaseSnapshot>(default_json).unwrap(), default_snap);
+
+        let recovering = DesktopLeaseSnapshot {
+            host_id: "host-a".into(),
+            boot_id: "boot-1".into(),
+            enabled: true,
+            recovery_needed: true,
+            ..DesktopLeaseSnapshot::default()
+        };
+        let recovering_json = serde_json::to_value(&recovering).unwrap();
+        assert_eq!(recovering_json["enabled"], true);
+        assert_eq!(recovering_json["recoveryNeeded"], true);
+        assert_eq!(serde_json::from_value::<DesktopLeaseSnapshot>(recovering_json).unwrap(), recovering);
     }
 }

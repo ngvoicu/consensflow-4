@@ -370,6 +370,7 @@ mod tests {
                 expected_host_id: Some(host_id.clone()),
                 expected_boot_id: Some(boot_id.clone()),
                 ttl_ms: Some(10_000),
+                auto_restore: false,
             })
             .await
             .unwrap()
@@ -901,6 +902,7 @@ mod tests {
                 expected_host_id: Some(host_id.clone()),
                 expected_boot_id: Some(boot_id.clone()),
                 ttl_ms: Some(30_000),
+                auto_restore: false,
             },
         };
         let line = format!("{}\n{}\n", serde_json::to_string(&hello).unwrap(), serde_json::to_string(&req).unwrap());
@@ -924,6 +926,7 @@ mod tests {
                     expected_host_id: Some(host_id),
                     expected_boot_id: Some(boot_id),
                     ttl_ms: Some(10_000),
+                    auto_restore: false,
                 },
                 Duration::from_secs(2),
             )

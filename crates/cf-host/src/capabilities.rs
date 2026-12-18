@@ -2297,7 +2297,12 @@ esac
         for req in [
             HostRequest::DesktopLeaseStatus,
             HostRequest::DesktopLeaseForceStop { expected_host_id: None, expected_boot_id: None },
-            HostRequest::DesktopSuperviseArm { expected_host_id: None, expected_boot_id: None, ttl_ms: None },
+            HostRequest::DesktopSuperviseArm {
+                expected_host_id: None,
+                expected_boot_id: None,
+                ttl_ms: None,
+                auto_restore: false,
+            },
             HostRequest::DesktopSuperviseRenew { expected_host_id: None, expected_boot_id: None, ttl_ms: None },
             HostRequest::HostCapabilitiesGet,
             HostRequest::HostCapabilitiesSet { browser_use: Some(CapabilityMode::ConsensFlow), computer_use: None },

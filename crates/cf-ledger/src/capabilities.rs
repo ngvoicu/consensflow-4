@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 use crate::{Ledger, LedgerError};
 
 const KEY: &str = "host_capabilities";
+const DESKTOP_CONTROL_ENABLED_KEY: &str = "desktop_control_enabled";
 
 enum StoredRow {
     Missing,
@@ -21,10 +22,10 @@ enum StoredRow {
     NonText,
 }
 
-fn read_raw_row(conn: &rusqlite::Connection) -> Result<StoredRow, LedgerError> {
+fn read_raw_row_for(conn: &rusqlite::Connection, key: &str) -> Result<StoredRow, LedgerError> {
     let found = conn
         .prepare_cached("SELECT value FROM app_settings WHERE key = ?1")?
-        .query_row([KEY], |row| {
+        .query_row([key], |row| {
             let cell = match row.get_ref(0)? {
                 ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
                     Ok(text) => StoredRow::Text(text.to_owned()),
@@ -36,6 +37,10 @@ fn read_raw_row(conn: &rusqlite::Connection) -> Result<StoredRow, LedgerError> {
         })
         .optional()?;
     Ok(found.unwrap_or(StoredRow::Missing))
+}
+
+fn read_raw_row(conn: &rusqlite::Connection) -> Result<StoredRow, LedgerError> {
+    read_raw_row_for(conn, KEY)
 }
 
 fn parse_mode_lenient(obj: &Map<String, Value>, field: &str) -> CapabilityMode {
@@ -139,6 +144,17 @@ impl Ledger {
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 )?
                 .execute(params![KEY, json])?;
+                // Atomically clear persisted Computer Use enable consent in the SAME SQLite
+                // transaction whenever `computer_use` switches away from `ConsensFlow`, so a
+                // crash or later write failure can never leave `Native` + `enabled = true`
+                // (`m-6098`). Switching TO `ConsensFlow` NEVER enables desktop control.
+                if next_computer != current_computer && next_computer != CapabilityMode::ConsensFlow {
+                    conn.prepare_cached(
+                        "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    )?
+                    .execute(params![DESKTOP_CONTROL_ENABLED_KEY, "false"])?;
+                }
             }
 
             Ok(HostCapabilitiesSettings {
@@ -147,5 +163,30 @@ impl Ledger {
                 revision: next_revision,
             })
         })
+    }
+
+    /// Reads the saved per-host Computer Use enable/disable choice from
+    /// `app_settings['desktop_control_enabled']` (`m-6098`). Fails closed to `false` when the row
+    /// is missing, non-text, or malformed so host startup never fails or grants implicit access.
+    pub fn desktop_control_enabled(&self) -> Result<bool, LedgerError> {
+        let conn = self.conn();
+        match read_raw_row_for(&conn, DESKTOP_CONTROL_ENABLED_KEY)? {
+            StoredRow::Text(raw) => Ok(raw.trim() == "true"),
+            StoredRow::Missing | StoredRow::NonText => Ok(false),
+        }
+    }
+
+    /// Persists the per-host Computer Use enable/disable choice in
+    /// `app_settings['desktop_control_enabled']` (`m-6098`). Always overwrites cleanly (including
+    /// any malformed prior value) so explicit Disable/Stop can never be blocked by a corrupt row.
+    pub fn desktop_control_enabled_set(&self, enabled: bool) -> Result<(), LedgerError> {
+        let value = if enabled { "true" } else { "false" };
+        self.conn()
+            .prepare_cached(
+                "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )?
+            .execute(params![DESKTOP_CONTROL_ENABLED_KEY, value])?;
+        Ok(())
     }
 }

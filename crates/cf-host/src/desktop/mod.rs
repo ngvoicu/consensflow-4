@@ -30,8 +30,9 @@ use tokio::sync::{broadcast, oneshot, watch};
 #[cfg(test)]
 use crate::lease::BeforeOsUnlockHook;
 use crate::lease::{
-    block_on_teardown, ActiveOpPermit, CleanupOutcome, DesktopLeaseManager, DesktopRevocation, HolderKey,
-    LeaseAcquireRequest, LeaseCleanupCallback, LeaseError, LeaseOpSlot, SpawnGate,
+    block_on_teardown, ActiveOpPermit, CleanupOutcome, DesktopLeaseManager, DesktopRevocation,
+    EnabledPersistenceCallback, HolderKey, LeaseAcquireRequest, LeaseCleanupCallback, LeaseError, LeaseOpSlot,
+    RecoveryBlocker, SpawnGate,
 };
 
 /// Safe ceiling for a serialized [`DesktopReply`] well below [`MAX_FRAME_BYTES`] (1 MiB) so wire
@@ -97,18 +98,35 @@ impl DesktopEngineError {
     }
 }
 
+/// Lightweight OS interactive-session + permission eligibility snapshot used by `auto_restore`
+/// and the 250 ms reaper without helper discovery or binary SHA-256 hashing (`m-6098`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionEligibility {
+    pub session_class: String,
+    pub accessibility_granted: Option<bool>,
+    pub reason: Option<String>,
+}
+
 /// Small, stable, private object-safe host interface behind which one active desktop engine
 /// adapter runs (`eval-bcu-05`). Swapping adapters requires zero changes to UI, board, or harnesses.
 pub(crate) trait Desktop: Send + Sync {
     fn probe(&self, cx: ProbeContext) -> BoxFuture<'_, Result<DesktopReadinessView, DesktopEngineError>>;
-    /// Lightweight session-only liveness probe for the 250 ms reaper (`[BCU-09]`, Perf #10).
-    /// Implementations should inspect ONLY OS session state with zero helper discovery and zero
-    /// SHA-256 binary hashing.
-    fn probe_session_only(&self, cx: ProbeContext) -> BoxFuture<'_, (String, Option<String>)> {
+    /// Lightweight session + OS permission eligibility probe for `auto_restore: true` and reaper
+    /// liveness/permission checks (`m-6098`, `[BCU-09]` Perf #10: zero binary hashing on
+    /// `AgentDesktopEngine`).
+    fn probe_eligibility(&self, cx: ProbeContext) -> BoxFuture<'_, SessionEligibility> {
         Box::pin(async move {
             match self.probe(cx.clone()).await {
-                Ok(view) => (view.session_class, view.reason),
-                Err(err) => (session_class_for(&cx.os, &cx.env), Some(err.message)),
+                Ok(view) => SessionEligibility {
+                    session_class: view.session_class,
+                    accessibility_granted: view.accessibility_granted,
+                    reason: view.reason,
+                },
+                Err(err) => SessionEligibility {
+                    session_class: session_class_for(&cx.os, &cx.env),
+                    accessibility_granted: None,
+                    reason: Some(err.message),
+                },
             }
         })
     }
@@ -154,8 +172,14 @@ impl Desktop for UnavailableDesktopAdapter {
         Box::pin(async move { Ok(Self::probe_sync(&cx)) })
     }
 
-    fn probe_session_only(&self, cx: ProbeContext) -> BoxFuture<'_, (String, Option<String>)> {
-        Box::pin(async move { (session_class_for(&cx.os, &cx.env), None) })
+    fn probe_eligibility(&self, cx: ProbeContext) -> BoxFuture<'_, SessionEligibility> {
+        Box::pin(async move {
+            SessionEligibility {
+                session_class: session_class_for(&cx.os, &cx.env),
+                accessibility_granted: None,
+                reason: None,
+            }
+        })
     }
 
     fn execute(&self, _cx: ActionContext, _op: DesktopOp) -> BoxFuture<'_, Result<DesktopReply, DesktopEngineError>> {
@@ -297,6 +321,27 @@ impl DesktopLeaseController {
         self.leases.set_lease_cleanup(cb);
     }
 
+    pub fn set_enabled_persistence(&self, cb: EnabledPersistenceCallback) {
+        self.leases.set_enabled_persistence(cb);
+    }
+
+    pub fn load_persisted_enabled(&self, enabled: bool) {
+        self.leases.load_persisted_enabled(enabled);
+    }
+
+    pub fn note_recovery_blocker(&self, blocker: RecoveryBlocker) {
+        self.leases.note_recovery_blocker(blocker);
+    }
+
+    pub fn precheck_auto_restore(
+        &self,
+        conn_id: u64,
+        expected_host_id: Option<&str>,
+        expected_boot_id: Option<&str>,
+    ) -> Result<bool, LeaseError> {
+        self.leases.precheck_auto_restore(conn_id, expected_host_id, expected_boot_id)
+    }
+
     #[cfg(test)]
     pub(crate) fn set_before_os_unlock_hook(&self, hook: Option<BeforeOsUnlockHook>) {
         self.leases.set_before_os_unlock_hook(hook);
@@ -326,6 +371,25 @@ impl DesktopLeaseController {
         ttl_ms: Option<u64>,
     ) -> Result<DesktopLeaseSnapshot, LeaseError> {
         self.leases.supervise_arm(conn_id, expected_host_id, expected_boot_id, ttl_ms)
+    }
+
+    pub fn supervise_arm_with_mode(
+        &self,
+        conn_id: u64,
+        expected_host_id: Option<&str>,
+        expected_boot_id: Option<&str>,
+        ttl_ms: Option<u64>,
+        auto_restore: bool,
+    ) -> Result<DesktopLeaseSnapshot, LeaseError> {
+        self.leases.supervise_arm_with_mode(conn_id, expected_host_id, expected_boot_id, ttl_ms, auto_restore)
+    }
+
+    pub async fn wait_for_supervision_recovery(
+        &self,
+        holder_key: &HolderKey,
+        conn_closed: &mut Option<watch::Receiver<bool>>,
+    ) -> Result<(), LeaseError> {
+        self.leases.wait_for_supervision_recovery(holder_key, conn_closed).await
     }
 
     pub fn supervise_renew(
@@ -527,6 +591,7 @@ pub struct DesktopService {
     host_id: Mutex<String>,
     host_label: Mutex<String>,
     session_label: Mutex<Option<String>>,
+    last_accessibility_granted: Mutex<Option<bool>>,
     state_root: Arc<Mutex<Option<PathBuf>>>,
 }
 
@@ -578,8 +643,17 @@ impl DesktopService {
             host_id: Mutex::new(String::new()),
             host_label: Mutex::new("Local".to_owned()),
             session_label: Mutex::new(None),
+            last_accessibility_granted: Mutex::new(None),
             state_root,
         }
+    }
+
+    pub fn set_enabled_persistence(&self, cb: EnabledPersistenceCallback) {
+        self.controller.set_enabled_persistence(cb);
+    }
+
+    pub fn load_persisted_enabled(&self, enabled: bool) {
+        self.controller.load_persisted_enabled(enabled);
     }
 
     /// Registers a crash-record / leftover-worker reconciliation hook run during
@@ -817,9 +891,9 @@ impl DesktopService {
         }
     }
 
-    /// Lightweight session-only probe calling ONLY `adapter.probe_session_only` (zero helper
-    /// discovery, zero SHA-256 binary hashing — `[BCU-09]`, Perf #10).
-    async fn probe_session_only_async(&self, env: &Env) -> (String, Option<String>) {
+    /// Lightweight session + permission eligibility probe calling ONLY `adapter.probe_eligibility`
+    /// (zero helper discovery and zero SHA-256 binary hashing on `AgentDesktopEngine`).
+    async fn probe_eligibility_async(&self, env: &Env) -> SessionEligibility {
         let host_id = self.host_id.lock().map(|g| g.clone()).unwrap_or_default();
         let host_label = self.host_label.lock().map(|g| g.clone()).unwrap_or_else(|_| "Local".to_owned());
         let cx = ProbeContext {
@@ -829,10 +903,62 @@ impl DesktopService {
             arch: std::env::consts::ARCH.to_owned(),
             env: env.clone(),
         };
-        let (session_class, reason) = self.adapter.probe_session_only(cx).await;
-        let label = session_label_for_class(&session_class);
+        let elig = self.adapter.probe_eligibility(cx).await;
+        let label = session_label_for_class(&elig.session_class);
         self.update_session_label(label);
-        (session_class, reason)
+        elig
+    }
+
+    /// Arms person-supervised desktop control (`HostRequest::DesktopSuperviseArm`, `m-6098`).
+    ///
+    /// - `auto_restore == false`: explicit user click — persists `enabled = true`, clears
+    ///   `stop_latched`, and arms live supervision (rejecting identity mismatch, `ExternalBusy`,
+    ///   `Stopping`, `CleanupPending`, `ShuttingDown`, or another supervising owner).
+    /// - `auto_restore == true`: automatic reconnect/recovery — succeeds ONLY when persisted
+    ///   `enabled == true`, `!stop_latched`, no other controller is active, AND OS interactive
+    ///   session is unlocked with OS permissions eligible (never sets `enabled = true`, never
+    ///   clears `stop_latched`, never overrides OS permissions or screen lock).
+    pub async fn supervise_arm_async(
+        &self,
+        conn_id: u64,
+        expected_host_id: Option<&str>,
+        expected_boot_id: Option<&str>,
+        ttl_ms: Option<u64>,
+        auto_restore: bool,
+    ) -> Result<DesktopLeaseSnapshot, LeaseError> {
+        if !auto_restore {
+            // Run explicit arm off the Tokio worker pool because `supervise_arm_explicit`
+            // persists `enabled = true` to SQLite strictly outside `inner` (`m-6098`).
+            let controller = Arc::clone(&self.controller);
+            let host = expected_host_id.map(str::to_owned);
+            let boot = expected_boot_id.map(str::to_owned);
+            return tokio::task::spawn_blocking(move || {
+                controller.supervise_arm_with_mode(conn_id, host.as_deref(), boot.as_deref(), ttl_ms, false)
+            })
+            .await
+            .map_err(|_| LeaseError::Poisoned)?;
+        }
+
+        let _already_owned = self.controller.precheck_auto_restore(conn_id, expected_host_id, expected_boot_id)?;
+        let env = self.current_env();
+        let elig = self.probe_eligibility_async(&env).await;
+        if is_headless_session_class(&elig.session_class) {
+            let reason = elig
+                .reason
+                .unwrap_or_else(|| format!("interactive desktop session unavailable ({})", elig.session_class));
+            self.controller.note_recovery_blocker(RecoveryBlocker::SessionUnavailable(reason.clone()));
+            return Err(LeaseError::SessionUnavailable(reason));
+        }
+        if elig.accessibility_granted == Some(false) {
+            let reason =
+                elig.reason.unwrap_or_else(|| "Accessibility permission is not granted on this host.".to_owned());
+            self.controller.note_recovery_blocker(RecoveryBlocker::PermissionDenied(reason.clone()));
+            return Err(LeaseError::PermissionDenied(reason));
+        }
+        if let Ok(mut slot) = self.last_accessibility_granted.lock() {
+            *slot = elig.accessibility_granted;
+        }
+        self.controller.supervise_arm_with_mode(conn_id, expected_host_id, expected_boot_id, ttl_ms, true)
     }
 
     fn update_session_label(&self, label: Option<String>) {
@@ -855,25 +981,38 @@ impl DesktopService {
         resolve_desktop_state_root(env)
     }
 
-    /// Checks live OS interactive session status whenever supervision is `armed` or a local lease
-    /// is `Held`/`Running` (`[BCU-09]`, Blocker #10).
+    /// Checks live OS interactive session & permission status whenever supervision is `armed` or a
+    /// local lease is `Held`/`Running` (`[BCU-09]`, Blocker #10, `m-6098`).
     ///
-    /// Called by `HostServer`'s 250 ms reaper loop AND before dispatching on reused leases. If the
-    /// session has become locked, disconnected, or headless, immediately triggers full revocation
-    /// (cancels active worker, cleans retiring generation state dir, drops OS lock, disarms
-    /// `armed = false`, bumps epoch + revision, and requires a fresh explicit `Arm`).
+    /// Called by `HostServer`'s 250 ms reaper loop. If the session has become locked, disconnected,
+    /// or headless — or previously granted OS Accessibility permission was revoked — immediately
+    /// triggers full revocation (cancels active worker, cleans retiring generation state dir,
+    /// drops OS lock, disarms `armed = false`, bumps epoch + revision, while preserving persisted
+    /// `enabled = true`).
     pub async fn check_session_liveness(&self) -> bool {
         if !self.controller.needs_session_liveness_check() {
             return true;
         }
         let env = self.current_env();
-        let (session_class, reason) = self.probe_session_only_async(&env).await;
-        if !is_headless_session_class(&session_class) {
-            return true;
+        let elig = self.probe_eligibility_async(&env).await;
+        if is_headless_session_class(&elig.session_class) {
+            let reason =
+                elig.reason.unwrap_or_else(|| format!("interactive desktop session lost ({})", elig.session_class));
+            let _ = self.controller.revoke_session_lost(&reason).await;
+            return false;
         }
-        let reason = reason.unwrap_or_else(|| format!("interactive desktop session lost ({session_class})"));
-        let _ = self.controller.revoke_session_lost(&reason).await;
-        false
+        let ax_revoked = {
+            let mut slot = self.last_accessibility_granted.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let revoked = *slot == Some(true) && elig.accessibility_granted == Some(false);
+            *slot = elig.accessibility_granted;
+            revoked
+        };
+        if ax_revoked {
+            let reason = elig.reason.unwrap_or_else(|| "Accessibility permission was revoked on this host.".to_owned());
+            let _ = self.controller.revoke_session_lost(&reason).await;
+            return false;
+        }
+        true
     }
 
     /// Executes `DesktopStatus`, `DesktopDone`, or `DesktopRun` asynchronously with full enqueue
@@ -988,9 +1127,23 @@ impl DesktopService {
                 None,
             ));
         }
+        if readiness.accessibility_granted == Some(false) {
+            let reason =
+                readiness.reason.unwrap_or_else(|| "Accessibility permission is not granted on this host.".to_owned());
+            let _ = self.controller.revoke_session_lost(&reason).await;
+            return Ok((
+                error_reply(target_label, DesktopActionDisposition::NotDelivered, DesktopErrorCode::Permission, reason),
+                None,
+            ));
+        }
+        if let Ok(mut slot) = self.last_accessibility_granted.lock() {
+            *slot = readiness.accessibility_granted;
+        }
 
-        // 3. Acquire/reuse exclusive lease + reserve the single in-flight operation slot,
-        //    immediately cancelling any queued waiter if the client disconnects (`[BCU-09]`, Blocker #7).
+        // 2b + 3. On-demand bounded supervision restore (`m-6098`) followed by exclusive lease +
+        //         single in-flight operation slot acquisition (cancelled immediately on caller
+        //         disconnect, `[BCU-09]` Blocker #7). At most one retry handles the micro-window
+        //         where supervision had <1 ms left during Step 2b and expired right as Step 3 ran.
         let action_name = op_action_name(&op);
         let req = LeaseAcquireRequest {
             host_id,
@@ -1008,13 +1161,41 @@ impl DesktopService {
             action_mode: Some(action_name.to_owned()),
             ttl_ms: None,
         };
-        let slot = tokio::select! {
-            biased;
-            _ = wait_conn_closed(&mut conn_closed) => {
-                return Err(BoardError::Refused("desktop caller disconnected while queued for lease".to_owned()));
+        let mut slot_opt = None;
+        for attempt in 0..2u8 {
+            if let Err(err) = self.controller.wait_for_supervision_recovery(&ctx.holder_key(), &mut conn_closed).await {
+                if matches!(err, LeaseError::Revoked) && is_conn_closed(&conn_closed) {
+                    return Err(BoardError::Refused(
+                        "desktop caller disconnected while waiting for supervision recovery".to_owned(),
+                    ));
+                }
+                return Ok((
+                    error_reply(
+                        target_label,
+                        DesktopActionDisposition::NotDelivered,
+                        err.desktop_error_code(),
+                        sanitize_lease_error(&err),
+                    ),
+                    None,
+                ));
             }
-            acquired = self.controller.acquire_op_slot(req) => match acquired {
-                Ok(slot) => slot,
+            let acquired = tokio::select! {
+                biased;
+                _ = wait_conn_closed(&mut conn_closed) => {
+                    return Err(BoardError::Refused("desktop caller disconnected while queued for lease".to_owned()));
+                }
+                acquired = self.controller.acquire_op_slot(req.clone()) => acquired,
+            };
+            match acquired {
+                Ok(slot) => {
+                    slot_opt = Some(slot);
+                    break;
+                }
+                Err(LeaseError::NotArmed) if attempt == 0 => {
+                    // Supervision expired in the micro-window between recovery check and acquire;
+                    // loop once so `wait_for_supervision_recovery` handles bounded recovery cleanly.
+                    continue;
+                }
                 Err(err) => {
                     return Ok((
                         error_reply(
@@ -1026,7 +1207,18 @@ impl DesktopService {
                         None,
                     ));
                 }
-            },
+            }
+        }
+        let Some(slot) = slot_opt else {
+            return Ok((
+                error_reply(
+                    target_label,
+                    DesktopActionDisposition::NotDelivered,
+                    DesktopErrorCode::Busy,
+                    sanitize_lease_error(&LeaseError::SupervisionRecovering),
+                ),
+                None,
+            ));
         };
 
         // 4. Revalidate live authorization IMMEDIATELY BEFORE adapter dispatch (after acquiring or
@@ -1074,26 +1266,38 @@ impl DesktopService {
             }
         }
 
-        // Re-verify OS session liveness right before dispatch — INCLUDING on reused leases — using
-        // the lightweight session-only probe (zero binary re-hashing). If the session became
-        // locked/disconnected/headless, revoke the lease & disarm immediately (`[BCU-09]`, Blocker #10).
-        let (session_class_now, session_reason_now) = tokio::select! {
+        // Re-verify OS session & permission liveness right before dispatch — INCLUDING on reused
+        // leases — using the lightweight eligibility probe (zero binary re-hashing). If the
+        // session became locked/disconnected/headless or lost Accessibility permission, revoke the
+        // lease & disarm immediately while preserving persisted `enabled` (`[BCU-09]`, Blocker #10).
+        let elig_now = tokio::select! {
             biased;
             _ = wait_conn_closed(&mut conn_closed) => {
                 slot.abort(true);
                 return Err(BoardError::Refused("desktop caller disconnected before dispatch".to_owned()));
             }
-            r = self.probe_session_only_async(&env) => r,
+            r = self.probe_eligibility_async(&env) => r,
         };
-        let session_label_now = session_label_for_class(&session_class_now);
+        let session_label_now = session_label_for_class(&elig_now.session_class);
         let target_label = format_target_label(&host_label, session_label_now.as_deref());
-        if is_headless_session_class(&session_class_now) {
-            let reason = session_reason_now
+        if is_headless_session_class(&elig_now.session_class) {
+            let reason = elig_now
+                .reason
                 .unwrap_or_else(|| "No interactive desktop session is available on this host.".to_owned());
             slot.abort(true);
             let _ = self.controller.revoke_session_lost(&reason).await;
             return Ok((
                 error_reply(target_label, DesktopActionDisposition::NotDelivered, DesktopErrorCode::NoSession, reason),
+                None,
+            ));
+        }
+        if elig_now.accessibility_granted == Some(false) {
+            let reason =
+                elig_now.reason.unwrap_or_else(|| "Accessibility permission is not granted on this host.".to_owned());
+            slot.abort(true);
+            let _ = self.controller.revoke_session_lost(&reason).await;
+            return Ok((
+                error_reply(target_label, DesktopActionDisposition::NotDelivered, DesktopErrorCode::Permission, reason),
                 None,
             ));
         }
@@ -1320,7 +1524,7 @@ impl DesktopService {
                                 let _ = self.controller.release_for_holder(&ctx.holder_key()).await;
                                 None
                             }
-                            DesktopErrorCode::NoSession => {
+                            DesktopErrorCode::NoSession | DesktopErrorCode::Permission => {
                                 let _ = self.controller.revoke_session_lost(&err.message).await;
                                 None
                             }
@@ -1626,6 +1830,7 @@ mod tests {
     #[derive(Clone)]
     struct FakeAdapter {
         session_class: Arc<Mutex<String>>,
+        accessibility_granted: Arc<Mutex<Option<bool>>>,
         behavior: Arc<Mutex<FakeBehavior>>,
         active_calls: Arc<AtomicUsize>,
         max_concurrent: Arc<AtomicUsize>,
@@ -1660,6 +1865,7 @@ mod tests {
         fn new(behavior: FakeBehavior) -> Self {
             Self {
                 session_class: Arc::new(Mutex::new("macos-aqua".to_owned())),
+                accessibility_granted: Arc::new(Mutex::new(Some(true))),
                 behavior: Arc::new(Mutex::new(behavior)),
                 active_calls: Arc::new(AtomicUsize::new(0)),
                 max_concurrent: Arc::new(AtomicUsize::new(0)),
@@ -1680,26 +1886,32 @@ mod tests {
         fn set_session_class(&self, session_class: &str) {
             *self.session_class.lock().unwrap() = session_class.to_owned();
         }
+
+        fn set_accessibility_granted(&self, granted: Option<bool>) {
+            *self.accessibility_granted.lock().unwrap() = granted;
+        }
     }
 
     impl Desktop for FakeAdapter {
         fn probe(&self, _cx: ProbeContext) -> BoxFuture<'_, Result<DesktopReadinessView, DesktopEngineError>> {
             let class = self.session_class.lock().unwrap().clone();
+            let accessibility_granted = *self.accessibility_granted.lock().unwrap();
             Box::pin(async move {
                 Ok(DesktopReadinessView {
                     session_class: class,
                     engine_available: true,
                     engine_name: "fake-desktop".to_owned(),
                     engine_version: Some("1.0.0".to_owned()),
-                    semantic_supported: true,
+                    semantic_supported: accessibility_granted != Some(false),
                     image_supported: false,
-                    input_supported: true,
-                    accessibility_granted: Some(true),
+                    input_supported: accessibility_granted != Some(false),
+                    accessibility_granted,
                     screen_recording_granted: None,
                     responsible_app: None,
                     evidence_level: "test-fake".to_owned(),
                     relaunch_required: false,
-                    reason: None,
+                    reason: (accessibility_granted == Some(false))
+                        .then(|| "Accessibility permission is not granted.".to_owned()),
                     remediation: None,
                 })
             })
@@ -1820,6 +2032,7 @@ mod tests {
             queue_wait: Duration::from_secs(5),
             op_timeout: Duration::from_secs(5),
             teardown_timeout,
+            recovery_wait: Duration::from_millis(120),
             session_lock: Some(DesktopSessionLock::at(tmp.path().join("desktop.lock"))),
         }));
         let svc = Arc::new(DesktopService::with_adapter_and_controller(
@@ -2161,6 +2374,7 @@ mod tests {
             queue_wait: Duration::from_secs(5),
             op_timeout: Duration::from_millis(80),
             teardown_timeout: Duration::from_millis(120),
+            recovery_wait: Duration::from_millis(120),
             session_lock: Some(DesktopSessionLock::at(tmp.path().join("desktop.lock"))),
         }));
         let svc = Arc::new(DesktopService::with_adapter_and_controller(
@@ -3025,12 +3239,17 @@ mod tests {
             assert!(!gen1_dir.exists(), "retiring generation state dir must be cleaned on session loss");
             assert_eq!(DesktopSessionLock::at(&lock_path).probe(), session_lock::SessionLockProbe::Free);
 
-            // Unlock session: old supervision is GONE -> requires a fresh explicit Arm!
+            // Unlock session: old supervision is GONE, persisted `enabled` stays true; with no
+            // supervising UI recovering within `recovery_wait`, `DesktopRun` never executes
+            // unsupervised and returns a retryable `Busy` reply!
             fake.set_session_class("macos-aqua");
+            assert!(svc.snapshot().enabled, "session lock must keep persisted enabled=true");
             let unarmed_reply =
                 svc.execute_desktop_run(call_ctx(1, "alpha", 10, "w1", 2), DesktopOp::ListApps).await.unwrap();
             assert!(!unarmed_reply.ok);
-            assert_eq!(unarmed_reply.error_code, Some(DesktopErrorCode::Revoked));
+            assert_eq!(unarmed_reply.error_code, Some(DesktopErrorCode::Busy));
+            assert_eq!(unarmed_reply.disposition, DesktopActionDisposition::NotDelivered);
+            assert!(unarmed_reply.message.contains("retry"), "{}", unarmed_reply.message);
 
             // 2. `check_session_liveness` (called by HostServer's 250ms reaper) cancels active Running op
             //    and disarms when session transitions to `macos-locked`!
@@ -3184,6 +3403,7 @@ mod tests {
                     expected_host_id: Some(host_id.clone()),
                     expected_boot_id: Some(boot_id.clone()),
                     ttl_ms: Some(5_000),
+                    auto_restore: false,
                 })
                 .await
                 .unwrap()
@@ -3269,6 +3489,7 @@ mod tests {
                     expected_host_id: Some(host_id.clone()),
                     expected_boot_id: Some(boot_id.clone()),
                     ttl_ms: Some(5_000),
+                    auto_restore: false,
                 },
             })
             .unwrap();
@@ -3302,6 +3523,7 @@ mod tests {
                     expected_host_id: Some(host_id),
                     expected_boot_id: Some(boot_id),
                     ttl_ms: Some(200),
+                    auto_restore: false,
                 })
                 .await
                 .unwrap();
@@ -3583,6 +3805,7 @@ mod tests {
                     expected_host_id: Some(hid2.clone()),
                     expected_boot_id: Some(bid2.clone()),
                     ttl_ms: Some(15_000),
+                    auto_restore: false,
                 })
                 .await
                 .unwrap();
@@ -3752,6 +3975,107 @@ mod tests {
                 0,
                 "locked-session revocation check must perform ZERO SHA-256 binary hashing!"
             );
+        }
+
+        /// `m-6098` regression: idle supervision expiry + bounded on-demand recovery succeeds
+        /// automatically when UI sends `auto_restore: true`, times out with retryable `Busy` when
+        /// no UI recovers, and enforces screen-lock / OS-permission revocation without overriding
+        /// OS permissions or executing unsupervised.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn idle_expiry_on_demand_recovery_timeout_and_os_permission_revocation() {
+            let tmp = tempfile::tempdir().unwrap();
+            let clock = Arc::new(cf_base::time::ManualClock::at(50_000));
+            let fake = Arc::new(FakeAdapter::new(FakeBehavior::ImmediateOk));
+            let mgr = Arc::new(DesktopLeaseManager::with_clock_and_config(
+                Arc::clone(&clock) as Arc<dyn cf_base::time::Clock>,
+                DesktopLeaseConfig {
+                    min_supervise_ttl_ms: 100,
+                    max_supervise_ttl_ms: 30_000,
+                    queue_wait: Duration::from_secs(5),
+                    op_timeout: Duration::from_secs(5),
+                    teardown_timeout: Duration::from_millis(200),
+                    recovery_wait: Duration::from_millis(250),
+                    session_lock: Some(DesktopSessionLock::at(tmp.path().join("desktop.lock"))),
+                },
+            ));
+            let svc = Arc::new(DesktopService::with_adapter_and_controller(
+                Arc::clone(&fake) as Arc<dyn Desktop>,
+                Arc::new(DesktopLeaseController::with_manager(mgr)),
+            ));
+            svc.seed_identity("host-a", "boot-1", "mac-studio");
+            svc.set_state_root(tmp.path().join("state"));
+
+            // 1. Explicit Enable (`auto_restore: false`) arms live supervision and sets enabled=true.
+            let armed = svc.supervise_arm_async(1, Some("host-a"), Some("boot-1"), Some(3_000), false).await.unwrap();
+            assert!(armed.enabled && armed.armed);
+
+            // 2. Idle supervision expiry (NO active agent): disarms & bumps epoch, keeps enabled=true!
+            clock.advance(4_000);
+            let expired = svc.controller().expire_stale().await.expect("expiry must publish snapshot");
+            assert!(expired.enabled && !expired.armed);
+            assert!(expired.controller_epoch > armed.controller_epoch);
+
+            // 3. New `DesktopRun` triggers on-demand recovery broadcast -> UI sends `auto_restore: true`
+            //    -> `DesktopRun` succeeds automatically!
+            let mut sub = svc.subscribe();
+            let svc_run = Arc::clone(&svc);
+            let run_task = tokio::spawn(async move {
+                svc_run.execute_desktop_run(call_ctx(1, "alpha", 10, "w1", 1), DesktopOp::ListApps).await
+            });
+            let wake = tokio::time::timeout(Duration::from_secs(1), sub.recv()).await.unwrap().unwrap();
+            assert!(wake.enabled && !wake.armed && wake.recovery_needed);
+
+            let restored = svc.supervise_arm_async(2, Some("host-a"), Some("boot-1"), Some(3_000), true).await.unwrap();
+            assert!(restored.enabled && restored.armed && !restored.recovery_needed);
+            let reply = run_task.await.unwrap().unwrap();
+            assert!(reply.ok, "DesktopRun must succeed once UI auto-restores: {reply:?}");
+
+            // 4. Release & expire again; with NO UI restoring, `DesktopRun` returns bounded retryable Busy!
+            let _ = svc.handle_call_async(call_ctx(1, "alpha", 10, "w1", 1), BoardCall::DesktopDone).await.unwrap();
+            clock.advance(4_000);
+            let _ = svc.controller().expire_stale().await;
+            let timeout_reply =
+                svc.execute_desktop_run(call_ctx(1, "alpha", 10, "w1", 2), DesktopOp::ListApps).await.unwrap();
+            assert!(!timeout_reply.ok);
+            assert_eq!(timeout_reply.error_code, Some(DesktopErrorCode::Busy));
+            assert_eq!(timeout_reply.disposition, DesktopActionDisposition::NotDelivered);
+            assert!(timeout_reply.message.contains("retry"), "{}", timeout_reply.message);
+
+            // 5. Screen lock rejects `auto_restore: true` (never overrides screen lock), keeping enabled=true.
+            fake.set_session_class("macos-locked");
+            let lock_err =
+                svc.supervise_arm_async(3, Some("host-a"), Some("boot-1"), Some(3_000), true).await.unwrap_err();
+            assert!(matches!(lock_err, LeaseError::SessionUnavailable(_)), "{lock_err:?}");
+            assert!(svc.snapshot().enabled && !svc.snapshot().armed);
+
+            // Unlock -> `auto_restore: true` succeeds cleanly!
+            fake.set_session_class("macos-aqua");
+            let unlocked = svc.supervise_arm_async(3, Some("host-a"), Some("boot-1"), Some(3_000), true).await.unwrap();
+            assert!(unlocked.enabled && unlocked.armed);
+            assert!(svc.check_session_liveness().await);
+
+            // 6. OS Accessibility permission revoked while armed -> reaper `check_session_liveness`
+            //    disarms & bumps epoch (preserving enabled=true), `auto_restore: true` is refused
+            //    with `PermissionDenied`, and `DesktopRun` fails fast with `Permission`!
+            fake.set_accessibility_granted(Some(false));
+            assert!(!svc.check_session_liveness().await, "revoked Accessibility must disarm supervision");
+            let after_revoke = svc.snapshot();
+            assert!(after_revoke.enabled && !after_revoke.armed);
+            assert!(after_revoke.controller_epoch > unlocked.controller_epoch);
+
+            let perm_arm_err =
+                svc.supervise_arm_async(4, Some("host-a"), Some("boot-1"), Some(3_000), true).await.unwrap_err();
+            assert!(matches!(perm_arm_err, LeaseError::PermissionDenied(_)), "{perm_arm_err:?}");
+            let perm_run =
+                svc.execute_desktop_run(call_ctx(1, "alpha", 10, "w1", 3), DesktopOp::ListApps).await.unwrap();
+            assert!(!perm_run.ok);
+            assert_eq!(perm_run.error_code, Some(DesktopErrorCode::Permission));
+            assert_eq!(perm_run.disposition, DesktopActionDisposition::NotDelivered);
+
+            // Re-grant Accessibility -> `auto_restore: true` succeeds!
+            fake.set_accessibility_granted(Some(true));
+            let reg_snap = svc.supervise_arm_async(4, Some("host-a"), Some("boot-1"), Some(3_000), true).await.unwrap();
+            assert!(reg_snap.enabled && reg_snap.armed);
         }
     }
 }

@@ -1322,13 +1322,17 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
                     }
                 }
             }
-            HostRequest::DesktopSuperviseArm { expected_host_id, expected_boot_id, ttl_ms } => {
-                match desktop.controller().supervise_arm(
-                    conn_id,
-                    expected_host_id.as_deref(),
-                    expected_boot_id.as_deref(),
-                    ttl_ms,
-                ) {
+            HostRequest::DesktopSuperviseArm { expected_host_id, expected_boot_id, ttl_ms, auto_restore } => {
+                match desktop
+                    .supervise_arm_async(
+                        conn_id,
+                        expected_host_id.as_deref(),
+                        expected_boot_id.as_deref(),
+                        ttl_ms,
+                        auto_restore,
+                    )
+                    .await
+                {
                     Ok(snapshot) => HostResponse::DesktopLeaseStatus { snapshot },
                     Err(e) => {
                         HostResponse::Error { code: e.host_error_code().as_str().to_owned(), message: e.to_string() }

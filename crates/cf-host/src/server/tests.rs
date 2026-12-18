@@ -881,3 +881,413 @@ async fn browser_login_dismiss_and_auth_events_refuse_member_and_counsel_sockets
     assert!(matches!(ok, HostResponse::BrowserAuth { .. }), "{ok:?}");
     person.close().await;
 }
+
+/// `m-6098` end-to-end `HostServer` + SQLite restart & IPC supervision recovery regression:
+/// - Selecting `ConsensFlow` in `HostCapabilitiesSet` alone does NOT set `enabled = true`.
+/// - Persisted `enabled = true` survives host restart (`enabled = true, armed = false` on startup)
+///   and restores cleanly via `DesktopSuperviseArm { auto_restore: true }` pinned to new `boot_id`.
+/// - Explicit `DesktopLeaseForceStop` persists `enabled = false` + `stop_latched = true` and wins
+///   over delayed `DesktopSuperviseRenew`, delayed `auto_restore: true`, and host restart.
+/// - Screen lock, missing OS Accessibility permission, and `ExternalBusy` are never overridden by
+///   `auto_restore: true`.
+#[tokio::test]
+async fn persistent_desktop_enable_survives_host_restart_enforces_stop_and_blocks_locked_or_unprivileged_auto_restore()
+{
+    use crate::desktop::agent_desktop::{AgentDesktopConfig, AgentDesktopEngine};
+    use crate::desktop::preflight::PreflightOverride;
+    use crate::desktop::session_lock::{DesktopSessionLock, SessionLockMetadata, DESKTOP_LOCK_PATH_ENV};
+    use crate::desktop::{Desktop, DesktopLeaseController, DesktopService};
+    use crate::lease::{DesktopLeaseConfig, DesktopLeaseManager};
+    use crate::{BoardConfig, HostClient, HostServer};
+    use cf_base::env::Env;
+    use cf_proto::{CapabilityMode, DesktopLeaseState};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("host.sock");
+    let ledger_path = tmp.path().join("board.sqlite3");
+    let lock_path = tmp.path().join("desktop.lock");
+    let env = Env::from_pairs([
+        ("CONSENSFLOW4_HOME", tmp.path().to_string_lossy().as_ref()),
+        (DESKTOP_LOCK_PATH_ENV, lock_path.to_string_lossy().as_ref()),
+    ]);
+
+    let make_desktop = |preflight: PreflightOverride| {
+        let engine = Arc::new(AgentDesktopEngine::with_config(AgentDesktopConfig {
+            preflight_override: Some(preflight),
+            ..AgentDesktopConfig::default()
+        }));
+        let mgr = Arc::new(DesktopLeaseManager::with_config(DesktopLeaseConfig {
+            min_supervise_ttl_ms: 100,
+            max_supervise_ttl_ms: 30_000,
+            recovery_wait: Duration::from_millis(200),
+            session_lock: Some(DesktopSessionLock::at(&lock_path)),
+            ..DesktopLeaseConfig::default()
+        }));
+        Arc::new(DesktopService::with_adapter_and_controller(
+            engine as Arc<dyn Desktop>,
+            Arc::new(DesktopLeaseController::with_manager(mgr)),
+        ))
+    };
+
+    let start_host = |desktop: Arc<DesktopService>| {
+        let cfg = BoardConfig {
+            ledger_path: ledger_path.clone(),
+            launches_root: tmp.path().join("launches"),
+            cf4: PathBuf::from("/bin/true"),
+            env: env.clone(),
+            harnesses: Vec::new(),
+            leftovers: crate::Leftovers::default(),
+            #[cfg(feature = "fault-inject")]
+            crash_at: None,
+        };
+        let srv = Arc::new(HostServer::new(&sock).with_desktop(desktop).with_board(cfg));
+        let shutdown = srv.shutdown_handle();
+        let run_srv = Arc::clone(&srv);
+        let task = tokio::spawn(async move { run_srv.run().await });
+        (shutdown, task)
+    };
+
+    let connect = || async {
+        for _ in 0..100 {
+            if let Ok(pair) = HostClient::connect(&sock, "ui-client").await {
+                return pair;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        panic!("host did not become ready on {}", sock.display());
+    };
+
+    // --- Boot 1: ConsensFlow capability alone NEVER enables; explicit Enable persists enabled=true ---
+    {
+        let (shutdown, task) = start_host(make_desktop(PreflightOverride::ready_for("macos")));
+        let (client, hello) = connect().await;
+        let (host_id, boot_1) = match hello {
+            HostResponse::Hello { host_id, boot_id, .. } => (host_id, boot_id),
+            other => panic!("expected Hello, got {other:?}"),
+        };
+
+        // Setting computer_use=ConsensFlow MUST NOT set enabled=true!
+        let caps_res = client
+            .request(HostRequest::HostCapabilitiesSet {
+                browser_use: None,
+                computer_use: Some(CapabilityMode::ConsensFlow),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(caps_res, HostResponse::HostCapabilities { .. }), "{caps_res:?}");
+
+        let status = match client.request(HostRequest::DesktopLeaseStatus).await.unwrap() {
+            HostResponse::DesktopLeaseStatus { snapshot } => snapshot,
+            other => panic!("expected DesktopLeaseStatus, got {other:?}"),
+        };
+        assert!(!status.enabled && !status.armed, "provider switch alone must not enable");
+
+        // `auto_restore: true` MUST be rejected while enabled == false!
+        let rejected = client
+            .request(HostRequest::DesktopSuperviseArm {
+                expected_host_id: Some(host_id.clone()),
+                expected_boot_id: Some(boot_1.clone()),
+                ttl_ms: Some(10_000),
+                auto_restore: true,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(rejected, HostResponse::Error { .. }), "auto_restore must fail when disabled: {rejected:?}");
+
+        // Explicit user Enable (`auto_restore: false`) persists enabled=true & arms live supervision.
+        let armed = match client
+            .request(HostRequest::DesktopSuperviseArm {
+                expected_host_id: Some(host_id),
+                expected_boot_id: Some(boot_1),
+                ttl_ms: Some(10_000),
+                auto_restore: false,
+            })
+            .await
+            .unwrap()
+        {
+            HostResponse::DesktopLeaseStatus { snapshot } => snapshot,
+            other => panic!("expected armed snapshot, got {other:?}"),
+        };
+        assert!(armed.enabled && armed.armed && !armed.stop_latched);
+
+        drop(client);
+        let _ = shutdown.send(true);
+        task.await.unwrap().unwrap();
+    }
+
+    // --- Boot 2: Restart preserves enabled=true with armed=false; auto_restore succeeds on new boot_id;
+    //             Stop persists enabled=false and blocks delayed renew & delayed auto_restore ---
+    {
+        let (shutdown, task) = start_host(make_desktop(PreflightOverride::ready_for("macos")));
+        let (client, hello) = connect().await;
+        let (host_id, boot_2) = match hello {
+            HostResponse::Hello { host_id, boot_id, .. } => (host_id, boot_id),
+            other => panic!("expected Hello, got {other:?}"),
+        };
+
+        let on_boot = match client.request(HostRequest::DesktopLeaseStatus).await.unwrap() {
+            HostResponse::DesktopLeaseStatus { snapshot } => snapshot,
+            other => panic!("expected DesktopLeaseStatus, got {other:?}"),
+        };
+        assert!(on_boot.enabled, "persisted enabled=true MUST survive host restart");
+        assert!(!on_boot.armed, "host MUST start disarmed until UI reconnects");
+        assert!(!on_boot.stop_latched);
+
+        // ExternalBusy blocks auto_restore without silently taking over!
+        let ext_guard = DesktopSessionLock::at(&lock_path)
+            .try_acquire(&SessionLockMetadata {
+                host_id: "other-host".into(),
+                boot_id: "other-boot".into(),
+                host_label: "Other".into(),
+                pid: 99999,
+                session_label: None,
+                project_slug: "ext".into(),
+                member: "w1".into(),
+                acquired_at_ms: 1,
+            })
+            .unwrap();
+        let ext_err = client
+            .request(HostRequest::DesktopSuperviseArm {
+                expected_host_id: Some(host_id.clone()),
+                expected_boot_id: Some(boot_2.clone()),
+                ttl_ms: Some(10_000),
+                auto_restore: true,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(ext_err, HostResponse::Error { .. }), "ExternalBusy must refuse auto_restore: {ext_err:?}");
+        drop(ext_guard);
+
+        // Once free, `auto_restore: true` restores supervision cleanly!
+        let restored = match client
+            .request(HostRequest::DesktopSuperviseArm {
+                expected_host_id: Some(host_id.clone()),
+                expected_boot_id: Some(boot_2.clone()),
+                ttl_ms: Some(10_000),
+                auto_restore: true,
+            })
+            .await
+            .unwrap()
+        {
+            HostResponse::DesktopLeaseStatus { snapshot } => snapshot,
+            other => panic!("expected restored snapshot, got {other:?}"),
+        };
+        assert!(restored.enabled && restored.armed);
+
+        // Explicit Stop / Disable ALWAYS wins!
+        let stop_ack = client
+            .request(HostRequest::DesktopLeaseForceStop {
+                expected_host_id: Some(host_id.clone()),
+                expected_boot_id: Some(boot_2.clone()),
+            })
+            .await
+            .unwrap();
+        match stop_ack {
+            HostResponse::DesktopStopAck { received, completed, snapshot } => {
+                assert!(received && completed);
+                assert!(!snapshot.enabled && !snapshot.armed && snapshot.stop_latched);
+                assert_eq!(snapshot.state, DesktopLeaseState::StoppedLatched);
+            }
+            other => panic!("expected DesktopStopAck, got {other:?}"),
+        }
+
+        // Delayed renew AND delayed `auto_restore: true` are BOTH rejected after Stop!
+        let late_renew = client
+            .request(HostRequest::DesktopSuperviseRenew {
+                expected_host_id: Some(host_id.clone()),
+                expected_boot_id: Some(boot_2.clone()),
+                ttl_ms: Some(10_000),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(late_renew, HostResponse::Error { .. }), "{late_renew:?}");
+        let late_restore = client
+            .request(HostRequest::DesktopSuperviseArm {
+                expected_host_id: Some(host_id),
+                expected_boot_id: Some(boot_2),
+                ttl_ms: Some(10_000),
+                auto_restore: true,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(late_restore, HostResponse::Error { .. }), "{late_restore:?}");
+
+        drop(client);
+        let _ = shutdown.send(true);
+        task.await.unwrap().unwrap();
+    }
+
+    // --- Boot 3: Restart after Stop stays disabled; auto_restore rejected; explicit re-enable works ---
+    {
+        let (shutdown, task) = start_host(make_desktop(PreflightOverride::ready_for("macos")));
+        let (client, hello) = connect().await;
+        let (host_id, boot_3) = match hello {
+            HostResponse::Hello { host_id, boot_id, .. } => (host_id, boot_id),
+            other => panic!("expected Hello, got {other:?}"),
+        };
+        let status = match client.request(HostRequest::DesktopLeaseStatus).await.unwrap() {
+            HostResponse::DesktopLeaseStatus { snapshot } => snapshot,
+            other => panic!("expected DesktopLeaseStatus, got {other:?}"),
+        };
+        assert!(!status.enabled && !status.armed, "Stop must persist enabled=false across restart");
+
+        let denied = client
+            .request(HostRequest::DesktopSuperviseArm {
+                expected_host_id: Some(host_id.clone()),
+                expected_boot_id: Some(boot_3.clone()),
+                ttl_ms: Some(10_000),
+                auto_restore: true,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(denied, HostResponse::Error { .. }), "auto_restore must fail after Stop+restart");
+
+        // Re-enable explicitly for Boot 4 OS-blocker checks.
+        let re_enabled = match client
+            .request(HostRequest::DesktopSuperviseArm {
+                expected_host_id: Some(host_id),
+                expected_boot_id: Some(boot_3),
+                ttl_ms: Some(10_000),
+                auto_restore: false,
+            })
+            .await
+            .unwrap()
+        {
+            HostResponse::DesktopLeaseStatus { snapshot } => snapshot,
+            other => panic!("expected re-enabled snapshot, got {other:?}"),
+        };
+        assert!(re_enabled.enabled && re_enabled.armed);
+
+        drop(client);
+        let _ = shutdown.send(true);
+        task.await.unwrap().unwrap();
+    }
+
+    // --- Boot 4 & 5: Locked screen AND missing OS Accessibility permission refuse `auto_restore: true` ---
+    for (label, preflight) in [
+        (
+            "screen locked",
+            PreflightOverride {
+                session_class: Some("macos-locked".to_owned()),
+                ..PreflightOverride::ready_for("macos")
+            },
+        ),
+        (
+            "missing accessibility",
+            PreflightOverride { accessibility_granted: Some(Some(false)), ..PreflightOverride::ready_for("macos") },
+        ),
+    ] {
+        let (shutdown, task) = start_host(make_desktop(preflight));
+        let (client, hello) = connect().await;
+        let (host_id, boot_id) = match hello {
+            HostResponse::Hello { host_id, boot_id, .. } => (host_id, boot_id),
+            other => panic!("expected Hello, got {other:?}"),
+        };
+        let err = client
+            .request(HostRequest::DesktopSuperviseArm {
+                expected_host_id: Some(host_id),
+                expected_boot_id: Some(boot_id),
+                ttl_ms: Some(10_000),
+                auto_restore: true,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(err, HostResponse::Error { .. }), "{label}: auto_restore MUST NOT override OS state: {err:?}");
+        let snap = match client.request(HostRequest::DesktopLeaseStatus).await.unwrap() {
+            HostResponse::DesktopLeaseStatus { snapshot } => snapshot,
+            other => panic!("expected DesktopLeaseStatus, got {other:?}"),
+        };
+        assert!(snap.enabled && !snap.armed, "{label}: must keep enabled=true while remaining disarmed");
+        drop(client);
+        let _ = shutdown.send(true);
+        task.await.unwrap().unwrap();
+    }
+
+    // --- Boot 6: Provider switch ConsensFlow -> Native atomically clears persisted enabled=false
+    //             in SQLite, and restarting + switching back to ConsensFlow stays disabled! ---
+    {
+        let (shutdown, task) = start_host(make_desktop(PreflightOverride::ready_for("macos")));
+        let (client, hello) = connect().await;
+        let (host_id, boot_6) = match hello {
+            HostResponse::Hello { host_id, boot_id, .. } => (host_id, boot_id),
+            other => panic!("expected Hello, got {other:?}"),
+        };
+        // Currently enabled=true from Boot 3 -> restore supervision, then switch provider to Native!
+        let restored = match client
+            .request(HostRequest::DesktopSuperviseArm {
+                expected_host_id: Some(host_id),
+                expected_boot_id: Some(boot_6),
+                ttl_ms: Some(10_000),
+                auto_restore: true,
+            })
+            .await
+            .unwrap()
+        {
+            HostResponse::DesktopLeaseStatus { snapshot } => snapshot,
+            other => panic!("expected restored snapshot, got {other:?}"),
+        };
+        assert!(restored.enabled && restored.armed);
+
+        let to_native = client
+            .request(HostRequest::HostCapabilitiesSet { browser_use: None, computer_use: Some(CapabilityMode::Native) })
+            .await
+            .unwrap();
+        assert!(matches!(to_native, HostResponse::HostCapabilities { .. }), "{to_native:?}");
+
+        let after_native = match client.request(HostRequest::DesktopLeaseStatus).await.unwrap() {
+            HostResponse::DesktopLeaseStatus { snapshot } => snapshot,
+            other => panic!("expected DesktopLeaseStatus, got {other:?}"),
+        };
+        assert!(!after_native.enabled && !after_native.armed);
+
+        drop(client);
+        let _ = shutdown.send(true);
+        task.await.unwrap().unwrap();
+    }
+
+    // Reopen SQLite directly and restart host: consent MUST remain false even after switching back to ConsensFlow!
+    {
+        let ledger = cf_ledger::Ledger::open(&ledger_path).unwrap();
+        assert!(
+            !ledger.desktop_control_enabled().unwrap(),
+            "switching provider away from ConsensFlow must atomically persist enabled=false in SQLite"
+        );
+        drop(ledger);
+
+        let (shutdown, task) = start_host(make_desktop(PreflightOverride::ready_for("macos")));
+        let (client, hello) = connect().await;
+        let (host_id, boot_7) = match hello {
+            HostResponse::Hello { host_id, boot_id, .. } => (host_id, boot_id),
+            other => panic!("expected Hello, got {other:?}"),
+        };
+        let _ = client
+            .request(HostRequest::HostCapabilitiesSet {
+                browser_use: None,
+                computer_use: Some(CapabilityMode::ConsensFlow),
+            })
+            .await
+            .unwrap();
+        let status = match client.request(HostRequest::DesktopLeaseStatus).await.unwrap() {
+            HostResponse::DesktopLeaseStatus { snapshot } => snapshot,
+            other => panic!("expected DesktopLeaseStatus, got {other:?}"),
+        };
+        assert!(
+            !status.enabled && !status.armed,
+            "re-selecting ConsensFlow after restart must not grant implicit enable"
+        );
+        let denied = client
+            .request(HostRequest::DesktopSuperviseArm {
+                expected_host_id: Some(host_id),
+                expected_boot_id: Some(boot_7),
+                ttl_ms: Some(10_000),
+                auto_restore: true,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(denied, HostResponse::Error { .. }), "{denied:?}");
+
+        drop(client);
+        let _ = shutdown.send(true);
+        task.await.unwrap().unwrap();
+    }
+}
