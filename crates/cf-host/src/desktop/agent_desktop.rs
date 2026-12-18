@@ -938,7 +938,7 @@ pub(crate) fn discover_reviewed_binary(
 }
 
 /// Convenience path-only wrapper over [`discover_reviewed_binary`].
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(all(test, unix))]
 pub(crate) fn discover_binary(config: &AgentDesktopConfig, env: &Env) -> Option<PathBuf> {
     discover_reviewed_binary(config, env, false).map(|v| v.path)
 }
@@ -1060,23 +1060,23 @@ fn compute_runtime_fingerprint(config: &AgentDesktopConfig, env: &Env) -> String
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     static SHA256_FILE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn reset_sha256_file_call_count() {
     SHA256_FILE_CALLS.with(|c| c.set(0));
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn sha256_file_call_count() -> usize {
     SHA256_FILE_CALLS.with(std::cell::Cell::get)
 }
 
 pub(crate) fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     SHA256_FILE_CALLS.with(|c| c.set(c.get().saturating_add(1)));
 
     let mut file = std::fs::File::open(path)?;
@@ -1105,6 +1105,8 @@ fn hex_lower(bytes: &[u8]) -> String {
 /// Test helper that computes the real SHA-256 of `binary_path` and writes a matching reviewed
 /// sibling `<stem>.manifest.json`.
 #[cfg(test)]
+#[cfg(unix)]
+#[allow(clippy::expect_used)]
 pub(crate) fn write_reviewed_manifest(binary_path: &Path) -> PathBuf {
     let sha256 = sha256_file_hex(binary_path).expect("compute binary sha256");
     let stem = binary_path.file_stem().and_then(|s| s.to_str()).unwrap_or("agent-desktop");

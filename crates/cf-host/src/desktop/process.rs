@@ -26,7 +26,9 @@
 //!   `CleanupFailed` and blocks admission).
 
 use std::ffi::OsString;
-use std::io::{Read as _, Write as _};
+#[cfg(unix)]
+use std::io::Read as _;
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -2454,6 +2456,7 @@ fn identity_matches(
 
 /// Checks whether `pid` still matches the exact kernel process instance recorded at spawn time
 /// (allowing macOS post-`exec` `idversion` increments while preserving boot-unique `uniqueid`).
+#[cfg(unix)]
 fn live_same_process(
     pid: u32,
     expected_unique: Option<u64>,
@@ -2466,6 +2469,7 @@ fn live_same_process(
     identity_matches(&now, expected_unique, expected_version).then_some(now)
 }
 
+#[cfg(unix)]
 pub(crate) fn is_same_live_process(pid: u32, expected_unique: Option<u64>, expected_version: Option<u32>) -> bool {
     live_same_process(pid, expected_unique, expected_version).is_some()
 }
@@ -2801,6 +2805,7 @@ mod tests {
         path
     }
 
+    #[cfg(unix)]
     fn isolated_env(tmp: &Path) -> Env {
         let lock_path = tmp.join("test-session.lock");
         Env::from_pairs([(DESKTOP_LOCK_PATH_ENV, lock_path.to_string_lossy().as_ref())])

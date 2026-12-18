@@ -52,7 +52,7 @@ pub struct PreflightOverride {
 
 impl PreflightOverride {
     /// Convenience constructor for an interactive, accessibility-granted simulated session.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn ready_for(os: &str) -> Self {
         let (session_class, ax, sr) = match os {
             "macos" => ("macos-aqua", Some(Some(true)), Some(Some(false))),

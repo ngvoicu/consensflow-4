@@ -1654,6 +1654,7 @@ mod tests {
             exit_delay: Duration,
         },
         /// Blocks until `release_rx` fires, then returns `Ok(DesktopReply)` (for lost-reply tests).
+        #[cfg(unix)]
         BlockUntilReleaseOk {
             started_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
             release_rx: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
@@ -1774,6 +1775,7 @@ mod tests {
                         };
                         Err(DesktopEngineError::new(DesktopErrorCode::Revoked, disp, "cancelled"))
                     }
+                    #[cfg(unix)]
                     FakeBehavior::BlockUntilReleaseOk { started_tx, release_rx } => {
                         if let Some(tx) = started_tx.lock().unwrap().take() {
                             let _ = tx.send(());

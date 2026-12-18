@@ -555,7 +555,7 @@ pub(crate) fn build_view(
 ///
 /// `browser` is the host's one shared browser service (the board's, when it runs one), so every
 /// request sees the same provisioning, with or without a board.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(all(test, unix)), allow(dead_code))]
 pub(crate) fn handle_request(
     req: HostRequest,
     board: Option<&Arc<BoardRuntime>>,

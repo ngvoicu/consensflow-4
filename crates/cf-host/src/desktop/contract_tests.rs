@@ -12,7 +12,9 @@
 //!    EOF watchdog).
 
 use std::future::Future as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,11 +29,13 @@ use cf_proto::{
     DesktopWindowView, MAX_FRAME_BYTES,
 };
 
-use super::agent_desktop::{
-    is_protected_node, write_reviewed_manifest, AgentDesktopConfig, AgentDesktopEngine, AGENT_DESKTOP_BIN_ENV,
-};
+use super::agent_desktop::is_protected_node;
+#[cfg(unix)]
+use super::agent_desktop::{write_reviewed_manifest, AgentDesktopConfig, AgentDesktopEngine, AGENT_DESKTOP_BIN_ENV};
 use super::handles::{HandleKind, HandleScope, HandleStore};
+#[cfg(unix)]
 use super::preflight::PreflightOverride;
+#[cfg(unix)]
 use super::process::{
     reconcile_owned_leftovers, spawn_desktop_worker, DesktopWorkerSpawn, OwnedDesktopProcessRecord,
     OWNED_DESKTOP_PROCESSES_FILE,

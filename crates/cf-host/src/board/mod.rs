@@ -1697,7 +1697,7 @@ impl BoardRuntime {
 
     /// Opens a `BoardRuntime` with an explicit `Ledger`, `Clock`, and shared
     /// [`crate::browser::BrowserService`].
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn open_with_browser(
         ledger: Ledger,
         clock: Arc<dyn cf_base::time::Clock>,
@@ -2183,7 +2183,7 @@ impl BoardRuntime {
         self.launched_capabilities.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_launched_computer_for_test(
         &self,
         member_id: i64,
@@ -2198,7 +2198,7 @@ impl BoardRuntime {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn advance_desktop_turn_for_test(&self, member_id: i64, task_id: Option<i64>) {
         let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let key = PaneKey { member: member_id, task: task_id };
@@ -2212,7 +2212,7 @@ impl BoardRuntime {
 
     /// Sets the member's live turn state (`Working` vs `Idle`) in integration tests while
     /// preserving the exact same `desktop_turn_seq` and turn-end fencing semantics as `watchers.rs`.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_desktop_in_turn_for_test(&self, member_id: i64, task_id: Option<i64>, in_turn: bool) {
         let rev = {
             let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2240,7 +2240,7 @@ impl BoardRuntime {
     }
 
     /// Returns the OS process ID of `(member_id, task_id)`'s live registered pane root for tests.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn live_pane_pid_for_test(&self, member_id: i64, task_id: Option<i64>) -> Option<u32> {
         let key = PaneKey { member: member_id, task: task_id };
         let pane_id = self.slots().get(&key).and_then(|s| s.live.as_ref()).map(|l| l.pane_id.clone())?;
