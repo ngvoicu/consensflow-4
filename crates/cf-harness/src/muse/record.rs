@@ -70,8 +70,14 @@ pub fn route_facts_pid(head: &str) -> Option<u64> {
 /// color/OSC 7501 probe and therefore emit no OSC 7501 sequences over ConPTY. When a Windows
 /// Muse pane has emitted no native OSC 7501 status yet, `cf-host` tails its `session.jsonl`
 /// through this pure parser (yielding permanently the moment native OSC 7501 arrives).
-pub fn log_status(line: &str) -> Option<(cf_proto::ProgramState, Option<String>)> {
-    use cf_proto::ProgramState;
+///
+/// Covers root-session lifecycle, tool approval waits (`runtime.session` `kind = "approval"`
+/// `requested` / `decision_applied` and `approval_wait.effect.terminal`), and interactive
+/// questions (`user_input_prompt_requested` / `user_input_prompt_settled`), verified against
+/// Muse Code `1.5.0` durable `session.jsonl` records. Nested `subagent/<id>/session.jsonl` logs
+/// are not tailed by the root log fallback.
+pub fn log_status(line: &str) -> Option<crate::RecordStatus> {
+    use cf_proto::{BlockedKind, ProgramState};
 
     let trimmed = line.trim();
     if trimmed.is_empty() || !trimmed.starts_with('{') {
@@ -83,34 +89,78 @@ pub fn log_status(line: &str) -> Option<(cf_proto::ProgramState, Option<String>)
         "session.startup_phases.observed" => {
             let phases = field(payload, "record")?.get("phases")?.as_array()?;
             let input_ready = phases.iter().any(|phase| text_of(Some(phase), "phase") == Some("input_ready"));
-            input_ready.then_some((ProgramState::Idle, None))
+            input_ready.then(|| crate::RecordStatus::of(ProgramState::Idle, None))
         }
         "runtime.user_intent.accepted" => {
             let main_chat = text_of(field(payload, "semantic_kind"), "kind") == Some("chat")
                 && text_of(payload, "surface") == Some("main");
-            main_chat.then_some((ProgramState::Working, None))
+            main_chat.then(|| crate::RecordStatus::of(ProgramState::Working, None))
         }
         "runtime.session" if text_of(payload, "kind") == Some("run") => {
             let event = field(payload, "event");
             match text_of(event, "kind")? {
-                "started" => Some((ProgramState::Working, None)),
+                "started" | "user_input_prompt_settled" => Some(crate::RecordStatus::of(ProgramState::Working, None)),
+                "user_input_prompt_requested" => {
+                    Some(crate::RecordStatus::blocked(BlockedKind::Question, question_detail(event)))
+                }
                 "model_failure_terminal_intent" => {
                     let msg = text_of(event, "reason").map(crate::record::one_line).filter(|text| !text.is_empty());
-                    Some((ProgramState::Error, msg))
+                    Some(crate::RecordStatus::of(ProgramState::Error, msg))
                 }
                 "terminal" => match text_of(event, "terminal")? {
                     "failed" => {
                         let msg = text_of(event, "reason").map(crate::record::one_line).filter(|text| !text.is_empty());
-                        Some((ProgramState::Error, msg))
+                        Some(crate::RecordStatus::of(ProgramState::Error, msg))
                     }
-                    other if !other.is_empty() => Some((ProgramState::Done, None)),
+                    other if !other.is_empty() => Some(crate::RecordStatus::of(ProgramState::Done, None)),
                     _ => None,
                 },
                 _ => None,
             }
         }
+        "runtime.session" if text_of(payload, "kind") == Some("approval") => {
+            let event = field(payload, "event");
+            match text_of(event, "kind")? {
+                "requested" => {
+                    let human_pending =
+                        text_of(event, "presentation_phase").is_none_or(|phase| phase == "human_pending");
+                    human_pending.then(|| crate::RecordStatus::blocked(BlockedKind::Permission, approval_detail(event)))
+                }
+                "decision_applied" => Some(crate::RecordStatus::of(ProgramState::Working, None)),
+                _ => None,
+            }
+        }
+        "approval_wait.effect.terminal"
+            if text_of(payload, "kind") == Some("approval_wait_effect")
+                && text_of(field(payload, "record"), "kind") == Some("terminal") =>
+        {
+            Some(crate::RecordStatus::of(ProgramState::Working, None))
+        }
         _ => None,
     }
+}
+
+/// One-line summary of a Muse `runtime.session` approval request (`tool_name` and optional command).
+fn approval_detail(event: Option<&Value>) -> Option<String> {
+    let tool = text_of(event, "tool_name").map(crate::record::one_line).filter(|text| !text.is_empty());
+    let command = text_of(field(event, "approval_subject"), "raw_command")
+        .map(crate::record::one_line)
+        .filter(|text| !text.is_empty());
+    match (tool, command) {
+        (Some(tool), Some(cmd)) => Some(format!("{tool}: {cmd}")),
+        (Some(tool), None) => Some(tool),
+        (None, Some(cmd)) => Some(cmd),
+        (None, None) => None,
+    }
+}
+
+/// One-line summary of the first question in a Muse `user_input_prompt_requested` event.
+fn question_detail(event: Option<&Value>) -> Option<String> {
+    let first = event?.get("questions")?.as_array()?.first()?;
+    text_of(Some(first), "question")
+        .or_else(|| text_of(Some(first), "header"))
+        .map(crate::record::one_line)
+        .filter(|text| !text.is_empty())
 }
 
 /// Where Muse Code keeps the log of the session `name`: `session.jsonl` in the folder named
@@ -908,7 +958,9 @@ mod tests {
 
     #[test]
     fn log_status_maps_muse_session_lifecycle_events() {
-        use cf_proto::ProgramState;
+        use cf_proto::{BlockedKind, ProgramState};
+
+        use crate::RecordStatus;
 
         let startup = json!({
             "payload_type": "session.startup_phases.observed",
@@ -922,7 +974,7 @@ mod tests {
                 }
             }
         });
-        assert_eq!(log_status(&startup.to_string()), Some((ProgramState::Idle, None)));
+        assert_eq!(log_status(&startup.to_string()), Some(RecordStatus::of(ProgramState::Idle, None)));
 
         let startup_without_input = json!({
             "payload_type": "session.startup_phases.observed",
@@ -934,7 +986,7 @@ mod tests {
             "payload_type": "runtime.user_intent.accepted",
             "payload": {"surface": "main", "semantic_kind": {"kind": "chat"}}
         });
-        assert_eq!(log_status(&main_chat.to_string()), Some((ProgramState::Working, None)));
+        assert_eq!(log_status(&main_chat.to_string()), Some(RecordStatus::of(ProgramState::Working, None)));
 
         let side_intent = json!({
             "payload_type": "runtime.user_intent.accepted",
@@ -945,26 +997,77 @@ mod tests {
         let run = |event: Value| {
             json!({"payload_type": "runtime.session", "payload": {"kind": "run", "event": event}}).to_string()
         };
-        assert_eq!(log_status(&run(json!({"kind": "started"}))), Some((ProgramState::Working, None)));
+        assert_eq!(log_status(&run(json!({"kind": "started"}))), Some(RecordStatus::of(ProgramState::Working, None)));
         assert_eq!(
             log_status(&run(json!({"kind": "terminal", "terminal": "completed", "reason": null}))),
-            Some((ProgramState::Done, None))
+            Some(RecordStatus::of(ProgramState::Done, None))
         );
         assert_eq!(
             log_status(&run(
                 json!({"kind": "terminal", "terminal": "cancelled", "reason": "cancelled during model step"})
             )),
-            Some((ProgramState::Done, None))
+            Some(RecordStatus::of(ProgramState::Done, None))
         );
         assert_eq!(
             log_status(&run(json!({"kind": "terminal", "terminal": "failed", "reason": "API error 429:\nquota"}))),
-            Some((ProgramState::Error, Some("API error 429: quota".to_owned())))
+            Some(RecordStatus::of(ProgramState::Error, Some("API error 429: quota".to_owned())))
         );
         assert_eq!(
             log_status(&run(json!({"kind": "model_failure_terminal_intent", "reason": "rate limit"}))),
-            Some((ProgramState::Error, Some("rate limit".to_owned())))
+            Some(RecordStatus::of(ProgramState::Error, Some("rate limit".to_owned())))
         );
         assert_eq!(log_status(&run(json!({"kind": "model_completed"}))), None);
+
+        // Muse 1.5.0 durable approval & user-input wait records (T-1808).
+        let approval = |event: Value| {
+            json!({"payload_type": "runtime.session", "payload": {"kind": "approval", "event": event}}).to_string()
+        };
+        assert_eq!(
+            log_status(&approval(json!({
+                "kind": "requested",
+                "presentation_phase": "human_pending",
+                "tool_name": "bash",
+                "approval_subject": {"kind": "shell_command", "raw_command": "touch perm_schema.txt"}
+            }))),
+            Some(RecordStatus::blocked(BlockedKind::Permission, Some("bash: touch perm_schema.txt".to_owned())))
+        );
+        // Non-human approval evaluation (e.g. approval judge) must not report Blocked.
+        assert_eq!(
+            log_status(&approval(json!({
+                "kind": "requested",
+                "presentation_phase": "judge_pending",
+                "tool_name": "bash"
+            }))),
+            None
+        );
+        assert_eq!(
+            log_status(&approval(json!({"kind": "decision_applied", "decision": "abort"}))),
+            Some(RecordStatus::of(ProgramState::Working, None))
+        );
+        let wait_terminal = json!({
+            "payload_type": "approval_wait.effect.terminal",
+            "payload": {"kind": "approval_wait_effect", "record": {"kind": "terminal", "outcome": {"kind": "aborted"}}}
+        });
+        assert_eq!(log_status(&wait_terminal.to_string()), Some(RecordStatus::of(ProgramState::Working, None)));
+        // `approval_wait.effect.started` follows `requested` 5ms later and must not overwrite detail.
+        let wait_started = json!({
+            "payload_type": "approval_wait.effect.started",
+            "payload": {"kind": "approval_wait_effect", "record": {"kind": "started", "tool_name": "bash"}}
+        });
+        assert_eq!(log_status(&wait_started.to_string()), None);
+
+        assert_eq!(
+            log_status(&run(json!({
+                "kind": "user_input_prompt_requested",
+                "questions": [{"header": "Pick", "question": "Pick A or B"}]
+            }))),
+            Some(RecordStatus::blocked(BlockedKind::Question, Some("Pick A or B".to_owned())))
+        );
+        assert_eq!(
+            log_status(&run(json!({"kind": "user_input_prompt_settled", "outcome": "interrupted"}))),
+            Some(RecordStatus::of(ProgramState::Working, None))
+        );
+
         assert_eq!(log_status("not json"), None);
         assert_eq!(log_status(""), None);
     }

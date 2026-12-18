@@ -89,8 +89,8 @@ impl Terminal {
     /// its watcher does.
     async fn reports(&self, root: Osc7501Record) {
         self.pane.inject_fallback_status(root);
-        let now = self.pane.snapshot().root_status;
-        self.rt.heard(self.key, &self.pane_id, &self.pane, now).await;
+        let snap = self.pane.snapshot();
+        self.rt.heard(self.key, &self.pane_id, &self.pane, snap.root_status, &snap.sub_statuses).await;
     }
 
     fn live<T>(&self, f: impl FnOnce(&LivePane) -> T) -> T {
@@ -234,9 +234,9 @@ async fn the_same_wait_reported_again_leaves_the_review_the_person_opened_open()
     let mut sub = report(ProgramState::Working, None, Some("subagent"));
     sub.id = Some("sub-1".to_owned());
     assert!(t.pane.inject_fallback_status(sub));
-    let now = t.pane.snapshot().root_status;
-    assert_eq!(now.as_ref().and_then(|root| root.blocked_seq), wait, "the same wait");
-    t.rt.heard(t.key, &t.pane_id, &t.pane, now).await;
+    let snap = t.pane.snapshot();
+    assert_eq!(snap.root_status.as_ref().and_then(|root| root.blocked_seq), wait, "the same wait");
+    t.rt.heard(t.key, &t.pane_id, &t.pane, snap.root_status, &snap.sub_statuses).await;
 
     let later = at + cf_engine::telling::PERSON_QUIET_MS + 1;
     let next = t.rt.next_unread(t.key);
@@ -287,10 +287,19 @@ async fn where_its_review_waits_approve_plan_is_a_block() {
     t.reports(report(ProgramState::Idle, None, None)).await;
     t.reports(report(ProgramState::Working, None, None)).await;
     t.reports(approve_plan()).await;
+    let wait_seq = t.pane.snapshot().root_status.and_then(|r| r.blocked_seq);
     t.live(|live| {
         assert_eq!(live.telling.state(), Some(ProgramState::Blocked));
         assert!(live.telling.in_turn());
-        assert_eq!(live.blocked_state, Some((Some(BlockedKind::Permission), Some(APPROVE_PLAN.to_owned()), false)));
+        assert_eq!(
+            live.blocked_state,
+            Some(RootBlocked {
+                kind: Some(BlockedKind::Permission),
+                msg: Some(APPROVE_PLAN.to_owned()),
+                wait_seq,
+                notified: false,
+            })
+        );
     });
     assert_eq!(t.held(), Some(cf_engine::Hold::Blocked));
     let (member, terminal) = t.shown();
@@ -321,7 +330,13 @@ async fn under_always_proceed_no_other_block_is_taken_for_approve_plan() {
                 assert_eq!(live.telling.in_turn(), in_turn, "{root:?}");
                 assert!(!live.refusal_check, "{root:?}");
                 // A sign-in has its own note; every other block's is timed.
-                let timed = (root.kind != Some(BlockedKind::Auth)).then(|| (root.kind, root.msg.clone(), false));
+                let wait_seq = t.pane.snapshot().root_status.and_then(|r| r.blocked_seq);
+                let timed = (root.kind != Some(BlockedKind::Auth)).then(|| RootBlocked {
+                    kind: root.kind,
+                    msg: root.msg.clone(),
+                    wait_seq,
+                    notified: false,
+                });
                 assert_eq!(live.blocked_state, timed, "{root:?}");
             });
             let (_, terminal) = t.shown();

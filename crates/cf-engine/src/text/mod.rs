@@ -1078,6 +1078,37 @@ mod tests {
             "Worker w1 (Claude Code) is waiting for one-time folder trust for /p. Open its terminal \
              (cf4 screen w1 T-1) and trust this folder once so it can continue."
         );
+        // Deferred auto-answer because input is held in the terminal.
+        let deferred =
+            auto_answer_deferred_body(MemberRole::Worker, "w1", "Add the folder ../x to this session?", Some("T-4"));
+        assert_eq!(
+            deferred,
+            "Worker w1 on T-4 is waiting on a prompt the board did not answer because input is held in its \
+             terminal: Add the folder ../x to this session? Open its terminal (cf4 screen w1 T-4) and answer it there."
+        );
+        // Child/sub-agent OSC blocked wait with attribution & sanitization.
+        let child = member_child_blocked_body(
+            MemberRole::Worker,
+            "w1",
+            "agent-1\n\x07",
+            Some(cf_proto::BlockedKind::Permission),
+            Some("Approve Bash: rm -rf ."),
+            Some("T-1"),
+        );
+        assert_eq!(
+            child,
+            "Worker w1 on T-1 has a sub-agent (agent-1) waiting for permission approval in its terminal: Approve \
+             Bash: rm -rf . Open its terminal (cf4 screen w1 T-1) and answer it there."
+        );
+        let child_long_id = member_child_blocked_body(
+            MemberRole::Chief,
+            "boss",
+            &"x".repeat(80),
+            Some(cf_proto::BlockedKind::Question),
+            None,
+            None,
+        );
+        assert!(child_long_id.contains(&format!("a sub-agent ({}…)", "x".repeat(63))), "{child_long_id}");
     }
 
     #[test]

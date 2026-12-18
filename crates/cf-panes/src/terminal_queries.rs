@@ -27,6 +27,10 @@ pub struct ProgramStatusTable {
     /// The last wait for the person its root reported (`Osc7501Record::blocked_seq`). Never set
     /// back, by a clear either: a wait after it is always told from it.
     blocked_seq: u64,
+    /// Monotonic counter incremented whenever root enters `Idle`/`Done`/`Error` (or clears),
+    /// preserving turn-end boundaries even when `Done` and the next `Working` arrive in one PTY
+    /// read batch (`T-1825`).
+    prompt_epoch: u64,
 }
 
 impl ProgramStatusTable {
@@ -36,6 +40,9 @@ impl ProgramStatusTable {
     pub fn apply(&mut self, update: Osc7501State) -> bool {
         match update {
             Osc7501State::Clear { id: None } => {
+                if self.root.is_some() {
+                    self.prompt_epoch = self.prompt_epoch.wrapping_add(1);
+                }
                 let changed = self.root.is_some() || !self.subs.is_empty();
                 self.root = None;
                 self.subs.clear();
@@ -44,6 +51,12 @@ impl ProgramStatusTable {
             Osc7501State::Clear { id: Some(id) } => self.subs.remove(&id).is_some(),
             Osc7501State::Record(mut rec) => match rec.id.clone() {
                 None => {
+                    let prev_state = self.root.as_ref().map(|root| root.state);
+                    if matches!(rec.state, ProgramState::Idle | ProgramState::Done | ProgramState::Error)
+                        && prev_state != Some(rec.state)
+                    {
+                        self.prompt_epoch = self.prompt_epoch.wrapping_add(1);
+                    }
                     rec.blocked_seq = self.wait_of(&rec);
                     let changed = self.root.as_ref().is_none_or(|root| !root.same_report(&rec));
                     self.root = Some(rec);
@@ -82,6 +95,10 @@ impl ProgramStatusTable {
 
     pub fn subs(&self) -> Vec<Osc7501Record> {
         self.subs.values().cloned().collect()
+    }
+
+    pub fn prompt_epoch(&self) -> u64 {
+        self.prompt_epoch
     }
 }
 
@@ -672,5 +689,30 @@ mod tests {
         assert_eq!(out.replies.len(), 2);
         assert_eq!(out.replies[0], b"\x1b[1;1R");
         assert_eq!(out.replies[1], b"\x1b]11;rgb:0909/0909/0b0b\x07");
+    }
+
+    #[test]
+    fn prompt_epoch_advances_across_back_to_back_done_then_working_batch() {
+        let mut scanner = QueryScanner::new();
+        let mut table = ProgramStatusTable::default();
+        assert_eq!(table.prompt_epoch(), 0);
+        for upd in scanner.feed(b"\x1b]7501;state=working:app=devin\x07").status_updates {
+            table.apply(upd);
+        }
+        assert_eq!(table.prompt_epoch(), 0);
+        // Back-to-back Done then Working in one read chunk leaves root=Working but advances prompt_epoch.
+        for upd in
+            scanner.feed(b"\x1b]7501;state=done:app=devin\x07\x1b]7501;state=working:app=devin\x07").status_updates
+        {
+            table.apply(upd);
+        }
+        assert_eq!(table.root().map(|r| r.state), Some(ProgramState::Working));
+        assert_eq!(table.prompt_epoch(), 1);
+        // Repeated identical Idle does not bump prompt_epoch a second time.
+        for upd in scanner.feed(b"\x1b]7501;state=idle:app=devin\x07\x1b]7501;state=idle:app=devin\x07").status_updates
+        {
+            table.apply(upd);
+        }
+        assert_eq!(table.prompt_epoch(), 2);
     }
 }

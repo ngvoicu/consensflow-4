@@ -1,5 +1,8 @@
 use super::*;
 
+/// Maximum simultaneous child/sub-agent blocks tracked per terminal so noisy OSC output stays bounded.
+pub(super) const MAX_TRACKED_CHILD_BLOCKS: usize = 32;
+
 /// Frozen at Done, before the receipt buffer or the connection can change.
 /// The transcript may arrive after recovery, another loss, or another turn.
 pub(super) struct TurnEnd {
@@ -59,21 +62,23 @@ impl BoardRuntime {
         // What was reported before this began to listen.
         let now = pane.snapshot();
         if now.root_status.is_some() {
-            self.heard(key, &pane_id, &pane, now.root_status).await;
+            self.heard(key, &pane_id, &pane, now.root_status, &now.sub_statuses).await;
         } else {
-            self.notice_status(key, &pane_id, &pane, None);
+            self.notice_status(key, &pane_id, &pane, None, &now.sub_statuses);
         }
         let mut alive = now.alive;
         while alive {
             match events.recv().await {
                 // With no root report, the harness has taken its report back.
-                Ok(PaneLifecycleEvent::StatusChanged { root, .. }) => self.heard(key, &pane_id, &pane, root).await,
+                Ok(PaneLifecycleEvent::StatusChanged { root, subs, .. }) => {
+                    self.heard(key, &pane_id, &pane, root, &subs).await
+                }
                 Ok(PaneLifecycleEvent::Exited { .. }) | Err(broadcast::error::RecvError::Closed) => {
                     alive = false;
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     let now = pane.snapshot();
-                    self.heard(key, &pane_id, &pane, now.root_status).await;
+                    self.heard(key, &pane_id, &pane, now.root_status, &now.sub_statuses).await;
                     alive = now.alive;
                 }
             }
@@ -94,23 +99,25 @@ impl BoardRuntime {
         pane_id: &str,
         pane: &Arc<PaneHandle>,
         root: Option<cf_proto::Osc7501Record>,
+        subs: &[cf_proto::Osc7501Record],
     ) {
         let root = self.hear(key, pane_id, root);
-        self.notice_status(key, pane_id, pane, root.as_ref());
+        self.notice_status(key, pane_id, pane, root.as_ref(), subs);
         let (me, pid) = (Arc::clone(self), pane_id.to_owned());
         let report = root.map(|root| (root.state, root.msg));
         let _ = tokio::task::spawn_blocking(move || me.reported(key, &pid, report)).await;
     }
 
     /// What a terminal's harness reports, for the notes the person may need of it: one that
-    /// waits to be signed in, on its folder's trust, or on anything else in its terminal. A
-    /// report taken back is no block.
+    /// waits to be signed in, on its folder's trust, or on anything else in its terminal (root
+    /// or sub-agent). A report taken back is no block.
     pub(super) fn notice_status(
         self: &Arc<Self>,
         key: PaneKey,
         pane_id: &str,
         pane: &Arc<PaneHandle>,
         root: Option<&cf_proto::Osc7501Record>,
+        subs: &[cf_proto::Osc7501Record],
     ) {
         match root {
             Some(root) => {
@@ -119,6 +126,25 @@ impl BoardRuntime {
                 self.blocked_notice_after(key, pane_id, pane, root, BLOCKED_NOTICE_STANDS);
             }
             None => self.clear_blocked_notice(key, pane_id),
+        }
+        self.child_blocked_notices_after(key, pane_id, pane, root, subs, BLOCKED_NOTICE_STANDS);
+    }
+
+    /// Re-checks any standing root `Blocked` status after auto-answer suppression drops so a
+    /// waiting prompt is never left silent when the harness does not re-emit OSC 7501.
+    pub(super) fn rearm_blocked_notice_after(
+        self: &Arc<Self>,
+        key: PaneKey,
+        pane_id: &str,
+        pane: &Arc<PaneHandle>,
+        stands: Duration,
+    ) {
+        let snap = pane.snapshot();
+        if !snap.alive {
+            return;
+        }
+        if let Some(root) = self.taken(key, pane_id, snap.root_status) {
+            self.blocked_notice_after(key, pane_id, pane, &root, stands);
         }
     }
 
@@ -161,6 +187,12 @@ impl BoardRuntime {
             return;
         }
         let (kind, msg) = (root.kind, root.msg.clone());
+        let wait_seq = root.blocked_seq.or_else(|| {
+            pane.snapshot()
+                .root_status
+                .filter(|r| r.state == ProgramState::Blocked && r.kind == kind && r.msg == msg)
+                .and_then(|r| r.blocked_seq)
+        });
         let seq = {
             let mut slots = self.slots();
             let Some(live) =
@@ -174,14 +206,29 @@ impl BoardRuntime {
                 return;
             }
             if live.auto_answer_suppress.load(std::sync::atomic::Ordering::Acquire) {
+                // Invalidate any changed or un-notified block state while suppressed so a wait
+                // that transitions A -> B -> A during suppression cannot be deduped permanently
+                // when suppression drops; preserve `notified == true` only for the unchanged wait.
+                let same_already_notified = live
+                    .blocked_state
+                    .as_ref()
+                    .is_some_and(|was| was.notified && was.kind == kind && was.msg == msg && was.wait_seq == wait_seq);
+                if !same_already_notified && live.blocked_state.is_some() {
+                    live.blocked_state = None;
+                    live.blocked_seq = live.blocked_seq.wrapping_add(1);
+                }
                 return;
             }
-            // Timed already, or told already: the same block reported again.
-            if live.blocked_state.as_ref().is_some_and(|(was_kind, was_msg, _)| *was_kind == kind && *was_msg == msg) {
+            // Timed already, or told already: the same wait reported again.
+            if live
+                .blocked_state
+                .as_ref()
+                .is_some_and(|was| was.kind == kind && was.msg == msg && was.wait_seq == wait_seq)
+            {
                 return;
             }
             live.blocked_seq = live.blocked_seq.wrapping_add(1);
-            live.blocked_state = Some((kind, msg.clone(), false));
+            live.blocked_state = Some(RootBlocked { kind, msg: msg.clone(), wait_seq, notified: false });
             live.blocked_seq
         };
         let (me, pane_id, pane) = (Arc::clone(self), pane_id.to_owned(), Arc::clone(pane));
@@ -210,7 +257,11 @@ impl BoardRuntime {
                 }
                 let snap = pane.snapshot();
                 let Some(root) = snap.root_status.filter(|root| {
-                    snap.alive && root.state == ProgramState::Blocked && root.kind == kind && root.msg == msg
+                    snap.alive
+                        && root.state == ProgramState::Blocked
+                        && root.kind == kind
+                        && root.msg == msg
+                        && (wait_seq.is_none() || root.blocked_seq == wait_seq)
                 }) else {
                     return;
                 };
@@ -221,18 +272,21 @@ impl BoardRuntime {
                     else {
                         return;
                     };
-                    if live.blocked_seq != seq || live.blocked_state != Some((kind, msg.clone(), false)) {
+                    if live.blocked_seq != seq
+                        || live.blocked_state != Some(RootBlocked { kind, msg: msg.clone(), wait_seq, notified: false })
+                    {
                         return;
                     }
                     // Its own note tells of it, or the auto-answer watcher has it in hand: the
-                    // next report of it times a wait anew.
+                    // next report of it (or rearm when suppression drops) times a wait anew.
                     if me.trust_prompt_of(live, &root)
                         || live.auto_answer_suppress.load(std::sync::atomic::Ordering::Acquire)
                     {
                         live.blocked_state = None;
+                        live.blocked_seq = live.blocked_seq.wrapping_add(1);
                         return;
                     }
-                    live.blocked_state = Some((kind, msg.clone(), true));
+                    live.blocked_state = Some(RootBlocked { kind, msg: msg.clone(), wait_seq, notified: true });
                 }
                 if me.closing.load(std::sync::atomic::Ordering::SeqCst) {
                     return;
@@ -244,6 +298,280 @@ impl BoardRuntime {
             })
             .await;
         });
+    }
+
+    fn sub_still_blocked(
+        subs: &[cf_proto::Osc7501Record],
+        child_id: &str,
+        kind: Option<cf_proto::BlockedKind>,
+        msg: Option<&str>,
+    ) -> bool {
+        subs.iter().any(|sub| {
+            sub.id.as_deref() == Some(child_id)
+                && sub.state == ProgramState::Blocked
+                && sub.kind == kind
+                && sub.msg.as_deref() == msg
+        })
+    }
+
+    fn root_mirrors_child(
+        root: Option<&cf_proto::Osc7501Record>,
+        kind: Option<cf_proto::BlockedKind>,
+        msg: Option<&str>,
+    ) -> bool {
+        root.is_some_and(|root| {
+            root.state == ProgramState::Blocked
+                && root.kind != Some(cf_proto::BlockedKind::Auth)
+                && root.kind == kind
+                && root.msg.as_deref() == msg
+        })
+    }
+
+    fn next_child_turn_active(was_active: bool, state: Option<ProgramState>) -> bool {
+        // Exact match with `cf_engine::Telling::status` (`telling.rs:318-322`): `Working` enters a
+        // turn, `Blocked`/`Error` preserve whether a turn was already active, and `Idle`/`Done`/
+        // `None` end it.
+        match state {
+            Some(ProgramState::Working) => true,
+            Some(ProgramState::Blocked | ProgramState::Error) => was_active,
+            Some(ProgramState::Idle | ProgramState::Done) | None => false,
+        }
+    }
+
+    fn child_turn_ended(was_active: bool, state: Option<ProgramState>) -> bool {
+        was_active && matches!(state, Some(ProgramState::Done | ProgramState::Idle))
+    }
+
+    fn child_pending_matches(&self, key: PaneKey, pane_id: &str, child_id: &str, seq: u64) -> bool {
+        self.slots()
+            .get(&key)
+            .and_then(|slot| slot.live.as_ref())
+            .filter(|live| live.pane_id == pane_id)
+            .and_then(|live| live.child_blocked.get(child_id))
+            .is_some_and(|entry| entry.phase == ChildBlockPhase::Pending(seq))
+    }
+
+    fn root_mirrors_or_ended_for_child(
+        &self,
+        key: PaneKey,
+        pane_id: &str,
+        root: Option<cf_proto::Osc7501Record>,
+        kind: Option<cf_proto::BlockedKind>,
+        msg: Option<&str>,
+    ) -> bool {
+        let slots = self.slots();
+        let Some(live) = slots.get(&key).and_then(|slot| slot.live.as_ref()).filter(|live| live.pane_id == pane_id)
+        else {
+            return true;
+        };
+        let taken = root.map(|r| live.taken(r));
+        Self::child_turn_ended(live.child_turn_active, taken.as_ref().map(|r| r.state))
+            || Self::root_mirrors_child(taken.as_ref(), kind, msg)
+    }
+
+    /// Tracks child/sub-agent OSC 7501 `Blocked` waits (`id: Some(_)`) bounded per pane,
+    /// deduplicated by `(id, kind, msg)` with per-entry monotonic sequence numbers so cleared,
+    /// replaced, mirrored, or previous-turn waits never produce stale or duplicate notices
+    /// (`T-1808`).
+    ///
+    /// - Simultaneous root + child waits with the exact same `(kind, msg)` suppress only child
+    ///   delivery (`Mirrored`) while preserving `Notified` / `Retired` history across brief
+    ///   root mirrors; distinct simultaneous waits (or a child still blocked after root clears)
+    ///   surface independently with child attribution.
+    /// - A genuine root turn end (consistent with `cf_engine::Telling`: active turn through
+    ///   `Working`, `Blocked`, or `Error` ending at `Done`/`Idle`) retires active in-turn child
+    ///   waits (`Retired`) so orphaned `sub_statuses` neither fire stale timers nor replay on the
+    ///   next turn, while startup `Blocked -> Idle` before work and fresh independent child waits
+    ///   while idle/done (or under passive agy `"Approve plan"`) still surface cleanly.
+    pub(super) fn child_blocked_notices_after(
+        self: &Arc<Self>,
+        key: PaneKey,
+        pane_id: &str,
+        pane: &Arc<PaneHandle>,
+        root: Option<&cf_proto::Osc7501Record>,
+        subs: &[cf_proto::Osc7501Record],
+        stands: Duration,
+    ) {
+        let mut active: std::collections::BTreeMap<String, (Option<cf_proto::BlockedKind>, Option<String>, bool)> =
+            std::collections::BTreeMap::new();
+        for sub in subs {
+            if sub.state != ProgramState::Blocked || sub.kind == Some(cf_proto::BlockedKind::Auth) {
+                continue;
+            }
+            let Some(child_id) = sub.id.as_deref().filter(|id| !id.trim().is_empty()) else {
+                continue;
+            };
+            let mirrored = Self::root_mirrors_child(root, sub.kind, sub.msg.as_deref());
+            active.insert(child_id.to_owned(), (sub.kind, sub.msg.clone(), mirrored));
+        }
+
+        let root_state = root.map(|r| r.state);
+        let to_arm: Vec<(String, u64, Option<cf_proto::BlockedKind>, Option<String>)> = {
+            let mut slots = self.slots();
+            let Some(live) =
+                slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| live.pane_id == pane_id)
+            else {
+                return;
+            };
+            let turn_ended = Self::child_turn_ended(live.child_turn_active, root_state);
+            live.child_turn_active = Self::next_child_turn_active(live.child_turn_active, root_state);
+
+            live.child_blocked.retain(|id, tracked| {
+                active.get(id).is_some_and(|(kind, msg, _)| tracked.kind == *kind && tracked.msg == *msg)
+            });
+
+            if turn_ended {
+                for tracked in live.child_blocked.values_mut() {
+                    tracked.phase = ChildBlockPhase::Retired;
+                }
+                for (child_id, (kind, msg, _)) in active {
+                    if live.child_blocked.contains_key(&child_id) {
+                        continue;
+                    }
+                    if live.child_blocked.len() >= MAX_TRACKED_CHILD_BLOCKS {
+                        break;
+                    }
+                    live.child_blocked.insert(child_id, ChildBlocked { kind, msg, phase: ChildBlockPhase::Retired });
+                }
+                Vec::new()
+            } else {
+                let mut armed = Vec::new();
+                for (child_id, (kind, msg, mirrored)) in active {
+                    if let Some(tracked) = live.child_blocked.get_mut(&child_id) {
+                        match tracked.phase {
+                            ChildBlockPhase::Notified | ChildBlockPhase::Retired => {}
+                            ChildBlockPhase::Pending(_) if mirrored => {
+                                tracked.phase = ChildBlockPhase::Mirrored;
+                            }
+                            ChildBlockPhase::Mirrored if !mirrored => {
+                                live.child_blocked_seq = live.child_blocked_seq.wrapping_add(1);
+                                let seq = live.child_blocked_seq;
+                                tracked.phase = ChildBlockPhase::Pending(seq);
+                                armed.push((child_id, seq, kind, msg));
+                            }
+                            ChildBlockPhase::Pending(_) | ChildBlockPhase::Mirrored => {}
+                        }
+                        continue;
+                    }
+                    if live.child_blocked.len() >= MAX_TRACKED_CHILD_BLOCKS {
+                        break;
+                    }
+                    if mirrored {
+                        live.child_blocked
+                            .insert(child_id, ChildBlocked { kind, msg, phase: ChildBlockPhase::Mirrored });
+                    } else {
+                        live.child_blocked_seq = live.child_blocked_seq.wrapping_add(1);
+                        let seq = live.child_blocked_seq;
+                        live.child_blocked.insert(
+                            child_id.clone(),
+                            ChildBlocked { kind, msg: msg.clone(), phase: ChildBlockPhase::Pending(seq) },
+                        );
+                        armed.push((child_id, seq, kind, msg));
+                    }
+                }
+                armed
+            }
+        };
+
+        for (child_id, seq, kind, msg) in to_arm {
+            let (me, pane_id, pane) = (Arc::clone(self), pane_id.to_owned(), Arc::clone(pane));
+            self.rt.spawn(async move {
+                let mut events = pane.subscribe_lifecycle();
+                let initial = pane.snapshot();
+                if !initial.alive
+                    || !Self::sub_still_blocked(&initial.sub_statuses, &child_id, kind, msg.as_deref())
+                    || !me.child_pending_matches(key, &pane_id, &child_id, seq)
+                    || me.root_mirrors_or_ended_for_child(key, &pane_id, initial.root_status, kind, msg.as_deref())
+                {
+                    return;
+                }
+                let ended = async {
+                    loop {
+                        match events.recv().await {
+                            Ok(PaneLifecycleEvent::Exited { .. }) | Err(broadcast::error::RecvError::Closed) => return,
+                            Ok(PaneLifecycleEvent::StatusChanged { root, subs, .. }) => {
+                                if !Self::sub_still_blocked(&subs, &child_id, kind, msg.as_deref())
+                                    || !me.child_pending_matches(key, &pane_id, &child_id, seq)
+                                    || me.root_mirrors_or_ended_for_child(key, &pane_id, root, kind, msg.as_deref())
+                                {
+                                    return;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                let snap = pane.snapshot();
+                                if !snap.alive
+                                    || !Self::sub_still_blocked(&snap.sub_statuses, &child_id, kind, msg.as_deref())
+                                    || !me.child_pending_matches(key, &pane_id, &child_id, seq)
+                                    || me.root_mirrors_or_ended_for_child(
+                                        key,
+                                        &pane_id,
+                                        snap.root_status,
+                                        kind,
+                                        msg.as_deref(),
+                                    )
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                };
+                tokio::select! {
+                    () = tokio::time::sleep(stands) => {}
+                    () = ended => return,
+                }
+                let _ = tokio::task::spawn_blocking(move || {
+                    if me.closing.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    let snap = pane.snapshot();
+                    if !snap.alive || !Self::sub_still_blocked(&snap.sub_statuses, &child_id, kind, msg.as_deref()) {
+                        return;
+                    }
+                    {
+                        let mut slots = me.slots();
+                        let Some(live) = slots
+                            .get_mut(&key)
+                            .and_then(|slot| slot.live.as_mut())
+                            .filter(|live| live.pane_id == pane_id)
+                        else {
+                            return;
+                        };
+                        let root_taken = snap.root_status.map(|root| live.taken(root));
+                        let turn_ended =
+                            Self::child_turn_ended(live.child_turn_active, root_taken.as_ref().map(|r| r.state));
+                        let Some(entry) = live.child_blocked.get_mut(&child_id) else {
+                            return;
+                        };
+                        // Validate generation seq BEFORE any state mutation.
+                        if entry.phase != ChildBlockPhase::Pending(seq) || entry.kind != kind || entry.msg != msg {
+                            return;
+                        }
+                        if turn_ended {
+                            entry.phase = ChildBlockPhase::Retired;
+                            return;
+                        }
+                        if Self::root_mirrors_child(root_taken.as_ref(), kind, msg.as_deref()) {
+                            entry.phase = ChildBlockPhase::Mirrored;
+                            return;
+                        }
+                        entry.phase = ChildBlockPhase::Notified;
+                    }
+                    if me.closing.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    if me
+                        .board
+                        .tell_member_child_blocked(key.member, key.task, &child_id, kind, msg.as_deref())
+                        .unwrap_or(false)
+                    {
+                        me.announce(key.member);
+                        me.wake.notify_one();
+                    }
+                })
+                .await;
+            });
+        }
     }
 
     /// A harness that waits to be signed in: one that still does after a while cannot run its
@@ -1788,14 +2116,14 @@ impl BoardRuntime {
                 return;
             };
             tailer = next_tailer;
-            for (state, msg) in updates {
+            for status in updates {
                 let report = cf_proto::Osc7501Record {
-                    state,
-                    kind: None,
+                    state: status.state,
+                    kind: status.kind,
                     app: Some(harness_id.clone()),
                     id: None,
                     progress: None,
-                    msg,
+                    msg: status.msg,
                     blocked_seq: None,
                 };
                 if !pane.inject_fallback_status(report) {
@@ -1827,11 +2155,7 @@ impl RecordTailer {
         Self { offset: start_offset, pending: Vec::new(), discarding: false }
     }
 
-    pub(crate) fn poll(
-        &mut self,
-        path: &Path,
-        status_of: cf_harness::StatusInRecord,
-    ) -> Vec<(ProgramState, Option<String>)> {
+    pub(crate) fn poll(&mut self, path: &Path, status_of: cf_harness::StatusInRecord) -> Vec<cf_harness::RecordStatus> {
         use std::io::{Read as _, Seek as _, SeekFrom};
 
         let Ok(mut file) = std::fs::File::open(path) else {
@@ -1870,7 +2194,7 @@ impl RecordTailer {
         &mut self,
         mut slice: &[u8],
         status_of: cf_harness::StatusInRecord,
-        updates: &mut Vec<(ProgramState, Option<String>)>,
+        updates: &mut Vec<cf_harness::RecordStatus>,
     ) {
         while !slice.is_empty() {
             if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
@@ -1919,6 +2243,10 @@ mod record_tailer_tests {
         let path = dir.path().join("session.jsonl");
         let idle = r#"{"payload_type":"session.startup_phases.observed","payload":{"kind":"startup_phases","record":{"phases":[{"phase":"input_ready"}]}}}"#;
         let start = r#"{"payload_type":"runtime.session","payload":{"kind":"run","event":{"kind":"started"}}}"#;
+        let approval_req = r#"{"payload_type":"runtime.session","payload":{"kind":"approval","event":{"kind":"requested","presentation_phase":"human_pending","tool_name":"bash","approval_subject":{"raw_command":"touch x"}}}}"#;
+        let approval_done = r#"{"payload_type":"runtime.session","payload":{"kind":"approval","event":{"kind":"decision_applied","decision":"approved"}}}"#;
+        let q_req = r#"{"payload_type":"runtime.session","payload":{"kind":"run","event":{"kind":"user_input_prompt_requested","questions":[{"question":"Pick A or B"}]}}}"#;
+        let q_done = r#"{"payload_type":"runtime.session","payload":{"kind":"run","event":{"kind":"user_input_prompt_settled","outcome":"answered"}}}"#;
         let done = r#"{"payload_type":"runtime.session","payload":{"kind":"run","event":{"kind":"terminal","terminal":"completed","reason":null}}}"#;
         let failed = r#"{"payload_type":"runtime.session","payload":{"kind":"run","event":{"kind":"terminal","terminal":"failed","reason":"quota hit"}}}"#;
 
@@ -1938,20 +2266,33 @@ mod record_tailer_tests {
 
         f.write_all(format!("{tail}\r\n{start}\n").as_bytes()).unwrap();
         f.flush().unwrap();
-        assert_eq!(tailer.poll(&path, muse), vec![(ProgramState::Idle, None), (ProgramState::Working, None)]);
+        assert_eq!(
+            tailer.poll(&path, muse),
+            vec![
+                cf_harness::RecordStatus::of(ProgramState::Idle, None),
+                cf_harness::RecordStatus::of(ProgramState::Working, None),
+            ]
+        );
 
-        // Oversized (> 2 MiB) line is dropped without breaking following lines.
+        // Oversized (> 2 MiB) line is dropped without breaking following approval/question/terminal lines.
         let huge =
             format!("{{\"payload_type\":\"noise\",\"blob\":\"{}\"}}\n", "x".repeat(RecordTailer::MAX_LINE_BYTES + 64));
         f.write_all(huge.as_bytes()).unwrap();
-        f.write_all(format!("{done}\n{start}\n{failed}\n").as_bytes()).unwrap();
+        f.write_all(
+            format!("{approval_req}\n{approval_done}\n{q_req}\n{q_done}\n{done}\n{start}\n{failed}\n").as_bytes(),
+        )
+        .unwrap();
         f.flush().unwrap();
         assert_eq!(
             tailer.poll(&path, muse),
             vec![
-                (ProgramState::Done, None),
-                (ProgramState::Working, None),
-                (ProgramState::Error, Some("quota hit".to_owned())),
+                cf_harness::RecordStatus::blocked(cf_proto::BlockedKind::Permission, Some("bash: touch x".to_owned())),
+                cf_harness::RecordStatus::of(ProgramState::Working, None),
+                cf_harness::RecordStatus::blocked(cf_proto::BlockedKind::Question, Some("Pick A or B".to_owned())),
+                cf_harness::RecordStatus::of(ProgramState::Working, None),
+                cf_harness::RecordStatus::of(ProgramState::Done, None),
+                cf_harness::RecordStatus::of(ProgramState::Working, None),
+                cf_harness::RecordStatus::of(ProgramState::Error, Some("quota hit".to_owned())),
             ]
         );
         assert_eq!(tailer.poll(&path, muse), Vec::new());

@@ -2378,6 +2378,19 @@ impl Board {
         })
     }
 
+    /// Tells the person that a member's harness waits on a prompt its adapter could answer, but
+    /// held input or a draft in the terminal kept the host from typing past its wait limit.
+    pub fn tell_auto_answer_deferred(
+        &self,
+        member_id: i64,
+        task_id: Option<i64>,
+        summary: &str,
+    ) -> Result<bool, BoardError> {
+        self.tell_person_terminal_note(member_id, task_id, |member, _, task| {
+            text::auto_answer_deferred_body(member.role, &member.name, summary, task)
+        })
+    }
+
     /// Tells the person that a member's harness has waited a while in its own terminal (OSC 7501
     /// `blocked`): on a permission, a question, or input of a kind it did not say.
     pub fn tell_member_blocked(
@@ -2389,6 +2402,21 @@ impl Board {
     ) -> Result<bool, BoardError> {
         self.tell_person_terminal_note(member_id, task_id, |member, _, task| {
             text::member_blocked_body(member.role, &member.name, kind, detail, task)
+        })
+    }
+
+    /// Tells the person that a sub-agent inside a member's terminal has waited a while (OSC 7501
+    /// child `blocked`): on a permission, a question, or input of a kind it did not say.
+    pub fn tell_member_child_blocked(
+        &self,
+        member_id: i64,
+        task_id: Option<i64>,
+        child_id: &str,
+        kind: Option<cf_proto::BlockedKind>,
+        detail: Option<&str>,
+    ) -> Result<bool, BoardError> {
+        self.tell_person_terminal_note(member_id, task_id, |member, _, task| {
+            text::member_child_blocked_body(member.role, &member.name, child_id, kind, detail, task)
         })
     }
 
