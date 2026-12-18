@@ -569,6 +569,39 @@ describe("Owner Read-First Native Specs UI (`NS-03`)", () => {
     expect(page.querySelector(".ns-export-feedback")?.textContent).toContain("Export cancelled.");
   });
 
+  it("shows each CF4 Memory entry once, saying whether it was linked, came from a linked task, or both", async () => {
+    const base = makeAuthSpec().linkedMemory[0]!;
+    const spec = makeAuthSpec({
+      linkedMemory: [
+        { ...base, handle: "M-2", kind: "finding", explicitLink: true },
+        { ...base, handle: "M-4", viaTaskId: "T-1807" },
+        { ...base, handle: "M-7", explicitLink: true, viaTaskId: "T-1807" },
+        { ...base, handle: "M-9" },
+      ],
+    });
+    const host = makeNativeHost({ initialSpecs: [spec] });
+
+    const page = await mount(
+      <SpecsDialog bridge={host.bridge} projectSlug="acme" projectName="Acme" onClose={() => undefined} />,
+    );
+    await flushMacrotasks(4);
+
+    const rows = [...page.querySelectorAll<HTMLElement>(".ns-memory-row")];
+    expect(rows.map((row) => row.dataset.handle)).toEqual(["M-2", "M-4", "M-7", "M-9"]);
+    const provenance = rows.map((row) =>
+      [...row.querySelectorAll<HTMLElement>("[data-provenance]")].map((chip) => [chip.dataset.provenance, chip.textContent]),
+    );
+    expect(provenance).toEqual([
+      [["linked", "Linked"]],
+      [["task", "via T-1807"]],
+      [
+        ["linked", "Linked"],
+        ["task", "via T-1807"],
+      ],
+      [],
+    ]);
+  });
+
   it("renders crisp empty state and preserves Legacy .specs/ tab access when legacy files exist on disk", async () => {
     const legacyTree: SpecsTreeView = {
       folder: ".specs",

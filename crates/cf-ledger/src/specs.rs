@@ -8,8 +8,9 @@ use std::collections::{HashMap, HashSet};
 use cf_proto::{NativeSpecPriority, NativeSpecStatus, SpecMilestoneView};
 use rusqlite::{params, ErrorCode, OptionalExtension as _, Row};
 
+use crate::memory::{memory_row, MEMORY_COLUMNS, MEMORY_EDGE_GUARDS, MEMORY_FROM};
 use crate::schema::{from_ms, ms, Raw};
-use crate::{Ledger, LedgerError};
+use crate::{Ledger, LedgerError, MemoryRecord};
 
 /// Encodes spec milestones to compact JSON for `project_specs.milestones_json`.
 pub fn encode_spec_milestones(milestones: &[SpecMilestoneView]) -> Result<String, LedgerError> {
@@ -69,6 +70,17 @@ pub struct SpecCriterion {
     pub accepted_at_ms: Option<u64>,
     pub needs_recheck: bool,
     pub updated_at_ms: u64,
+}
+
+/// One current CF4 Memory record a spec shows (see [`Ledger::spec_current_memory`]), with how it
+/// came to the spec: linked by hand, from a linked task, or both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecMemoryEntry {
+    pub record: MemoryRecord,
+    /// Whether `spec_memory_links` links it to the spec.
+    pub explicit_link: bool,
+    /// The linked task it is a Decision or Verification of.
+    pub via_task_id: Option<i64>,
 }
 
 /// Input row for creating or updating acceptance criteria in [`Ledger::spec_create`] /
@@ -776,30 +788,41 @@ impl Ledger {
         )
     }
 
-    /// Returns currently active project-local memory `seq` handles linked to `spec_id` strictly
-    /// within `project_id`, ascending — excluding superseded entries, explicitly withdrawn entries,
-    /// and entries whose source task is cancelled or was cancelled prior to deletion (`[OE-10]`,
-    /// `[OE-11]`).
-    pub fn spec_current_memory_seqs(&self, project_id: i64, spec_id: i64) -> Result<Vec<i64>, LedgerError> {
+    /// The current CF4 Memory a spec shows, each record once, by `seq` ascending, strictly within
+    /// `project_id`: every record linked to it by hand, and every Decision or Verification whose
+    /// source task is linked to it — derived as it is read, so linking or unlinking a task shows at
+    /// once. Superseded and withdrawn records are left out, as are those of a cancelled task, deleted
+    /// since or not (`[OE-10]`, `[OE-11]`).
+    pub fn spec_current_memory(&self, project_id: i64, spec_id: i64) -> Result<Vec<SpecMemoryEntry>, LedgerError> {
         self.many(
-            "SELECT m.seq
-             FROM spec_memory_links AS l
-             JOIN project_specs AS s ON s.id = l.spec_id
-             JOIN project_memory AS m ON m.id = l.memory_id
-             LEFT JOIN tasks AS src ON src.id = m.source_task_id AND src.project_id = m.project_id
-             WHERE s.id = ?1
-               AND s.project_id = ?2
-               AND m.project_id = ?2
-               AND m.source_cancelled = 0
-               AND m.withdrawn_at_ms IS NULL
-               AND (src.id IS NULL OR src.state != 'cancelled')
-               AND NOT EXISTS (
-                   SELECT 1 FROM project_memory AS next
-                   WHERE next.supersedes_id = m.id AND next.project_id = m.project_id
-               )
-             ORDER BY m.seq ASC",
+            &format!(
+                "SELECT * FROM (
+                     SELECT {MEMORY_COLUMNS},
+                         EXISTS (
+                             SELECT 1 FROM spec_memory_links AS l WHERE l.spec_id = s.id AND l.memory_id = m.id
+                         ) AS explicit_link,
+                         CASE WHEN m.kind IN ('decision', 'verification') AND EXISTS (
+                             SELECT 1 FROM spec_task_links AS l WHERE l.spec_id = s.id AND l.task_id = src.id
+                         ) THEN src.id END AS via_task_id
+                     {MEMORY_FROM}
+                     JOIN project_specs AS s ON s.project_id = m.project_id
+                     WHERE s.id = ?1
+                       AND s.project_id = ?2
+                       AND {MEMORY_EDGE_GUARDS}
+                       AND m.source_cancelled = 0
+                       AND m.withdrawn_at_ms IS NULL
+                       AND (src.id IS NULL OR src.state != 'cancelled')
+                       AND next.id IS NULL
+                 )
+                 WHERE explicit_link OR via_task_id IS NOT NULL
+                 ORDER BY seq ASC"
+            ),
             params![spec_id, project_id],
-            |row| Ok(Ok(row.get(0)?)),
+            |row| {
+                let explicit_link: bool = row.get("explicit_link")?;
+                let via_task_id: Option<i64> = row.get("via_task_id")?;
+                Ok(memory_row(row)?.map(|record| SpecMemoryEntry { record, explicit_link, via_task_id }))
+            },
         )
     }
 

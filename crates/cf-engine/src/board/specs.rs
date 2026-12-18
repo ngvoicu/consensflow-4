@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 
 use cf_ledger::{
     decode_spec_milestones, encode_spec_milestones, LedgerError, Member, Message, NewProjectSpec, Party, Project,
-    ProjectSpec, SpecCriterion, SpecCriterionInputRow, Task, UpdateProjectSpec,
+    ProjectSpec, SpecCriterion, SpecCriterionInputRow, SpecMemoryEntry, Task, UpdateProjectSpec,
 };
 use cf_proto::board::{task_label, PERSON};
 use cf_proto::memory::memory_label;
@@ -741,33 +741,28 @@ impl Board {
             }
         }
 
+        // As Memory search shows by default, only current records: a superseded, withdrawn, or
+        // cancelled-source record is history, and this view has no field to mark it so.
         let linked_memory = if include_memory {
-            let memory_seqs = self.ledger.spec_current_memory_seqs(project.id, spec.id)?;
-            let mut rows = Vec::with_capacity(memory_seqs.len());
-            for seq in memory_seqs {
-                // As Memory search shows by default: a superseded, withdrawn, or cancelled-source
-                // record (including a cancelled task deleted since) is history, and this view has
-                // no field to mark it so.
-                let current = self.ledger.memory_get_by_seq(project.id, seq)?.filter(|rec| {
-                    rec.superseded_by_seq.is_none() && !rec.source_task_cancelled && rec.withdrawn_at_ms.is_none()
-                });
-                if let Some(rec) = current {
-                    rows.push(SpecLinkedMemoryView {
-                        handle: memory_label(rec.seq),
-                        kind: rec.kind,
-                        topic: rec.topic,
-                        author: rec.author_name,
-                        author_role: rec.author_role,
-                        created_at_ms: rec.created_at_ms,
-                        summary: rec.summary,
-                        basis: rec.basis,
-                        limitation: rec.limitation,
-                        verdict: rec.verdict,
-                        attempt: rec.attempt,
-                    });
-                }
-            }
-            rows
+            self.ledger
+                .spec_current_memory(project.id, spec.id)?
+                .into_iter()
+                .map(|SpecMemoryEntry { record, explicit_link, via_task_id }| SpecLinkedMemoryView {
+                    handle: memory_label(record.seq),
+                    kind: record.kind,
+                    topic: record.topic,
+                    author: record.author_name,
+                    author_role: record.author_role,
+                    created_at_ms: record.created_at_ms,
+                    summary: record.summary,
+                    basis: record.basis,
+                    limitation: record.limitation,
+                    verdict: record.verdict,
+                    attempt: record.attempt,
+                    explicit_link,
+                    via_task_id: via_task_id.map(task_label),
+                })
+                .collect()
         } else {
             Vec::new()
         };
@@ -1281,8 +1276,8 @@ mod tests {
     use cf_base::time::ManualClock;
     use cf_ledger::{Ledger, NewMember};
     use cf_proto::{
-        MemoryBasis, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryScope, MemoryTopic, MemoryVerdict,
-        SpecMilestoneView,
+        MemoryAttempt, MemoryBasis, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryScope, MemoryTopic,
+        MemoryVerdict, SpecMilestoneView,
     };
 
     use super::*;
@@ -1323,6 +1318,19 @@ mod tests {
         source_task_id: Option<i64>,
         supersedes_id: Option<i64>,
     ) -> cf_ledger::MemoryRecord {
+        memory_of_kind(board, project_id, MemoryKind::Verification, summary, source_task_id, supersedes_id)
+    }
+
+    /// A record of `kind`, from `source_task_id`'s work when given, superseding `supersedes_id`
+    /// when given; a verification's verdict is a fail.
+    fn memory_of_kind(
+        board: &Board,
+        project_id: i64,
+        kind: MemoryKind,
+        summary: &str,
+        source_task_id: Option<i64>,
+        supersedes_id: Option<i64>,
+    ) -> cf_ledger::MemoryRecord {
         board
             .ledger()
             .memory_add(&cf_ledger::NewMemoryRecord {
@@ -1334,14 +1342,14 @@ mod tests {
                 origin: MemoryOrigin::Save,
                 scope: if source_task_id.is_some() { MemoryScope::Task } else { MemoryScope::Project },
                 source_task_id,
-                kind: MemoryKind::Verification,
+                kind,
                 topic: MemoryTopic::Test,
                 summary: Some(summary),
                 limitation: MemoryLimitation::NoneStated,
                 basis: MemoryBasis::Observed,
                 task_outcome: None,
-                attempt: None,
-                verdict: Some(MemoryVerdict::Fail),
+                attempt: (kind == MemoryKind::Attempt).then_some(MemoryAttempt::Tried),
+                verdict: (kind == MemoryKind::Verification).then_some(MemoryVerdict::Fail),
                 supersedes_id,
             })
             .unwrap()
@@ -1640,6 +1648,88 @@ mod tests {
         let flags: Vec<(bool, bool)> = view.criteria.iter().map(|c| (c.accepted, c.needs_recheck)).collect();
         assert_eq!(flags, [(true, false), (true, true), (false, false)]);
         assert_eq!(view.progress.criteria_accepted, 1);
+    }
+
+    #[test]
+    fn linked_tasks_decisions_and_verifications_show_once_beside_hand_links_and_never_leak() {
+        let t = team();
+        let criteria = [SpecCriterionInput { seq: None, text: "Holds".into() }];
+        let input = NativeSpecCreateInput {
+            slug: "evidence",
+            title: "Evidence",
+            priority: NativeSpecPriority::High,
+            objective: "",
+            body_md: "",
+            milestones: &[],
+            criteria: &criteria,
+        };
+        t.board.native_spec_create(&t.chief, &t.project, &input).unwrap();
+        let built = t.given("Build", "w1");
+        let decision =
+            memory_of_kind(&t.board, t.project.id, MemoryKind::Decision, "PRIVATE-DECISION", Some(built.id), None);
+        let finding = memory_of_kind(&t.board, t.project.id, MemoryKind::Finding, "Slow disk.", Some(built.id), None);
+        let provenance = |view: &NativeSpecView| -> Vec<(String, bool, Option<String>)> {
+            let entries = view.linked_memory.iter();
+            entries.map(|entry| (entry.handle.clone(), entry.explicit_link, entry.via_task_id.clone())).collect()
+        };
+        let (decision_handle, finding_handle) = (memory_label(decision.seq), memory_label(finding.seq));
+        let via_built = Some(task_label(built.id));
+        let get = || t.board.native_spec_get(&t.chief, &t.project, "evidence").unwrap();
+        let link_memory = |seq| t.board.native_spec_link_memory(&t.chief, &t.project, "evidence", seq).unwrap();
+        assert!(get().linked_memory.is_empty());
+
+        // Linking the task shows its decision at once, in the link's own reply; its finding needs a hand link.
+        let view = t.link("evidence", &built);
+        assert_eq!(provenance(&view), [(decision_handle.clone(), false, via_built.clone())]);
+        link_memory(decision.seq);
+        let both = [(decision_handle.clone(), true, via_built.clone()), (finding_handle.clone(), true, None)];
+        assert_eq!(provenance(&link_memory(finding.seq)), both);
+
+        // Unlinking the record by hand keeps it derived; unlinking the task keeps it linked by hand.
+        let view = t.board.native_spec_unlink_memory(&t.chief, &t.project, "evidence", decision.seq).unwrap();
+        let derived = [(decision_handle.clone(), false, via_built.clone()), (finding_handle.clone(), true, None)];
+        assert_eq!(provenance(&view), derived);
+        link_memory(decision.seq);
+        let by_hand = [(decision_handle.clone(), true, None), (finding_handle.clone(), true, None)];
+        assert_eq!(provenance(&t.unlink("evidence", &built)), by_hand);
+        t.link("evidence", &built);
+
+        // The linked task finished and accepted accepts no criterion.
+        t.board.inbox(&t.w1, &t.project).unwrap();
+        t.board.task_finish(&t.w1, Some(built.id), "Built.").unwrap();
+        t.board.accepted(built.id).unwrap();
+        let view = get();
+        assert_eq!(provenance(&view), both);
+        assert!(!view.criteria[0].accepted);
+        assert_eq!(view.progress.criteria_accepted, 0);
+
+        // The export carries no memory, derived or linked.
+        let bundle = t.board.native_spec_export(&t.chief, &t.project, None).unwrap();
+        for file in &bundle.files {
+            for private_text in ["PRIVATE-DECISION", &decision_handle, &finding_handle] {
+                assert!(!file.content.contains(private_text), "{} carries {private_text}", file.path);
+            }
+        }
+
+        // A blind task linked to the spec sees its neutral view, and an unclassified one no memory.
+        let scoped = |caller: &Caller, task: &Task| {
+            let Caller::Member(member) = caller else { panic!("the person holds no task") };
+            Caller::Member(Member { scope: Some(task.id), ..member.clone() })
+        };
+        let ledger = t.board.ledger();
+        let blind = ledger.task_add_with_blind(t.project.id, "Blind review", "b", true, 20).unwrap();
+        ledger.task_set_assignee(blind.id, Some(Team::id_of(&t.w2)), 20).unwrap();
+        ledger.task_set_state(blind.id, TaskState::Working, 20).unwrap();
+        t.link("evidence", &blind);
+        let projected = t.board.native_spec_get(&scoped(&t.w2, &blind), &t.project, "evidence").unwrap();
+        assert!(projected.blind_projected && projected.linked_memory.is_empty());
+        let legacy = ledger.task_add(t.project.id, "Legacy", "b", 30).unwrap();
+        ledger.task_clear_blind_for_test(legacy.id).unwrap();
+        ledger.task_set_assignee(legacy.id, Some(Team::id_of(&t.w1)), 30).unwrap();
+        ledger.task_set_state(legacy.id, TaskState::Working, 30).unwrap();
+        let unclassified = t.board.native_spec_get(&scoped(&t.w1, &legacy), &t.project, "evidence").unwrap();
+        assert!(!unclassified.blind_projected && unclassified.linked_memory.is_empty());
+        assert!(!unclassified.linked_tasks.is_empty());
     }
 
     #[test]

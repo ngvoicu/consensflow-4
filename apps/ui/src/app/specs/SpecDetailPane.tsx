@@ -451,7 +451,7 @@ export function SpecDetailPane({
             <span className="ns-section-count">{spec.linkedMemory.length}</span>
           </div>
           {spec.linkedMemory.length === 0 ? (
-            <p className="ns-empty-line">No CF4 Memory decisions or verification entries linked yet.</p>
+            <p className="ns-empty-line">No decisions or verifications from linked tasks, and no CF4 Memory linked yet.</p>
           ) : (
             <ul className="ns-memory-list" aria-label="Linked CF4 Memory entries">
               {spec.linkedMemory.map((entry) => (
@@ -459,6 +459,20 @@ export function SpecDetailPane({
                   <div className="ns-memory-head">
                     <span className="ns-mono-ref">{entry.handle}</span>
                     <MemoryChips entry={entry} />
+                    {entry.explicitLink ? (
+                      <span className="memory-chip" data-provenance="linked" title="Linked to this spec by hand">
+                        Linked
+                      </span>
+                    ) : null}
+                    {entry.viaTaskId ? (
+                      <span
+                        className="memory-chip"
+                        data-provenance="task"
+                        title={`A decision or verification of linked task ${entry.viaTaskId}`}
+                      >
+                        via {entry.viaTaskId}
+                      </span>
+                    ) : null}
                     <span className="memory-chip">{MEMORY_BASIS_LABELS[entry.basis]}</span>
                     {entry.limitation !== "none_stated" ? (
                       <span className="memory-chip" data-limitation={entry.limitation}>

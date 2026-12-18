@@ -77,8 +77,8 @@ pub struct MemoryRecord {
     pub withdrawn_by_role: Option<String>,
 }
 
-const MEMORY_SELECT: &str = "
-SELECT
+/// The columns [`memory_row`] reads, in its order; a query may select more after them.
+pub(crate) const MEMORY_COLUMNS: &str = "
     m.id,
     m.project_id,
     m.seq,
@@ -106,6 +106,11 @@ SELECT
     m.withdrawn_at_ms,
     m.withdrawn_by_name,
     m.withdrawn_by_role
+";
+
+/// `project_memory AS m` with its same-project author, predecessor (`prev`), successor (`next`)
+/// and source task (`src`).
+pub(crate) const MEMORY_FROM: &str = "
 FROM project_memory AS m
 LEFT JOIN members AS auth
     ON auth.id = m.author_id AND auth.project_id = m.project_id
@@ -117,13 +122,13 @@ LEFT JOIN tasks AS src
     ON src.id = m.source_task_id AND src.project_id = m.project_id
 ";
 
-const MEMORY_EDGE_GUARDS: &str = "
+pub(crate) const MEMORY_EDGE_GUARDS: &str = "
     (m.author_id IS NULL OR auth.id IS NOT NULL)
     AND (m.source_task_id IS NULL OR src.id IS NOT NULL)
     AND (m.supersedes_id IS NULL OR prev.id IS NOT NULL)
 ";
 
-fn memory_row(row: &Row<'_>) -> Raw<MemoryRecord> {
+pub(crate) fn memory_row(row: &Row<'_>) -> Raw<MemoryRecord> {
     let id: i64 = row.get(0)?;
     let project_id: i64 = row.get(1)?;
     let seq: i64 = row.get(2)?;
@@ -380,7 +385,9 @@ impl Ledger {
     /// genuinely detached `NULL` edges.
     pub fn memory_get_by_seq(&self, project_id: i64, seq: i64) -> Result<Option<MemoryRecord>, LedgerError> {
         self.one(
-            &format!("{MEMORY_SELECT} WHERE m.project_id = ?1 AND m.seq = ?2 AND {MEMORY_EDGE_GUARDS}"),
+            &format!(
+                "SELECT {MEMORY_COLUMNS} {MEMORY_FROM} WHERE m.project_id = ?1 AND m.seq = ?2 AND {MEMORY_EDGE_GUARDS}"
+            ),
             params![project_id, seq],
             memory_row,
         )
@@ -392,7 +399,7 @@ impl Ledger {
     pub fn memory_list_project(&self, project_id: i64) -> Result<Vec<MemoryRecord>, LedgerError> {
         self.many(
             &format!(
-                "{MEMORY_SELECT} WHERE m.project_id = ?1 AND {MEMORY_EDGE_GUARDS} ORDER BY m.created_at_ms DESC, m.id DESC"
+                "SELECT {MEMORY_COLUMNS} {MEMORY_FROM} WHERE m.project_id = ?1 AND {MEMORY_EDGE_GUARDS} ORDER BY m.created_at_ms DESC, m.id DESC"
             ),
             [project_id],
             memory_row,
