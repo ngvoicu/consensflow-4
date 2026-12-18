@@ -31,6 +31,8 @@ pub enum ServiceError {
     InvalidRelease { path: PathBuf, why: String },
     #[error("existing host did not stop within {timeout:?}; active release pointer was not changed: {why}")]
     StopTimeout { timeout: Duration, why: String },
+    #[error("could not verify previous host stopped; active release pointer was not changed: {why}")]
+    StopFailed { why: String },
     #[error("new release failed activation within {timeout:?} and was rolled back to serving previous release: {why}")]
     RolledBack { timeout: Duration, why: String },
     #[error(
@@ -199,12 +201,72 @@ fn xml_escape(input: &str) -> String {
     input.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
 }
 
+/// Reads the actual symlink/junction target of `cf_home/current` (resolving relative targets
+/// against `cf_home`). Returns `None` if `cf_home/current` is missing, unreadable, or not a link.
+fn read_current_link_target(cf_home: &Path) -> Option<PathBuf> {
+    let link = cf_home.join("current");
+    std::fs::read_link(&link).ok().map(|target| if target.is_absolute() { target } else { cf_home.join(target) })
+}
+
+/// Normalizes a resolved link/junction target for comparison (stripping Windows `\??\` / `\\?\`
+/// verbatim prefixes and trailing separators).
+fn normalize_target_path(path: &Path, case_insensitive: bool) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\??\").or_else(|| raw.strip_prefix(r"\\?\")).unwrap_or(&raw);
+    let trimmed = stripped.trim_end_matches(['/', '\\']);
+    if case_insensitive {
+        trimmed.replace('/', "\\").to_ascii_lowercase()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn targets_match_with_case(actual: &Path, expected: &Path, case_insensitive: bool) -> bool {
+    if actual == expected
+        || normalize_target_path(actual, case_insensitive) == normalize_target_path(expected, case_insensitive)
+    {
+        return true;
+    }
+    match (std::fs::canonicalize(actual), std::fs::canonicalize(expected)) {
+        (Ok(a), Ok(b)) => {
+            a == b || normalize_target_path(&a, case_insensitive) == normalize_target_path(&b, case_insensitive)
+        }
+        _ => false,
+    }
+}
+
+fn verify_pointer_and_link_targets(
+    marker_target: Option<&Path>,
+    link_target: Option<&Path>,
+    expected: &Path,
+    case_insensitive: bool,
+) -> Result<(), String> {
+    let Some(marker) = marker_target else {
+        return Err(format!("active release pointer is missing (expected {})", expected.display()));
+    };
+    if !targets_match_with_case(marker, expected, case_insensitive) {
+        return Err(format!("active release pointer targets {}, expected {}", marker.display(), expected.display()));
+    }
+    let Some(link) = link_target else {
+        return Err(format!("current link/junction target is missing or unreadable (expected {})", expected.display()));
+    };
+    if !targets_match_with_case(link, expected, case_insensitive) {
+        return Err(format!("current link/junction targets {}, expected {}", link.display(), expected.display()));
+    }
+    Ok(())
+}
+
+fn verify_current_release_target(cf_home: &Path, expected: &Path) -> Result<(), String> {
+    let marker = read_current_release(cf_home);
+    let link = read_current_link_target(cf_home);
+    verify_pointer_and_link_targets(marker.as_deref(), link.as_deref(), expected, cfg!(windows))
+}
+
 /// Resolves the `current` release pointer inside `cf_home` (symlink on Unix; `current.txt` on Windows).
 pub fn read_current_release(cf_home: &Path) -> Option<PathBuf> {
     #[cfg(unix)]
     {
-        let link = cf_home.join("current");
-        std::fs::read_link(&link).ok().map(|target| if target.is_absolute() { target } else { cf_home.join(target) })
+        read_current_link_target(cf_home)
     }
     #[cfg(windows)]
     {
@@ -236,29 +298,37 @@ pub fn set_current_release(cf_home: &Path, release_dir: &Path) -> io::Result<()>
     }
     #[cfg(windows)]
     {
-        let tmp = cf_home.join(format!("current.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, format!("{}\n", release_dir.display()))?;
-        std::fs::rename(&tmp, cf_home.join("current.txt"))?;
-        // Maintain a `current` directory junction (works without admin rights on Windows) so
-        // `<cf_home>\current\cf4.exe` and `<cf_home>\current\cf-host.exe` resolve directly.
+        // Update the `current` directory junction BEFORE overwriting `current.txt` so a failed
+        // remove/recreate never leaves `current.txt` claiming a target the junction does not serve.
         let current_link = cf_home.join("current");
-        let _ = Program::new("cmd.exe")
-            .args([
-                "/d",
-                "/c",
-                "if",
-                "exist",
-                &current_link.to_string_lossy(),
-                "rmdir",
-                &current_link.to_string_lossy(),
-            ])
-            .output();
+        if current_link.symlink_metadata().is_ok() {
+            std::fs::remove_dir(&current_link).map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("failed to remove existing current junction {}: {err}", current_link.display()),
+                )
+            })?;
+        }
         let mk = Program::new("cmd.exe")
             .args(["/d", "/c", "mklink", "/J", &current_link.to_string_lossy(), &release_dir.to_string_lossy()])
             .output()?;
         if !mk.success() {
             return Err(io::Error::other(format!("mklink /J failed: {}", String::from_utf8_lossy(&mk.stderr).trim())));
         }
+        let link_target = read_current_link_target(cf_home).ok_or_else(|| {
+            io::Error::other(format!("current junction {} target could not be read", current_link.display()))
+        })?;
+        if !targets_match_with_case(&link_target, release_dir, true) {
+            return Err(io::Error::other(format!(
+                "current junction {} resolved to {}, expected {}",
+                current_link.display(),
+                link_target.display(),
+                release_dir.display()
+            )));
+        }
+        let tmp = cf_home.join(format!("current.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, format!("{}\n", release_dir.display()))?;
+        std::fs::rename(&tmp, cf_home.join("current.txt"))?;
         Ok(())
     }
 }
@@ -297,9 +367,7 @@ pub fn install_service_with_options(
     if !register_os_service {
         let active_dir = cf_home.join("current");
         let (active_host, active_cf4) = release_binaries(&active_dir);
-        if let Some(child) = spawn_detached_host(&active_host, &active_cf4, cf_home, &socket)? {
-            std::mem::forget(child);
-        }
+        spawn_detached_host(&active_host, &active_cf4, cf_home, &socket)?.detach();
         return Ok(ServiceStatus {
             installed: true,
             running: true,
@@ -354,9 +422,7 @@ pub fn install_service_with_options(
         if !systemd_ok {
             // Headless Linux / container SSH sessions often lack a `systemd --user` D-Bus socket:
             // keep the unit file written and launch a detached host directly so Install A still succeeds.
-            if let Some(child) = spawn_detached_host(&active_host, &active_cf4, cf_home, &socket)? {
-                std::mem::forget(child);
-            }
+            spawn_detached_host(&active_host, &active_cf4, cf_home, &socket)?.detach();
         }
         if systemd_ok && mode == MachineRunMode::Boot {
             if let Some(user) = env.text("USER") {
@@ -388,9 +454,7 @@ pub fn install_service_with_options(
                 }
                 let ran = Program::new("schtasks").args(["/Run", "/TN", WINDOWS_SERVICE_NAME]).output();
                 if !ran.is_ok_and(|out| out.success()) {
-                    if let Some(child) = spawn_detached_host(&active_host, &active_cf4, cf_home, &socket)? {
-                        std::mem::forget(child);
-                    }
+                    spawn_detached_host(&active_host, &active_cf4, cf_home, &socket)?.detach();
                 }
             }
             MachineRunMode::Boot => {
@@ -562,6 +626,129 @@ pub fn verify_activation_hello(
     Ok(())
 }
 
+#[derive(Debug, Default)]
+struct PriorHostInfo {
+    boot_id: Option<String>,
+    version: Option<String>,
+}
+
+enum StopError {
+    Timeout(String),
+    Indeterminate(String),
+}
+
+enum SpawnedHost {
+    Child(std::process::Child),
+    #[cfg(windows)]
+    WmiPid(u32),
+}
+
+impl SpawnedHost {
+    fn pid(&self) -> u32 {
+        match self {
+            Self::Child(child) => child.id(),
+            #[cfg(windows)]
+            Self::WmiPid(pid) => *pid,
+        }
+    }
+
+    fn check_exited(&mut self) -> Option<String> {
+        match self {
+            Self::Child(child) => match child.try_wait() {
+                Ok(Some(status)) => Some(format!("exited ({status})")),
+                Ok(None) => None,
+                Err(err) => Some(format!("process state unknown ({err})")),
+            },
+            #[cfg(windows)]
+            Self::WmiPid(pid) => windows_pid_exit_reason(*pid),
+        }
+    }
+
+    fn terminate_and_confirm_dead(&mut self) -> bool {
+        match self {
+            Self::Child(child) => {
+                #[cfg(unix)]
+                if matches!(child.try_wait(), Ok(None)) {
+                    if let Ok(raw_pid) = i32::try_from(child.id()) {
+                        if let Some(pgid) = rustix::process::Pid::from_raw(raw_pid) {
+                            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+                        }
+                    }
+                }
+                let _ = child.kill();
+                child.wait().is_ok()
+            }
+            #[cfg(windows)]
+            Self::WmiPid(pid) => windows_terminate_and_confirm_dead(*pid),
+        }
+    }
+
+    fn detach(self) {
+        match self {
+            Self::Child(child) => std::mem::forget(child),
+            #[cfg(windows)]
+            Self::WmiPid(_) => {}
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_pid_exit_reason(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    const STILL_ACTIVE: u32 = 259;
+
+    // SAFETY: Win32 handle is validated non-null and always closed via `CloseHandle`.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            let err = GetLastError();
+            return if err == ERROR_INVALID_PARAMETER {
+                Some("exited".to_owned())
+            } else {
+                Some(format!("process state unknown (Win32 error {err})"))
+            };
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        let err = GetLastError();
+        let _ = CloseHandle(handle);
+        if ok == 0 {
+            Some(format!("process state unknown (Win32 error {err})"))
+        } else if code == STILL_ACTIVE {
+            None
+        } else {
+            Some(format!("exited (code {code})"))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_terminate_and_confirm_dead(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    };
+
+    const STILL_ACTIVE: u32 = 259;
+
+    // SAFETY: Win32 handle is validated non-null and always closed via `CloseHandle`.
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_INVALID_PARAMETER;
+        }
+        let _ = TerminateProcess(handle, 1);
+        let waited = WaitForSingleObject(handle, 2_000);
+        let mut code: u32 = STILL_ACTIVE;
+        let got_code = GetExitCodeProcess(handle, &mut code) != 0;
+        let _ = CloseHandle(handle);
+        waited == WAIT_OBJECT_0 || (got_code && code != STILL_ACTIVE)
+    }
+}
+
 /// Atomically switches `cf_home/current` to `from_dir`, starts the new `cf-host`, verifies
 /// `Hello` matches `expected_version` (and rotated `boot_id` when a prior host was running)
 /// within `health_timeout`, and automatically rolls back to the previous release on any
@@ -596,10 +783,11 @@ pub async fn stage_activate(
     let socket = cf_home.join("host.sock");
 
     // Politely stop any currently running host first. Abort before mutating the active
-    // release pointer if the old host refuses to stop within `health_timeout`.
-    let prior_boot_id = match stop_host_if_running(&socket, health_timeout).await {
-        Ok(boot_id) => boot_id,
-        Err(why) => return Err(ServiceError::StopTimeout { timeout: health_timeout, why }),
+    // release pointer if the old host refuses to stop or the endpoint state is indeterminate.
+    let prior_host = match stop_host_if_running(&socket, health_timeout).await {
+        Ok(info) => info,
+        Err(StopError::Timeout(why)) => return Err(ServiceError::StopTimeout { timeout: health_timeout, why }),
+        Err(StopError::Indeterminate(why)) => return Err(ServiceError::StopFailed { why }),
     };
 
     // Every step after stopping the old host must trigger recovery on error.
@@ -608,7 +796,10 @@ pub async fn stage_activate(
             cf_home,
             &socket,
             previous.as_deref(),
+            expected_version,
+            &prior_host,
             None,
+            &[],
             health_timeout,
             format!("failed to update active release pointer to {}: {err}", from_dir.display()),
         )
@@ -616,13 +807,16 @@ pub async fn stage_activate(
     }
 
     let mut candidate = match spawn_detached_host(&new_host, &new_cf4, cf_home, &socket) {
-        Ok(child) => child,
+        Ok(proc) => proc,
         Err(err) => {
             return Err(recover_after_stop(
                 cf_home,
                 &socket,
                 previous.as_deref(),
+                expected_version,
+                &prior_host,
                 None,
+                &[],
                 health_timeout,
                 format!("failed to start candidate host {}: {err}", new_host.display()),
             )
@@ -630,12 +824,11 @@ pub async fn stage_activate(
         }
     };
 
-    match wait_for_hello(&socket, expected_version, prior_boot_id.as_deref(), &mut candidate, health_timeout).await {
+    match wait_for_hello(&socket, expected_version, prior_host.boot_id.as_deref(), &mut candidate, health_timeout).await
+    {
         Ok(info) => {
             // Detach handle cleanly: candidate is now the live host.
-            if let Some(child) = candidate {
-                std::mem::forget(child);
-            }
+            candidate.detach();
             Ok(ActivationOutcome {
                 active_release: from_dir.to_path_buf(),
                 previous_release: previous,
@@ -643,37 +836,52 @@ pub async fn stage_activate(
                 host_version: info.host_version,
             })
         }
-        Err(why) => {
-            Err(recover_after_stop(cf_home, &socket, previous.as_deref(), candidate, health_timeout, why).await)
-        }
+        Err(failure) => Err(recover_after_stop(
+            cf_home,
+            &socket,
+            previous.as_deref(),
+            expected_version,
+            &prior_host,
+            Some(candidate),
+            &failure.observed_boot_ids,
+            health_timeout,
+            failure.why,
+        )
+        .await),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn recover_after_stop(
     cf_home: &Path,
     socket: &Path,
     previous: Option<&Path>,
-    mut candidate: Option<std::process::Child>,
+    failed_candidate_version: &str,
+    prior_host: &PriorHostInfo,
+    mut candidate: Option<SpawnedHost>,
+    observed_candidate_boot_ids: &[String],
     timeout: Duration,
     why: String,
 ) -> ServiceError {
-    if let Some(child) = candidate.as_mut() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+    let candidate_pid = candidate.as_ref().map(SpawnedHost::pid);
+    let candidate_still_alive = match candidate.as_mut() {
+        Some(proc) => !proc.terminate_and_confirm_dead(),
+        None => false,
+    };
 
     // Restore `current` before stopping any stray candidate so an external OS supervisor
-    // cannot respawn the failed candidate during rollback.
-    let ptr_restore = previous.map(|prev| {
-        if let Err(ptr_err) = set_current_release(cf_home, prev) {
-            if !current_release_points_to(cf_home, prev) {
-                return Err(format!("failed to restore active release pointer to {}: {ptr_err}", prev.display()));
-            }
-        }
-        Ok(())
+    // cannot respawn the failed candidate during rollback. Always verify the actual link/junction
+    // target equals `prev` rather than trusting `current.txt` alone.
+    let ptr_restore = previous.map(|prev| match set_current_release(cf_home, prev) {
+        Ok(()) => verify_current_release_target(cf_home, prev),
+        Err(ptr_err) => verify_current_release_target(cf_home, prev).map_err(|verify_err| {
+            format!("failed to restore active release pointer to {}: {ptr_err} ({verify_err})", prev.display())
+        }),
     });
 
-    let stray_stop = stop_host_if_running(socket, timeout).await;
+    let stray_stop = stop_host_if_running(socket, timeout).await.map_err(|err| match err {
+        StopError::Timeout(msg) | StopError::Indeterminate(msg) => msg,
+    });
 
     let Some(prev) = previous else {
         let detail = match stray_stop {
@@ -695,6 +903,14 @@ async fn recover_after_stop(
         };
     }
 
+    if candidate_still_alive {
+        return ServiceError::RollbackPointerOnly {
+            timeout,
+            why,
+            restore_why: "failed candidate host process could not be confirmed terminated".to_owned(),
+        };
+    }
+
     let (prev_host, prev_cf4) = release_binaries(prev);
     if !prev_host.is_file() {
         return ServiceError::RollbackPointerOnly {
@@ -704,8 +920,8 @@ async fn recover_after_stop(
         };
     }
 
-    let mut prev_child = match spawn_detached_host(&prev_host, &prev_cf4, cf_home, socket) {
-        Ok(child) => child,
+    let mut prev_proc = match spawn_detached_host(&prev_host, &prev_cf4, cf_home, socket) {
+        Ok(proc) => proc,
         Err(err) => {
             return ServiceError::RollbackPointerOnly {
                 timeout,
@@ -715,58 +931,145 @@ async fn recover_after_stop(
         }
     };
 
-    match wait_for_previous_host_serving(socket, &mut prev_child, timeout).await {
+    let expect = RollbackExpectation {
+        prev_pid: prev_proc.pid(),
+        failed_candidate_version,
+        prior_version: prior_host.version.as_deref(),
+        candidate_pid,
+        candidate_still_alive,
+        observed_candidate_boot_ids,
+    };
+
+    match wait_for_previous_host_serving(socket, &mut prev_proc, &expect, timeout).await {
         Ok(()) => {
-            if let Some(child) = prev_child {
-                std::mem::forget(child);
-            }
+            prev_proc.detach();
             ServiceError::RolledBack { timeout, why }
         }
         Err(restore_why) => {
-            if let Some(child) = prev_child.as_mut() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+            let _ = prev_proc.terminate_and_confirm_dead();
             ServiceError::RollbackPointerOnly { timeout, why, restore_why }
         }
     }
 }
 
-fn current_release_points_to(cf_home: &Path, expected: &Path) -> bool {
-    if read_current_release(cf_home).as_deref() != Some(expected) {
-        return false;
-    }
+/// Whether a connect `io::Error` proves no host is listening on the IPC endpoint.
+/// Indeterminate errors (such as Unix `SUN_LEN` / `InvalidInput`, `PermissionDenied`,
+/// `ENAMETOOLONG`, or Windows `ERROR_PIPE_BUSY` / `ERROR_ACCESS_DENIED`) return `false`
+/// so activation fails closed instead of assuming the previous host stopped.
+fn is_confirmed_endpoint_absent(err: &io::Error) -> bool {
     #[cfg(windows)]
     {
-        cf_home.join("current").exists()
+        const ERROR_FILE_NOT_FOUND: i32 = 2;
+        matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused)
+            || err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND)
     }
     #[cfg(not(windows))]
     {
-        true
+        matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused)
     }
 }
 
-async fn stop_host_if_running(socket: &Path, timeout: Duration) -> Result<Option<String>, String> {
+/// Whether a connect `io::Error` indicates a transiently busy endpoint worth retrying until
+/// timeout (rather than an immediate indeterminate failure).
+fn is_transient_endpoint_busy(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        const ERROR_SEM_TIMEOUT: i32 = 121;
+        const ERROR_PIPE_BUSY: i32 = 231;
+        matches!(err.raw_os_error(), Some(ERROR_PIPE_BUSY | ERROR_SEM_TIMEOUT))
+            || matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
+    }
+    #[cfg(not(windows))]
+    {
+        matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
+    }
+}
+
+/// Checks whether `socket` is confirmed absent (`Ok(true)`), still active/busy (`Ok(false)`),
+/// or indeterminate due to an unexpected I/O error (`Err`).
+fn endpoint_confirmed_absent(socket: &Path) -> Result<bool, io::Error> {
+    #[cfg(unix)]
+    {
+        match std::os::unix::net::UnixStream::connect(socket) {
+            Ok(_) => Ok(false),
+            Err(err) if is_confirmed_endpoint_absent(&err) => Ok(true),
+            Err(err) if is_transient_endpoint_busy(&err) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_FILE_NOT_FOUND, ERROR_SEM_TIMEOUT};
+        use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+
+        let wide: Vec<u16> = crate::wire::pipe_name(socket).encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call.
+        if unsafe { WaitNamedPipeW(wide.as_ptr(), 100) != 0 } {
+            return Ok(false);
+        }
+        // SAFETY: `GetLastError` reads thread-local last error set by `WaitNamedPipeW`.
+        let code = unsafe { GetLastError() };
+        if code == ERROR_FILE_NOT_FOUND {
+            Ok(true)
+        } else if code == ERROR_SEM_TIMEOUT {
+            Ok(false)
+        } else {
+            let err = io::Error::from_raw_os_error(code as i32);
+            if is_transient_endpoint_busy(&err) {
+                Ok(false)
+            } else {
+                Err(err)
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Ok(!socket.exists())
+    }
+}
+
+async fn stop_host_if_running(socket: &Path, timeout: Duration) -> Result<PriorHostInfo, StopError> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut prior_boot_id = None;
+    let mut prior = PriorHostInfo::default();
     let mut shutdown_sent = false;
 
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            if !probe_host_running(socket) {
-                return Ok(prior_boot_id);
-            }
-            return Err(format!("existing host on {} is still serving after {timeout:?}", socket.display()));
+            return match endpoint_confirmed_absent(socket) {
+                Ok(true) => Ok(prior),
+                Ok(false) => Err(StopError::Timeout(format!(
+                    "existing host on {} is still serving after {timeout:?}",
+                    socket.display()
+                ))),
+                Err(err) => Err(StopError::Indeterminate(format!(
+                    "cannot determine whether existing host on {} is stopped: {err}",
+                    socket.display()
+                ))),
+            };
         }
 
         let probe_wait = remaining.min(Duration::from_secs(2));
         match tokio::time::timeout(probe_wait, HostClient::connect_any(socket, "stage-activate-stop")).await {
-            Ok(Err(ClientError::Io(_))) => return Ok(prior_boot_id),
+            Ok(Err(ClientError::Io(io_err))) => {
+                if is_confirmed_endpoint_absent(&io_err) {
+                    return Ok(prior);
+                }
+                if !is_transient_endpoint_busy(&io_err) {
+                    return Err(StopError::Indeterminate(format!(
+                        "cannot determine whether existing host on {} is stopped: {io_err}",
+                        socket.display()
+                    )));
+                }
+            }
             Ok(Ok((client, hello))) => {
-                if prior_boot_id.is_none() {
-                    prior_boot_id =
-                        HostHelloInfo::from_response(&hello).map(|info| info.boot_id).filter(|id| !id.is_empty());
+                if let Some(info) = HostHelloInfo::from_response(&hello) {
+                    if prior.boot_id.is_none() && !info.boot_id.is_empty() {
+                        prior.boot_id = Some(info.boot_id);
+                    }
+                    if prior.version.is_none() && !info.host_version.is_empty() {
+                        prior.version = Some(info.host_version);
+                    }
                 }
                 if !shutdown_sent {
                     shutdown_sent = true;
@@ -788,10 +1091,17 @@ async fn stop_host_if_running(socket: &Path, timeout: Duration) -> Result<Option
 
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            if !probe_host_running(socket) {
-                return Ok(prior_boot_id);
-            }
-            return Err(format!("existing host on {} is still serving after {timeout:?}", socket.display()));
+            return match endpoint_confirmed_absent(socket) {
+                Ok(true) => Ok(prior),
+                Ok(false) => Err(StopError::Timeout(format!(
+                    "existing host on {} is still serving after {timeout:?}",
+                    socket.display()
+                ))),
+                Err(err) => Err(StopError::Indeterminate(format!(
+                    "cannot determine whether existing host on {} is stopped: {err}",
+                    socket.display()
+                ))),
+            };
         }
         tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
     }
@@ -806,7 +1116,7 @@ fn spawn_detached_host(
     cf4_bin: &Path,
     cf_home: &Path,
     socket: &Path,
-) -> Result<Option<std::process::Child>, ServiceError> {
+) -> Result<SpawnedHost, ServiceError> {
     let stderr_path = crate::log::host_stderr_path(cf_home);
     let stderr_stdio = crate::log::open_private_log(&stderr_path)
         .map(std::process::Stdio::from)
@@ -828,16 +1138,16 @@ fn spawn_detached_host(
     {
         use std::os::unix::process::CommandExt as _;
         cmd.process_group(0);
-        cmd.spawn().map(Some).map_err(ServiceError::Io)
+        cmd.spawn().map(SpawnedHost::Child).map_err(ServiceError::Io)
     }
     #[cfg(windows)]
     {
         // Prefer WMI `Win32_Process::Create`: on Windows OpenSSH, direct `CreateProcess`
         // inherits sshd's pipe handles (causing the SSH command to hang until the host exits)
         // and can remain bound to sshd's Job Object. WMI spawns cleanly via WmiPrvSE with zero
-        // inherited handles and outside any SSH Job Object.
-        if spawn_windows_wmi_host(host_bin, cf4_bin, cf_home, socket).is_ok() {
-            return Ok(None);
+        // inherited handles and outside any SSH Job Object while returning the spawned PID.
+        if let Ok(pid) = spawn_windows_wmi_host(host_bin, cf4_bin, cf_home, socket) {
+            return Ok(SpawnedHost::WmiPid(pid));
         }
         use std::os::windows::process::CommandExt as _;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -845,12 +1155,12 @@ fn spawn_detached_host(
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW);
-        cmd.spawn().map(Some).map_err(ServiceError::Io)
+        cmd.spawn().map(SpawnedHost::Child).map_err(ServiceError::Io)
     }
 }
 
 #[cfg(windows)]
-fn spawn_windows_wmi_host(host_bin: &Path, cf4_bin: &Path, cf_home: &Path, socket: &Path) -> Result<(), ServiceError> {
+fn spawn_windows_wmi_host(host_bin: &Path, cf4_bin: &Path, cf_home: &Path, socket: &Path) -> Result<u32, ServiceError> {
     let mut line =
         format!("\"{}\" --home \"{}\" --socket \"{}\"", host_bin.display(), cf_home.display(), socket.display());
     if cf4_bin.is_file() {
@@ -858,7 +1168,8 @@ fn spawn_windows_wmi_host(host_bin: &Path, cf4_bin: &Path, cf_home: &Path, socke
     }
     let ps_cmd = format!(
         "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = '{}' }}; \
-         if ($r.ReturnValue -ne 0) {{ Write-Error ('WMI ReturnValue ' + $r.ReturnValue); exit 1 }}",
+         if ($r.ReturnValue -ne 0) {{ Write-Error ('WMI ReturnValue ' + $r.ReturnValue); exit 1 }}; \
+         Write-Output $r.ProcessId",
         line.replace('\'', "''")
     );
     let out =
@@ -869,26 +1180,41 @@ fn spawn_windows_wmi_host(host_bin: &Path, cf4_bin: &Path, cf_home: &Path, socke
             detail: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
         });
     }
-    Ok(())
+    let pid_text = String::from_utf8_lossy(&out.stdout);
+    let pid =
+        pid_text.lines().rev().find_map(|line| line.trim().parse::<u32>().ok()).filter(|&pid| pid != 0).ok_or_else(
+            || ServiceError::Command {
+                cmd: "Win32_Process::Create".into(),
+                detail: format!("WMI did not return a valid ProcessId: {:?}", pid_text.trim()),
+            },
+        )?;
+    Ok(pid)
+}
+
+struct CandidateHealthFailure {
+    why: String,
+    observed_boot_ids: Vec<String>,
 }
 
 async fn wait_for_hello(
     socket: &Path,
     expected_version: &str,
     prior_boot_id: Option<&str>,
-    candidate: &mut Option<std::process::Child>,
+    candidate: &mut SpawnedHost,
     timeout: Duration,
-) -> Result<HostHelloInfo, String> {
+) -> Result<HostHelloInfo, CandidateHealthFailure> {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut last_probe_err = "timed out waiting for host Hello".to_owned();
     let mut child_exit = None;
+    let mut observed_boot_ids = Vec::new();
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Err(match child_exit {
-                Some(status) => format!("candidate host exited ({status}); {last_probe_err}"),
+            let why = match child_exit {
+                Some(exited) => format!("candidate host {exited}; {last_probe_err}"),
                 None => last_probe_err,
-            });
+            };
+            return Err(CandidateHealthFailure { why, observed_boot_ids });
         }
         let probe_wait = remaining.min(Duration::from_secs(2));
         match tokio::time::timeout(probe_wait, HostClient::connect(socket, "stage-activate-probe")).await {
@@ -897,7 +1223,15 @@ async fn wait_for_hello(
                 match HostHelloInfo::from_response(&hello) {
                     Some(info) => match verify_activation_hello(&info, expected_version, prior_boot_id) {
                         Ok(()) => return Ok(info),
-                        Err(why) => last_probe_err = why,
+                        Err(why) => {
+                            if !info.boot_id.trim().is_empty()
+                                && prior_boot_id != Some(info.boot_id.as_str())
+                                && !observed_boot_ids.contains(&info.boot_id)
+                            {
+                                observed_boot_ids.push(info.boot_id);
+                            }
+                            last_probe_err = why;
+                        }
                     },
                     None => last_probe_err = format!("unexpected hello reply: {hello:?}"),
                 }
@@ -910,55 +1244,106 @@ async fn wait_for_hello(
             }
         }
         if child_exit.is_none() {
-            if let Some(child) = candidate.as_mut() {
-                if let Ok(Some(status)) = child.try_wait() {
-                    child_exit = Some(status);
-                }
-            }
+            child_exit = candidate.check_exited();
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Err(match child_exit {
-                Some(status) => format!("candidate host exited ({status}); {last_probe_err}"),
+            let why = match child_exit {
+                Some(exited) => format!("candidate host {exited}; {last_probe_err}"),
                 None => last_probe_err,
-            });
+            };
+            return Err(CandidateHealthFailure { why, observed_boot_ids });
         }
         tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
     }
 }
 
-fn previous_host_reply_is_serving(reply: &HostResponse) -> bool {
+struct RollbackExpectation<'a> {
+    prev_pid: u32,
+    failed_candidate_version: &'a str,
+    prior_version: Option<&'a str>,
+    candidate_pid: Option<u32>,
+    candidate_still_alive: bool,
+    observed_candidate_boot_ids: &'a [String],
+}
+
+fn verify_rollback_reply(reply: &HostResponse, expect: &RollbackExpectation<'_>) -> Result<(), String> {
+    if expect.candidate_still_alive {
+        return Err("failed candidate process is still alive; cannot confirm previous host recovery".to_owned());
+    }
     match reply {
-        HostResponse::Hello { .. } => true,
-        HostResponse::Error { code, .. } => code == HostErrorCode::ProtocolMismatch.as_str(),
-        _ => false,
+        HostResponse::Hello { .. } => {
+            let Some(info) = HostHelloInfo::from_response(reply) else {
+                return Err(format!("unexpected rollback hello reply: {reply:?}"));
+            };
+            if info.host_pid != expect.prev_pid {
+                return Err(format!(
+                    "rollback probe answered by pid {} instead of spawned previous host pid {}",
+                    info.host_pid, expect.prev_pid
+                ));
+            }
+            if expect.candidate_pid.is_some_and(|cid| info.host_pid == cid) {
+                return Err(format!("rollback probe answered by failed candidate pid {}", info.host_pid));
+            }
+            if info.host_version == expect.failed_candidate_version {
+                return Err(format!("rollback probe reported failed candidate version {:?}", info.host_version));
+            }
+            if let Some(prior_ver) = expect.prior_version {
+                if info.host_version != prior_ver {
+                    return Err(format!(
+                        "rollback probe reported version {:?}, expected previous version {:?}",
+                        info.host_version, prior_ver
+                    ));
+                }
+            }
+            if info.boot_id.trim().is_empty() {
+                return Err("rollback probe reported empty boot_id".to_owned());
+            }
+            if expect.observed_candidate_boot_ids.iter().any(|b| b == &info.boot_id) {
+                return Err(format!("rollback probe reported failed candidate boot_id {:?}", info.boot_id));
+            }
+            Ok(())
+        }
+        HostResponse::Error { code, .. } if code == HostErrorCode::ProtocolMismatch.as_str() => {
+            if expect.prior_version.is_some() {
+                return Err(
+                    "rollback probe returned protocol-mismatch, but previous host previously spoke a compatible protocol"
+                        .to_owned(),
+                );
+            }
+            Ok(())
+        }
+        other => Err(format!("unexpected rollback probe reply: {other:?}")),
     }
 }
 
 async fn wait_for_previous_host_serving(
     socket: &Path,
-    prev_child: &mut Option<std::process::Child>,
+    prev_proc: &mut SpawnedHost,
+    expect: &RollbackExpectation<'_>,
     timeout: Duration,
 ) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut last_probe_err = "timed out waiting for previous host to answer".to_owned();
-    let mut child_exit = None;
     loop {
+        if let Some(exited) = prev_proc.check_exited() {
+            return Err(format!("previous host {exited} without serving ({last_probe_err})"));
+        }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Err(match child_exit {
-                Some(status) => format!("previous host exited ({status}); {last_probe_err}"),
-                None => last_probe_err,
-            });
+            return Err(last_probe_err);
         }
         let probe_wait = remaining.min(Duration::from_secs(2));
         match tokio::time::timeout(probe_wait, HostClient::connect_any(socket, "stage-activate-rollback-probe")).await {
             Ok(Ok((client, reply))) => {
                 drop(client);
-                if previous_host_reply_is_serving(&reply) {
-                    return Ok(());
+                if let Some(exited) = prev_proc.check_exited() {
+                    return Err(format!("previous host {exited} while probing rollback socket"));
                 }
-                last_probe_err = format!("unexpected rollback probe reply: {reply:?}");
+                match verify_rollback_reply(&reply, expect) {
+                    Ok(()) => return Ok(()),
+                    Err(why) => last_probe_err = why,
+                }
             }
             Ok(Err(err)) => {
                 last_probe_err = err.to_string();
@@ -967,19 +1352,12 @@ async fn wait_for_previous_host_serving(
                 last_probe_err = "timed out waiting for previous host to answer".to_owned();
             }
         }
-        if child_exit.is_none() {
-            if let Some(child) = prev_child.as_mut() {
-                if let Ok(Some(status)) = child.try_wait() {
-                    child_exit = Some(status);
-                }
-            }
+        if let Some(exited) = prev_proc.check_exited() {
+            return Err(format!("previous host {exited} without serving ({last_probe_err})"));
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Err(match child_exit {
-                Some(status) => format!("previous host exited ({status}); {last_probe_err}"),
-                None => last_probe_err,
-            });
+            return Err(last_probe_err);
         }
         tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
     }
@@ -1130,10 +1508,7 @@ mod tests {
     #[cfg(unix)]
     async fn start_mock_host(release_dir: &Path, cf_home: &Path, socket: &Path) -> Option<HostHelloInfo> {
         let (host_bin, cf4_bin) = release_binaries(release_dir);
-        let child = spawn_detached_host(&host_bin, &cf4_bin, cf_home, socket).unwrap();
-        if let Some(c) = child {
-            std::mem::forget(c);
-        }
+        spawn_detached_host(&host_bin, &cf4_bin, cf_home, socket).unwrap().detach();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
             if let Ok((client, reply)) = HostClient::connect_any(socket, "test-start-mock").await {
@@ -1553,6 +1928,274 @@ mod tests {
         let live = HostHelloInfo::from_response(&reply).unwrap();
         assert_eq!(live.host_version, "4.0.0-new");
         assert_eq!(live.boot_id, outcome.boot_id);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage_activate_never_claims_rolled_back_when_previous_exits_and_late_candidate_binds_socket() {
+        // Subcase 1: Old host stops cleanly; both candidate and restored prev exit 1; 120ms after
+        // `current` returns to `prev`, a late bad candidate binds the socket. Must NEVER claim RolledBack.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let guard = MockHostGuard::new(tmp.path());
+            let cf_home = tmp.path().join("h");
+            let socket = cf_home.join("host.sock");
+            let prev_dir = cf_home.join("r/prev");
+            let bad_dir = cf_home.join("r/bad");
+            let late_dir = cf_home.join("r/late");
+
+            write_mock_host(&prev_dir, "4.0.0-prev", "auto", "hello", guard.pidfile());
+            write_mock_host(&late_dir, "4.0.0-new", "auto", "hello", guard.pidfile());
+            set_current_release(&cf_home, &prev_dir).unwrap();
+            let _before = start_mock_host(&prev_dir, &cf_home, &socket).await.expect("prev hello");
+
+            // Now simulate both prev and bad executables failing with exit 1 on restart.
+            write_exec(&prev_dir.join("cf-host"), "#!/bin/sh\nexit 1\n");
+            write_exec(&bad_dir.join("cf-host"), "#!/bin/sh\nexit 1\n");
+            write_dummy_cf4(&bad_dir);
+
+            let watch_home = cf_home.clone();
+            let watch_prev = prev_dir.clone();
+            let watch_bad = bad_dir.clone();
+            let watch_late = late_dir.clone();
+            let watch_sock = socket.clone();
+            let late_task = tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                let mut saw_bad = false;
+                while tokio::time::Instant::now() < deadline {
+                    let cur = read_current_release(&watch_home);
+                    if cur.as_deref() == Some(watch_bad.as_path()) {
+                        saw_bad = true;
+                    } else if saw_bad && cur.as_deref() == Some(watch_prev.as_path()) {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        let (host_bin, cf4_bin) = release_binaries(&watch_late);
+                        if let Ok(proc) = spawn_detached_host(&host_bin, &cf4_bin, &watch_home, &watch_sock) {
+                            proc.detach();
+                        }
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+
+            let err = stage_activate(&cf_home, &bad_dir, "4.0.0-new", Duration::from_millis(600)).await.unwrap_err();
+            late_task.abort();
+            assert!(
+                matches!(err, ServiceError::RollbackPointerOnly { .. }),
+                "exited previous host + late candidate on socket must report RollbackPointerOnly: {err:?}"
+            );
+            assert_eq!(read_current_release(&cf_home).as_deref(), Some(prev_dir.as_path()));
+        }
+
+        // Subcase 2: Previous host stays alive (`sleep 10`, never binds socket), while a separate
+        // late process (different PID) binds the socket spoofing `4.0.0-prev`. PID check must reject it.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let guard = MockHostGuard::new(tmp.path());
+            let cf_home = tmp.path().join("h");
+            let socket = cf_home.join("host.sock");
+            let prev_dir = cf_home.join("r/prev");
+            let bad_dir = cf_home.join("r/bad");
+            let spoof_dir = cf_home.join("r/spoof");
+
+            write_exec(&prev_dir.join("cf-host"), "#!/bin/sh\nexec sleep 10\n");
+            write_dummy_cf4(&prev_dir);
+            set_current_release(&cf_home, &prev_dir).unwrap();
+
+            write_exec(&bad_dir.join("cf-host"), "#!/bin/sh\nexit 1\n");
+            write_dummy_cf4(&bad_dir);
+            write_mock_host(&spoof_dir, "4.0.0-prev", "auto", "hello", guard.pidfile());
+
+            let watch_home = cf_home.clone();
+            let watch_prev = prev_dir.clone();
+            let watch_bad = bad_dir.clone();
+            let watch_spoof = spoof_dir.clone();
+            let watch_sock = socket.clone();
+            let spoof_task = tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                let mut saw_bad = false;
+                while tokio::time::Instant::now() < deadline {
+                    let cur = read_current_release(&watch_home);
+                    if cur.as_deref() == Some(watch_bad.as_path()) {
+                        saw_bad = true;
+                    } else if saw_bad && cur.as_deref() == Some(watch_prev.as_path()) {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        let (host_bin, cf4_bin) = release_binaries(&watch_spoof);
+                        if let Ok(proc) = spawn_detached_host(&host_bin, &cf4_bin, &watch_home, &watch_sock) {
+                            proc.detach();
+                        }
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+
+            let err = stage_activate(&cf_home, &bad_dir, "4.0.0-new", Duration::from_millis(500)).await.unwrap_err();
+            spoof_task.abort();
+            assert!(
+                matches!(err, ServiceError::RollbackPointerOnly { .. }),
+                "different-PID host on rollback socket must report RollbackPointerOnly: {err:?}"
+            );
+            assert!(err.to_string().contains("instead of spawned previous host pid"), "{err}");
+        }
+    }
+
+    #[test]
+    fn verify_rollback_reply_enforces_process_version_boot_and_protocol_rules() {
+        use cf_proto::{MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
+
+        let make_hello = |pid: u32, version: &str, boot_id: &str| HostResponse::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            min_protocol: MIN_PROTOCOL_VERSION,
+            max_protocol: PROTOCOL_VERSION,
+            host_id: "h1".into(),
+            boot_id: boot_id.into(),
+            host_version: version.into(),
+            host_pid: pid,
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            hostname: "box".into(),
+            home_dir: String::new(),
+            path_sep: "/".into(),
+            capabilities: Vec::new(),
+            max_frame_bytes: 1_048_576,
+        };
+        let proto_mismatch = HostResponse::Error {
+            code: HostErrorCode::ProtocolMismatch.as_str().to_owned(),
+            message: "expected protocol 25, got 26".into(),
+        };
+        let observed_boots = vec!["boot-candidate".to_owned()];
+        let base = RollbackExpectation {
+            prev_pid: 200,
+            failed_candidate_version: "4.0.0-new",
+            prior_version: Some("4.0.0-prev"),
+            candidate_pid: Some(100),
+            candidate_still_alive: false,
+            observed_candidate_boot_ids: &observed_boots,
+        };
+
+        // Matching spawned PID, prior version, fresh boot ID -> accepted.
+        assert!(verify_rollback_reply(&make_hello(200, "4.0.0-prev", "boot-restored"), &base).is_ok());
+
+        // Candidate still alive -> rejects both Hello and protocol-mismatch.
+        let alive_cand = RollbackExpectation { candidate_still_alive: true, ..base };
+        assert!(verify_rollback_reply(&make_hello(200, "4.0.0-prev", "boot-restored"), &alive_cand).is_err());
+        assert!(
+            verify_rollback_reply(&proto_mismatch, &RollbackExpectation { prior_version: None, ..alive_cand }).is_err()
+        );
+
+        // Different PID -> rejected.
+        assert!(verify_rollback_reply(&make_hello(300, "4.0.0-prev", "boot-restored"), &base).is_err());
+
+        // Failed candidate version -> rejected even without prior_version.
+        let no_prior = RollbackExpectation { prior_version: None, ..base };
+        assert!(verify_rollback_reply(&make_hello(200, "4.0.0-new", "boot-restored"), &no_prior).is_err());
+
+        // Wrong version vs known prior_version -> rejected.
+        assert!(verify_rollback_reply(&make_hello(200, "4.0.0-other", "boot-restored"), &base).is_err());
+
+        // Candidate boot_id -> rejected.
+        assert!(verify_rollback_reply(&make_hello(200, "4.0.0-prev", "boot-candidate"), &base).is_err());
+
+        // protocol-mismatch rejected when prior host spoke compatible protocol; accepted when not.
+        assert!(verify_rollback_reply(&proto_mismatch, &base).is_err());
+        assert!(verify_rollback_reply(&proto_mismatch, &no_prior).is_ok());
+    }
+
+    #[test]
+    fn verify_pointer_and_link_targets_rejects_mismatched_junction_and_accepts_verbatim_paths() {
+        let prev = Path::new(r"C:\Users\dev\.consensflow4\releases\4.0.0-prev");
+        let cand = Path::new(r"C:\Users\dev\.consensflow4\releases\4.0.0-cand");
+
+        // Windows bug reproduction: current.txt updated to `prev`, but `current` junction still points at `cand`.
+        let err = verify_pointer_and_link_targets(Some(prev), Some(cand), prev, true).unwrap_err();
+        assert!(err.contains("current link/junction targets"), "{err}");
+
+        // Unreadable/missing junction (e.g. plain dir or broken state) must fail even if current.txt matches.
+        let err = verify_pointer_and_link_targets(Some(prev), None, prev, true).unwrap_err();
+        assert!(err.contains("missing or unreadable"), "{err}");
+
+        // Mismatched marker fails even if junction matches.
+        let err = verify_pointer_and_link_targets(Some(cand), Some(prev), prev, true).unwrap_err();
+        assert!(err.contains("active release pointer targets"), "{err}");
+
+        // Windows verbatim `\??\` / `\\?\` junction prefixes and case differences match cleanly.
+        let verbatim_nt = Path::new(r"\??\c:\users\dev\.consensflow4\releases\4.0.0-prev\");
+        let verbatim_dos = Path::new(r"\\?\C:\Users\dev\.consensflow4\releases\4.0.0-prev");
+        assert!(verify_pointer_and_link_targets(Some(prev), Some(verbatim_nt), prev, true).is_ok());
+        assert!(verify_pointer_and_link_targets(Some(prev), Some(verbatim_dos), prev, true).is_ok());
+
+        // Real filesystem check on Unix: plain directory or wrong symlink fails; matching symlink succeeds.
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join("h");
+            let p_prev = home.join("r/prev");
+            let p_cand = home.join("r/cand");
+            std::fs::create_dir_all(&p_prev).unwrap();
+            std::fs::create_dir_all(&p_cand).unwrap();
+
+            set_current_release(&home, &p_cand).unwrap();
+            assert!(verify_current_release_target(&home, &p_prev).is_err());
+
+            set_current_release(&home, &p_prev).unwrap();
+            assert!(verify_current_release_target(&home, &p_prev).is_ok());
+
+            std::fs::remove_file(home.join("current")).unwrap();
+            std::fs::create_dir_all(home.join("current")).unwrap();
+            assert!(verify_current_release_target(&home, &p_prev).is_err());
+        }
+    }
+
+    #[test]
+    fn is_confirmed_endpoint_absent_classifies_errors_conservatively() {
+        assert!(is_confirmed_endpoint_absent(&io::Error::new(io::ErrorKind::NotFound, "missing")));
+        assert!(is_confirmed_endpoint_absent(&io::Error::new(io::ErrorKind::ConnectionRefused, "refused")));
+
+        for kind in [
+            io::ErrorKind::InvalidInput,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::Other,
+        ] {
+            assert!(
+                !is_confirmed_endpoint_absent(&io::Error::new(kind, "indeterminate")),
+                "{kind:?} must never be treated as confirmed stopped"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage_activate_aborts_on_indeterminate_ipc_error_over_sun_len_without_mutating_pointer() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Construct a nested cf_home path whose `host.sock` exceeds Unix SUN_LEN (> 140 bytes).
+        let deep = tmp.path().join("a".repeat(45)).join("b".repeat(45)).join("c".repeat(45));
+        let socket = deep.join("host.sock");
+        assert!(socket.as_os_str().len() > 140, "expected path > SUN_LEN, got {}", socket.as_os_str().len());
+
+        let prev_dir = tmp.path().join("prev");
+        let new_dir = tmp.path().join("new");
+        let ran_marker = tmp.path().join("candidate-ran");
+        std::fs::create_dir_all(&prev_dir).unwrap();
+        set_current_release(&deep, &prev_dir).unwrap();
+
+        let marker_script = format!("#!/bin/sh\n: > {}\nexit 0\n", sh_quote(&ran_marker.to_string_lossy()));
+        write_exec(&new_dir.join("cf-host"), &marker_script);
+        write_dummy_cf4(&new_dir);
+
+        let err = stage_activate(&deep, &new_dir, "4.0.0-new", Duration::from_millis(500)).await.unwrap_err();
+        assert!(
+            matches!(err, ServiceError::StopFailed { .. }),
+            "indeterminate SUN_LEN IPC error must fail closed with StopFailed: {err:?}"
+        );
+        assert_eq!(
+            read_current_release(&deep).as_deref(),
+            Some(prev_dir.as_path()),
+            "current pointer must NOT mutate when endpoint stop check fails with indeterminate I/O error"
+        );
+        assert!(!ran_marker.exists(), "candidate must never spawn after indeterminate stop check failure");
     }
 
     #[test]
