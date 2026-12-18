@@ -44,7 +44,19 @@ import { foldsTo, peekPlacement } from "./layout";
 import { CounselColumn } from "./CounselColumn";
 import { MachineSwitcher } from "./MachineSwitcher";
 import { FoldButton, Icon, ICONS, Problem } from "./parts";
-import { AppSettingsDialog, BrowserAuthDialog, DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RemoveProjectDialog, RenameDialog, type SettingsSection, SpecsDialog, TeamInboxDialog } from "./ProjectDialogs";
+import {
+  AppSettingsDialog,
+  BrowserAuthDialog,
+  DescribeDialog,
+  NewProjectDialog,
+  ProjectMemoryDialog,
+  ProjectSettingsDialog,
+  RemoveProjectDialog,
+  RenameDialog,
+  type SettingsSection,
+  SpecsDialog,
+  TeamInboxDialog,
+} from "./ProjectDialogs";
 import { PROJECT_ACTS, type ProjectAct, useProjectActs } from "./projectActs";
 import { nextProjectAfterArchive, type ProjectGroups, projectGroup, projectSaid, projectsInFolder, projectsNamed, projectToShow, takesTasks } from "./projectForms";
 import { type Back, type ProjectAction, ProjectMenu } from "./ProjectMenu";
@@ -61,6 +73,7 @@ type WindowDialog =
   | { kind: "stack"; title: string; tasks: string[] }
   | { kind: "newProject" }
   | { kind: "specs" }
+  | { kind: "memory" }
   /**
    * The host's CF4 browser, opened for an agent's sign-in request: on the page it asked for
    * (`initialUrl`), and opened there by itself on the connection the request was pressed on
@@ -75,14 +88,15 @@ type WindowDialog =
   | { kind: "rename" | "describe" | "settings" | "remove"; slug: string; fromMenu: boolean };
 
 /**
- * Whether a dialog is about the project `slug` while it is the one shown: its stack, specs
- * and Team inbox, and what was opened for it by name. The window's own (machines, updates, a
+ * Whether a dialog is about the project `slug` while it is the one shown: its stack, specs,
+ * memory and Team inbox, and what was opened for it by name. The window's own (machines, updates, a
  * new project, the host's CF4 browser, the app's settings) are not.
  */
 function dialogOfProject(dialog: WindowDialog, slug: string): boolean {
   switch (dialog.kind) {
     case "stack":
     case "specs":
+    case "memory":
     case "teamInbox":
       return true;
     case "rename":
@@ -818,7 +832,7 @@ export function App({
             </g>
             <circle cx="16" cy="16" r="2.7" fill="#FFFFFF" />
           </svg>
-          ConsensFlow
+          <span className="brand-name">ConsensFlow</span>
         </span>
         {machines ? (
           <MachineSwitcher
@@ -853,7 +867,10 @@ export function App({
           Team inbox
         </button>
         <button type="button" className="quiet-button" disabled={!board} onClick={() => setDialog({ kind: "specs" })}>
-          Specs
+          Project specs
+        </button>
+        <button type="button" className="quiet-button" disabled={!board} onClick={() => setDialog({ kind: "memory" })}>
+          Project memory
         </button>
         <button type="button" className="quiet-button" disabled={!board || !project} onClick={() => project && setDialog({ kind: "settings", slug: project, fromMenu: false })}>
           Project settings
@@ -1305,6 +1322,17 @@ export function App({
           archived={Boolean(board.project.archived)}
           onChanged={refresh}
           onClose={() => setDialog(null)}
+        />
+      ) : null}
+      {board && dialog?.kind === "memory" ? (
+        <ProjectMemoryDialog
+          key={board.project.slug}
+          bridge={link}
+          projectSlug={board.project.slug}
+          projectName={board.project.name}
+          archived={Boolean(board.project.archived)}
+          change={board.change}
+          onClose={closeDialog}
         />
       ) : null}
       {dialog?.kind === "browser" ? (

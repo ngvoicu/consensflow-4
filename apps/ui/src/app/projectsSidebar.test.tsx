@@ -418,7 +418,7 @@ describe("acts under way, by project", () => {
     expect([bannerButton()?.textContent, bannerButton()?.disabled]).toEqual(["Resume", false]);
     // Something of it is open, and the keyboard is somewhere.
     await press(document.querySelector<HTMLElement>(".kanban .card"), false);
-    await press(all<HTMLButtonElement>(".command-bar button").find((one) => one.textContent === "Specs") ?? null, false);
+    await press(all<HTMLButtonElement>(".command-bar button").find((one) => one.textContent === "Project specs") ?? null, false);
     act(() => {
       card("common")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
     });
@@ -601,7 +601,7 @@ describe("archiving and restoring", () => {
     expect(document.querySelector("dialog")).toBeNull();
     const release = at.hold();
     await press(button("Archive shut"));
-    await press(all<HTMLButtonElement>(".command-bar button").find((one) => one.textContent === "Specs") ?? null, false);
+    await press(all<HTMLButtonElement>(".command-bar button").find((one) => one.textContent === "Project specs") ?? null, false);
     expect(document.querySelector("dialog")).not.toBeNull();
     await act(async () => release());
     await flush();
@@ -938,7 +938,7 @@ describe("Native Specs guard and archived Specs wiring in App", () => {
     };
 
     await mount(at);
-    const specsBtn = all<HTMLButtonElement>(".command-bar button").find((b) => b.textContent === "Specs")!;
+    const specsBtn = all<HTMLButtonElement>(".command-bar button").find((b) => b.textContent === "Project specs")!;
     await press(specsBtn, false);
     const dialog = document.querySelector<HTMLElement>("dialog")!;
     expect(dialog.querySelector(".ns-archived-banner")?.textContent).toContain("read-only");
