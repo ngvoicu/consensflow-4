@@ -592,13 +592,7 @@ pub async fn update_saved_machine(
         )
         .await
         .map_err(|e| e.to_string())?;
-        record_machine_seen(cf_home, &profile.id, &info);
-        Ok(UpdateHostOutcome {
-            machine_id: profile.id,
-            staged_dir: None,
-            activated_version: Some(info.host_version),
-            boot_id: Some(info.boot_id),
-        })
+        finalize_remote_activation(cf_home, &profile.id, &info, version, previous_boot_id.as_deref())
     } else {
         let staged_dir =
             stage_release_over_ssh(&profile.ssh_target, &probe, &source, version, pub_keys.as_deref(), ssh_opts)
@@ -611,6 +605,25 @@ pub async fn update_saved_machine(
             boot_id: None,
         })
     }
+}
+
+/// Verifies the reconnected remote host matches `expected_version` (and rotated `boot_id` when
+/// `previous_boot_id` was known) before recording the machine as seen and reporting success.
+fn finalize_remote_activation(
+    cf_home: &Path,
+    machine_id: &str,
+    info: &HostHelloInfo,
+    expected_version: &str,
+    previous_boot_id: Option<&str>,
+) -> Result<UpdateHostOutcome, String> {
+    cf_host::service::verify_activation_hello(info, expected_version, previous_boot_id)?;
+    record_machine_seen(cf_home, machine_id, info);
+    Ok(UpdateHostOutcome {
+        machine_id: machine_id.to_owned(),
+        staged_dir: None,
+        activated_version: Some(info.host_version.clone()),
+        boot_id: Some(info.boot_id.clone()),
+    })
 }
 
 /// Switches a saved remote machine between `User` and `Boot` background service modes (`RM-10`, `RM-14`).
@@ -1019,5 +1032,81 @@ mod tests {
             guard.dir.clone()
         };
         assert!(!dir_path.exists());
+    }
+
+    #[test]
+    fn finalize_remote_activation_rejects_wrong_version_and_unrotated_boot_id() {
+        let tmp = TempRoot::new();
+        let cf_home = tmp.path();
+        let profile = register_existing_machine(cf_home, "devbox", "dev@box", MachineRunMode::User, None, None)
+            .expect("register machine");
+        let make_hello = |version: &str, boot_id: &str| HostHelloInfo {
+            protocol_version: PROTOCOL_VERSION,
+            min_protocol: MIN_PROTOCOL_VERSION,
+            max_protocol: PROTOCOL_VERSION,
+            host_id: "host-1".into(),
+            boot_id: boot_id.into(),
+            host_version: version.into(),
+            host_pid: 99,
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            hostname: "devbox".into(),
+            home_dir: "/home/dev".into(),
+            path_sep: "/".into(),
+            capabilities: Vec::new(),
+            max_frame_bytes: 1_048_576,
+        };
+
+        // Wrong-version fresh boot without prior boot ID must fail and never record seen.
+        let wrong_no_prior = finalize_remote_activation(
+            cf_home,
+            &profile.id,
+            &make_hello("4.0.0-alpha.38", "boot-fresh"),
+            "4.0.0-alpha.39",
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            wrong_no_prior.contains("4.0.0-alpha.38") && wrong_no_prior.contains("4.0.0-alpha.39"),
+            "{wrong_no_prior}"
+        );
+        assert!(MachineRegistry::load(cf_home).unwrap().find(&profile.id).unwrap().last_seen_ms.is_none());
+
+        // Wrong-version fresh boot WITH rotated boot ID must also fail.
+        let wrong_with_prior = finalize_remote_activation(
+            cf_home,
+            &profile.id,
+            &make_hello("4.0.0-alpha.38", "boot-2"),
+            "4.0.0-alpha.39",
+            Some("boot-1"),
+        )
+        .unwrap_err();
+        assert!(wrong_with_prior.contains("4.0.0-alpha.38"), "{wrong_with_prior}");
+        assert!(MachineRegistry::load(cf_home).unwrap().find(&profile.id).unwrap().last_seen_ms.is_none());
+
+        // Matching version with unrotated boot ID must fail.
+        let unrotated = finalize_remote_activation(
+            cf_home,
+            &profile.id,
+            &make_hello("4.0.0-alpha.39", "boot-1"),
+            "4.0.0-alpha.39",
+            Some("boot-1"),
+        )
+        .unwrap_err();
+        assert!(unrotated.contains("did not rotate"), "{unrotated}");
+        assert!(MachineRegistry::load(cf_home).unwrap().find(&profile.id).unwrap().last_seen_ms.is_none());
+
+        // Matching version with rotated boot ID succeeds and records machine seen.
+        let ok = finalize_remote_activation(
+            cf_home,
+            &profile.id,
+            &make_hello("4.0.0-alpha.39", "boot-2"),
+            "4.0.0-alpha.39",
+            Some("boot-1"),
+        )
+        .unwrap();
+        assert_eq!(ok.activated_version.as_deref(), Some("4.0.0-alpha.39"));
+        assert_eq!(ok.boot_id.as_deref(), Some("boot-2"));
+        assert!(MachineRegistry::load(cf_home).unwrap().find(&profile.id).unwrap().last_seen_ms.is_some());
     }
 }

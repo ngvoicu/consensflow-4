@@ -546,15 +546,6 @@ impl DesktopService {
         svc
     }
 
-    pub fn with_lease_manager(leases: Arc<DesktopLeaseManager>) -> Self {
-        let svc = Self::with_adapter_and_controller(
-            Arc::new(agent_desktop::AgentDesktopEngine::new()),
-            Arc::new(DesktopLeaseController::with_manager(leases)),
-        );
-        svc.set_reconciler(default_desktop_reconciler());
-        svc
-    }
-
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn with_adapter(adapter: Arc<dyn Desktop>) -> Self {
         Self::with_adapter_and_controller(adapter, Arc::new(DesktopLeaseController::new()))
@@ -702,10 +693,6 @@ impl DesktopService {
         reason: &str,
     ) -> bool {
         self.controller.fence_member(member_id, task_id, reason).wait_sync(rt)
-    }
-
-    pub fn revoke_project_sync(&self, rt: Option<&tokio::runtime::Handle>, project_id: i64, reason: &str) -> bool {
-        self.controller.fence_project(project_id, reason).wait_sync(rt)
     }
 
     pub fn revoke_run_sync(
