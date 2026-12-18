@@ -196,6 +196,7 @@ if [ "${BUILD:-1}" != 0 ]; then
   t0=$(date +%s)
   export CF4_HOME_FOLDER="$HOME_FOLDER"
   (cd "$ROOT" && CARGO_TARGET_DIR="$BUILD_DIR" cargo build -q --release -p cf-host -p cf4 --bin cf-host --bin cf4)
+  sh "$ROOT/scripts/build-agent-desktop.sh" --arch "$ARCH" --out "$BUILD_DIR/release/agent-desktop"
   (cd "$ROOT/apps/ui" && pnpm build > "$LOGS/ui-build.log" 2>&1)
   TAURI_CONFIG=$(python3 - "$ROOT/apps/desktop/tauri.conf.json" "$APP_NAME" "$BUNDLE_ID" <<'EOF'
 import json, sys
@@ -211,7 +212,7 @@ EOF
   unset TAURI_CONFIG CF4_HOME_FOLDER
   say "built in $(elapsed "$t0")s"
 fi
-for bin in cf-desktop cf-host cf4; do
+for bin in cf-desktop cf-host cf4 agent-desktop; do
   [ -x "$BUILD_DIR/release/$bin" ] || fail "no $BUILD_DIR/release/$bin (run without BUILD=0)"
 done
 strings "$BUILD_DIR/release/cf-desktop" | grep -q "$HOME_FOLDER" || fail "cf-desktop was not built with CF4_HOME_FOLDER=$HOME_FOLDER"
@@ -220,7 +221,8 @@ CFHOST="$BUILD_DIR/release/cf-host"
 # ---- Bundles and archives. ------------------------------------------------------------------
 BASE="$T/pkg/base/$APP_NAME.app"
 mkdir -p "$BASE/Contents/MacOS" "$BASE/Contents/Resources"
-cp "$BUILD_DIR/release/cf-desktop" "$BUILD_DIR/release/cf-host" "$BUILD_DIR/release/cf4" "$BASE/Contents/MacOS/"
+cp "$BUILD_DIR/release/cf-desktop" "$BUILD_DIR/release/cf-host" "$BUILD_DIR/release/cf4" "$BUILD_DIR/release/agent-desktop" "$BASE/Contents/MacOS/"
+cp "$ROOT/THIRD_PARTY_NOTICES.md" "$BASE/Contents/Resources/THIRD_PARTY_NOTICES.md"
 ICONSET="$T/pkg/App.iconset"
 mkdir -p "$ICONSET"
 for size in 16 32 128 256 512; do
@@ -264,9 +266,18 @@ make_bundle() {
   plutil -replace CFBundleIdentifier -string "$id" "$b/Contents/Info.plist"
   printf '%s\n' "$v" > "$b/Contents/Resources/e2e-marker.txt"
   xattr -cr "$b"
-  for bin in cf-host cf4; do
+  for bin in cf-host cf4 agent-desktop; do
     codesign --force --timestamp=none --identifier "$id.$bin" --sign - "$b/Contents/MacOS/$bin" 2>> "$LOGS/codesign.log"
   done
+  ad_sha=$(shasum -a 256 "$b/Contents/MacOS/agent-desktop" | awk '{print $1}')
+  cat > "$b/Contents/Resources/agent-desktop.manifest.json" <<ADEOF
+{
+  "schemaVersion": 1,
+  "cf4Reviewed": true,
+  "macLegacySweepRemoved": true,
+  "sha256": "$ad_sha"
+}
+ADEOF
   codesign --force --timestamp=none --entitlements "$ROOT/apps/desktop/Entitlements.plist" --sign - "$b" 2>> "$LOGS/codesign.log"
   codesign --verify --deep --strict "$b" 2>> "$LOGS/codesign.log" || fail "codesign --verify of $b"
 }

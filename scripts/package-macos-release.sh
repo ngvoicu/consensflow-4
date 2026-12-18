@@ -4,8 +4,9 @@
 #   scripts/package-macos-release.sh [--arch arm64|x64] [--out target/release-packages]
 #                                    [--unsigned-only] [--adhoc]
 #
-# --unsigned-only: Builds binaries and assembles the unsigned .app (zero Apple secrets needed),
-#                  leaving signing/notarization/DMG creation to `scripts/sign-macos.sh`.
+# --unsigned-only: Builds binaries (including patched agent-desktop v1.4.1 from verified pinned source)
+#                  and assembles the unsigned .app (zero Apple secrets needed), leaving signing,
+#                  agent-desktop manifest sealing, notarization, and DMG creation to `scripts/sign-macos.sh`.
 # --adhoc:         Runs `scripts/sign-macos.sh --adhoc` (inside-out ad-hoc signing + DMG, no notarization).
 # Default:         Runs `scripts/sign-macos.sh` with Developer ID signing + Apple notarization
 #                  (fails loudly if any of the 5 APPLE_* secrets is missing).
@@ -33,8 +34,8 @@ while [ $# -gt 0 ]; do
 done
 
 case "$ARCH" in
-    arm64|aarch64) ARCH="arm64"; RUST_TARGET="aarch64-apple-darwin" ;;
-    x64|x86_64)    ARCH="x64";   RUST_TARGET="x86_64-apple-darwin" ;;
+    arm64|aarch64) ARCH="arm64"; RUST_TARGET="aarch64-apple-darwin"; MACOS_LIPO_ARCH="arm64" ;;
+    x64|x86_64)    ARCH="x64";   RUST_TARGET="x86_64-apple-darwin";  MACOS_LIPO_ARCH="x86_64" ;;
     *) echo "unsupported macOS arch: $ARCH" >&2; exit 2 ;;
 esac
 
@@ -55,6 +56,8 @@ echo "Building macOS $ARCH release: $NAME $VERSION ($COUNT, $REVISION) on ~/$HOM
 export CF4_HOME_FOLDER="$HOME_FOLDER"
 
 CARGO_TARGET_DIR="$BUILD/host" cargo build --locked --release --target "$RUST_TARGET" -p cf-host -p cf4 --bin cf-host --bin cf4
+AGENT_DESKTOP_BIN="$BUILD/agent-desktop/$RUST_TARGET/agent-desktop"
+sh "$ROOT/scripts/build-agent-desktop.sh" --target "$RUST_TARGET" --out "$AGENT_DESKTOP_BIN"
 (cd apps/ui && pnpm install --frozen-lockfile --silent && pnpm build >/dev/null)
 
 TAURI_CONFIG=$(python3 - "$NAME" "$ID" <<'EOF'
@@ -77,6 +80,16 @@ cp "$BUILD/desktop/$RUST_TARGET/release/cf-desktop" \
    "$BUILD/host/$RUST_TARGET/release/cf-host" \
    "$BUILD/host/$RUST_TARGET/release/cf4" \
    "$APP/Contents/MacOS/"
+cp "$AGENT_DESKTOP_BIN" "$APP/Contents/MacOS/agent-desktop"
+chmod 755 "$APP/Contents/MacOS/agent-desktop"
+AD_ARCHS=$(lipo -archs "$APP/Contents/MacOS/agent-desktop")
+case " $AD_ARCHS " in
+    *" $MACOS_LIPO_ARCH "*) ;;
+    *) echo "package-macos-release.sh: agent-desktop has Mach-O arch '$AD_ARCHS', expected '$MACOS_LIPO_ARCH'" >&2; exit 1 ;;
+esac
+[ -f "$ROOT/THIRD_PARTY_NOTICES.md" ] || { echo "package-macos-release.sh: missing THIRD_PARTY_NOTICES.md" >&2; exit 1; }
+cp "$ROOT/THIRD_PARTY_NOTICES.md" "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
+chmod 644 "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
 
 ICONSET="$BUILD/App.iconset"
 rm -rf "$ICONSET" && mkdir -p "$ICONSET"

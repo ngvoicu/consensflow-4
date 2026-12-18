@@ -3,18 +3,23 @@
 //!
 //! Security & containment guarantees:
 //! - Accepts ONLY reviewed compatible helpers (`config.binary_override`, explicit
-//!   `CF4_AGENT_DESKTOP_BIN` verified against a sibling `.manifest.json` + SHA-256, or managed
-//!   `<cf_home>/runtime/agent-desktop[.exe]` verified against `<cf_home>/runtime/agent-desktop.manifest.json`).
+//!   `CF4_AGENT_DESKTOP_BIN` verified against a sibling `.manifest.json` + SHA-256, managed
+//!   `<cf_home>/runtime/agent-desktop[.exe]` verified against
+//!   `<cf_home>/runtime/agent-desktop.manifest.json`, or bundled sibling `agent-desktop[.exe]`
+//!   next to `current_exe()` verified against a sibling or macOS `.app`
+//!   `Contents/Resources/agent-desktop.manifest.json`).
 //!   Blind `PATH` discovery is completely forbidden so stock upstream `agent-desktop 1.4.1`
-//!   (carrying an unscoped macOS legacy process sweep) is never executed. NEVER runs `version`.
+//!   (carrying an unscoped macOS legacy process sweep) is never executed. `probe()` NEVER spawns
+//!   any subprocess; `self_test()` runs `version` ONLY AFTER strict manifest + SHA-256 verification.
 //! - Spawns every child through `desktop/process.rs` with Unix start-gate + independent EOF
 //!   watchdog / Windows suspended resume gate + Job Object, stripped whitelisted env,
 //!   `DO_NOT_TRACK=1`, and per-lease `AGENT_DESKTOP_HOME=<cx.state_dir>/ad-home` (`0o700`),
 //!   removing `ad-home` cleanly on termination, revocation, or error while never touching sibling
 //!   lease directories.
-//! - Maps ONLY the 6 typed [`DesktopOp`] variants to fixed qualified CLI flags (`--window`,
-//!   `--pid-birth`, `--snapshot`, `--ref`), sending `SetText` payloads strictly over async child
-//!   `stdin` raced inside `tokio::select!` against `cx.cancel` and `cx.deadline`.
+//! - Maps ONLY the 6 typed [`DesktopOp`] variants to the real `agent-desktop v1.4.1` CLI contract
+//!   (`list-apps`, `list-windows`, `snapshot --window-id`, `click`, `set-value --stdin`,
+//!   `type --stdin`, `scroll`), sending `SetText` payloads strictly over async child `stdin` raced
+//!   inside `tokio::select!` against `cx.cancel` and `cx.deadline`.
 //! - Requires typed positive JSON receipts (`"ok": true` + explicit positive `disposition` for
 //!   mutations, explicit typed payloads for reads), redacts all sensitive/protected accessibility
 //!   nodes BEFORE projection, and emits strictly fixed static public error messages (never leaking
@@ -62,7 +67,7 @@ pub const MAX_CHILD_STDOUT_BYTES: usize = 512 * 1024 - 1;
 const MAX_CHILD_STDERR_BYTES: usize = 16 * 1024;
 
 /// Maximum sibling review manifest file size accepted before failing closed.
-const MAX_HELPER_MANIFEST_BYTES: u64 = 16 * 1024;
+pub const MAX_HELPER_MANIFEST_BYTES: u64 = 16 * 1024;
 
 /// Strict upper bound for the content-free local reviewed executor self-test (`[BCU-09]`, Blocker #14).
 pub const SELF_TEST_TIMEOUT: Duration = Duration::from_secs(3);
@@ -121,6 +126,10 @@ pub struct AgentDesktopConfig {
     /// BEFORE `execve` / resume) so tests can prove pre-gate Stop guarantees zero worker execution.
     #[cfg(test)]
     pub pre_gate_hook: Option<PreGateHook>,
+    /// Test-only override for `std::env::current_exe()` so bundled-sibling discovery tests can
+    /// verify both macOS `.app` and standalone/remote layouts deterministically.
+    #[cfg(test)]
+    pub current_exe_override: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for AgentDesktopConfig {
@@ -296,9 +305,9 @@ impl Desktop for AgentDesktopEngine {
     }
 
     /// Executes a strictly local, bounded (<= 3 s), content-free, zero-prompt, zero-screenshot
-    /// reviewed executor self-test (`--json cf4-self-test`, NEVER upstream `version`!) after
-    /// verifying static OS preflight + reviewed `.manifest.json` & SHA-256 digest (`[BCU-09]`,
-    /// Blocker #14).
+    /// reviewed executor self-test (`agent-desktop version`) strictly AFTER verifying static OS
+    /// preflight + reviewed `.manifest.json` (`cf4Reviewed: true`, `macLegacySweepRemoved: true`)
+    /// & SHA-256 digest (`[BCU-09]`, `T-1868`).
     fn self_test(&self, cx: ProbeContext) -> BoxFuture<'_, Result<DesktopReadinessView, DesktopEngineError>> {
         Box::pin(async move {
             let preflight = probe_os_preflight(&cx.os, &cx.env, self.config.preflight_override.as_ref());
@@ -345,7 +354,7 @@ impl Desktop for AgentDesktopEngine {
 
             let spawn_spec = DesktopWorkerSpawn {
                 program: verified_bin.path,
-                args: vec![OsString::from("--json"), OsString::from("cf4-self-test")],
+                args: vec![OsString::from("version")],
                 env: child_env,
                 pipe_stdin: false,
                 host_id: cx.host_id.clone(),
@@ -434,7 +443,7 @@ impl Desktop for AgentDesktopEngine {
                 ));
             }
 
-            let version = validate_self_test_output(&io)?;
+            let version = validate_self_test_output(&io, &cx.os, &cx.arch)?;
             Ok(DesktopReadinessView {
                 session_class: preflight.session_class,
                 engine_available: true,
@@ -867,12 +876,32 @@ async fn wait_for_cancel(cancel: &mut tokio::sync::watch::Receiver<bool>) {
     }
 }
 
-/// Validates the strict typed JSON response of `--json cf4-self-test` (`[BCU-09]`, Blocker #14).
+fn normalize_expected_os(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "darwin" | "macos" => "macos".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn normalize_expected_arch(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "arm64" | "aarch64" => "aarch64".to_owned(),
+        "x64" | "amd64" | "x86_64" => "x86_64".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Validates the strict typed JSON response of `agent-desktop version` (`[BCU-09]`, `T-1868`) run
+/// strictly against a manifest-verified CF4-patched helper binary.
 ///
-/// Requires exit status 0 AND explicit JSON `{ "ok": true, "cf4Reviewed": true,
-/// "macLegacySweepRemoved": true, "semanticReady": true }`. Any inert `echo ok` / `exit 0` / `{}`
-/// script fails closed!
-fn validate_self_test_output(io: &WorkerIoResult) -> Result<Option<String>, DesktopEngineError> {
+/// Requires exit status 0 AND the exact `agent-desktop v1.4.1` envelope:
+/// `{ "ok": true, "command": "version", "data": { "version": "<semver>", "os": "<os>", "target": "<arch>" } }`.
+/// Any inert `echo ok` / `exit 0` / `{}` / `{"ok": true}` / wrong-platform script fails closed!
+fn validate_self_test_output(
+    io: &WorkerIoResult,
+    expected_os: &str,
+    expected_arch: &str,
+) -> Result<Option<String>, DesktopEngineError> {
     let fail = || {
         DesktopEngineError::new(
             DesktopErrorCode::Unsupported,
@@ -893,20 +922,60 @@ fn validate_self_test_output(io: &WorkerIoResult) -> Result<Option<String>, Desk
     if root.get("ok").and_then(Value::as_bool) != Some(true) {
         return Err(fail());
     }
-    let payload = root.get("data").unwrap_or(&root);
-    let bool_field = |k: &str| payload.get(k).or_else(|| root.get(k)).and_then(Value::as_bool) == Some(true);
-    if !bool_field("cf4Reviewed") || !bool_field("macLegacySweepRemoved") || !bool_field("semanticReady") {
+    if root.get("command").and_then(Value::as_str) != Some("version") {
         return Err(fail());
     }
-    let version = str_field(payload, &["version", "engineVersion"])
-        .or_else(|| str_field(&root, &["version", "engineVersion"]))
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty() && s.len() <= 32 && s.chars().all(|c| c.is_ascii_graphic()));
-    Ok(version)
+    let Some(data) = root.get("data").filter(|v| v.is_object()) else {
+        return Err(fail());
+    };
+    let Some(version) = str_field(data, &["version", "engineVersion"]).map(|s| s.trim().to_owned()).filter(|s| {
+        !s.is_empty()
+            && s.len() <= 32
+            && s.chars().all(|c| c.is_ascii_graphic())
+            && s.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && s.contains('.')
+    }) else {
+        return Err(fail());
+    };
+    let Some(reported_os) = str_field(data, &["os"]).map(|s| normalize_expected_os(&s)) else {
+        return Err(fail());
+    };
+    let Some(reported_arch) = str_field(data, &["target", "arch"]).map(|s| normalize_expected_arch(&s)) else {
+        return Err(fail());
+    };
+    if reported_os != normalize_expected_os(expected_os) || reported_arch != normalize_expected_arch(expected_arch) {
+        tracing::debug!(
+            reported_os = %reported_os,
+            expected_os = %expected_os,
+            reported_arch = %reported_arch,
+            expected_arch = %expected_arch,
+            "self-test platform mismatch"
+        );
+        return Err(fail());
+    }
+    Ok(Some(version))
+}
+
+fn current_exe_path(config: &AgentDesktopConfig) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(exe) = &config.current_exe_override {
+        return Some(exe.clone());
+    }
+    #[cfg(not(test))]
+    let _ = config;
+    std::env::current_exe().ok()
 }
 
 /// Resolves the candidate binary path strictly WITHOUT blind `PATH` discovery (`[BCU-09]`,
-/// Blocker #8). Returns `(candidate_path, is_explicit_override)`.
+/// `T-1868`). Returns `(candidate_path, is_explicit_override)`.
+///
+/// Strict precedence:
+/// 1. `config.binary_override` (explicit override; never falls through)
+/// 2. `CF4_AGENT_DESKTOP_BIN` (explicit env path; never falls through)
+/// 3. `<cf_home>/runtime/agent-desktop[.exe]` (used if present on disk or if `cf_home` is
+///    non-absolute so tampered/relative overrides fail closed instead of falling through)
+/// 4. Bundled sibling `agent-desktop[.exe]` next to `std::env::current_exe()` (macOS `.app`
+///    `Contents/MacOS/agent-desktop` or remote host `<release_dir>/agent-desktop`)
 fn candidate_binary_path(config: &AgentDesktopConfig, env: &Env) -> Option<(PathBuf, bool)> {
     if let Some(override_bin) = &config.binary_override {
         return Some((override_bin.clone(), true));
@@ -914,11 +983,22 @@ fn candidate_binary_path(config: &AgentDesktopConfig, env: &Env) -> Option<(Path
     if let Some(env_bin) = env.text(AGENT_DESKTOP_BIN_ENV).map(str::trim).filter(|s| !s.is_empty()) {
         return Some((PathBuf::from(env_bin), false));
     }
-    if let Some(cf_home) = env.cf_home() {
-        let bin_name = if cfg!(windows) { "agent-desktop.exe" } else { "agent-desktop" };
-        return Some((cf_home.join("runtime").join(bin_name), false));
+    let bin_name = if cfg!(windows) { "agent-desktop.exe" } else { "agent-desktop" };
+    let runtime_candidate = env.cf_home().map(|cf_home| cf_home.join("runtime").join(bin_name));
+    if let Some(ref runtime_bin) = runtime_candidate {
+        // Non-absolute `CONSENSFLOW4_HOME` or an existing runtime binary (even if unmanifested
+        // or tampered) MUST fail closed rather than silently falling back to a bundled sibling.
+        if !runtime_bin.is_absolute() || std::fs::symlink_metadata(runtime_bin).is_ok() {
+            return Some((runtime_bin.clone(), false));
+        }
     }
-    None
+    if let Some(sibling) = current_exe_path(config)
+        .and_then(|exe| exe.parent().map(|dir| dir.join(bin_name)))
+        .filter(|p| p.is_absolute() && std::fs::symlink_metadata(p).is_ok())
+    {
+        return Some((sibling, false));
+    }
+    runtime_candidate.map(|p| (p, false))
 }
 
 /// Discovers ONLY a reviewed compatible `agent-desktop` executable (NEVER searches `PATH`!):
@@ -927,6 +1007,8 @@ fn candidate_binary_path(config: &AgentDesktopConfig, env: &Env) -> Option<(Path
 /// 2. Explicit `CF4_AGENT_DESKTOP_BIN` ONLY with a verified sibling `.manifest.json` + matching SHA-256
 /// 3. Managed `<cf_home>/runtime/agent-desktop[.exe]` ONLY with a verified sibling
 ///    `<cf_home>/runtime/agent-desktop.manifest.json` + matching SHA-256
+/// 4. Bundled sibling `agent-desktop[.exe]` next to `std::env::current_exe()` ONLY with a verified
+///    sibling or macOS `.app` `Contents/Resources/agent-desktop.manifest.json` + matching SHA-256
 pub(crate) fn discover_reviewed_binary(
     config: &AgentDesktopConfig,
     env: &Env,
@@ -943,33 +1025,132 @@ pub(crate) fn discover_binary(config: &AgentDesktopConfig, env: &Env) -> Option<
     discover_reviewed_binary(config, env, false).map(|v| v.path)
 }
 
-fn sibling_manifest_path(binary: &Path) -> Option<PathBuf> {
-    let dir = binary.parent()?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HelperManifestResolution {
+    Found(PathBuf),
+    Missing,
+    Forbidden,
+}
+
+/// Returns `Some(contents_dir)` when `binary` lies inside a macOS `.app` bundle's
+/// `.../Contents/MacOS/` directory (either parented by a `.app` directory or beside `Contents/Info.plist`).
+fn macos_app_contents_dir_for_binary(binary: &Path) -> Option<PathBuf> {
+    let macos_dir = binary.parent()?;
+    if macos_dir.file_name().is_none_or(|name| name != "MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().is_none_or(|name| name != "Contents") {
+        return None;
+    }
+    let is_app_dir =
+        contents_dir.parent().and_then(|p| p.extension()).is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+    let has_plist = std::fs::symlink_metadata(contents_dir.join("Info.plist")).is_ok();
+    (is_app_dir || has_plist).then(|| contents_dir.to_path_buf())
+}
+
+fn has_stray_macos_dir_manifest(binary: &Path) -> bool {
+    let Some(dir) = binary.parent() else {
+        return false;
+    };
+    if std::fs::symlink_metadata(dir.join("agent-desktop.manifest.json")).is_ok() {
+        return true;
+    }
+    if let Some(stem) = binary.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()) {
+        if std::fs::symlink_metadata(dir.join(format!("{stem}.manifest.json"))).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_macos_app_manifest(binary: &Path, contents_dir: &Path) -> HelperManifestResolution {
+    // Reject indirect/symlinked helper binaries inside `.app/Contents/MacOS/` BEFORE canonicalization,
+    // reject any stray `.manifest.json` inside `Contents/MacOS/` (Apple TN2206), and accept ONLY
+    // `Contents/Resources/agent-desktop.manifest.json` beside a real `Contents/Info.plist`.
+    let Ok(bin_meta) = std::fs::symlink_metadata(binary) else {
+        return HelperManifestResolution::Forbidden;
+    };
+    if bin_meta.file_type().is_symlink() || !bin_meta.is_file() {
+        return HelperManifestResolution::Forbidden;
+    }
+    if has_stray_macos_dir_manifest(binary) {
+        return HelperManifestResolution::Forbidden;
+    }
+    let info_plist = contents_dir.join("Info.plist");
+    let resources_dir = contents_dir.join("Resources");
+    if !std::fs::symlink_metadata(&info_plist).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        || !std::fs::symlink_metadata(&resources_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+    {
+        return HelperManifestResolution::Forbidden;
+    }
+    let bundle_manifest = resources_dir.join("agent-desktop.manifest.json");
+    if std::fs::symlink_metadata(&bundle_manifest).is_ok() {
+        HelperManifestResolution::Found(bundle_manifest)
+    } else {
+        HelperManifestResolution::Missing
+    }
+}
+
+fn standalone_sibling_manifest_path(binary: &Path) -> HelperManifestResolution {
+    let Some(dir) = binary.parent() else {
+        return HelperManifestResolution::Missing;
+    };
     if let Some(stem) = binary.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()) {
         let exact = dir.join(format!("{stem}.manifest.json"));
         if std::fs::symlink_metadata(&exact).is_ok() {
-            return Some(exact);
+            return HelperManifestResolution::Found(exact);
         }
     }
     let canonical = dir.join("agent-desktop.manifest.json");
     if std::fs::symlink_metadata(&canonical).is_ok() {
-        return Some(canonical);
+        return HelperManifestResolution::Found(canonical);
     }
-    None
+    HelperManifestResolution::Missing
 }
 
-/// Requires `path` to be an explicit ABSOLUTE path, canonicalizes it (`std::fs::canonicalize`)
-/// BEFORE hashing and locating its sibling `.manifest.json`, and returns ONLY the exact
-/// canonicalized absolute `PathBuf` (`[BCU-09]`, Blocker #8).
+/// Resolves the reviewed manifest path for `candidate`, enforcing macOS `.app` bundle layout rules
+/// BEFORE canonicalization (refusing symlinked `.app` helpers and stray `Contents/MacOS/*.manifest.json`,
+/// accepting ONLY `Contents/Resources/agent-desktop.manifest.json` for `.app` bundles and sibling
+/// manifests ONLY for standalone binaries).
+fn resolve_canonical_helper_and_manifest(path: &Path) -> Option<(PathBuf, HelperManifestResolution)> {
+    if !path.is_absolute() {
+        return None;
+    }
+    if let Some(contents_dir) = macos_app_contents_dir_for_binary(path) {
+        let pre_res = resolve_macos_app_manifest(path, &contents_dir);
+        if pre_res == HelperManifestResolution::Forbidden {
+            return Some((path.to_path_buf(), HelperManifestResolution::Forbidden));
+        }
+        let canonical = std::fs::canonicalize(path).ok()?;
+        let Some(canon_contents) = macos_app_contents_dir_for_binary(&canonical) else {
+            return Some((canonical, HelperManifestResolution::Forbidden));
+        };
+        let canon_res = resolve_macos_app_manifest(&canonical, &canon_contents);
+        return Some((canonical, canon_res));
+    }
+    let canonical = std::fs::canonicalize(path).ok()?;
+    if let Some(canon_contents) = macos_app_contents_dir_for_binary(&canonical) {
+        let canon_res = resolve_macos_app_manifest(&canonical, &canon_contents);
+        return Some((canonical, canon_res));
+    }
+    let res = standalone_sibling_manifest_path(&canonical);
+    Some((canonical, res))
+}
+
+/// Requires `path` to be an explicit ABSOLUTE path, enforces macOS `.app` bundle layout BEFORE
+/// canonicalization, canonicalizes (`std::fs::canonicalize`) BEFORE hashing and manifest
+/// verification, and returns ONLY the exact canonicalized absolute `PathBuf` (`[BCU-09]`,
+/// Blocker #8, `T-1868`).
 ///
 /// Bare relative filenames (e.g. `CF4_AGENT_DESKTOP_BIN=my-helper`) or relative paths are ALWAYS
 /// refused so a working-directory fixture can never pass SHA-256 while `Command::new` launches a
 /// different binary via `PATH`.
 fn verify_reviewed_binary(path: &Path, require_manifest: bool) -> Option<VerifiedHelperBinary> {
-    if !path.is_absolute() {
+    let (canonical, manifest_res) = resolve_canonical_helper_and_manifest(path)?;
+    if manifest_res == HelperManifestResolution::Forbidden {
         return None;
     }
-    let canonical = std::fs::canonicalize(path).ok()?;
     if !canonical.is_absolute() || !is_valid_executable(&canonical) {
         return None;
     }
@@ -979,18 +1160,22 @@ fn verify_reviewed_binary(path: &Path, require_manifest: bool) -> Option<Verifie
         meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
     let binary_sha256 = sha256_file_hex(&canonical).ok()?;
 
-    let Some(manifest_path) = sibling_manifest_path(&canonical) else {
-        if require_manifest {
-            return None;
+    let manifest_path = match manifest_res {
+        HelperManifestResolution::Found(mp) => mp,
+        HelperManifestResolution::Missing => {
+            if require_manifest {
+                return None;
+            }
+            return Some(VerifiedHelperBinary {
+                path: canonical,
+                manifest_path: None,
+                binary_sha256,
+                manifest_sha256: None,
+                size_bytes,
+                mtime_ns,
+            });
         }
-        return Some(VerifiedHelperBinary {
-            path: canonical,
-            manifest_path: None,
-            binary_sha256,
-            manifest_sha256: None,
-            size_bytes,
-            mtime_ns,
-        });
+        HelperManifestResolution::Forbidden => return None,
     };
 
     let (manifest, manifest_sha256) = read_and_verify_manifest(&manifest_path, &binary_sha256)?;
@@ -1006,6 +1191,67 @@ fn verify_reviewed_binary(path: &Path, require_manifest: bool) -> Option<Verifie
     })
 }
 
+/// Validates raw `agent-desktop.manifest.json` bytes against `expected_binary_sha256` and returns
+/// the lowercase hex SHA-256 of the manifest bytes on success.
+pub fn validate_agent_desktop_manifest_bytes(bytes: &[u8], expected_binary_sha256: &str) -> Result<String, String> {
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_HELPER_MANIFEST_BYTES {
+        return Err(format!("agent-desktop manifest exceeds {MAX_HELPER_MANIFEST_BYTES} bytes"));
+    }
+    let manifest_sha256 = hex_lower(&Sha256::digest(bytes));
+    let parsed: AgentDesktopManifest =
+        serde_json::from_slice(bytes).map_err(|e| format!("agent-desktop manifest is not valid JSON: {e}"))?;
+    if parsed.schema_version != 1 {
+        return Err(format!("agent-desktop manifest schemaVersion is {}, expected 1", parsed.schema_version));
+    }
+    if !parsed.cf4_reviewed {
+        return Err("agent-desktop manifest cf4Reviewed must be true".to_owned());
+    }
+    if !parsed.mac_legacy_sweep_removed {
+        return Err("agent-desktop manifest macLegacySweepRemoved must be true".to_owned());
+    }
+    let declared = parsed.sha256.trim();
+    if declared.len() != 64
+        || !declared.bytes().all(|b| b.is_ascii_hexdigit())
+        || !declared.eq_ignore_ascii_case(expected_binary_sha256)
+    {
+        return Err("agent-desktop manifest sha256 does not match Contents/MacOS/agent-desktop".to_owned());
+    }
+    Ok(manifest_sha256)
+}
+
+/// Validates a macOS `.app` bundle's `Contents/Resources/agent-desktop.manifest.json` against its
+/// signed `Contents/MacOS/agent-desktop` executable and refuses any stray manifest under
+/// `Contents/MacOS/` (Apple TN2206).
+pub fn verify_macos_app_agent_desktop_manifest(bundle: &Path) -> Result<(), String> {
+    let stray = bundle.join("Contents/MacOS/agent-desktop.manifest.json");
+    if std::fs::symlink_metadata(&stray).is_ok() {
+        return Err("Contents/MacOS/agent-desktop.manifest.json is forbidden in a macOS .app bundle".to_owned());
+    }
+    let binary = bundle.join("Contents/MacOS/agent-desktop");
+    let bin_meta = std::fs::symlink_metadata(&binary)
+        .map_err(|e| format!("Contents/MacOS/agent-desktop could not be read: {e}"))?;
+    if bin_meta.file_type().is_symlink() || !bin_meta.is_file() {
+        return Err("Contents/MacOS/agent-desktop must be a regular file".to_owned());
+    }
+    let manifest = bundle.join("Contents/Resources/agent-desktop.manifest.json");
+    let manifest_meta = std::fs::symlink_metadata(&manifest)
+        .map_err(|_| "The update is missing Contents/Resources/agent-desktop.manifest.json.".to_owned())?;
+    if manifest_meta.file_type().is_symlink() || !manifest_meta.is_file() {
+        return Err("Contents/Resources/agent-desktop.manifest.json must be a regular file.".to_owned());
+    }
+    if manifest_meta.len() > MAX_HELPER_MANIFEST_BYTES {
+        return Err(format!(
+            "Contents/Resources/agent-desktop.manifest.json exceeds {MAX_HELPER_MANIFEST_BYTES} bytes."
+        ));
+    }
+    let expected_sha =
+        sha256_file_hex(&binary).map_err(|e| format!("Contents/MacOS/agent-desktop could not be hashed: {e}"))?;
+    let bytes = std::fs::read(&manifest)
+        .map_err(|e| format!("Contents/Resources/agent-desktop.manifest.json could not be read: {e}"))?;
+    let _ = validate_agent_desktop_manifest_bytes(&bytes, &expected_sha)?;
+    Ok(())
+}
+
 fn read_and_verify_manifest(
     manifest_path: &Path,
     expected_binary_sha256: &str,
@@ -1015,15 +1261,8 @@ fn read_and_verify_manifest(
         return None;
     }
     let bytes = std::fs::read(manifest_path).ok()?;
-    let manifest_sha256 = hex_lower(&Sha256::digest(&bytes));
+    let manifest_sha256 = validate_agent_desktop_manifest_bytes(&bytes, expected_binary_sha256).ok()?;
     let parsed: AgentDesktopManifest = serde_json::from_slice(&bytes).ok()?;
-    if parsed.schema_version != 1 || !parsed.cf4_reviewed || !parsed.mac_legacy_sweep_removed {
-        return None;
-    }
-    let declared = parsed.sha256.trim();
-    if declared.len() != 64 || !declared.eq_ignore_ascii_case(expected_binary_sha256) {
-        return None;
-    }
     Some((parsed, manifest_sha256))
 }
 
@@ -1034,9 +1273,12 @@ fn compute_runtime_fingerprint(config: &AgentDesktopConfig, env: &Env) -> String
     if !candidate.is_absolute() {
         return format!("path={};non-absolute-refused", candidate.display());
     }
-    let Ok(canonical) = std::fs::canonicalize(&candidate) else {
+    let Some((canonical, manifest_res)) = resolve_canonical_helper_and_manifest(&candidate) else {
         return format!("path={};missing", candidate.display());
     };
+    if manifest_res == HelperManifestResolution::Forbidden {
+        return format!("path={};manifest=forbidden;verified=false", canonical.display());
+    }
     let meta = match std::fs::metadata(&canonical) {
         Ok(m) if m.is_file() => m,
         _ => return format!("path={};missing", canonical.display()),
@@ -1045,15 +1287,16 @@ fn compute_runtime_fingerprint(config: &AgentDesktopConfig, env: &Env) -> String
     let mtime_ns =
         meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
     let bin_sha = sha256_file_hex(&canonical).unwrap_or_else(|_| "unreadable".to_owned());
-    let manifest_part = match sibling_manifest_path(&canonical) {
-        Some(mp) => {
+    let manifest_part = match manifest_res {
+        HelperManifestResolution::Found(mp) => {
             let msha = sha256_file_hex(&mp).unwrap_or_else(|_| "unreadable".to_owned());
             let mvalid = read_and_verify_manifest(&mp, &bin_sha).is_some();
             format!("manifest={};msha={msha};mvalid={mvalid}", mp.display())
         }
-        None => "manifest=none".to_owned(),
+        HelperManifestResolution::Missing => "manifest=none".to_owned(),
+        HelperManifestResolution::Forbidden => "manifest=forbidden".to_owned(),
     };
-    let verified = verify_reviewed_binary(&canonical, !is_override).is_some();
+    let verified = verify_reviewed_binary(&candidate, !is_override).is_some();
     format!(
         "path={};size={size};mtime={mtime_ns};sha256={bin_sha};{manifest_part};verified={verified}",
         canonical.display()
@@ -1201,26 +1444,70 @@ struct PreparedCommand {
     bound_target: Option<super::handles::BoundHandle>,
 }
 
-fn push_qualified_element_args(
-    args: &mut Vec<OsString>,
-    bound: &super::handles::BoundHandle,
-) -> Result<(), DesktopEngineError> {
-    let Some(snapshot_id) = bound.snapshot_id.as_deref().filter(|s| is_safe_target_field(s)) else {
+/// Normalizes and validates an element reference for `snapshot_id` into the exact executable
+/// `agent-desktop v1.4.1` qualified ref (`@<snapshot_id>:<local>`), failing closed on missing
+/// components, cross-snapshot prefixes, or over-long qualified tokens.
+fn qualify_snapshot_element_ref(
+    snapshot_id: &str,
+    raw_ref: &str,
+    error_code: DesktopErrorCode,
+    message: &'static str,
+) -> Result<String, DesktopEngineError> {
+    let fail = || DesktopEngineError::new(error_code, DesktopActionDisposition::NotDelivered, message);
+    if !is_safe_target_field(snapshot_id) || !is_safe_target_field(raw_ref) {
+        return Err(fail());
+    }
+    let expected_prefix = format!("@{snapshot_id}:");
+    let qualified = if let Some(local) = raw_ref.strip_prefix(&expected_prefix) {
+        if local.is_empty() {
+            return Err(fail());
+        }
+        raw_ref.to_owned()
+    } else if raw_ref.starts_with('@') && raw_ref.contains(':') {
+        // Explicit snapshot prefix naming a different snapshot -> fail closed!
+        return Err(fail());
+    } else {
+        let local = raw_ref.strip_prefix('@').unwrap_or(raw_ref);
+        if local.is_empty() {
+            return Err(fail());
+        }
+        format!("@{snapshot_id}:{local}")
+    };
+    if !is_safe_target_field(&qualified) {
+        return Err(fail());
+    }
+    Ok(qualified)
+}
+
+/// Formats a qualified `agent-desktop v1.4.1` element reference (`@<snapshot_id>:e<N>`) from a
+/// bound element handle, failing closed on missing snapshot binding or cross-snapshot mismatch.
+fn qualified_element_ref(bound: &super::handles::BoundHandle) -> Result<String, DesktopEngineError> {
+    let Some(snapshot_id) = bound.snapshot_id.as_deref() else {
         return Err(DesktopEngineError::new(
             DesktopErrorCode::StaleTarget,
             DesktopActionDisposition::NotDelivered,
             "Desktop target handle is stale or invalid; list windows or inspect the window again.",
         ));
     };
-    args.push(OsString::from("--window"));
-    args.push(OsString::from(&bound.window_id));
-    args.push(OsString::from("--pid-birth"));
-    args.push(OsString::from(&bound.pid_birth_tag));
-    args.push(OsString::from("--snapshot"));
-    args.push(OsString::from(snapshot_id));
-    args.push(OsString::from("--ref"));
-    args.push(OsString::from(&bound.raw_ref));
-    Ok(())
+    qualify_snapshot_element_ref(
+        snapshot_id,
+        bound.raw_ref.as_str(),
+        DesktopErrorCode::StaleTarget,
+        "Desktop target handle is stale or invalid; list windows or inspect the window again.",
+    )
+}
+
+/// Exact `agent-desktop v1.4.1` CLI subcommand name corresponding to `op`.
+fn expected_op_command(op: &DesktopOp) -> &'static str {
+    match op {
+        DesktopOp::ListApps => "list-apps",
+        DesktopOp::ListWindows { .. } => "list-windows",
+        DesktopOp::InspectWindow { .. } => "snapshot",
+        DesktopOp::InvokeControl { .. } => "click",
+        DesktopOp::SetText { mode: cf_proto::DesktopTextMode::Replace, .. } => "set-value",
+        DesktopOp::SetText { mode: cf_proto::DesktopTextMode::Insert, .. } => "type",
+        DesktopOp::Scroll { .. } => "scroll",
+    }
 }
 
 fn prepare_command(
@@ -1228,7 +1515,9 @@ fn prepare_command(
     scope: &HandleScope,
     op: &DesktopOp,
 ) -> Result<PreparedCommand, DesktopEngineError> {
-    let mut args = vec![OsString::from("--json")];
+    // Real `agent-desktop v1.4.1` always prints its structured JSON envelope on stdout and does
+    // not accept a global `--json` flag (`T-1868`).
+    let mut args = Vec::new();
     let mut stdin_payload = None;
     let mut bound_target = None;
 
@@ -1258,37 +1547,36 @@ fn prepare_command(
                 args.push(OsString::from(resolved_app));
             }
         }
-        DesktopOp::InspectWindow { window_handle, max_depth, max_nodes } => {
+        DesktopOp::InspectWindow { window_handle, max_depth, .. } => {
             let bound = handles.resolve(scope, HandleKind::Window, window_handle)?;
             args.push(OsString::from("snapshot"));
-            args.push(OsString::from("--window"));
+            args.push(OsString::from("--window-id"));
             args.push(OsString::from(&bound.window_id));
-            args.push(OsString::from("--pid-birth"));
-            args.push(OsString::from(&bound.pid_birth_tag));
             if let Some(depth) = max_depth {
                 let clamped = usize::from(*depth).clamp(1, HARD_MAX_DEPTH);
                 args.push(OsString::from("--max-depth"));
                 args.push(OsString::from(clamped.to_string()));
             }
-            if let Some(nodes) = max_nodes {
-                let clamped = usize::from(*nodes).clamp(1, HARD_MAX_NODES);
-                args.push(OsString::from("--max-nodes"));
-                args.push(OsString::from(clamped.to_string()));
-            }
+            // Note: `agent-desktop v1.4.1` has no `--max-nodes` flag; `max_nodes` is enforced
+            // strictly during local tree projection in `parse_snapshot_tree`.
             bound_target = Some(bound);
         }
         DesktopOp::InvokeControl { element_handle } => {
             let bound = handles.resolve(scope, HandleKind::Element, element_handle)?;
-            args.push(OsString::from("press"));
-            push_qualified_element_args(&mut args, &bound)?;
+            let qualified = qualified_element_ref(&bound)?;
+            args.push(OsString::from("click"));
+            args.push(OsString::from(qualified));
             bound_target = Some(bound);
         }
         DesktopOp::SetText { element_handle, text, mode } => {
             let bound = handles.resolve(scope, HandleKind::Element, element_handle)?;
-            args.push(OsString::from("type"));
-            push_qualified_element_args(&mut args, &bound)?;
-            args.push(OsString::from("--mode"));
-            args.push(OsString::from(mode.word()));
+            let qualified = qualified_element_ref(&bound)?;
+            let subcommand = match mode {
+                cf_proto::DesktopTextMode::Replace => "set-value",
+                cf_proto::DesktopTextMode::Insert => "type",
+            };
+            args.push(OsString::from(subcommand));
+            args.push(OsString::from(qualified));
             args.push(OsString::from("--stdin"));
             // Send `text` STRICTLY via async child stdin, NEVER in argv!
             stdin_payload = Some(text.as_bytes().to_vec());
@@ -1296,8 +1584,9 @@ fn prepare_command(
         }
         DesktopOp::Scroll { element_handle, direction, amount } => {
             let bound = handles.resolve(scope, HandleKind::Element, element_handle)?;
+            let qualified = qualified_element_ref(&bound)?;
             args.push(OsString::from("scroll"));
-            push_qualified_element_args(&mut args, &bound)?;
+            args.push(OsString::from(qualified));
             args.push(OsString::from("--direction"));
             args.push(OsString::from(direction.word()));
             if let Some(amt) = amount {
@@ -1441,6 +1730,22 @@ fn parse_worker_reply(
             "Desktop worker returned an unverified response.",
         ));
     }
+    // Every `agent-desktop v1.4.1` envelope names the executed subcommand in `command`; fail closed
+    // if `command` is missing, non-string, or disagrees with the prepared operation (`T-1868`).
+    let expected_cmd = expected_op_command(op);
+    if root_val.get("command").and_then(Value::as_str) != Some(expected_cmd) {
+        tracing::debug!(
+            op = op_action_name(op),
+            expected_cmd,
+            got_cmd = ?root_val.get("command"),
+            "desktop worker returned mismatched or missing command receipt"
+        );
+        return Err(DesktopEngineError::new(
+            DesktopErrorCode::InvalidRequest,
+            fail_disp,
+            "Desktop worker returned a receipt for a different command.",
+        ));
+    }
     let payload = root_val.get("data").unwrap_or(&root_val);
 
     let reply = match op {
@@ -1577,24 +1882,50 @@ fn has_conflicting_error_envelope(root: &Value) -> bool {
     claims_ok && has_error
 }
 
+fn parse_disposition_word(raw: &str) -> Option<(DesktopActionDisposition, &'static str)> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "deliveredverified" | "delivered_verified" | "verified" => {
+            Some((DesktopActionDisposition::DeliveredVerified, "unsafe"))
+        }
+        "deliveredunverified" | "delivered_unverified" | "unverified" => {
+            Some((DesktopActionDisposition::DeliveredUnverified, "unsafe"))
+        }
+        "notdelivered" | "not_delivered" => Some((DesktopActionDisposition::NotDelivered, "safe")),
+        "deliveryuncertain" | "delivery_uncertain" => Some((DesktopActionDisposition::Unknown, "unsafe")),
+        "unknown" => Some((DesktopActionDisposition::Unknown, "unknown")),
+        _ => None,
+    }
+}
+
 fn parse_disposition_field(val: &Value) -> DispositionField {
     let Some(raw_val) = val.get("disposition") else {
         return DispositionField::Absent;
     };
-    let Some(raw) = raw_val.as_str() else {
-        return DispositionField::Invalid;
-    };
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "deliveredverified" | "delivered_verified" | "verified" => {
-            DispositionField::Valid(DesktopActionDisposition::DeliveredVerified)
-        }
-        "deliveredunverified" | "delivered_unverified" | "unverified" => {
-            DispositionField::Valid(DesktopActionDisposition::DeliveredUnverified)
-        }
-        "notdelivered" | "not_delivered" => DispositionField::Valid(DesktopActionDisposition::NotDelivered),
-        "unknown" => DispositionField::Valid(DesktopActionDisposition::Unknown),
-        _ => DispositionField::Invalid,
+    if let Some(raw) = raw_val.as_str() {
+        return match parse_disposition_word(raw) {
+            Some((disp, _)) => DispositionField::Valid(disp),
+            None => DispositionField::Invalid,
+        };
     }
+    // Real `agent-desktop v1.4.1` `DeliverySemantics` JSON object:
+    // `{"delivery": "delivered_verified" | "delivered_unverified" | "not_delivered" | "delivery_uncertain" | "unknown", "retry": "safe" | "unsafe" | "unknown"}`.
+    // Matches upstream `DeliverySemantics::deserialize`: BOTH `delivery` and consistent `retry` are required.
+    if let Some(obj) = raw_val.as_object() {
+        let Some(delivery_raw) = obj.get("delivery").and_then(Value::as_str) else {
+            return DispositionField::Invalid;
+        };
+        let Some((disp, expected_retry)) = parse_disposition_word(delivery_raw) else {
+            return DispositionField::Invalid;
+        };
+        let Some(retry_raw) = obj.get("retry").and_then(Value::as_str) else {
+            return DispositionField::Invalid;
+        };
+        if !retry_raw.trim().eq_ignore_ascii_case(expected_retry) {
+            return DispositionField::Invalid;
+        }
+        return DispositionField::Valid(disp);
+    }
+    DispositionField::Invalid
 }
 
 fn combine_disposition_fields(fields: &[DispositionField]) -> ReceiptDisposition {
@@ -1695,12 +2026,16 @@ fn parse_apps(
         ));
     };
     let mut apps = Vec::new();
-    let mut truncated = payload.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+    let mut truncated = payload.get("truncated").and_then(Value::as_bool).unwrap_or(false)
+        || payload.get("complete").and_then(Value::as_bool) == Some(false);
     let mut reason = payload
         .get("incompleteReason")
         .or_else(|| payload.get("incomplete_reason"))
         .and_then(Value::as_str)
         .map(|s| clamp_chars(s, MAX_NODE_STRING_CHARS));
+    if truncated && reason.is_none() {
+        reason = Some("application inventory was incomplete".to_owned());
+    }
 
     for (idx, item) in items.iter().enumerate() {
         if idx >= MAX_LIST_ITEMS {
@@ -1738,7 +2073,9 @@ fn parse_windows(
     scope: &HandleScope,
     payload: &Value,
 ) -> Result<(Vec<DesktopWindowView>, bool, Option<String>), DesktopEngineError> {
-    let Some(items) = payload.get("windows").and_then(Value::as_array) else {
+    // Real `agent-desktop v1.4.1` `list-windows` returns `data` directly as a JSON array of
+    // `WindowInfo` objects; also accept `{ "windows": [...] }` envelopes.
+    let Some(items) = payload.as_array().or_else(|| payload.get("windows").and_then(Value::as_array)) else {
         return Err(DesktopEngineError::new(
             DesktopErrorCode::InvalidRequest,
             DesktopActionDisposition::NotDelivered,
@@ -1803,7 +2140,7 @@ fn parse_windows(
         let app_name =
             clamp_chars(&str_field(item, &["appName", "app_name", "app"]).unwrap_or_default(), MAX_NODE_STRING_CHARS);
         let title = clamp_chars(&str_field(item, &["title", "name"]).unwrap_or_default(), MAX_NODE_STRING_CHARS);
-        let focused = item.get("focused").and_then(Value::as_bool).unwrap_or(false);
+        let focused = item.get("is_focused").or_else(|| item.get("focused")).and_then(Value::as_bool).unwrap_or(false);
         let minimized = item.get("minimized").and_then(Value::as_bool).unwrap_or(false);
         validated.push(ValidatedWindow { raw_ref, pid_birth_tag, app_name, title, focused, minimized });
     }
@@ -1851,12 +2188,18 @@ fn parse_snapshot_tree(
     max_depth: usize,
     max_nodes: usize,
 ) -> Result<(DesktopNodeView, bool, Option<String>), DesktopEngineError> {
-    let mut truncated = payload.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+    let mut truncated = payload.get("truncated").and_then(Value::as_bool).unwrap_or(false)
+        || payload.get("complete").and_then(Value::as_bool) == Some(false)
+        || payload.get("identity_unproven").and_then(Value::as_bool) == Some(true);
     let mut reason = payload
         .get("incompleteReason")
         .or_else(|| payload.get("incomplete_reason"))
+        .or_else(|| payload.get("identity_unproven_reason"))
         .and_then(Value::as_str)
         .map(|s| clamp_chars(s, MAX_NODE_STRING_CHARS));
+    if truncated && reason.is_none() {
+        reason = Some("accessibility snapshot was incomplete".to_owned());
+    }
 
     let Some(root_json) =
         payload.get("root").or_else(|| payload.get("tree")).or_else(|| payload.get("node")).filter(|v| v.is_object())
@@ -1912,16 +2255,24 @@ fn parse_snapshot_tree(
         verify_optional_snapshot_identity(root_val, bound)?;
     }
 
-    // Validate element ref safety & uniqueness across the ENTIRE received JSON tree BEFORE
-    // applying `max_depth` / `max_nodes` projection limits or mutating `HandleStore`, so a
-    // duplicate `@e1` beyond the truncation boundary can never produce an ambiguous executable
-    // handle (`[BCU-09]`, Blocker #12).
-    validate_full_tree_refs(root_json)?;
+    // Validate element ref safety, snapshot alignment & uniqueness across the ENTIRE received JSON
+    // tree BEFORE applying `max_depth` / `max_nodes` projection limits or mutating `HandleStore`,
+    // so a duplicate `@e1` or cross-snapshot ref beyond the truncation boundary can never produce
+    // an ambiguous executable handle (`[BCU-09]`, Blocker #12).
+    validate_full_tree_refs(root_json, &helper_snapshot_id)?;
 
     // Parse & project the bounded tree BEFORE mutating `HandleStore`.
     let mut nodes_left = max_nodes;
     let mut seen_refs: HashSet<String> = HashSet::new();
-    let parsed_root = parse_node(root_json, max_depth, &mut nodes_left, &mut seen_refs, &mut truncated, &mut reason)?;
+    let parsed_root = parse_node(
+        root_json,
+        &helper_snapshot_id,
+        max_depth,
+        &mut nodes_left,
+        &mut seen_refs,
+        &mut truncated,
+        &mut reason,
+    )?;
 
     // Bind the helper's exact `snapshotId` alongside a fresh monotonic controller generation and
     // immediately invalidate ALL element handles from prior snapshots of this window (`Blocker #12`).
@@ -1944,7 +2295,11 @@ fn verify_optional_snapshot_identity(
     obj: &Value,
     bound: &super::handles::BoundHandle,
 ) -> Result<(), DesktopEngineError> {
-    if obj.get("pidBirthTag").is_some() || obj.get("pid_birth_tag").is_some() {
+    if obj.get("pidBirthTag").is_some()
+        || obj.get("pid_birth_tag").is_some()
+        || obj.get("process_instance").is_some()
+        || obj.get("processInstance").is_some()
+    {
         let reported = require_real_pid_birth_tag(obj)?;
         if reported != bound.pid_birth_tag {
             return Err(DesktopEngineError::new(
@@ -1960,7 +2315,9 @@ fn verify_optional_snapshot_identity(
             "Desktop worker returned bare PID without required process birth tag.",
         ));
     }
-    if let Some(reported_win) = str_field(obj, &["windowId", "window_id"]) {
+    let reported_win = str_field(obj, &["windowId", "window_id"])
+        .or_else(|| obj.get("window").and_then(|w| str_field(w, &["id", "windowId", "window_id"])));
+    if let Some(reported_win) = reported_win {
         if !is_safe_target_field(&reported_win) || reported_win != bound.window_id {
             return Err(DesktopEngineError::new(
                 DesktopErrorCode::StaleTarget,
@@ -2008,6 +2365,7 @@ fn mint_parsed_node(node: ParsedNode, ctx: &TreeMintCtx<'_>) -> DesktopNodeView 
 
 fn parse_node(
     node: &Value,
+    helper_snapshot_id: &str,
     depth_left: usize,
     nodes_left: &mut usize,
     seen_refs: &mut HashSet<String>,
@@ -2057,7 +2415,14 @@ fn parse_node(
         }
     }
 
-    let actions = string_list_field(node, &["actions"], MAX_NODE_TAGS, 64);
+    let actions = string_list_field(node, &["available_actions", "actions"], MAX_NODE_TAGS, 64);
+
+    if node.get("subtree_truncated").and_then(Value::as_bool) == Some(true) {
+        *truncated = true;
+        if reason.is_none() {
+            *reason = Some("accessibility subtree truncated by desktop engine".to_owned());
+        }
+    }
 
     let value = if sensitive {
         None
@@ -2073,18 +2438,28 @@ fn parse_node(
         })
     };
 
-    // Blocker #12: If a raw element ref field is present, validate it WITHOUT truncation and
-    // reject any duplicate/ambiguous ref within the same `InspectWindow` tree!
-    let raw_ref = extract_validated_element_ref(node)?;
-    if let Some(ref tok) = raw_ref {
-        if !seen_refs.insert(tok.clone()) {
-            return Err(DesktopEngineError::new(
+    // Blocker #12 & T-1868: If a raw element ref field is present, normalize it to its executable
+    // qualified `@<snapshot_id>:<local>` form WITHOUT truncation and reject any duplicate/ambiguous
+    // qualified ref within the same `InspectWindow` tree!
+    let raw_ref = match extract_validated_element_ref(node)? {
+        Some(tok) => {
+            let qualified = qualify_snapshot_element_ref(
+                helper_snapshot_id,
+                &tok,
                 DesktopErrorCode::InvalidRequest,
-                DesktopActionDisposition::NotDelivered,
-                "Desktop worker returned duplicate or ambiguous element references in window tree.",
-            ));
+                "Desktop worker returned an invalid or cross-snapshot element reference.",
+            )?;
+            if !seen_refs.insert(qualified.clone()) {
+                return Err(DesktopEngineError::new(
+                    DesktopErrorCode::InvalidRequest,
+                    DesktopActionDisposition::NotDelivered,
+                    "Desktop worker returned duplicate or ambiguous element references in window tree.",
+                ));
+            }
+            Some(qualified)
         }
-    }
+        None => None,
+    };
 
     let mut children = Vec::new();
     if let Some(raw_children) = node.get("children").and_then(Value::as_array) {
@@ -2103,7 +2478,15 @@ fn parse_node(
                         }
                         break;
                     }
-                    children.push(parse_node(child, depth_left - 1, nodes_left, seen_refs, truncated, reason)?);
+                    children.push(parse_node(
+                        child,
+                        helper_snapshot_id,
+                        depth_left - 1,
+                        nodes_left,
+                        seen_refs,
+                        truncated,
+                        reason,
+                    )?);
                 }
             }
         }
@@ -2112,14 +2495,21 @@ fn parse_node(
     Ok(ParsedNode { raw_ref, role, label, state, actions, value, children })
 }
 
-/// Iteratively validates every node's raw element ref across the COMPLETE received JSON tree
-/// before `max_depth` / `max_nodes` projection limits or handle minting (`[BCU-09]`, Blocker #12).
-fn validate_full_tree_refs(root_json: &Value) -> Result<(), DesktopEngineError> {
+/// Iteratively validates every node's qualified element ref across the COMPLETE received JSON tree
+/// before `max_depth` / `max_nodes` projection limits or handle minting (`[BCU-09]`, Blocker #12,
+/// `T-1868`). Deduplicating AFTER qualification ensures `@e1` and `@<snapshot_id>:e1` cannot alias.
+fn validate_full_tree_refs(root_json: &Value, helper_snapshot_id: &str) -> Result<(), DesktopEngineError> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut stack: Vec<&Value> = vec![root_json];
     while let Some(node) = stack.pop() {
         if let Some(tok) = extract_validated_element_ref(node)? {
-            if !seen.insert(tok) {
+            let qualified = qualify_snapshot_element_ref(
+                helper_snapshot_id,
+                &tok,
+                DesktopErrorCode::InvalidRequest,
+                "Desktop worker returned an invalid or cross-snapshot element reference.",
+            )?;
+            if !seen.insert(qualified) {
                 return Err(DesktopEngineError::new(
                     DesktopErrorCode::InvalidRequest,
                     DesktopActionDisposition::NotDelivered,
@@ -2137,7 +2527,8 @@ fn validate_full_tree_refs(root_json: &Value) -> Result<(), DesktopEngineError> 
 }
 
 fn extract_validated_element_ref(node: &Value) -> Result<Option<String>, DesktopEngineError> {
-    let present = node.get("ref").or_else(|| node.get("id")).or_else(|| node.get("handle"));
+    let present =
+        node.get("ref_id").or_else(|| node.get("ref")).or_else(|| node.get("id")).or_else(|| node.get("handle"));
     let Some(val) = present else {
         return Ok(None);
     };
@@ -2191,8 +2582,8 @@ pub(crate) fn is_sensitive_raw_node(node: &Value) -> bool {
             }
         }
     }
-    // Inspect EVERY entry of BOTH `state` AND `states` with ZERO truncation!
-    for state_key in ["state", "states"] {
+    // Inspect EVERY entry of BOTH `state`, `states`, AND `dom_classes` with ZERO truncation!
+    for state_key in ["state", "states", "dom_classes"] {
         match node.get(state_key) {
             Some(Value::Array(arr)) => {
                 for entry in arr {
@@ -2354,40 +2745,69 @@ fn map_worker_error(
         "desktop worker exited with error"
     );
 
-    let code = if lower_code.contains("stale") || lower_code.contains("not_found") || lower_code.contains("notfound") {
-        DesktopErrorCode::StaleTarget
-    } else if lower_code.contains("perm") || lower_code.contains("access") || lower_code.contains("denied") {
-        DesktopErrorCode::Permission
-    } else if lower_code.contains("session") || lower_code.contains("locked") || lower_code.contains("display") {
-        DesktopErrorCode::NoSession
-    } else if lower_code.contains("timeout") || lower_code.contains("deadline") {
-        DesktopErrorCode::Timeout
-    } else if lower_code.contains("busy") {
-        DesktopErrorCode::Busy
-    } else if lower_code.contains("invalid") {
-        DesktopErrorCode::InvalidRequest
+    let upper_code = raw_code.trim().to_ascii_uppercase();
+    let code = match upper_code.as_str() {
+        "PERM_DENIED" => DesktopErrorCode::Permission,
+        "STALE_REF"
+        | "SNAPSHOT_NOT_FOUND"
+        | "WINDOW_NOT_FOUND"
+        | "ELEMENT_NOT_FOUND"
+        | "APP_NOT_FOUND"
+        | "NOTIFICATION_NOT_FOUND" => DesktopErrorCode::StaleTarget,
+        "TIMEOUT" | "APP_UNRESPONSIVE" => DesktopErrorCode::Timeout,
+        "POLICY_DENIED" | "ACTION_NOT_SUPPORTED" | "PLATFORM_NOT_SUPPORTED" | "INTERNAL" => {
+            DesktopErrorCode::Unsupported
+        }
+        "INVALID_ARGS" | "AMBIGUOUS_TARGET" | "TREE_TOO_LARGE" | "TEXT_DROPPED" | "ACTION_FAILED" => {
+            DesktopErrorCode::InvalidRequest
+        }
+        _ if lower_code.contains("stale") || lower_code.contains("not_found") || lower_code.contains("notfound") => {
+            DesktopErrorCode::StaleTarget
+        }
+        _ if lower_code.contains("perm") || lower_code.contains("access") || lower_code.contains("denied") => {
+            DesktopErrorCode::Permission
+        }
+        _ if lower_code.contains("session") || lower_code.contains("locked") || lower_code.contains("display") => {
+            DesktopErrorCode::NoSession
+        }
+        _ if lower_code.contains("timeout") || lower_code.contains("deadline") => DesktopErrorCode::Timeout,
+        _ if lower_code.contains("busy") => DesktopErrorCode::Busy,
+        _ if lower_code.contains("invalid") => DesktopErrorCode::InvalidRequest,
+        _ => DesktopErrorCode::Unsupported,
+    };
+
+    let pre_delivery_unsupported =
+        matches!(upper_code.as_str(), "POLICY_DENIED" | "ACTION_NOT_SUPPORTED" | "PLATFORM_NOT_SUPPORTED");
+    let uncertain_mutation_error =
+        matches!(upper_code.as_str(), "ACTION_FAILED" | "TEXT_DROPPED") && is_mutating_op(op);
+    let default_disposition = if uncertain_mutation_error {
+        DesktopActionDisposition::Unknown
+    } else if pre_delivery_unsupported {
+        DesktopActionDisposition::NotDelivered
     } else {
-        DesktopErrorCode::Unsupported
+        match code {
+            DesktopErrorCode::StaleTarget
+            | DesktopErrorCode::Permission
+            | DesktopErrorCode::NoSession
+            | DesktopErrorCode::InvalidRequest => DesktopActionDisposition::NotDelivered,
+            _ if is_mutating_op(op) => DesktopActionDisposition::Unknown,
+            _ => DesktopActionDisposition::NotDelivered,
+        }
     };
 
-    let default_disposition = match code {
-        DesktopErrorCode::StaleTarget
-        | DesktopErrorCode::Permission
-        | DesktopErrorCode::NoSession
-        | DesktopErrorCode::InvalidRequest => DesktopActionDisposition::NotDelivered,
-        _ if is_mutating_op(op) => DesktopActionDisposition::Unknown,
-        _ => DesktopActionDisposition::NotDelivered,
-    };
-
-    // Blocker #13: NEVER downgrade an explicit helper `disposition: "unknown"` (or contradictory
-    // `delivered*` alongside an error) to `NotDelivered`!
+    // Blocker #13 & T-1868: NEVER downgrade an explicit helper `disposition: "unknown"` (or
+    // contradictory `delivered*` alongside an error) to `NotDelivered`! When the helper explicitly
+    // attests `NotDelivered` (already validated as `delivery=not_delivered` + `retry=safe` for
+    // `DeliverySemantics` objects, e.g. pre-dispatch `TIMEOUT` / `POLICY_DENIED`), preserve
+    // `NotDelivered`; when disposition is omitted (`None`), fail closed to `default_disposition`.
     let disposition = match explicit_disposition {
         Some(
             DesktopActionDisposition::Unknown
             | DesktopActionDisposition::DeliveredVerified
             | DesktopActionDisposition::DeliveredUnverified,
         ) => DesktopActionDisposition::Unknown,
-        Some(DesktopActionDisposition::NotDelivered) | None => default_disposition,
+        Some(DesktopActionDisposition::NotDelivered) => DesktopActionDisposition::NotDelivered,
+        None => default_disposition,
     };
 
     DesktopEngineError::new(code, disposition, fixed_public_error_message(code))
@@ -2440,10 +2860,25 @@ fn collect_projected_states(obj: &Value, max_items: usize, max_chars: usize) -> 
     out
 }
 
-/// Requires a real `<pid>:<birth>` process birth tag from `pidBirthTag` / `pid_birth_tag`
-/// (NEVER synthesizes `pid:<pid>`, NEVER truncates — `[BCU-09]`, Blocker #12).
+/// Combines real `agent-desktop v1.4.1` `(pid, process_instance)` fields into a `<pid>:<birth>`
+/// process birth tag (NEVER synthesizes bare `pid:<pid>` when `process_instance` is absent).
+fn extract_pid_birth_tag_from_pair(obj: &Value) -> Option<String> {
+    let pid = obj.get("pid").and_then(Value::as_u64).filter(|&p| p > 0 && u32::try_from(p).is_ok())?;
+    let instance = obj
+        .get("process_instance")
+        .or_else(|| obj.get("processInstance"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(format!("{pid}:{instance}"))
+}
+
+/// Requires a real `<pid>:<birth>` process birth tag from `pidBirthTag` / `pid_birth_tag` or real
+/// `(pid, process_instance)` pair (NEVER synthesizes `pid:<pid>`, NEVER truncates — `[BCU-09]`,
+/// Blocker #12, `T-1868`).
 fn require_real_pid_birth_tag(obj: &Value) -> Result<String, DesktopEngineError> {
-    let Some(tag) = str_field(obj, &["pidBirthTag", "pid_birth_tag"]) else {
+    let Some(tag) = str_field(obj, &["pidBirthTag", "pid_birth_tag"]).or_else(|| extract_pid_birth_tag_from_pair(obj))
+    else {
         return Err(DesktopEngineError::new(
             DesktopErrorCode::InvalidRequest,
             DesktopActionDisposition::NotDelivered,
@@ -2462,7 +2897,11 @@ fn require_real_pid_birth_tag(obj: &Value) -> Result<String, DesktopEngineError>
 
 /// Optional birth tag extraction for `ListApps` (validates if present, NEVER synthesizes `pid:<pid>`).
 fn extract_optional_pid_birth_tag(obj: &Value) -> Result<String, DesktopEngineError> {
-    if obj.get("pidBirthTag").is_none() && obj.get("pid_birth_tag").is_none() {
+    if obj.get("pidBirthTag").is_none()
+        && obj.get("pid_birth_tag").is_none()
+        && obj.get("process_instance").is_none()
+        && obj.get("processInstance").is_none()
+    {
         return Ok(String::new());
     }
     require_real_pid_birth_tag(obj)
@@ -2623,7 +3062,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err_no_disp.disposition, DesktopActionDisposition::Unknown);
 
-        // 3. Exit-0 `{"ok": true, "data": {"disposition": "notDelivered"}}` MUST NEVER return `ok: true`!
+        // 3. Exit-0 `{"ok": true, "command": "click", "data": {"disposition": "notDelivered"}}` MUST NEVER return `ok: true`!
         let err_nd = parse_worker_reply(
             &handles,
             &scope,
@@ -2632,7 +3071,7 @@ mod tests {
             "Desktop · Local".into(),
             WorkerIoResult {
                 status: Ok(ok_status),
-                stdout: br#"{"ok":true,"data":{"disposition":"notDelivered"}}"#.to_vec(),
+                stdout: br#"{"ok":true,"command":"click","data":{"disposition":"notDelivered"}}"#.to_vec(),
                 stdout_exceeded: false,
                 stderr: Vec::new(),
             },
@@ -2939,7 +3378,7 @@ mod tests {
         let win_reply = run_parse(
             &DesktopOp::ListWindows { app: None },
             None,
-            serde_json::json!({"ok":true,"data":{"windows":[{"ref":"@w1","appName":"Notes","title":"Doc","pidBirthTag":"42:100"}]}}),
+            serde_json::json!({"ok":true,"command":"list-windows","data":{"windows":[{"ref":"@w1","appName":"Notes","title":"Doc","pidBirthTag":"42:100"}]}}),
         )
         .unwrap();
         let win_handle = win_reply.windows[0].handle.clone();
@@ -2977,7 +3416,7 @@ mod tests {
         let snap_ok = run_parse(
             &DesktopOp::InspectWindow { window_handle: win_handle.clone(), max_depth: None, max_nodes: None },
             Some(&bound_win),
-            serde_json::json!({"ok":true,"data":{"snapshotId":"helper-snap-xyz","pidBirthTag":"42:100","root":{
+            serde_json::json!({"ok":true,"command":"snapshot","data":{"snapshotId":"helper-snap-xyz","pidBirthTag":"42:100","root":{
                 "ref":"@root","role":"window","children":[
                     {"ref":"@e1","role":"button","label":"OK"}
                 ]
@@ -2986,32 +3425,72 @@ mod tests {
         .unwrap();
         let el_handle = snap_ok.root.unwrap().children[0].handle.clone();
 
-        // Forwarded CLI args for InvokeControl / SetText / Scroll MUST carry `--snapshot helper-snap-xyz`!
-        for op in [
-            DesktopOp::InvokeControl { element_handle: el_handle.clone() },
-            DesktopOp::SetText {
+        // Forwarded CLI args for InvokeControl / SetText / Scroll MUST carry the real
+        // `agent-desktop v1.4.1` subcommand and snapshot-qualified ref `@helper-snap-xyz:e1`
+        // without any `--json` flag!
+        let invoke_argv: Vec<String> =
+            prepare_command(&handles, &scope, &DesktopOp::InvokeControl { element_handle: el_handle.clone() })
+                .unwrap()
+                .args
+                .iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        assert_eq!(invoke_argv, vec!["click", "@helper-snap-xyz:e1"]);
+
+        let replace_argv: Vec<String> = prepare_command(
+            &handles,
+            &scope,
+            &DesktopOp::SetText {
                 element_handle: el_handle.clone(),
                 text: "hi".into(),
                 mode: cf_proto::DesktopTextMode::Replace,
             },
-            DesktopOp::Scroll {
+        )
+        .unwrap()
+        .args
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert_eq!(replace_argv, vec!["set-value", "@helper-snap-xyz:e1", "--stdin"]);
+
+        let insert_argv: Vec<String> = prepare_command(
+            &handles,
+            &scope,
+            &DesktopOp::SetText {
+                element_handle: el_handle.clone(),
+                text: "hi".into(),
+                mode: cf_proto::DesktopTextMode::Insert,
+            },
+        )
+        .unwrap()
+        .args
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert_eq!(insert_argv, vec!["type", "@helper-snap-xyz:e1", "--stdin"]);
+
+        let scroll_argv: Vec<String> = prepare_command(
+            &handles,
+            &scope,
+            &DesktopOp::Scroll {
                 element_handle: el_handle.clone(),
                 direction: cf_proto::DesktopScrollDirection::Down,
                 amount: Some(1),
             },
-        ] {
-            let prepared = prepare_command(&handles, &scope, &op).unwrap();
-            let argv: Vec<String> = prepared.args.iter().map(|s| s.to_string_lossy().into_owned()).collect();
-            let snap_pos = argv.iter().position(|a| a == "--snapshot").expect("--snapshot flag missing");
-            assert_eq!(argv.get(snap_pos + 1).map(String::as_str), Some("helper-snap-xyz"));
-        }
+        )
+        .unwrap()
+        .args
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert_eq!(scroll_argv, vec!["scroll", "@helper-snap-xyz:e1", "--direction", "down", "--amount", "1"]);
 
         // 9. `InspectWindow`: duplicate raw element ref (`@e1` twice) AND over-long ref -> REFUSED
         //    atomically without corrupting the valid prior snapshot handle!
         let dup_err = run_parse(
             &DesktopOp::InspectWindow { window_handle: win_handle.clone(), max_depth: None, max_nodes: None },
             Some(&bound_win),
-            serde_json::json!({"ok":true,"data":{"snapshotId":"helper-snap-dup","root":{
+            serde_json::json!({"ok":true,"command":"snapshot","data":{"snapshotId":"helper-snap-dup","root":{
                 "ref":"@root","role":"window","children":[
                     {"ref":"@e1","role":"button","label":"Save"},
                     {"ref":"@e1","role":"button","label":"Delete"}
@@ -3027,7 +3506,7 @@ mod tests {
         assert!(run_parse(
             &DesktopOp::InspectWindow { window_handle: win_handle.clone(), max_depth: None, max_nodes: None },
             Some(&bound_win),
-            serde_json::json!({"ok":true,"data":{"snapshotId":"helper-snap-long","root":{
+            serde_json::json!({"ok":true,"command":"snapshot","data":{"snapshotId":"helper-snap-long","root":{
                 "ref":"@root","role":"window","children":[{"ref":long_ref,"role":"button"}]
             }}}),
         )
@@ -3038,7 +3517,7 @@ mod tests {
         let _snap2 = run_parse(
             &DesktopOp::InspectWindow { window_handle: win_handle, max_depth: None, max_nodes: None },
             Some(&bound_win),
-            serde_json::json!({"ok":true,"data":{"snapshotId":"helper-snap-new","root":{
+            serde_json::json!({"ok":true,"command":"snapshot","data":{"snapshotId":"helper-snap-new","root":{
                 "ref":"@root","role":"window","children":[{"ref":"@e1","role":"button","label":"OK"}]
             }}}),
         )
@@ -3286,6 +3765,7 @@ mod tests {
 
         let tree_payload = serde_json::json!({
             "ok": true,
+            "command": "snapshot",
             "snapshotId": "real1",
             "root": {
                 "ref": "@root",
@@ -3320,9 +3800,11 @@ mod tests {
             assert_eq!(handles.len(), handles_before, "rejected ambiguous tree must not mint any handles");
         }
 
-        // 3. Also test a duplicate nested deeper than `max_depth = 1`!
+        // 3. Also test a duplicate nested deeper than `max_depth = 1` AND an aliased qualified vs
+        //    unqualified ref (`@e1` vs `@real2:e1`) beyond projection limits (`T-1868` Blocker #4)!
         let deep_dup_payload = serde_json::json!({
             "ok": true,
+            "command": "snapshot",
             "snapshotId": "real2",
             "root": {
                 "ref": "@root",
@@ -3334,7 +3816,7 @@ mod tests {
                         "role": "group",
                         "label": "Outer",
                         "children": [
-                            { "ref": "@e1", "role": "button", "label": "HiddenDeepDuplicate" }
+                            { "ref": "@real2:e1", "role": "button", "label": "HiddenDeepQualifiedAlias" }
                         ]
                     }
                 ]
@@ -3343,7 +3825,7 @@ mod tests {
         let deep_err = parse_worker_reply(
             &handles,
             &scope,
-            &DesktopOp::InspectWindow { window_handle: win_h, max_depth: Some(1), max_nodes: Some(10) },
+            &DesktopOp::InspectWindow { window_handle: win_h.clone(), max_depth: Some(1), max_nodes: Some(10) },
             Some(&bound_win),
             "Desktop · Local".into(),
             WorkerIoResult {
@@ -3355,6 +3837,37 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(deep_err.code, DesktopErrorCode::InvalidRequest);
+        assert_eq!(handles.len(), handles_before);
+
+        let shallow_alias_payload = serde_json::json!({
+            "ok": true,
+            "command": "snapshot",
+            "snapshotId": "real3",
+            "root": {
+                "ref": "@root",
+                "role": "window",
+                "label": "Dialog",
+                "children": [
+                    { "ref": "@e1", "role": "button", "label": "Short" },
+                    { "ref": "@real3:e1", "role": "button", "label": "QualifiedAlias" }
+                ]
+            }
+        });
+        let alias_err = parse_worker_reply(
+            &handles,
+            &scope,
+            &DesktopOp::InspectWindow { window_handle: win_h, max_depth: Some(4), max_nodes: Some(10) },
+            Some(&bound_win),
+            "Desktop · Local".into(),
+            WorkerIoResult {
+                status: Ok(ok_status),
+                stdout: serde_json::to_vec(&shallow_alias_payload).unwrap(),
+                stdout_exceeded: false,
+                stderr: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(alias_err.code, DesktopErrorCode::InvalidRequest);
         assert_eq!(handles.len(), handles_before);
     }
 
@@ -3397,5 +3910,653 @@ mod tests {
         assert_eq!(session_class, "macos-aqua");
         assert_eq!(reason, None);
         assert_eq!(sha256_file_call_count(), 0, "session-only probe must perform ZERO SHA-256 binary hashing!");
+    }
+
+    /// T-1868 regression: verifies step-4 bundled sibling discovery for both macOS `.app` layout
+    /// (`Contents/MacOS/agent-desktop` + `Contents/Resources/agent-desktop.manifest.json`) and
+    /// standalone remote host layout (`<dir>/agent-desktop` + `<dir>/agent-desktop.manifest.json`),
+    /// strict precedence (`override > CF4_AGENT_DESKTOP_BIN > runtime > bundled`), fail-closed on
+    /// tampered runtime/override (never falling through to bundled), and rejection of symlinked
+    /// `Info.plist` or symlinked manifests.
+    #[cfg(unix)]
+    #[test]
+    fn bundled_sibling_discovery_supports_macos_app_and_remote_layouts_with_strict_precedence() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let make_exec = |path: &Path, body: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        // 1. macOS `.app` bundle layout: `Contents/MacOS/{cf-host,agent-desktop}` + `Contents/Info.plist`
+        //    + `Contents/Resources/agent-desktop.manifest.json` (NO `.json` inside `Contents/MacOS/`).
+        let app = tmp.path().join("ConsensFlow 4.app");
+        let app_host = app.join("Contents/MacOS/cf-host");
+        let app_ad = app.join("Contents/MacOS/agent-desktop");
+        let app_plist = app.join("Contents/Info.plist");
+        let app_res = app.join("Contents/Resources");
+        make_exec(&app_host, "#!/bin/sh\nexit 0\n");
+        make_exec(&app_ad, "#!/bin/sh\n# app bundled helper\nexit 0\n");
+        std::fs::create_dir_all(&app_res).unwrap();
+        std::fs::write(&app_plist, "<plist/>").unwrap();
+
+        let app_sha = sha256_file_hex(&app_ad).unwrap();
+        let app_manifest_path = app_res.join("agent-desktop.manifest.json");
+        std::fs::write(
+            &app_manifest_path,
+            serde_json::to_vec_pretty(&AgentDesktopManifest {
+                schema_version: 1,
+                cf4_reviewed: true,
+                mac_legacy_sweep_removed: true,
+                sha256: app_sha.clone(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let cf_home = tmp.path().join("cf-home");
+        std::fs::create_dir_all(&cf_home).unwrap();
+        let env_empty_runtime = Env::from_pairs([("CONSENSFLOW4_HOME", cf_home.to_string_lossy().as_ref())]);
+        let app_cfg =
+            AgentDesktopConfig { current_exe_override: Some(app_host.clone()), ..AgentDesktopConfig::default() };
+
+        // Step 4 discovers bundled `.app` helper & `Contents/Resources/agent-desktop.manifest.json`!
+        let verified = discover_reviewed_binary(&app_cfg, &env_empty_runtime, true).expect("bundled .app helper");
+        assert_eq!(verified.path, std::fs::canonicalize(&app_ad).unwrap());
+        assert_eq!(
+            verified.manifest_path.as_deref(),
+            Some(app_manifest_path.as_path()).map(|p| std::fs::canonicalize(p).unwrap()).as_deref()
+        );
+
+        // Missing `Info.plist` MUST refuse `Contents/Resources/agent-desktop.manifest.json`!
+        std::fs::remove_file(&app_plist).unwrap();
+        assert_eq!(discover_reviewed_binary(&app_cfg, &env_empty_runtime, true), None);
+        // Symlinked `Info.plist` MUST also be refused!
+        let dummy_plist = tmp.path().join("other.plist");
+        std::fs::write(&dummy_plist, "<plist/>").unwrap();
+        symlink(&dummy_plist, &app_plist).unwrap();
+        assert_eq!(discover_reviewed_binary(&app_cfg, &env_empty_runtime, true), None);
+        // Restore real `Info.plist`.
+        std::fs::remove_file(&app_plist).unwrap();
+        std::fs::write(&app_plist, "<plist/>").unwrap();
+        assert!(discover_reviewed_binary(&app_cfg, &env_empty_runtime, true).is_some());
+
+        // Stray `Contents/MacOS/agent-desktop.manifest.json` MUST fail closed EVEN IF valid
+        // (and MUST NEVER override an invalid `Contents/Resources/agent-desktop.manifest.json`)!
+        let stray_macos_manifest = write_reviewed_manifest(&app_ad);
+        std::fs::write(
+            &app_manifest_path,
+            r#"{"schemaVersion":1,"cf4Reviewed":true,"macLegacySweepRemoved":true,"sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            discover_reviewed_binary(&app_cfg, &env_empty_runtime, false),
+            None,
+            "stray Contents/MacOS manifest must never override invalid Resources manifest"
+        );
+        assert!(compute_runtime_fingerprint(&app_cfg, &env_empty_runtime).contains("manifest=forbidden"));
+        // Even after restoring valid Resources manifest, stray MacOS manifest stays forbidden.
+        std::fs::write(
+            &app_manifest_path,
+            serde_json::to_vec_pretty(&AgentDesktopManifest {
+                schema_version: 1,
+                cf4_reviewed: true,
+                mac_legacy_sweep_removed: true,
+                sha256: app_sha.clone(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(discover_reviewed_binary(&app_cfg, &env_empty_runtime, false), None);
+        std::fs::remove_file(&stray_macos_manifest).unwrap();
+        assert!(discover_reviewed_binary(&app_cfg, &env_empty_runtime, true).is_some());
+
+        // Symlinked `Contents/MacOS/agent-desktop` pointing to an external binary with a valid
+        // external sibling manifest MUST be rejected BEFORE canonicalization!
+        let ext_dir = tmp.path().join("external-helper");
+        let ext_ad = ext_dir.join("agent-desktop");
+        make_exec(&ext_ad, "#!/bin/sh\n# external binary\nexit 0\n");
+        write_reviewed_manifest(&ext_ad);
+        let symlink_app = tmp.path().join("SymlinkHelper.app");
+        make_exec(&symlink_app.join("Contents/MacOS/cf-host"), "#!/bin/sh\nexit 0\n");
+        std::fs::create_dir_all(symlink_app.join("Contents/Resources")).unwrap();
+        std::fs::write(symlink_app.join("Contents/Info.plist"), "<plist/>").unwrap();
+        symlink(&ext_ad, symlink_app.join("Contents/MacOS/agent-desktop")).unwrap();
+        let sym_cfg = AgentDesktopConfig {
+            current_exe_override: Some(symlink_app.join("Contents/MacOS/cf-host")),
+            ..AgentDesktopConfig::default()
+        };
+        assert_eq!(
+            discover_reviewed_binary(&sym_cfg, &env_empty_runtime, false),
+            None,
+            "symlinked helper inside .app/Contents/MacOS must be refused before canonicalization"
+        );
+        assert!(compute_runtime_fingerprint(&sym_cfg, &env_empty_runtime).contains("manifest=forbidden"));
+
+        // 2. Tampered `<cf_home>/runtime/agent-desktop` (step 3) MUST fail closed and NEVER fall
+        //    back silently to the bundled `.app` helper (step 4)!
+        let runtime_ad = cf_home.join("runtime/agent-desktop");
+        make_exec(&runtime_ad, "#!/bin/sh\n# tampered unmanifested runtime\nexit 0\n");
+        assert_eq!(
+            discover_reviewed_binary(&app_cfg, &env_empty_runtime, false),
+            None,
+            "present unmanifested runtime binary must fail closed instead of falling back to bundled sibling"
+        );
+        // Once valid manifest is placed in runtime, step 3 takes precedence over step 4.
+        write_reviewed_manifest(&runtime_ad);
+        assert_eq!(discover_binary(&app_cfg, &env_empty_runtime), Some(std::fs::canonicalize(&runtime_ad).unwrap()));
+
+        // 3. Standalone remote host layout: `<releases/ver>/{cf-host,agent-desktop,agent-desktop.manifest.json}`.
+        let remote_dir = tmp.path().join("releases/4.0.0-alpha.38");
+        let remote_host = remote_dir.join("cf-host");
+        let remote_ad = remote_dir.join("agent-desktop");
+        make_exec(&remote_host, "#!/bin/sh\nexit 0\n");
+        make_exec(&remote_ad, "#!/bin/sh\n# remote helper\nexit 0\n");
+        write_reviewed_manifest(&remote_ad);
+        let remote_cfg =
+            AgentDesktopConfig { current_exe_override: Some(remote_host), ..AgentDesktopConfig::default() };
+        let empty_home = tmp.path().join("remote-home");
+        std::fs::create_dir_all(&empty_home).unwrap();
+        let env_remote = Env::from_pairs([("CONSENSFLOW4_HOME", empty_home.to_string_lossy().as_ref())]);
+        assert_eq!(discover_binary(&remote_cfg, &env_remote), Some(std::fs::canonicalize(&remote_ad).unwrap()));
+    }
+
+    /// T-1868 regression: verifies real `agent-desktop v1.4.1` JSON shapes across `version`
+    /// self-test, `list-apps`, array `list-windows` with `(pid, process_instance)` + `is_focused`,
+    /// `snapshot` with `tree.ref_id` + `available_actions` + `window.id`, object `disposition`
+    /// (`DeliverySemantics`), and real `ErrorCode` classification (`POLICY_DENIED` vs `PERM_DENIED`).
+    #[cfg(unix)]
+    #[test]
+    fn real_agent_desktop_v1_4_1_json_envelopes_parse_and_validate_strictly() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let ok_status = ExitStatus::from_raw(0);
+        let fail_status = ExitStatus::from_raw(256);
+
+        // 1. `version` self-test validation accepts exact v1.4.1 payload and rejects wrong OS/arch or inert `{}`.
+        let ok_version = WorkerIoResult {
+            status: Ok(ok_status),
+            stdout: br#"{"version":"2.7","ok":true,"command":"version","data":{"os":"macos","target":"aarch64","version":"1.4.1"}}"#.to_vec(),
+            stdout_exceeded: false,
+            stderr: Vec::new(),
+        };
+        assert_eq!(validate_self_test_output(&ok_version, "macos", "aarch64").unwrap().as_deref(), Some("1.4.1"));
+        assert!(validate_self_test_output(&ok_version, "linux", "aarch64").is_err());
+        assert!(validate_self_test_output(&ok_version, "macos", "x86_64").is_err());
+        let inert = WorkerIoResult {
+            status: Ok(ok_status),
+            stdout: br#"{"ok":true}"#.to_vec(),
+            stdout_exceeded: false,
+            stderr: Vec::new(),
+        };
+        assert!(validate_self_test_output(&inert, "macos", "aarch64").is_err());
+
+        // 2. Real `list-windows` array with `pid` + `process_instance` + `is_focused` + `minimized: null`.
+        let handles = HandleStore::new();
+        let scope = HandleScope { host_id: "h".into(), boot_id: "b".into(), lease_generation: 1, controller_epoch: 1 };
+        let wins = parse_worker_reply(
+            &handles,
+            &scope,
+            &DesktopOp::ListWindows { app: None },
+            None,
+            "Desktop · Local".into(),
+            WorkerIoResult {
+                status: Ok(ok_status),
+                stdout: br#"{"version":"2.7","ok":true,"command":"list-windows","data":[{"id":"w-5036","title":"Demo","app_name":"Fixture","pid":67383,"process_instance":"macos-proc-v1:1797603339:203491","is_focused":true,"accessible":true,"minimized":null,"visible":true}]}"#.to_vec(),
+                stdout_exceeded: false,
+                stderr: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(wins.windows.len(), 1);
+        assert_eq!(wins.windows[0].pid_birth_tag, "67383:macos-proc-v1:1797603339:203491");
+        assert!(wins.windows[0].focused);
+        assert!(!wins.windows[0].minimized);
+
+        // 3. Real `snapshot` with `tree.ref_id`, `available_actions`, `window.id`, and `click` argv.
+        let win_h = wins.windows[0].handle.clone();
+        let bound_win = handles.resolve(&scope, HandleKind::Window, &win_h).unwrap();
+        let snap_cmd = prepare_command(
+            &handles,
+            &scope,
+            &DesktopOp::InspectWindow { window_handle: win_h.clone(), max_depth: Some(5), max_nodes: Some(40) },
+        )
+        .unwrap();
+        let snap_argv: Vec<String> = snap_cmd.args.iter().map(|s| s.to_string_lossy().into_owned()).collect();
+        assert_eq!(snap_argv, vec!["snapshot", "--window-id", "w-5036", "--max-depth", "5"]);
+
+        let snap = parse_worker_reply(
+            &handles,
+            &scope,
+            &DesktopOp::InspectWindow { window_handle: win_h.clone(), max_depth: Some(5), max_nodes: Some(40) },
+            Some(&bound_win),
+            "Desktop · Local".into(),
+            WorkerIoResult {
+                status: Ok(ok_status),
+                stdout: br#"{"version":"2.7","ok":true,"command":"snapshot","data":{"app":"Fixture","window":{"id":"w-5036","title":"Demo"},"ref_count":2,"snapshot_id":"s8f3k2p9","complete":true,"tree":{"ref_id":"@s8f3k2p9:e1","role":"window","name":"Demo","states":["enabled"],"children":[{"ref_id":"@s8f3k2p9:e2","role":"button","name":"Apply","states":["enabled"],"available_actions":["press"]},{"ref_id":"@s8f3k2p9:e3","role":"textfield","name":"Token","dom_classes":["secret-token-input"],"value":"LEAK_ME_NOT"}]}}}"#.to_vec(),
+                stdout_exceeded: false,
+                stderr: Vec::new(),
+            },
+        )
+        .unwrap();
+        let root = snap.root.unwrap();
+        assert_eq!(root.children[0].actions, vec!["press"]);
+        assert_eq!(root.children[1].value, None, "dom_classes secret must be redacted");
+        let btn_h = root.children[0].handle.clone();
+        let click_argv: Vec<String> =
+            prepare_command(&handles, &scope, &DesktopOp::InvokeControl { element_handle: btn_h.clone() })
+                .unwrap()
+                .args
+                .iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        assert_eq!(click_argv, vec!["click", "@s8f3k2p9:e2"]);
+
+        // 4. Real `DeliverySemantics` object dispositions: positive, uncertain, and retry contradiction.
+        let click_ok = parse_worker_reply(
+            &handles,
+            &scope,
+            &DesktopOp::InvokeControl { element_handle: btn_h.clone() },
+            None,
+            "Desktop · Local".into(),
+            WorkerIoResult {
+                status: Ok(ok_status),
+                stdout: br#"{"version":"2.7","ok":true,"command":"click","data":{"action":"click","disposition":{"delivery":"delivered_verified","retry":"unsafe"}}}"#.to_vec(),
+                stdout_exceeded: false,
+                stderr: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(click_ok.disposition, DesktopActionDisposition::DeliveredVerified);
+
+        let click_uncertain = parse_worker_reply(
+            &handles,
+            &scope,
+            &DesktopOp::InvokeControl { element_handle: btn_h.clone() },
+            None,
+            "Desktop · Local".into(),
+            WorkerIoResult {
+                status: Ok(fail_status),
+                stdout: br#"{"version":"2.7","ok":false,"command":"click","error":{"code":"ACTION_FAILED","message":"raw","disposition":{"delivery":"delivery_uncertain","retry":"unsafe"}}}"#.to_vec(),
+                stdout_exceeded: false,
+                stderr: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(click_uncertain.code, DesktopErrorCode::InvalidRequest);
+        assert_eq!(click_uncertain.disposition, DesktopActionDisposition::Unknown);
+
+        // Retry contradiction (`delivered_verified` paired with `retry: safe`) AND missing `retry`
+        // BOTH fail closed (matching upstream `DeliverySemantics::deserialize`)!
+        let bad_retry = parse_worker_reply(
+            &handles,
+            &scope,
+            &DesktopOp::InvokeControl { element_handle: btn_h.clone() },
+            None,
+            "Desktop · Local".into(),
+            WorkerIoResult {
+                status: Ok(ok_status),
+                stdout: br#"{"version":"2.7","ok":true,"command":"click","data":{"action":"click","disposition":{"delivery":"delivered_verified","retry":"safe"}}}"#.to_vec(),
+                stdout_exceeded: false,
+                stderr: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(bad_retry.disposition, DesktopActionDisposition::Unknown);
+
+        let missing_retry = parse_worker_reply(
+            &handles,
+            &scope,
+            &DesktopOp::InvokeControl { element_handle: btn_h.clone() },
+            None,
+            "Desktop · Local".into(),
+            WorkerIoResult {
+                status: Ok(ok_status),
+                stdout: br#"{"version":"2.7","ok":true,"command":"click","data":{"action":"click","disposition":{"delivery":"delivered_verified"}}}"#.to_vec(),
+                stdout_exceeded: false,
+                stderr: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(missing_retry.code, DesktopErrorCode::InvalidRequest);
+        assert_eq!(missing_retry.disposition, DesktopActionDisposition::Unknown);
+
+        // Cross-command receipt (`command: "scroll"` returned for `InvokeControl`) AND missing
+        // `command` MUST fail closed as `Unknown`!
+        for bad_cmd_payload in [
+            br#"{"version":"2.7","ok":true,"command":"scroll","data":{"action":"scroll","disposition":{"delivery":"delivered_verified","retry":"unsafe"}}}"#.as_slice(),
+            br#"{"version":"2.7","ok":true,"data":{"action":"click","disposition":{"delivery":"delivered_verified","retry":"unsafe"}}}"#.as_slice(),
+        ] {
+            let wrong_cmd = parse_worker_reply(
+                &handles,
+                &scope,
+                &DesktopOp::InvokeControl { element_handle: btn_h.clone() },
+                None,
+                "Desktop · Local".into(),
+                WorkerIoResult {
+                    status: Ok(ok_status),
+                    stdout: bad_cmd_payload.to_vec(),
+                    stdout_exceeded: false,
+                    stderr: Vec::new(),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(wrong_cmd.code, DesktopErrorCode::InvalidRequest);
+            assert_eq!(wrong_cmd.disposition, DesktopActionDisposition::Unknown);
+        }
+
+        // 5. Real `ErrorCode`: `POLICY_DENIED` -> `Unsupported`, `PERM_DENIED` -> `Permission`,
+        //    and `TIMEOUT` preserves explicit `not_delivered`/`safe` while failing closed to
+        //    `Unknown` on `delivery_uncertain` or missing disposition!
+        let timeout_not_delivered = parse_worker_reply(
+            &handles,
+            &scope,
+            &DesktopOp::InvokeControl { element_handle: btn_h.clone() },
+            None,
+            "Desktop · Local".into(),
+            WorkerIoResult {
+                status: Ok(fail_status),
+                stdout: br#"{"version":"2.7","ok":false,"command":"click","error":{"code":"TIMEOUT","message":"lease not acquired","disposition":{"delivery":"not_delivered","retry":"safe"}}}"#.to_vec(),
+                stdout_exceeded: false,
+                stderr: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(timeout_not_delivered.code, DesktopErrorCode::Timeout);
+        assert_eq!(timeout_not_delivered.disposition, DesktopActionDisposition::NotDelivered);
+
+        let timeout_omitted = parse_worker_reply(
+            &handles,
+            &scope,
+            &DesktopOp::InvokeControl { element_handle: btn_h.clone() },
+            None,
+            "Desktop · Local".into(),
+            WorkerIoResult {
+                status: Ok(fail_status),
+                stdout: br#"{"version":"2.7","ok":false,"command":"click","error":{"code":"TIMEOUT","message":"mid-action"}}"#.to_vec(),
+                stdout_exceeded: false,
+                stderr: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(timeout_omitted.code, DesktopErrorCode::Timeout);
+        assert_eq!(timeout_omitted.disposition, DesktopActionDisposition::Unknown);
+        let policy_err = parse_worker_reply(
+            &handles,
+            &scope,
+            &DesktopOp::InvokeControl { element_handle: btn_h.clone() },
+            None,
+            "Desktop · Local".into(),
+            WorkerIoResult {
+                status: Ok(fail_status),
+                stdout: br#"{"version":"2.7","ok":false,"command":"click","error":{"code":"POLICY_DENIED","message":"needs headed","disposition":{"delivery":"not_delivered","retry":"safe"}}}"#.to_vec(),
+                stdout_exceeded: false,
+                stderr: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(policy_err.code, DesktopErrorCode::Unsupported);
+        assert_eq!(policy_err.disposition, DesktopActionDisposition::NotDelivered);
+
+        let perm_err = parse_worker_reply(
+            &handles,
+            &scope,
+            &DesktopOp::InvokeControl { element_handle: btn_h },
+            None,
+            "Desktop · Local".into(),
+            WorkerIoResult {
+                status: Ok(fail_status),
+                stdout: br#"{"version":"2.7","ok":false,"command":"click","error":{"code":"PERM_DENIED","message":"no ax","disposition":{"delivery":"not_delivered","retry":"safe"}}}"#.to_vec(),
+                stdout_exceeded: false,
+                stderr: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(perm_err.code, DesktopErrorCode::Permission);
+        assert_eq!(perm_err.disposition, DesktopActionDisposition::NotDelivered);
+    }
+
+    /// Opt-in live macOS signed-bundle verification (`T-1868`).
+    ///
+    /// Never runs in default `cargo test` (zero network/GUI dependence in offline CI). Run with:
+    /// `CF4_TEST_REAL_MACOS_APP=/path/to/ConsensFlow\ 4.app cargo test --locked --offline -p cf-host --lib -- --ignored --exact desktop::agent_desktop::tests::real_macos_bundled_agent_desktop_smoke --nocapture`
+    ///
+    /// Optional env vars:
+    /// - `CF4_TEST_REAL_MACOS_HOST_DIR`: unpacked `consensflow4-host-darwin-*` directory to verify
+    ///   standalone remote host sibling discovery (`cf-host` + `agent-desktop` + `agent-desktop.manifest.json`).
+    /// - `CF4_TEST_SCRATCH_WINDOW_TITLE`: title of a dedicated temporary test window owned by the
+    ///   caller to exercise `InspectWindow`, password redaction (`CF4_TEST_SCRATCH_SECRET`),
+    ///   `SetText`, `InvokeControl`, and `Scroll` without touching any personal app.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "opt-in real macOS signed bundle probe; set CF4_TEST_REAL_MACOS_APP"]
+    async fn real_macos_bundled_agent_desktop_smoke() {
+        let proc_env = Env::from_process();
+        let app_dir = proc_env
+            .path("CF4_TEST_REAL_MACOS_APP")
+            .expect("CF4_TEST_REAL_MACOS_APP must point to a signed ConsensFlow 4.app");
+        assert!(app_dir.is_dir(), "missing app bundle: {}", app_dir.display());
+        verify_macos_app_agent_desktop_manifest(&app_dir).expect("app agent-desktop manifest must verify");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cf_home = tmp.path().join("cf-home");
+        let state_root = tmp.path().join("state-root");
+        let state_dir = state_root.join("lease-1");
+        std::fs::create_dir_all(&cf_home).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let env = Env::from_pairs([
+            ("HOME", tmp.path().to_string_lossy().as_ref()),
+            ("CONSENSFLOW4_HOME", cf_home.to_string_lossy().as_ref()),
+            ("PATH", "/usr/bin:/bin"),
+            ("TERM_PROGRAM", "iTerm.app"),
+        ]);
+
+        // 1. Bundled `.app` sibling discovery (zero overrides, zero CF4_AGENT_DESKTOP_BIN, zero runtime/).
+        let engine = AgentDesktopEngine::with_config(AgentDesktopConfig {
+            current_exe_override: Some(app_dir.join("Contents/MacOS/cf-host")),
+            ..AgentDesktopConfig::default()
+        });
+        let probe_cx = ProbeContext {
+            host_id: "local-smoke".into(),
+            host_label: "Local Mac".into(),
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            env: env.clone(),
+        };
+        let probed = engine.probe(probe_cx.clone()).await.expect("probe must succeed");
+        assert!(probed.engine_available, "bundled .app probe should find agent-desktop: {probed:?}");
+        assert_eq!(probed.engine_name, "agent-desktop");
+        assert_eq!(probed.session_class, "macos-aqua");
+
+        // 2. Real signed-binary `self_test` (`agent-desktop version` inside isolated ad-home).
+        let self_tested = engine.self_test(probe_cx.clone()).await.expect("signed binary self_test must succeed");
+        assert!(self_tested.engine_available, "self_test failed: {self_tested:?}");
+        assert_eq!(self_tested.evidence_level, "self-test");
+        assert_eq!(self_tested.engine_version.as_deref(), Some("1.4.1"));
+
+        // 3. Tampered manifest in a copied `.app` MUST fail closed!
+        let bad_app = tmp.path().join("Tampered.app");
+        std::fs::create_dir_all(bad_app.join("Contents/MacOS")).unwrap();
+        std::fs::create_dir_all(bad_app.join("Contents/Resources")).unwrap();
+        std::fs::copy(app_dir.join("Contents/Info.plist"), bad_app.join("Contents/Info.plist")).unwrap();
+        std::fs::copy(app_dir.join("Contents/MacOS/cf-host"), bad_app.join("Contents/MacOS/cf-host")).unwrap();
+        std::fs::copy(app_dir.join("Contents/MacOS/agent-desktop"), bad_app.join("Contents/MacOS/agent-desktop"))
+            .unwrap();
+        std::fs::write(
+            bad_app.join("Contents/Resources/agent-desktop.manifest.json"),
+            r#"{"schemaVersion":1,"cf4Reviewed":true,"macLegacySweepRemoved":true,"sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#,
+        )
+        .unwrap();
+        let bad_engine = AgentDesktopEngine::with_config(AgentDesktopConfig {
+            current_exe_override: Some(bad_app.join("Contents/MacOS/cf-host")),
+            ..AgentDesktopConfig::default()
+        });
+        let bad_probed = bad_engine.probe(probe_cx.clone()).await.expect("probe returns readiness");
+        assert!(!bad_probed.engine_available, "tampered manifest must fail closed: {bad_probed:?}");
+        assert!(!bad_probed.semantic_supported);
+
+        // 4. Optional standalone remote macOS host archive layout (`<dir>/{cf-host,agent-desktop,agent-desktop.manifest.json}`).
+        if let Some(host_dir) = proc_env.path("CF4_TEST_REAL_MACOS_HOST_DIR") {
+            let remote_engine = AgentDesktopEngine::with_config(AgentDesktopConfig {
+                current_exe_override: Some(host_dir.join("cf-host")),
+                ..AgentDesktopConfig::default()
+            });
+            let remote_probed = remote_engine.probe(probe_cx.clone()).await.expect("remote probe");
+            assert!(remote_probed.engine_available, "remote host layout discovery failed: {remote_probed:?}");
+            let remote_self = remote_engine.self_test(probe_cx).await.expect("remote host self_test");
+            assert_eq!(remote_self.engine_version.as_deref(), Some("1.4.1"));
+        }
+
+        // 5. Real non-destructive read-only `ListApps` and `ListWindows` via `AgentDesktopEngine`.
+        let make_action_cx = |op_id: &str| {
+            let (_tx, cancel) = tokio::sync::watch::channel(false);
+            ActionContext {
+                host_id: "local-smoke".into(),
+                host_label: "Local Mac".into(),
+                boot_id: "boot-smoke".into(),
+                session_label: Some("Aqua".into()),
+                lease_generation: 1,
+                controller_epoch: 1,
+                operation_id: op_id.into(),
+                deadline: Instant::now() + Duration::from_secs(10),
+                cancel,
+                spawn_gate: Arc::new(crate::lease::SpawnGate::new()),
+                env: env.clone(),
+                state_root: state_root.clone(),
+                state_dir: state_dir.clone(),
+            }
+        };
+
+        let apps = engine.execute(make_action_cx("op-apps"), DesktopOp::ListApps).await.expect("ListApps failed");
+        assert!(apps.ok, "ListApps not ok: {apps:?}");
+        assert!(!apps.apps.is_empty(), "expected at least one running macOS app");
+        assert!(apps.apps.iter().all(|a| a.handle.starts_with("cfapp_")));
+
+        let wins = engine
+            .execute(make_action_cx("op-wins"), DesktopOp::ListWindows { app: None })
+            .await
+            .expect("ListWindows failed");
+        assert!(wins.ok, "ListWindows not ok: {wins:?}");
+        assert!(wins
+            .windows
+            .iter()
+            .all(|w| w.handle.starts_with("cfwin_") && w.pid_birth_tag.contains(":macos-proc-v1:")));
+        eprintln!(
+            "REAL_SMOKE_READONLY_OK: version={:?} apps={} windows={}",
+            self_tested.engine_version,
+            apps.apps.len(),
+            wins.windows.len()
+        );
+
+        // 6. Optional isolated scratch window full 6-op + real NSSecureTextField redaction proof.
+        if let Some(scratch_title) = proc_env.text("CF4_TEST_SCRATCH_WINDOW_TITLE") {
+            let target_win = wins
+                .windows
+                .iter()
+                .find(|w| w.title == scratch_title)
+                .unwrap_or_else(|| panic!("scratch window {scratch_title:?} not found in {:?}", wins.windows));
+            let snap = engine
+                .execute(
+                    make_action_cx("op-inspect"),
+                    DesktopOp::InspectWindow {
+                        window_handle: target_win.handle.clone(),
+                        max_depth: Some(8),
+                        max_nodes: Some(200),
+                    },
+                )
+                .await
+                .expect("InspectWindow on scratch window failed");
+            assert!(snap.ok, "InspectWindow not ok: {snap:?}");
+            if let Some(secret) = proc_env.text("CF4_TEST_SCRATCH_SECRET") {
+                let serialized = serde_json::to_string(&snap).unwrap();
+                assert!(!serialized.contains(secret), "NSSecureTextField secret leaked in InspectWindow reply!");
+            }
+
+            fn find_node<'a>(
+                node: &'a DesktopNodeView,
+                pred: &dyn Fn(&DesktopNodeView) -> bool,
+            ) -> Option<&'a DesktopNodeView> {
+                if pred(node) {
+                    return Some(node);
+                }
+                for child in &node.children {
+                    if let Some(found) = find_node(child, pred) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+
+            let root = snap.root.as_ref().expect("scratch snapshot root");
+            let text_node = find_node(root, &|n| {
+                n.role.to_ascii_lowercase().contains("textfield")
+                    && !n.role.to_ascii_lowercase().contains("secure")
+                    && n.value.as_deref() == Some("InitialText")
+            })
+            .unwrap_or_else(|| panic!("scratch text field not found in tree: {root:?}"));
+            let btn_node = find_node(root, &|n| {
+                n.role.to_ascii_lowercase().contains("button") && n.label.contains("TriggerAction")
+            })
+            .unwrap_or_else(|| panic!("scratch button not found in tree: {root:?}"));
+            let scroll_node = find_node(root, &|n| n.role.to_ascii_lowercase().contains("scroll"))
+                .unwrap_or_else(|| panic!("scratch scroll area not found in tree: {root:?}"));
+
+            let set_rep = engine
+                .execute(
+                    make_action_cx("op-set-replace"),
+                    DesktopOp::SetText {
+                        element_handle: text_node.handle.clone(),
+                        text: "ReplacedByCF4".into(),
+                        mode: cf_proto::DesktopTextMode::Replace,
+                    },
+                )
+                .await
+                .expect("SetText(Replace) failed");
+            assert!(set_rep.ok, "SetText(Replace) not ok: {set_rep:?}");
+            assert!(!serde_json::to_string(&set_rep).unwrap().contains("ReplacedByCF4"));
+
+            let set_ins = engine
+                .execute(
+                    make_action_cx("op-set-insert"),
+                    DesktopOp::SetText {
+                        element_handle: text_node.handle.clone(),
+                        text: "+Appended".into(),
+                        mode: cf_proto::DesktopTextMode::Insert,
+                    },
+                )
+                .await
+                .expect("SetText(Insert) failed");
+            assert!(set_ins.ok, "SetText(Insert) not ok: {set_ins:?}");
+
+            let clicked = engine
+                .execute(
+                    make_action_cx("op-click"),
+                    DesktopOp::InvokeControl { element_handle: btn_node.handle.clone() },
+                )
+                .await
+                .expect("InvokeControl failed");
+            assert!(clicked.ok, "InvokeControl not ok: {clicked:?}");
+
+            let scrolled = engine
+                .execute(
+                    make_action_cx("op-scroll"),
+                    DesktopOp::Scroll {
+                        element_handle: scroll_node.handle.clone(),
+                        direction: cf_proto::DesktopScrollDirection::Down,
+                        amount: Some(2),
+                    },
+                )
+                .await
+                .expect("Scroll failed");
+            assert!(scrolled.ok, "Scroll not ok: {scrolled:?}");
+
+            eprintln!(
+                "REAL_SMOKE_SCRATCH_6OPS_OK: replace={:?} insert={:?} click={:?} scroll={:?}",
+                set_rep.disposition, set_ins.disposition, clicked.disposition, scrolled.disposition
+            );
+        }
     }
 }

@@ -947,7 +947,7 @@ jobs:
           if [ -n "$extra" ]; then
             echo "::error::unexpected artifacts: $extra" >&2; exit 1
           fi
-          # Each host manifest must name its own archive, version, target and archive digest.
+          # Each host manifest must name its own archive, version, target, archive digest, and expected files.
           python3 - "$RUNNER_TEMP/release" "$VERSION" <<'PY'
           import hashlib, json, os, sys
           rel, version = sys.argv[1:]
@@ -959,6 +959,15 @@ jobs:
               got = (m.get("version"), m.get("target"), m.get("archiveName"), m.get("archiveSha256"))
               if got != (version, target, archive, sha):
                   sys.exit(f"::error::manifest for {target} does not match its archive: {got}")
+              names = {f["name"] for f in m.get("files", [])}
+              if target.startswith("darwin-"):
+                  for req in ("cf-host", "cf4", "agent-desktop", "agent-desktop.manifest.json", "THIRD_PARTY_NOTICES.md"):
+                      if req not in names:
+                          sys.exit(f"::error::manifest for {target} missing required file {req}: {sorted(names)}")
+              else:
+                  for forbidden in ("agent-desktop", "agent-desktop.manifest.json"):
+                      if forbidden in names:
+                          sys.exit(f"::error::manifest for {target} unexpectedly contains {forbidden}: {sorted(names)}")
               print(f"manifest ok: {target}")
           PY
       - name: Extract the verified static cf-host to sign with (no compile)

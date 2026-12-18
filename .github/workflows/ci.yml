@@ -70,6 +70,7 @@ jobs:
           shellcheck \
             scripts/check.sh \
             scripts/check-bindings.sh \
+            scripts/build-agent-desktop.sh \
             scripts/build-msix-assets.sh \
             scripts/dispatch-site-pin.sh \
             scripts/package-macos-release.sh \

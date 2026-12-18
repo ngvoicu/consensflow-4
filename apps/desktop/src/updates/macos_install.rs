@@ -35,7 +35,7 @@ use cf_host::desktop_feed::parse_canonical_semver;
 /// named.
 pub const DEFAULT_ARCHIVE_ROOT: &str = "ConsensFlow 4.app";
 /// The programs every release carries in `Contents/MacOS`.
-pub const REQUIRED_EXECUTABLES: [&str; 3] = ["cf-desktop", "cf-host", "cf4"];
+pub const REQUIRED_EXECUTABLES: [&str; 4] = ["cf-desktop", "cf-host", "cf4", "agent-desktop"];
 
 const PLUTIL: &str = "/usr/bin/plutil";
 const CODESIGN: &str = "/usr/bin/codesign";
@@ -299,6 +299,19 @@ fn validate_candidate(
     )?;
     if !verify.status.success() {
         return Err(format!("The update's signature is not valid: {}", output_text(&verify)));
+    }
+    cf_host::desktop::agent_desktop::verify_macos_app_agent_desktop_manifest(candidate)?;
+    let notices = candidate.join("Contents/Resources/THIRD_PARTY_NOTICES.md");
+    if !is_regular_file(&notices) {
+        return Err("The update is missing Contents/Resources/THIRD_PARTY_NOTICES.md.".to_owned());
+    }
+    let notices_text = fs::read_to_string(&notices)
+        .map_err(|e| format!("Contents/Resources/THIRD_PARTY_NOTICES.md could not be read: {e}"))?;
+    if !notices_text.contains("Apache License") || !notices_text.contains("agent-desktop") {
+        return Err(
+            "Contents/Resources/THIRD_PARTY_NOTICES.md is missing required Apache-2.0 / agent-desktop notice text."
+                .to_owned(),
+        );
     }
     let candidate_team = read_team_identifier(candidate)?;
     check_team_identifier(installed_team, candidate_team.as_deref())?;
@@ -656,11 +669,12 @@ mod tests {
         version: &'a str,
         sign: bool,
         executables: &'a [&'a str],
+        write_agent_desktop_manifest: bool,
     }
 
     impl<'a> BundleSpec<'a> {
         fn good(version: &'a str) -> Self {
-            Self { id: ID, version, sign: true, executables: &REQUIRED_EXECUTABLES }
+            Self { id: ID, version, sign: true, executables: &REQUIRED_EXECUTABLES, write_agent_desktop_manifest: true }
         }
     }
 
@@ -669,13 +683,32 @@ mod tests {
         assert!(out.success(), "{program} {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
-    /// A synthetic ad-hoc signed `.app` at `at`: three Mach-O programs (copies of /usr/bin/true),
-    /// an Info.plist and a resource naming its version.
+    fn write_ad_manifest_for_bundle(at: &Path) {
+        let ad = at.join("Contents/MacOS/agent-desktop");
+        if !ad.is_file() {
+            return;
+        }
+        let out = cf_process::Program::new("/usr/bin/shasum").args(["-a", "256"]).arg(&ad).output().unwrap();
+        assert!(out.success(), "shasum failed: {}", String::from_utf8_lossy(&out.stderr));
+        let sha = String::from_utf8_lossy(&out.stdout).split_whitespace().next().unwrap().to_owned();
+        let manifest = format!(
+            "{{\n  \"schemaVersion\": 1,\n  \"cf4Reviewed\": true,\n  \"macLegacySweepRemoved\": true,\n  \"sha256\": \"{sha}\"\n}}\n"
+        );
+        fs::write(at.join("Contents/Resources/agent-desktop.manifest.json"), manifest).unwrap();
+    }
+
+    /// A synthetic ad-hoc signed `.app` at `at`: four Mach-O programs (copies of /usr/bin/true),
+    /// an Info.plist, a reviewed `agent-desktop.manifest.json`, and a resource naming its version.
     fn make_bundle(at: &Path, spec: &BundleSpec<'_>) {
         let macos = at.join("Contents/MacOS");
         fs::create_dir_all(&macos).unwrap();
         fs::create_dir_all(at.join("Contents/Resources")).unwrap();
         fs::write(at.join("Contents/Resources/version.txt"), spec.version).unwrap();
+        fs::write(
+            at.join("Contents/Resources/THIRD_PARTY_NOTICES.md"),
+            "vercel-labs/agent-desktop\nApache License, Version 2.0\n",
+        )
+        .unwrap();
         let plist = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -703,10 +736,16 @@ mod tests {
                 let program = macos.join(name);
                 run_ok(CODESIGN, &[OsStr::new("--remove-signature"), program.as_os_str()]);
             }
+            if spec.write_agent_desktop_manifest {
+                write_ad_manifest_for_bundle(at);
+            }
         } else {
             for name in spec.executables.iter().filter(|n| **n != "cf-desktop") {
                 let program = macos.join(name);
                 run_ok(CODESIGN, &[OsStr::new("--force"), OsStr::new("--sign"), OsStr::new("-"), program.as_os_str()]);
+            }
+            if spec.write_agent_desktop_manifest {
+                write_ad_manifest_for_bundle(at);
             }
             run_ok(CODESIGN, &[OsStr::new("--force"), OsStr::new("--sign"), OsStr::new("-"), at.as_os_str()]);
         }
@@ -898,8 +937,23 @@ mod tests {
 
     #[test]
     fn a_missing_program_is_refused_before_the_swap() {
-        let spec = BundleSpec { executables: &["cf-desktop", "cf-host"], ..BundleSpec::good("4.0.0-alpha.7") };
+        let spec = BundleSpec {
+            executables: &["cf-desktop", "cf-host", "agent-desktop"],
+            ..BundleSpec::good("4.0.0-alpha.7")
+        };
         assert_refused("missing-cf4", spec, "4.0.0-alpha.7", |_| {}, "Contents/MacOS/cf4");
+
+        let no_ad = BundleSpec { executables: &["cf-desktop", "cf-host", "cf4"], ..BundleSpec::good("4.0.0-alpha.7") };
+        assert_refused("missing-agent-desktop", no_ad, "4.0.0-alpha.7", |_| {}, "Contents/MacOS/agent-desktop");
+
+        let no_manifest = BundleSpec { write_agent_desktop_manifest: false, ..BundleSpec::good("4.0.0-alpha.7") };
+        assert_refused(
+            "missing-agent-desktop-manifest",
+            no_manifest,
+            "4.0.0-alpha.7",
+            |_| {},
+            "Contents/Resources/agent-desktop.manifest.json",
+        );
     }
 
     #[test]
