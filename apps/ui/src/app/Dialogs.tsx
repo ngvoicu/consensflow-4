@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import type { BoardView } from "../bindings/BoardView";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageView } from "../bindings/MessageView";
 import type { TaskView } from "../bindings/TaskView";
@@ -9,7 +10,76 @@ import { type ApprovalReviews, PendingApprovalStrip, TaskCard } from "./Board";
 import { useCardsNow } from "./hooks";
 import { LinkifiedText } from "./markdown";
 import { Dialog } from "./parts";
-import { restingCardWords } from "./words";
+import { takesTasks } from "./roles";
+import { restingCardWords, taskTerminals } from "./words";
+
+export interface InboxMessageActionTargets {
+  terminal: { member: string; taskId: string | null; primary: boolean } | null;
+  taskId: string | null;
+}
+
+const CF4_SCREEN_REF = /\bcf4\s+screen\s+([A-Za-z0-9][A-Za-z0-9._-]*)(?:\s+(T-\d+))?\b/i;
+const TERMINAL_ACTION_HINT = /\b(waiting for permission|waiting for input|waiting for an answer|open its terminal|answer it there|cf4\s+screen)\b/i;
+
+function standingTerminal(member: MemberView): boolean {
+  return member.role === "chief" || member.role === "counsel" || (member.role === "lead" && member.backupOf === null);
+}
+
+function resolveMemberTerminal(member: MemberView, preferredTaskId: string | null): { member: string; taskId: string | null } | null {
+  const terminals = taskTerminals(member);
+  if (preferredTaskId !== null && terminals.some((one) => one.task === preferredTaskId)) {
+    return { member: member.name, taskId: preferredTaskId };
+  }
+  if (standingTerminal(member)) {
+    return { member: member.name, taskId: null };
+  }
+  if (takesTasks(member.role) && preferredTaskId === null && terminals.length === 1 && terminals[0]) {
+    return { member: member.name, taskId: terminals[0].task };
+  }
+  return null;
+}
+
+/**
+ * Resolves direct Inbox card actions (`Show terminal`, `Open T-<n>`) strictly against the shown
+ * project's live board so buttons never point at stale/exited terminals or another project.
+ */
+export function inboxMessageActions(message: MessageView, project: string, board?: BoardView | null): InboxMessageActionTargets {
+  if (!board || board.project.slug !== project) {
+    return { terminal: null, taskId: null };
+  }
+  const screenMatch = CF4_SCREEN_REF.exec(message.body);
+  const screenMember = screenMatch?.[1] ?? null;
+  const screenTask = screenMatch?.[2]?.toUpperCase() ?? null;
+  const candidateTaskId = message.taskId ?? screenTask;
+  const existingTask = candidateTaskId ? board.tasks.find((one) => one.id === candidateTaskId) : undefined;
+  const taskId = existingTask ? existingTask.id : null;
+
+  const candidateMembers: string[] = [];
+  if (screenMember) {
+    candidateMembers.push(screenMember);
+  } else {
+    if (existingTask?.assignee) {
+      candidateMembers.push(existingTask.assignee);
+    }
+    if (message.from !== "board" && message.from !== "you" && !candidateMembers.includes(message.from)) {
+      candidateMembers.push(message.from);
+    }
+  }
+
+  let terminal: InboxMessageActionTargets["terminal"] = null;
+  for (const name of candidateMembers) {
+    const member = board.members.find((one) => one.name === name);
+    if (!member) continue;
+    const resolved = resolveMemberTerminal(member, candidateTaskId);
+    if (resolved) {
+      const primary = message.from === "board" && message.kind === "note" && TERMINAL_ACTION_HINT.test(message.body);
+      terminal = { ...resolved, primary };
+      break;
+    }
+  }
+
+  return { terminal, taskId };
+}
 
 /**
  * InboxRead holds the one read, including messages marked read by opening the Inbox.
@@ -18,19 +88,25 @@ import { restingCardWords } from "./words";
 export function InboxDialog({
   bridge,
   shown,
+  board = null,
   canDismiss = () => false,
   pendingApprovals = [],
   approvals,
   onSaid,
+  onShowTerminal,
+  onOpenTask,
   onClose,
   onChanged,
 }: {
   bridge: Bridge;
   shown: NonNullable<InboxShown>;
+  board?: BoardView | null | undefined;
   canDismiss?: () => boolean;
   pendingApprovals?: MessageView[] | undefined;
   approvals?: ApprovalReviews | undefined;
   onSaid?: ((words: string) => void) | undefined;
+  onShowTerminal?: ((member: string, taskId: string | null) => void) | undefined;
+  onOpenTask?: ((taskId: string) => void) | undefined;
   onClose: () => void;
   onChanged: () => void;
 }) {
@@ -73,9 +149,13 @@ export function InboxDialog({
             key={project}
             bridge={bridge}
             project={project}
+            board={board}
             messages={messages}
             canDismiss={canDismiss}
             hasApprovals={pendingApprovals.length > 0}
+            onShowTerminal={onShowTerminal}
+            onOpenTask={onOpenTask}
+            onClose={onClose}
             onChanged={onChanged}
           />
         ) : null}
@@ -98,16 +178,24 @@ export function InboxDialog({
 function Messages({
   bridge,
   project,
+  board,
   messages,
   canDismiss,
   hasApprovals,
+  onShowTerminal,
+  onOpenTask,
+  onClose,
   onChanged,
 }: {
   bridge: Bridge;
   project: string;
+  board?: BoardView | null | undefined;
   messages: MessageView[];
   canDismiss: () => boolean;
   hasApprovals: boolean;
+  onShowTerminal?: ((member: string, taskId: string | null) => void) | undefined;
+  onOpenTask?: ((taskId: string) => void) | undefined;
+  onClose: () => void;
   onChanged: () => void;
 }) {
   const [dismissed, setDismissed] = useState<Set<string>>(new Set());
@@ -117,30 +205,69 @@ function Messages({
   }
   return (
     <ul className="strips inbox-messages">
-      {visible.map((message) => (
-        <li key={message.id} className="strip" data-kind={message.kind}>
-          <div className="strip-line">
-            <span className="strip-number">{message.id}</span>
-            <span className="strip-title">
-              <LinkifiedText text={message.body} />
-            </span>
-            <span className="strip-route">
-              {message.kind} from {message.from}
-              {message.taskId ? ` · ${message.taskId}` : ""}
-            </span>
-          </div>
-          {message.kind === "question" && message.to === "you" && message.readAtMs === undefined && !message.withheld ? (
-            <QuestionActions
-              bridge={bridge}
-              project={project}
-              message={message}
-              canDismiss={canDismiss}
-              onDismiss={() => setDismissed((was) => new Set(was).add(message.id))}
-              onChanged={onChanged}
-            />
-          ) : null}
-        </li>
-      ))}
+      {visible.map((message) => {
+        const openQuestion = message.kind === "question" && message.to === "you" && message.readAtMs === undefined && !message.withheld;
+        const targets = inboxMessageActions(message, project, board);
+        const showTerm = targets.terminal && onShowTerminal ? targets.terminal : null;
+        const showTask = targets.taskId && onOpenTask ? targets.taskId : null;
+        return (
+          <li key={message.id} className="strip" data-kind={message.kind}>
+            <div className="strip-line">
+              <span className="strip-number">{message.id}</span>
+              <span className="strip-title">
+                <LinkifiedText text={message.body} />
+              </span>
+              <span className="strip-route">
+                {message.kind} from {message.from}
+                {message.taskId ? ` · ${message.taskId}` : ""}
+              </span>
+            </div>
+            {openQuestion ? (
+              <QuestionActions
+                bridge={bridge}
+                project={project}
+                message={message}
+                canDismiss={canDismiss}
+                onDismiss={() => setDismissed((was) => new Set(was).add(message.id))}
+                onChanged={onChanged}
+              />
+            ) : null}
+            {showTerm || showTask ? (
+              <div className="strip-actions">
+                {showTerm ? (
+                  <button
+                    type="button"
+                    className={showTerm.primary && !openQuestion ? "primary-button" : "quiet-button"}
+                    aria-label={
+                      showTerm.taskId
+                        ? `Show terminal for @${showTerm.member} on ${showTerm.taskId}`
+                        : `Show terminal for @${showTerm.member}`
+                    }
+                    onClick={() => {
+                      onClose();
+                      onShowTerminal?.(showTerm.member, showTerm.taskId);
+                    }}
+                  >
+                    Show terminal
+                  </button>
+                ) : null}
+                {showTask ? (
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    onClick={() => {
+                      onClose();
+                      onOpenTask?.(showTask);
+                    }}
+                  >
+                    Open {showTask}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+          </li>
+        );
+      })}
     </ul>
   );
 }

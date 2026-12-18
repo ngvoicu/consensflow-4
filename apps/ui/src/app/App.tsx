@@ -1099,11 +1099,14 @@ export function App({
         <InboxDialog
           bridge={link}
           shown={inboxShown}
+          board={board && board.project.slug === inboxShown.project ? board : null}
           canDismiss={canDismissQuestion}
           approvals={approvals}
           // Only the shown inbox's project's: another project's board may be loaded meanwhile.
           pendingApprovals={board && board.project.slug === inboxShown.project ? (board.pendingApprovals ?? []) : []}
           onSaid={setSaid}
+          onShowTerminal={showTerminal}
+          onOpenTask={(taskId) => setOpenTask(taskId)}
           onClose={() => inboxRead.current?.shut()}
           onChanged={refresh}
         />
