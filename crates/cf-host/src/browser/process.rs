@@ -635,23 +635,6 @@ fn send_signal_to_same_process(id: &cf_process::identity::Identity, force: bool)
     cf_process::identity::Sent::NotThere
 }
 
-/// Checks whether a non-live recorded Linux leader (`Z`/`X`/`x` matching exact `(unique, version)`,
-/// or already reaped on the same boot with `group == pid`) still has live helper processes running
-/// in its recorded process group (`T-1725`). Always returns `false` on non-Linux platforms and on
-/// any reused/mismatched PID.
-fn linux_orphan_group_has_live_helpers(
-    rec: &OwnedProcessRecord,
-    unique: u64,
-    version: u32,
-    confirmed_same_boot: bool,
-) -> bool {
-    matches!(
-        cf_process::identity::inspect_linux_recorded_leader(rec.pid, rec.group, unique, version, confirmed_same_boot),
-        cf_process::identity::LinuxRecordedLeaderState::ZombieMatching { has_live_group_members: true }
-            | cf_process::identity::LinuxRecordedLeaderState::ReapedWithLiveGroupMembers
-    )
-}
-
 /// Checks whether `pid` is currently running as the recorded process instance (allowing macOS
 /// post-`exec` `idversion` increments while preserving boot-unique `uniqueid` matching).
 pub fn is_same_live_process(pid: u32, expected_unique: Option<u64>, expected_version: Option<u32>) -> bool {
@@ -663,10 +646,18 @@ pub fn is_same_live_process(pid: u32, expected_unique: Option<u64>, expected_ver
 /// Inspects `<browser_root>/owned-processes.json`, verifies exact `(pid, start_unique, start_version)`
 /// and `boot_id` against live processes before sending any signal (never killing reused PIDs or
 /// unrelated processes; never signalling when neither confirmed matching `boot_id` nor exact
-/// `(start_unique, start_version)` can prove identity), terminates confirmed stale owned processes,
-/// cleans safe ephemeral temp dirs, and rewrites the manifest. Returns the count of confirmed stale
-/// processes reaped.
+/// `(start_unique, start_version)` can prove identity; never signalling leaderless Linux process
+/// groups without independent surviving ownership proof), terminates confirmed stale owned
+/// processes, cleans safe ephemeral temp dirs, and rewrites the manifest. Returns the count of
+/// confirmed stale processes reaped.
 pub fn reconcile_orphans(data_dir: &Path) -> usize {
+    reconcile_orphans_with_linux_inspector(data_dir, cf_process::identity::inspect_linux_recorded_leader)
+}
+
+pub(super) fn reconcile_orphans_with_linux_inspector<F>(data_dir: &Path, mut inspect_linux_leader: F) -> usize
+where
+    F: FnMut(u32, u32, u64, u32, bool) -> cf_process::identity::LinuxRecordedLeaderState,
+{
     let browser_root = browser_root_for_reconcile(data_dir);
     let manifest_path = browser_root.join(OWNED_PROCESSES_FILE);
     let _guard = manifest_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -747,38 +738,65 @@ pub fn reconcile_orphans(data_dir: &Path) -> usize {
                     reaped += 1;
                     tree_confirmed = tree_res.unwrap_or(!cfg!(windows));
                 }
-            } else if linux_orphan_group_has_live_helpers(&rec, unique, version, confirmed_same_boot) {
-                // On Linux, `cf_process::identity::of()` rejects zombie/dead (`Z`/`X`/`x`) states.
-                // When the recorded leader is a zombie matching exact `(unique, version)` OR was
-                // reaped on the same boot while live helpers still run in its recorded process
-                // group (`rec.group == rec.pid`), terminate that exact process tree and retain the
-                // recovery record unless teardown is confirmed (`T-1725`).
-                let deadline = Instant::now() + Duration::from_secs(3);
-                let root = cf_process::tree::Root {
-                    pid: rec.pid,
-                    started: rec.started_at.clone().unwrap_or_default(),
-                    tty: None,
-                    group: rec.group,
-                    session: rec.session,
-                };
-                let (tree_ok, terminated_any) = match cf_process::tree::end(&root) {
-                    cf_process::tree::Ending::Nothing => (true, false),
-                    cf_process::tree::Ending::Under(handle) => (join_within(handle, deadline), true),
-                    cf_process::tree::Ending::Unknown => (false, false),
-                };
-                let helpers_remain = linux_orphan_group_has_live_helpers(&rec, unique, version, confirmed_same_boot);
-                if tree_ok && !helpers_remain {
-                    if terminated_any {
-                        reaped += 1;
-                    }
-                    tree_confirmed = true;
-                } else {
-                    still_alive = true;
-                    tree_confirmed = false;
-                }
             } else {
-                // PID is gone, reused by another process, or a Linux zombie with zero live helpers.
-                tree_confirmed = true;
+                use cf_process::identity::LinuxRecordedLeaderState;
+                match inspect_linux_leader(rec.pid, rec.group, unique, version, confirmed_same_boot) {
+                    LinuxRecordedLeaderState::ZombieMatching { has_live_group_members: true } => {
+                        // On Linux, `cf_process::identity::of()` rejects zombie/dead (`Z`/`X`/`x`)
+                        // states. Because `/proc/<pid>/stat` still proves this exact recorded
+                        // `(unique, version)` zombie leader owns `rec.group == rec.pid`, terminate
+                        // that confirmed process tree and retain the recovery record unless
+                        // teardown is confirmed (`T-1725`).
+                        let deadline = Instant::now() + Duration::from_secs(3);
+                        let root = cf_process::tree::Root {
+                            pid: rec.pid,
+                            started: rec.started_at.clone().unwrap_or_default(),
+                            tty: None,
+                            group: rec.group,
+                            session: rec.session,
+                        };
+                        let (tree_ok, terminated_any) = match cf_process::tree::end(&root) {
+                            cf_process::tree::Ending::Nothing => (true, false),
+                            cf_process::tree::Ending::Under(handle) => (join_within(handle, deadline), true),
+                            cf_process::tree::Ending::Unknown => (false, false),
+                        };
+                        let helpers_remain = matches!(
+                            inspect_linux_leader(rec.pid, rec.group, unique, version, confirmed_same_boot),
+                            LinuxRecordedLeaderState::ZombieMatching { has_live_group_members: true }
+                                | LinuxRecordedLeaderState::ReapedWithUnconfirmedGroupMembers
+                        );
+                        if tree_ok && !helpers_remain {
+                            if terminated_any {
+                                reaped += 1;
+                            }
+                            tree_confirmed = true;
+                        } else {
+                            still_alive = true;
+                            tree_confirmed = false;
+                        }
+                    }
+                    LinuxRecordedLeaderState::ReapedWithUnconfirmedGroupMembers => {
+                        // Leader `/proc/<pid>/stat` is already reaped, so PGID `rec.group` could
+                        // have been reused on the same boot and its new leader reaped too. NEVER
+                        // call `cf_process::tree::end` or send any signal without independent
+                        // surviving ownership proof; retain the recovery record and temp dir
+                        // safely until the group empties (`GoneOrReused`) or after reboot
+                        // (`T-1728`).
+                        tracing::warn!(
+                            pid = rec.pid,
+                            group = rec.group,
+                            record_id = %rec.record_id,
+                            "skipping orphan signalling for reaped Linux leader with unconfirmed live process-group members; retaining recovery entry"
+                        );
+                        still_alive = true;
+                        tree_confirmed = false;
+                    }
+                    LinuxRecordedLeaderState::ZombieMatching { has_live_group_members: false }
+                    | LinuxRecordedLeaderState::GoneOrReused => {
+                        // PID is gone, reused by another process, or a Linux zombie with zero live helpers.
+                        tree_confirmed = true;
+                    }
+                }
             }
         } else if confirmed_same_boot {
             // Only use `started_at` fallback when `boot_id` is confirmed identical on both sides!

@@ -184,6 +184,9 @@ fn linux_identity_matches(pid: u32, starttime: u64, unique: u64, version: u32) -
 pub enum LinuxRecordedLeaderState {
     /// `/proc/<pid>/stat` is still present as a zombie/dead (`Z`/`X`/`x`) process matching the
     /// exact recorded `(unique, version)` (never a reused PID).
+    ///
+    /// Only `ZombieMatching { has_live_group_members: true }` proves the recorded leader still
+    /// owns its process group and authorizes signalling live helpers in `group`.
     ZombieMatching {
         /// Whether at least one live (non-zombie/dead) process currently runs in the recorded
         /// process group (`group == pid`, `pgrp == group`, `starttime >= leader.starttime`).
@@ -192,10 +195,29 @@ pub enum LinuxRecordedLeaderState {
     /// `/proc/<pid>/stat` is absent (already reaped), `confirmed_same_boot` holds, `group == pid`,
     /// `(unique, version)` is a valid Linux identity encoding for `pid`, and at least one live
     /// process currently runs in `group` with `starttime >= recorded_leader_starttime`.
-    ReapedWithLiveGroupMembers,
+    ///
+    /// Ownership is UNCONFIRMED because PGID `pid` could have been reused on the same boot and
+    /// its new leader also reaped. Callers MUST NEVER signal this process group without
+    /// independent surviving ownership proof; retain recovery state safely until the group
+    /// empties ([`Self::GoneOrReused`]) or after reboot (`T-1728`).
+    ReapedWithUnconfirmedGroupMembers,
     /// `/proc/<pid>/stat` belongs to a different/reused process, or the leader is gone with no
-    /// confirmed live members in its process group, or this platform is not Linux.
+    /// live members in its process group, or this platform is not Linux.
     GoneOrReused,
+}
+
+impl LinuxRecordedLeaderState {
+    /// Whether `/proc/<pid>/stat` positively proves this exact recorded leader still owns its
+    /// process group and has live helper processes that may be signalled.
+    ///
+    /// Returns `true` ONLY for [`Self::ZombieMatching { has_live_group_members: true }`].
+    /// Leaderless groups ([`Self::ReapedWithUnconfirmedGroupMembers`]) NEVER authorize signalling
+    /// because a reused-then-reaped PGID on the same boot cannot be distinguished from an orphaned
+    /// group without independent surviving ownership proof (`T-1728`).
+    #[must_use]
+    pub const fn authorizes_group_signal(self) -> bool {
+        matches!(self, Self::ZombieMatching { has_live_group_members: true })
+    }
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -252,7 +274,7 @@ fn classify_linux_recorded_leader(
         }
         None => {
             if query.confirmed_same_boot && owns_safe_group && has_live_member(leader_starttime) {
-                return LinuxRecordedLeaderState::ReapedWithLiveGroupMembers;
+                return LinuxRecordedLeaderState::ReapedWithUnconfirmedGroupMembers;
             }
             LinuxRecordedLeaderState::GoneOrReused
         }
@@ -266,8 +288,9 @@ fn read_linux_proc_stat(pid: u32) -> Option<LinuxProcStat> {
 }
 
 /// Inspects Linux `/proc` when [`of`] returned `None` for a recorded process-group leader so
-/// orphan cleanup can terminate live helpers still running in a zombie or already-reaped leader's
-/// exact recorded process group without ever signalling a reused or mismatched PID (`T-1725`).
+/// orphan cleanup can terminate live helpers still running in a confirmed matching zombie leader's
+/// process group, while reporting already-reaped leaderless groups with live members as
+/// unconfirmed (never signalling them) and rejecting reused or mismatched PIDs (`T-1725`, `T-1728`).
 #[cfg(target_os = "linux")]
 pub fn inspect_linux_recorded_leader(
     pid: u32,
@@ -326,11 +349,19 @@ pub fn inspect_linux_recorded_leader(
         other_procs,
     );
     // Re-verify `/proc/<pid>/stat` after scanning `/proc` to prevent any PID-reuse TOCTOU race
-    // where `pid` was allocated to a different process while we scanned `/proc`.
-    if read_linux_proc_stat(pid)
-        .is_some_and(|after| !linux_identity_matches(pid, after.starttime, recorded_unique, recorded_version))
-    {
-        return LinuxRecordedLeaderState::GoneOrReused;
+    // where `pid` was allocated to a different process (or our matching zombie was reaped) while
+    // we scanned `/proc`.
+    match read_linux_proc_stat(pid) {
+        Some(after)
+            if !after.is_dead_or_zombie
+                || !linux_identity_matches(pid, after.starttime, recorded_unique, recorded_version) =>
+        {
+            return LinuxRecordedLeaderState::GoneOrReused;
+        }
+        None if verdict.authorizes_group_signal() => {
+            return LinuxRecordedLeaderState::ReapedWithUnconfirmedGroupMembers;
+        }
+        _ => {}
     }
     verdict
 }
@@ -1341,33 +1372,30 @@ mod cross_platform_tests {
         };
 
         // 1. Matching zombie leader + live helper in recorded group -> ZombieMatching { has_live_group_members: true }.
-        assert_eq!(
-            classify_linux_recorded_leader(
-                base_query,
-                Some(matching_zombie),
-                [(4243, live_helper), (4246, other_group_proc)],
-            ),
-            LinuxRecordedLeaderState::ZombieMatching { has_live_group_members: true }
+        let zombie_with_helper = classify_linux_recorded_leader(
+            base_query,
+            Some(matching_zombie),
+            [(4243, live_helper), (4246, other_group_proc)],
         );
+        assert_eq!(zombie_with_helper, LinuxRecordedLeaderState::ZombieMatching { has_live_group_members: true });
+        assert!(zombie_with_helper.authorizes_group_signal());
         // Works even if boot_id was absent because the zombie `/proc/<pid>/stat` proves exact identity!
-        assert_eq!(
-            classify_linux_recorded_leader(
-                LinuxLeaderQuery { confirmed_same_boot: false, ..base_query },
-                Some(matching_zombie),
-                [(4243, live_helper)],
-            ),
-            LinuxRecordedLeaderState::ZombieMatching { has_live_group_members: true }
+        let zombie_without_boot = classify_linux_recorded_leader(
+            LinuxLeaderQuery { confirmed_same_boot: false, ..base_query },
+            Some(matching_zombie),
+            [(4243, live_helper)],
         );
+        assert_eq!(zombie_without_boot, LinuxRecordedLeaderState::ZombieMatching { has_live_group_members: true });
+        assert!(zombie_without_boot.authorizes_group_signal());
 
         // 2. Matching zombie leader with NO live helpers (only zombie/unrelated/older) -> has_live_group_members: false.
-        assert_eq!(
-            classify_linux_recorded_leader(
-                base_query,
-                Some(matching_zombie),
-                [(4244, zombie_helper), (4245, older_unrelated), (4246, other_group_proc)],
-            ),
-            LinuxRecordedLeaderState::ZombieMatching { has_live_group_members: false }
+        let zombie_empty = classify_linux_recorded_leader(
+            base_query,
+            Some(matching_zombie),
+            [(4244, zombie_helper), (4245, older_unrelated), (4246, other_group_proc)],
         );
+        assert_eq!(zombie_empty, LinuxRecordedLeaderState::ZombieMatching { has_live_group_members: false });
+        assert!(!zombie_empty.authorizes_group_signal());
 
         // 3. PID reuse: `/proc/<pid>/stat` is a DIFFERENT process (live OR zombie) -> NEVER match!
         let reused_live = make_stat(leader_pid, "innocent", "S", 1001, leader_pid, leader_start + 500);
@@ -1381,11 +1409,11 @@ mod cross_platform_tests {
             LinuxRecordedLeaderState::GoneOrReused
         );
 
-        // 4. Already-reaped leader (leader_stat == None) + confirmed_same_boot + live same-group helper -> ReapedWithLiveGroupMembers.
-        assert_eq!(
-            classify_linux_recorded_leader(base_query, None, [(4243, live_helper)]),
-            LinuxRecordedLeaderState::ReapedWithLiveGroupMembers
-        );
+        // 4. Already-reaped leader (leader_stat == None) + confirmed_same_boot + live same-group helper ->
+        //    ReapedWithUnconfirmedGroupMembers (UNCONFIRMED — NEVER authorizes signalling!).
+        let reaped_unconfirmed = classify_linux_recorded_leader(base_query, None, [(4243, live_helper)]);
+        assert_eq!(reaped_unconfirmed, LinuxRecordedLeaderState::ReapedWithUnconfirmedGroupMembers);
+        assert!(!reaped_unconfirmed.authorizes_group_signal());
         // Without confirmed_same_boot -> GoneOrReused!
         assert_eq!(
             classify_linux_recorded_leader(
@@ -1417,5 +1445,56 @@ mod cross_platform_tests {
             ),
             LinuxRecordedLeaderState::GoneOrReused
         );
+    }
+
+    /// Regression for `T-1726` / `T-1728`:
+    /// When PGID 4242 is reused on the same boot by an unrelated new leader that spawns live
+    /// helper 4243 in PGID 4242 and is itself reaped (`leader_stat == None`),
+    /// `classify_linux_recorded_leader` MUST classify the leaderless group as unconfirmed and
+    /// NEVER authorize signalling helper 4243 — while clearing to `GoneOrReused` once helper 4243
+    /// exits or after a reboot.
+    #[test]
+    fn reused_then_reaped_linux_pgid_never_authorizes_group_signaling() {
+        let recorded_pid = 4242_u32;
+        let recorded_start = 987_654_u64;
+        let query = LinuxLeaderQuery {
+            pid: recorded_pid,
+            group: recorded_pid,
+            unique: encode_time_unique(recorded_start, recorded_pid),
+            version: (recorded_start as u32) ^ recorded_pid,
+            confirmed_same_boot: true,
+            exclude_pid: 9999,
+            exclude_pgrp: Some(9999),
+        };
+
+        // Unrelated new leader reused PID/PGID 4242 at `recorded_start + 500`, spawned live
+        // helper 4243 at `recorded_start + 505` with `pgrp == 4242`, and was then reaped so
+        // `/proc/4242/stat` is absent (`leader_stat == None`).
+        let unrelated_helper_stat = format!(
+            "4243 (unrelated-svc) S 1 {recorded_pid} 1001 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 {} 12345 67",
+            recorded_start + 505
+        );
+        let unrelated_helper = parse_linux_proc_stat_full(&unrelated_helper_stat).expect("stat must parse");
+
+        let verdict = classify_linux_recorded_leader(query, None, [(4243, unrelated_helper)]);
+        assert_eq!(verdict, LinuxRecordedLeaderState::ReapedWithUnconfirmedGroupMembers);
+        assert!(
+            !verdict.authorizes_group_signal(),
+            "leaderless reused-then-reaped PGID must NEVER authorize group signalling"
+        );
+
+        // Once live helper 4243 exits, the group is empty -> GoneOrReused (safe to clean record/temp).
+        let after_exit = classify_linux_recorded_leader(query, None, []);
+        assert_eq!(after_exit, LinuxRecordedLeaderState::GoneOrReused);
+        assert!(!after_exit.authorizes_group_signal());
+
+        // After a host reboot (`confirmed_same_boot == false`), stale record clears to GoneOrReused.
+        let after_reboot = classify_linux_recorded_leader(
+            LinuxLeaderQuery { confirmed_same_boot: false, ..query },
+            None,
+            [(4243, unrelated_helper)],
+        );
+        assert_eq!(after_reboot, LinuxRecordedLeaderState::GoneOrReused);
+        assert!(!after_reboot.authorizes_group_signal());
     }
 }

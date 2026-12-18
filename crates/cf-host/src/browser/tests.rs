@@ -8644,4 +8644,348 @@ while true; do sleep 0.2; done
         }
         let _ = innocent_zombie.child.wait();
     }
+
+    struct ReapedPgidHelperGuard {
+        pid: u32,
+        unique: u64,
+    }
+
+    impl ReapedPgidHelperGuard {
+        fn terminate_and_wait(self) {
+            let (pid, unique) = (self.pid, self.unique);
+            drop(self);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while cf_process::identity::of(pid).is_some_and(|id| id.unique == unique) {
+                assert!(Instant::now() < deadline, "timed out waiting for helper {pid} to exit");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    impl Drop for ReapedPgidHelperGuard {
+        fn drop(&mut self) {
+            if let Some(now) = cf_process::identity::of(self.pid).filter(|id| id.unique == self.unique) {
+                let _ = cf_process::identity::end_now(&now);
+            }
+        }
+    }
+
+    fn spawn_reaped_leader_with_helper(
+        browser_root: &Path,
+        owned_temp: &Path,
+    ) -> (String, u32, cf_process::identity::Identity, ReapedPgidHelperGuard) {
+        use std::io::BufRead as _;
+
+        let sleep_bin = if Path::new("/bin/sleep").is_file() { "/bin/sleep" } else { "/usr/bin/sleep" };
+        std::fs::create_dir_all(owned_temp).unwrap();
+        std::fs::write(owned_temp.join("keep.txt"), b"retain-while-unconfirmed").unwrap();
+
+        let mut tracked = spawn_tracked(TrackedSpawn {
+            kind: OwnedProcessKind::Adapter,
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                OsString::from("-c"),
+                OsString::from(format!(
+                    "{sleep_bin} 30 </dev/null >/dev/null 2>&1 & printf '%s\\n' \"$!\"; read _go; exit 0"
+                )),
+            ],
+            cwd: None,
+            env: Vec::new(),
+            clear_env: false,
+            stdio: SpawnStdio::PipedAll,
+            hide_window: true,
+            browser_root: browser_root.to_path_buf(),
+            owned_temp_root: Some(owned_temp.to_path_buf()),
+        })
+        .unwrap();
+        let leader_id = tracked.identity.expect("Unix leader identity");
+        let stdout = tracked.child.stdout.take().unwrap();
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let helper_pid: u32 = line.trim().parse().expect("helper pid line");
+        let leader_pid = tracked.child.id();
+
+        // Close stdin and reap the leader so `of(leader_pid)` is `None` (and Linux `/proc/<pid>/stat`
+        // is absent) while `helper_pid` stays alive in `pgrp == leader_pid`.
+        drop(tracked.child.stdin.take());
+        let status = tracked.child.wait().unwrap();
+        assert!(status.success(), "leader shell should exit 0: {status:?}");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let helper_unique = loop {
+            #[cfg(target_os = "linux")]
+            let leader_gone = !Path::new(&format!("/proc/{leader_pid}/stat")).exists();
+            #[cfg(not(target_os = "linux"))]
+            let leader_gone = cf_process::identity::of(leader_pid).is_none();
+            if leader_gone {
+                if let Some(helper_id) = cf_process::identity::of(helper_pid) {
+                    break helper_id.unique;
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for reaped leader + live helper");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        (
+            tracked.record.record_id,
+            leader_pid,
+            leader_id,
+            ReapedPgidHelperGuard { pid: helper_pid, unique: helper_unique },
+        )
+    }
+
+    /// Regression for `T-1726` / `T-1728`:
+    /// When a recorded Linux leader's `/proc/<pid>/stat` is absent (`ReapedWithUnconfirmedGroupMembers`),
+    /// `reconcile_orphans` MUST NEVER call `cf_process::tree::end` or signal the leaderless PGID
+    /// (which could belong to a reused-then-reaped unrelated group on the same boot). It must spare
+    /// the live helper and retain the manifest record + ephemeral temp dir safely, while still
+    /// cleaning up confirmed `ZombieMatching { has_live_group_members: true }` groups and clearing
+    /// unconfirmed records once the group empties (`GoneOrReused`) or after a host reboot.
+    #[test]
+    fn reconcile_orphans_spares_reused_then_reaped_linux_pgid_and_cleans_after_exit_or_reboot() {
+        use cf_process::identity::LinuxRecordedLeaderState;
+
+        use crate::browser::process::reconcile_orphans_with_linux_inspector;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let browser_root = data_dir.join("browser");
+        let current_boot = cf_process::identity::boot();
+        assert!(current_boot.is_some(), "Unix test host must expose a boot_id");
+
+        // 1. Reused-then-reaped PGID on the same boot -> MUST spare live helper and retain record + temp!
+        let unconfirmed_temp = browser_root.join("tmp").join("reused-reaped-pgid");
+        let (record_id, leader_pid, _, helper) = spawn_reaped_leader_with_helper(&browser_root, &unconfirmed_temp);
+        let recorded_start = 100_u64;
+        let recorded_unique = ((recorded_start & 0x03ff_ffff_ffff) << 22) | (u64::from(leader_pid) & 0x003f_ffff);
+        let recorded_version = (recorded_start as u32) ^ leader_pid;
+        record_owned_process(
+            &browser_root,
+            &OwnedProcessRecord {
+                record_id: record_id.clone(),
+                kind: OwnedProcessKind::Adapter,
+                pid: leader_pid,
+                start_unique: Some(recorded_unique),
+                start_version: Some(recorded_version),
+                started_at: Some("Thu Jan 01 00:00:00 1970".to_owned()),
+                group: leader_pid,
+                session: 0,
+                boot_id: current_boot.clone(),
+                owned_temp_root: Some(unconfirmed_temp.clone()),
+                recorded_at_ms: 1,
+            },
+        )
+        .unwrap();
+
+        let mut inspected = 0usize;
+        let reaped = reconcile_orphans_with_linux_inspector(data_dir, |pid, group, unique, version, same_boot| {
+            inspected += 1;
+            assert_eq!(
+                (pid, group, unique, version, same_boot),
+                (leader_pid, leader_pid, recorded_unique, recorded_version, true)
+            );
+            LinuxRecordedLeaderState::ReapedWithUnconfirmedGroupMembers
+        });
+        assert_eq!(inspected, 1);
+        assert_eq!(reaped, 0, "unconfirmed leaderless Linux PGID must NEVER be signalled or counted as reaped");
+        assert!(
+            cf_process::identity::of(helper.pid).is_some_and(|id| id.unique == helper.unique),
+            "live helper in reused-then-reaped PGID must NEVER be killed"
+        );
+        let manifest_after = std::fs::read_to_string(browser_root.join(OWNED_PROCESSES_FILE)).unwrap();
+        assert!(
+            manifest_after.contains(&record_id),
+            "unconfirmed leaderless PGID record must be retained in manifest: {manifest_after}"
+        );
+        assert!(
+            unconfirmed_temp.join("keep.txt").is_file(),
+            "ephemeral temp dir must be retained while leaderless PGID remains unconfirmed"
+        );
+
+        // 2. Once the live helper exits (group empties -> GoneOrReused), stale record + temp clean up safely.
+        helper.terminate_and_wait();
+        let reaped_after_exit =
+            reconcile_orphans_with_linux_inspector(data_dir, |_, _, _, _, _| LinuxRecordedLeaderState::GoneOrReused);
+        assert_eq!(reaped_after_exit, 0);
+        assert!(!unconfirmed_temp.exists(), "stale temp dir must clean up once unconfirmed group empties");
+        assert_manifest_empty(&browser_root);
+
+        // 3. Contrast check: confirmed `ZombieMatching { has_live_group_members: true }` STILL
+        //    terminates the live helper in `pgrp == leader_pid` and cleans record + temp!
+        let zombie_temp = browser_root.join("tmp").join("confirmed-zombie-pgid");
+        let (zombie_record_id, zombie_leader_pid, _, zombie_helper) =
+            spawn_reaped_leader_with_helper(&browser_root, &zombie_temp);
+        record_owned_process(
+            &browser_root,
+            &OwnedProcessRecord {
+                record_id: zombie_record_id,
+                kind: OwnedProcessKind::Adapter,
+                pid: zombie_leader_pid,
+                start_unique: Some(recorded_unique),
+                start_version: Some(recorded_version),
+                started_at: Some("Thu Jan 01 00:00:00 1970".to_owned()),
+                group: zombie_leader_pid,
+                session: 0,
+                boot_id: current_boot.clone(),
+                owned_temp_root: Some(zombie_temp.clone()),
+                recorded_at_ms: 1,
+            },
+        )
+        .unwrap();
+
+        let zombie_helper_pid = zombie_helper.pid;
+        let zombie_helper_unique = zombie_helper.unique;
+        let reaped_zombie = reconcile_orphans_with_linux_inspector(data_dir, |_, _, _, _, _| {
+            let live = cf_process::identity::of(zombie_helper_pid).is_some_and(|id| id.unique == zombie_helper_unique);
+            LinuxRecordedLeaderState::ZombieMatching { has_live_group_members: live }
+        });
+        assert_eq!(reaped_zombie, 1, "confirmed matching zombie leader's live helper group must still be reaped");
+        assert!(
+            cf_process::identity::of(zombie_helper_pid).is_none_or(|id| id.unique != zombie_helper_unique),
+            "confirmed matching zombie leader's live helper must be terminated"
+        );
+        assert!(!zombie_temp.exists(), "ephemeral temp dir must clean up after confirmed zombie teardown");
+        assert_manifest_empty(&browser_root);
+        drop(zombie_helper);
+
+        // 4. After a host reboot (`recorded_boot != now_boot`), stale record + temp clean up without
+        //    inspecting or signalling any live process.
+        let reboot_temp = browser_root.join("tmp").join("reused-reaped-post-reboot");
+        let (reboot_record_id, reboot_leader_pid, _, reboot_helper) =
+            spawn_reaped_leader_with_helper(&browser_root, &reboot_temp);
+        let previous_boot = format!("{}-previous-boot", current_boot.unwrap());
+        record_owned_process(
+            &browser_root,
+            &OwnedProcessRecord {
+                record_id: reboot_record_id,
+                kind: OwnedProcessKind::Adapter,
+                pid: reboot_leader_pid,
+                start_unique: Some(recorded_unique),
+                start_version: Some(recorded_version),
+                started_at: Some("Thu Jan 01 00:00:00 1970".to_owned()),
+                group: reboot_leader_pid,
+                session: 0,
+                boot_id: Some(previous_boot),
+                owned_temp_root: Some(reboot_temp.clone()),
+                recorded_at_ms: 1,
+            },
+        )
+        .unwrap();
+
+        let reaped_after_reboot = reconcile_orphans_with_linux_inspector(data_dir, |_, _, _, _, _| {
+            panic!("post-reboot stale record must clean up without inspecting or signalling live processes");
+        });
+        assert_eq!(reaped_after_reboot, 0);
+        assert!(
+            cf_process::identity::of(reboot_helper.pid).is_some_and(|id| id.unique == reboot_helper.unique),
+            "live helper must never be signalled during post-reboot cleanup"
+        );
+        assert!(!reboot_temp.exists(), "post-reboot ephemeral temp dir must be cleaned up");
+        assert_manifest_empty(&browser_root);
+        drop(reboot_helper);
+    }
+
+    /// Real-kernel Linux regression for `T-1726` / `T-1728`:
+    /// Verifies end-to-end against live `/proc` that when a recorded Linux leader has already been
+    /// reaped (`/proc/<pid>/stat` absent) while a live process runs in PGID `rec.pid` on the same
+    /// boot (as happens if PGID `rec.pid` was reused and its new leader was also reaped),
+    /// `reconcile_orphans` spares the live process and retains the manifest record + temp dir,
+    /// then cleans up once the group empties or after a reboot.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_reconcile_orphans_spares_reaped_leaderless_pgid_until_group_exits_or_reboots() {
+        use cf_process::identity::LinuxRecordedLeaderState;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let browser_root = data_dir.join("browser");
+        let current_boot = cf_process::identity::boot();
+        assert!(current_boot.is_some(), "Linux test host must expose /proc/sys/kernel/random/boot_id");
+
+        // 1. Same-boot reused-then-reaped PGID -> inspect returns ReapedWithUnconfirmedGroupMembers,
+        //    reconcile_orphans spares the live helper and retains record + temp dir.
+        let reaped_temp = browser_root.join("tmp").join("linux-reaped-pgid");
+        let (record_id, leader_pid, leader_id, helper) = spawn_reaped_leader_with_helper(&browser_root, &reaped_temp);
+        let actual_start = leader_id.unique >> 22;
+        let older_recorded_start = actual_start.saturating_sub(500);
+        let older_unique = ((older_recorded_start & 0x03ff_ffff_ffff) << 22) | (u64::from(leader_pid) & 0x003f_ffff);
+        let older_version = (older_recorded_start as u32) ^ leader_pid;
+
+        record_owned_process(
+            &browser_root,
+            &OwnedProcessRecord {
+                record_id: record_id.clone(),
+                kind: OwnedProcessKind::Adapter,
+                pid: leader_pid,
+                start_unique: Some(older_unique),
+                start_version: Some(older_version),
+                started_at: Some("Thu Jan 01 00:00:00 1970".to_owned()),
+                group: leader_pid,
+                session: 0,
+                boot_id: current_boot.clone(),
+                owned_temp_root: Some(reaped_temp.clone()),
+                recorded_at_ms: 1,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            cf_process::identity::inspect_linux_recorded_leader(
+                leader_pid,
+                leader_pid,
+                older_unique,
+                older_version,
+                true,
+            ),
+            LinuxRecordedLeaderState::ReapedWithUnconfirmedGroupMembers
+        );
+
+        let svc = BrowserService::new();
+        assert_eq!(svc.reconcile_orphans(data_dir), 0);
+        assert!(
+            cf_process::identity::of(helper.pid).is_some_and(|id| id.unique == helper.unique),
+            "reconcile_orphans must spare live helper in reaped leaderless PGID"
+        );
+        let manifest_after = std::fs::read_to_string(browser_root.join(OWNED_PROCESSES_FILE)).unwrap();
+        assert!(manifest_after.contains(&record_id), "unconfirmed record must be retained: {manifest_after}");
+        assert!(reaped_temp.join("keep.txt").is_file(), "unconfirmed temp dir must be retained");
+
+        // 2. Once helper exits -> real `/proc` reports GoneOrReused and stale record + temp clean up!
+        helper.terminate_and_wait();
+        assert_eq!(svc.reconcile_orphans(data_dir), 0);
+        assert!(!reaped_temp.exists(), "stale temp dir must clean up once leaderless group exits");
+        assert_manifest_empty(&browser_root);
+
+        // 3. Post-reboot (`boot_id` mismatch) -> spares live process and cleans stale record + temp.
+        let reboot_temp = browser_root.join("tmp").join("linux-reaped-pgid-reboot");
+        let (reboot_record_id, reboot_leader_pid, _, reboot_helper) =
+            spawn_reaped_leader_with_helper(&browser_root, &reboot_temp);
+        let previous_boot = format!("{}-previous-boot", current_boot.unwrap());
+        record_owned_process(
+            &browser_root,
+            &OwnedProcessRecord {
+                record_id: reboot_record_id,
+                kind: OwnedProcessKind::Adapter,
+                pid: reboot_leader_pid,
+                start_unique: Some(older_unique),
+                start_version: Some(older_version),
+                started_at: Some("Thu Jan 01 00:00:00 1970".to_owned()),
+                group: reboot_leader_pid,
+                session: 0,
+                boot_id: Some(previous_boot),
+                owned_temp_root: Some(reboot_temp.clone()),
+                recorded_at_ms: 1,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(svc.reconcile_orphans(data_dir), 0);
+        assert!(
+            cf_process::identity::of(reboot_helper.pid).is_some_and(|id| id.unique == reboot_helper.unique),
+            "post-reboot cleanup must never signal live process"
+        );
+        assert!(!reboot_temp.exists(), "post-reboot stale temp dir must be cleaned up");
+        assert_manifest_empty(&browser_root);
+        drop(reboot_helper);
+    }
 }
