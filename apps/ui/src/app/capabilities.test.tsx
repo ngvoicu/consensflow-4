@@ -5,13 +5,17 @@
 // (the host installs it when the choice is made, m-5361 Choice B) and the way to the host's CF4
 // browser; for the desktop, a note only where something is to be done.
 //
-// Then a row for each installed harness and a column for each capability: what it gets, that a
-// Verify passed, and why and what to do only where it is not what was chosen. A harness that
-// keeps its two integrations together is said once over the table, with Switch both where that
-// is all it takes. Everything else the host found is under Details, and one Verify brings it all
-// up to date. Not drawn, and the host not asked, before the section is first shown, and never on
-// a host too old for it.
+// Then a row for each installed harness and a column for each capability: what it gets, and why
+// and what to do only where it is not what was chosen. Never a mark on a cell that a check
+// passed: the checks do not reach every harness alike. A harness that keeps its two integrations
+// together is said once over the table, with Switch both where that is all it takes. Everything
+// else the host found is under Details, and Run checks brings it all up to date: what the checks
+// test, when they last ran, and what that run came to for each harness. Not drawn, and the host
+// not asked, before the section is first shown, and never on a host too old for it.
 
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -149,9 +153,9 @@ const CFT_NOTICE = "Using Chrome for Testing (trusted content only; no vendor au
 /**
  * A host that keeps the two choices as the real one does (a save changes the one it names and
  * counts a revision) and answers each of its requests with the whole view. `rows` says what its
- * table holds for the choices it has; `verified` is what a Verify finds. Given a `runtime`, it
+ * table holds for the choices it has; `verified` is what a run of checks finds. Given a `runtime`, it
  * tells of ConsensFlow's browser runtime too, as a host that knows of one does: an install makes
- * it ready, and a Verify of a ready one verifies its disposable sessions. Given a `computer`, it
+ * it ready, and a run of checks on a ready one passes its disposable sessions. Given a `computer`, it
  * tells what its probe found of ConsensFlow's desktop control. It can be slow to answer (`hold`),
  * refuse (`refuseNext`), and change its runtime by itself (`become`). Its CF4 browser is idle,
  * and `others` holds what was asked of it besides the capabilities.
@@ -208,7 +212,7 @@ function capabilitiesHost(
     }
     if (req.op === "hostCapabilitiesSet") {
       settings = { browserUse: req.browser_use ?? settings.browserUse, computerUse: req.computer_use ?? settings.computerUse, revision: settings.revision + 1 };
-      // What a Verify found is of the choices it was run for.
+      // What the checks found is of the choices they were run for.
       verifiedAtMs = undefined;
     }
     if (req.op === "hostCapabilitiesVerify") {
@@ -315,10 +319,9 @@ const locked = (input: HTMLInputElement | null | undefined) => input?.getAttribu
 const harnessesOf = (page: ParentNode) => [...page.querySelectorAll<HTMLElement>(".capability-row[data-harness]")].map((one) => one.dataset.harness);
 const harnessOf = (page: ParentNode, harness: string) => page.querySelector<HTMLElement>(`.capability-row[data-harness="${harness}"]`);
 const cellOf = (page: ParentNode, harness: string, kind: CapabilityKind) => harnessOf(page, harness)?.querySelector<HTMLElement>(`.capability-cell[data-capability="${kind}"]`);
-/** What a cell says, part by part: the integration, that it was verified, why it is not what was chosen, and what to do. */
+/** What a cell says, part by part: the integration, why it is not what was chosen, and what to do. */
 const saidIn = (cell: ParentNode | null | undefined) => ({
   integration: cell?.querySelector(".capability-integration")?.textContent ?? null,
-  verified: cell?.querySelector(".capability-verified") != null,
   problem: cell?.querySelector(".capability-problem")?.textContent ?? null,
   fix: cell?.querySelector(".capability-fix")?.textContent ?? null,
 });
@@ -334,11 +337,15 @@ const fixesOf = (page: ParentNode, kind: CapabilityKind) => [...(readiness(page,
 const coupledOf = (page: ParentNode) => [...page.querySelectorAll<HTMLElement>(".capability-coupled")];
 const details = (page: ParentNode) => page.querySelector<HTMLDetailsElement>(".capability-diagnostics");
 /** One entry under Details, by what it is of, as the lines it holds. */
-const diagnostic = (page: ParentNode, of: "host" | "browser" | "desktop" | "notes" | "verify") => details(page)?.querySelector<HTMLElement>(`[data-diagnostic="${of}"] dd`) ?? null;
+const diagnostic = (page: ParentNode, of: "host" | "browser" | "desktop" | "notes" | "checks") => details(page)?.querySelector<HTMLElement>(`[data-diagnostic="${of}"] dd`) ?? null;
 const linesOf = (entry: ParentNode | null) => [...(entry?.querySelectorAll(":scope > p") ?? [])].map((one) => one.textContent);
 const signedIn = (page: ParentNode) => diagnostic(page, "browser")?.querySelector<HTMLElement>(".persistent-browser");
 const INSTALLING = "Installing ConsensFlow browser runtime on Local…";
-const PROBES = "Checks disposable browser automation, desktop readiness and harness launch surfaces. Local probes only: no model calls, no tab inspection, no OS prompts.";
+const PROBES = "Local probes of disposable browser automation, desktop readiness and harness launch surfaces: no model calls, no tab inspection, no OS prompts. What they reach differs by harness.";
+/** No cell of the table, nor anything else in the section, carries a mark that a check passed. */
+const ticks = (page: ParentNode) => [...(panel(page)?.querySelectorAll<HTMLElement>(".capability-table *") ?? [])].filter((one) => /verified|✓|passed/i.test(`${one.className} ${one.textContent}`));
+/** What the last run of checks came to, harness by harness, as Details says it. */
+const coverage = (page: ParentNode) => [...(diagnostic(page, "checks")?.querySelectorAll<HTMLElement>("[data-check]") ?? [])].map((one) => one.textContent);
 
 /** Settings, opened on Global rules, then brought to Capabilities. */
 async function openCapabilities(host: ReturnType<typeof capabilitiesHost>, props: Partial<React.ComponentProps<typeof AppSettingsDialog>> = {}): Promise<HTMLElement> {
@@ -392,7 +399,7 @@ describe("Settings → Capabilities", () => {
     expect(panel(page)?.textContent).toContain("This host is too old for capability settings");
     expect(panel(page)?.textContent).toContain("The host on Old Box does not know Browser Use and Computer Use settings yet. Update it");
     expect(panel(page)?.querySelector("input")).toBeNull();
-    expect(button(panel(page) as HTMLElement, "Verify")).toBeUndefined();
+    expect(button(panel(page) as HTMLElement, "Run checks")).toBeUndefined();
     await press(button(panel(page) as HTMLElement, "Machine settings…"));
     expect(opened).toBe(1);
     expect(host.sent).toEqual([]);
@@ -406,14 +413,14 @@ describe("Settings → Capabilities", () => {
     expect(panel(page)?.textContent).not.toContain("too old");
     expect(cellOf(page, "claude", "browserUse")).not.toBeNull();
     expect(locked(option(page, "browserUse", "consensflow"))).toBe(true);
-    expect(button(page, "Verify")?.disabled).toBe(true);
+    expect(button(page, "Run checks")?.disabled).toBe(true);
     expect(panel(page)?.querySelector(".settings-foot-status")?.textContent).toContain("Not connected to the host");
     // A pick made all the same is not sent to a host that is not there, and is not shown as made.
     await press(option(page, "browserUse", "consensflow"));
     expect(option(page, "browserUse", "native")?.checked).toBe(true);
     await show(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" connected host={NEW_HOST} onClose={() => undefined} />);
     expect(locked(option(page, "browserUse", "consensflow"))).toBe(false);
-    expect(button(page, "Verify")?.disabled).toBe(false);
+    expect(button(page, "Run checks")?.disabled).toBe(false);
     expect(host.sent).toEqual([{ op: "hostCapabilitiesGet" }]);
   });
 
@@ -436,7 +443,7 @@ describe("Settings → Capabilities", () => {
     expect(panel(page)?.querySelectorAll("select, textarea")).toHaveLength(0);
     expect(panel(page)?.querySelectorAll("input")).toHaveLength(4);
     expect(panel(page)?.querySelectorAll('input:not([type="radio"])')).toHaveLength(0);
-    expect(buttonsOf(page)).toEqual(["Verify"]);
+    expect(buttonsOf(page)).toEqual(["Run checks"]);
     expect(panel(page)?.textContent).not.toMatch(/api key|engine picker|transport/i);
   });
 
@@ -495,7 +502,7 @@ describe("Settings → Capabilities", () => {
     // Said to take no pick, yet none is made unusable: the keyboard stays where the owner left it.
     expect(options.some((one) => one.disabled)).toBe(false);
     expect(document.activeElement).toBe(picked);
-    expect(button(page, "Verify")?.disabled).toBe(true);
+    expect(button(page, "Run checks")?.disabled).toBe(true);
     // What is picked meanwhile is neither sent nor shown as picked.
     await press(option(page, "computerUse", "consensflow"));
     await press(option(page, "browserUse", "native"));
@@ -537,7 +544,7 @@ describe("Settings → Capabilities", () => {
     expect(alertOf(page)).toBe("capability settings are not wired on this host yet");
     expect(panel(page)?.textContent).not.toContain("too old");
     expect(panel(page)?.querySelector("input")).toBeNull();
-    expect(button(panel(page) as HTMLElement, "Verify")).toBeUndefined();
+    expect(button(panel(page) as HTMLElement, "Run checks")).toBeUndefined();
 
     await press(button(page, "Try again"));
     expect(host.sent).toEqual([{ op: "hostCapabilitiesGet" }, { op: "hostCapabilitiesGet" }]);
@@ -595,7 +602,7 @@ describe("Settings → Capabilities: what each harness uses", () => {
       expect(harnessOf(page, harness)?.querySelectorAll('[role="cell"]')).toHaveLength(2);
       for (const kind of KINDS) {
         // What it gets, and no more: nothing is wrong, so nothing is explained.
-        expect(saidIn(cellOf(page, harness, kind))).toEqual({ integration: "Native", verified: false, problem: null, fix: null });
+        expect(saidIn(cellOf(page, harness, kind))).toEqual({ integration: "Native", problem: null, fix: null });
         expect(cellOf(page, harness, kind)?.dataset.attention).toBeUndefined();
       }
     }
@@ -635,8 +642,8 @@ describe("Settings → Capabilities: what each harness uses", () => {
     expect(page.querySelector(".capability-absent")?.textContent).toBe("Not installed: Muse Code, Antigravity");
     // Nothing to do about them is urged, here or under Details.
     expect(panel(page)?.textContent).not.toContain("to enable this harness");
-    await press(button(page, "Verify"));
-    expect(statusOf(page)).toBe("Verified. Nothing needs attention.");
+    await press(button(page, "Run checks"));
+    expect(statusOf(page)).toBe("Checks complete. Nothing needs attention.");
   });
 
   it("shows what a harness gets as ConsensFlow, Native, or a dash where it has none of its own", async () => {
@@ -653,7 +660,7 @@ describe("Settings → Capabilities: what each harness uses", () => {
     expect(saidIn(cellOf(page, "claude", "computerUse")).integration).toBe("Native");
     // Nothing of its own, and Native chosen: nothing is there, and nothing is wrong.
     const none = cellOf(page, "pi", "computerUse");
-    expect(saidIn(none)).toEqual({ integration: "—", verified: false, problem: null, fix: null });
+    expect(saidIn(none)).toEqual({ integration: "—", problem: null, fix: null });
     expect(none?.querySelector(".capability-none")?.textContent).toBe("none of its own");
     expect(none?.dataset.attention).toBeUndefined();
     // A row the host left out is a dash too.
@@ -664,7 +671,7 @@ describe("Settings → Capabilities: what each harness uses", () => {
     expect([...(harnessOf(other, "claude")?.querySelectorAll(".capability-integration") ?? [])].map((one) => one.textContent)).toEqual(["Native", "—"]);
   });
 
-  // What a Verify finds on a host set to ConsensFlow for both: every kind of row, with what the host says of each.
+  // What a run of checks finds on a host set to ConsensFlow for both: every kind of row, with what the host says of each.
   const verified = (): HarnessCapabilityRow[] => [
     row("claude", "browserUse", { chosen: "consensflow", effectiveIntegration: "consensflow", state: "working", reason: "verified", needsRelaunch: true }),
     row("claude", "computerUse", { chosen: "consensflow", effectiveIntegration: "consensflow", state: "enabled", reason: "launchConfigured" }),
@@ -694,63 +701,117 @@ describe("Settings → Capabilities: what each harness uses", () => {
   ];
   const bothChosen = { browserUse: "consensflow", computerUse: "consensflow" } as const;
 
-  it("runs the host's local probes at one Verify, brings the table and the time up to date, and says in a line what it found", async () => {
+  it("runs the host's local probes at Run checks, brings the table and the time up to date, and says in a line that the checks are complete and what they found", async () => {
     const host = capabilitiesHost({ verified, settings: bothChosen });
     const page = await openCapabilities(host);
-    const verify = button(page, "Verify");
-    expect(verify?.className).toBe("primary-button");
-    // What it checks is said under Details, and read out with the button.
-    expect(document.getElementById(verify?.getAttribute("aria-describedby") ?? "")?.textContent).toBe(PROBES);
-    expect(linesOf(diagnostic(page, "verify"))).toEqual([PROBES, "Not verified since host start."]);
-    expect(page.querySelector(".capability-verified")).toBeNull();
+    const run = button(page, "Run checks");
+    expect(run?.className).toBe("primary-button");
+    // Named for what it does: nothing in the section says Verify, or that anything is verified.
+    expect(panel(page)?.textContent).not.toMatch(/verif/i);
+    // What the checks test is said under Details, and read out with the button.
+    expect(document.getElementById(run?.getAttribute("aria-describedby") ?? "")?.textContent).toBe(PROBES);
+    expect(linesOf(diagnostic(page, "checks"))).toEqual([PROBES, "Not run since host start."]);
+    expect(coverage(page)).toEqual([]);
 
     const letGo = host.hold("hostCapabilitiesVerify");
-    await press(verify);
+    await press(run);
+    // The host is asked as it always was.
     expect(host.sent.at(-1)).toEqual({ op: "hostCapabilitiesVerify" });
-    expect(button(page, "Verifying…")?.disabled).toBe(true);
+    expect(button(page, "Running checks…")?.disabled).toBe(true);
     expect(locked(option(page, "browserUse", "consensflow"))).toBe(true);
     letGo();
     await settle();
 
-    expect(button(page, "Verify")?.disabled).toBe(false);
-    expect(diagnostic(page, "verify")?.querySelector("time")?.getAttribute("datetime")).toBe("2026-12-17T12:53:07.000Z");
-    expect(diagnostic(page, "verify")?.textContent).toContain("Last verified");
-    expect(diagnostic(page, "verify")?.textContent).not.toContain("Not verified since host start");
+    expect(button(page, "Run checks")?.disabled).toBe(false);
+    expect(diagnostic(page, "checks")?.querySelector("time")?.getAttribute("datetime")).toBe("2026-12-17T12:53:07.000Z");
+    expect(linesOf(diagnostic(page, "checks"))[1]).toMatch(/^Last run .+\.$/);
+    expect(diagnostic(page, "checks")?.textContent).not.toContain("Not run since host start");
     // Codex twice, Pi, Devin and Antigravity; what is not installed is not counted.
-    expect(statusOf(page)).toBe("Verified. 5 need attention.");
+    expect(statusOf(page)).toBe("Checks complete. 5 need attention.");
     expect(harnessesOf(page)).toEqual(["claude", "codex", "pi", "devin", "agy"]);
     expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesVerify"]);
+    expect(panel(page)?.textContent).not.toMatch(/verif/i);
   });
 
-  it("says Verified where a Verify passed, and nothing of a row it could not prove", async () => {
+  it("counts one row that needs attention as one", async () => {
+    const one = (): HarnessCapabilityRow[] => [
+      row("claude", "browserUse", { chosen: "consensflow", effectiveIntegration: "consensflow", state: "working", reason: "verified" }),
+      row("claude", "computerUse", { chosen: "consensflow", state: "unavailable", reason: "engineMissing" }),
+    ];
+    const page = await openCapabilities(capabilitiesHost({ verified: one, settings: bothChosen }));
+    await press(button(page, "Run checks"));
+    expect(statusOf(page)).toBe("Checks complete. 1 needs attention.");
+  });
+
+  it("puts no mark on a cell that a check passed, before a run or after: a cell says what the harness gets, and no more where that is what was chosen", async () => {
     const host = capabilitiesHost({ verified, settings: bothChosen });
     const page = await openCapabilities(host);
-    expect(page.querySelector(".capability-verified")).toBeNull();
-    await press(button(page, "Verify"));
-    const marked = [...page.querySelectorAll<HTMLElement>(".capability-cell")].filter((one) => one.querySelector(".capability-verified")).map((one) => `${one.closest<HTMLElement>("[data-harness]")?.dataset.harness}:${one.dataset.capability}`);
-    expect(marked).toEqual(["claude:browserUse", "agy:browserUse"]);
-    expect(cellOf(page, "claude", "browserUse")?.querySelector(".capability-verified")?.textContent).toBe("Verified");
-    // Set, and not provable by a local probe: said as what it gets, with no state beside it.
-    expect(saidIn(cellOf(page, "pi", "browserUse"))).toEqual({ integration: "ConsensFlow", verified: false, problem: null, fix: null });
-    expect(saidIn(cellOf(page, "claude", "computerUse"))).toEqual({ integration: "ConsensFlow", verified: false, problem: null, fix: null });
+    expect(ticks(page)).toEqual([]);
+    await press(button(page, "Run checks"));
+    expect(ticks(page)).toEqual([]);
+    // A row whose probe passed, one no probe reaches, and one not checked: each said alike, as what it gets.
+    for (const [harness, kind] of [["claude", "browserUse"], ["agy", "browserUse"], ["pi", "browserUse"], ["claude", "computerUse"]] as const) {
+      const cell = cellOf(page, harness, kind);
+      expect(saidIn(cell)).toEqual({ integration: "ConsensFlow", problem: null, fix: null });
+      expect(cell?.querySelector(".capability-cell-body")?.textContent).toBe("ConsensFlow");
+    }
+    const sheet = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../styles/capabilities.css"), "utf8");
+    expect(sheet).not.toMatch(/verified|✓/);
+  });
+
+  it("says under Details what the run came to for each harness, in full: what passed, what no probe reaches and why, and what was not checked", async () => {
+    const host = capabilitiesHost({ verified, settings: bothChosen });
+    const page = await openCapabilities(host);
+    await press(button(page, "Run checks"));
+    // Inside Details, closed until asked for: not on the table, and not beside the button.
+    expect(details(page)?.open).toBe(false);
+    expect(coverage(page)).toEqual([
+      "Claude Code: Browser passed · Computer not checked",
+      "Codex: Browser not available · Computer not available",
+      "Pi: Browser not covered (its launch surface was not probed) · Computer not available",
+      "Devin: Browser not covered (its launch surface was not probed) · Computer not supported",
+      "Antigravity: Browser passed · Computer not available",
+    ]);
+    expect(linesOf(diagnostic(page, "checks")).slice(0, 1)).toEqual([PROBES]);
+  });
+
+  it("says that a harness's own integration is never probed, and shows a state it has no words for as the host wrote it", async () => {
+    const rows = (): HarnessCapabilityRow[] => [
+      row("claude", "browserUse", { state: "unverified", reason: "nativeNotProbed" }),
+      row("claude", "computerUse", { state: "unverified", reason: "a reason of a newer host" }),
+      row("codex", "browserUse", { state: "probing" as HarnessCapabilityRow["state"], reason: "x" }),
+    ];
+    const page = await openCapabilities(capabilitiesHost({ verified: rows }));
+    await press(button(page, "Run checks"));
+    expect(coverage(page)).toEqual(["Claude Code: Browser not covered (a harness's own is never probed) · Computer not covered", "Codex: Browser probing"]);
+  });
+
+  it("says nothing of coverage once a choice is changed: what the checks found was of the choices they were run for", async () => {
+    const host = capabilitiesHost({ verified });
+    const page = await openCapabilities(host);
+    await press(button(page, "Run checks"));
+    expect(coverage(page)).not.toEqual([]);
+    await press(option(page, "browserUse", "consensflow"));
+    expect(coverage(page)).toEqual([]);
+    expect(linesOf(diagnostic(page, "checks"))).toEqual([PROBES, "Not run since host start."]);
   });
 
   it("says why, and what to do, only where a harness does not get what was chosen", async () => {
     const host = capabilitiesHost({ verified, settings: bothChosen });
     const page = await openCapabilities(host);
-    await press(button(page, "Verify"));
+    await press(button(page, "Run checks"));
 
     // A harness's own obstacle: named in a few words, with the host's way out of it.
     const pi = cellOf(page, "pi", "computerUse");
     expect(pi?.dataset.attention).toBe("true");
-    expect(saidIn(pi)).toEqual({ integration: "Native", verified: false, problem: "A server of its own cannot be switched off", fix: "Set enabled: false for cua-driver in Pi's mcp.json, or keep Native." });
+    expect(saidIn(pi)).toEqual({ integration: "Native", problem: "A server of its own cannot be switched off", fix: "Set enabled: false for cua-driver in Pi's mcp.json, or keep Native." });
     // The host's own obstacle is named, and what to do about it is said once, beside the choice.
-    expect(saidIn(cellOf(page, "codex", "computerUse"))).toEqual({ integration: "Native", verified: false, problem: "Engine not installed", fix: null });
-    expect(saidIn(cellOf(page, "devin", "computerUse"))).toEqual({ integration: "—", verified: false, problem: "No display to control", fix: null });
+    expect(saidIn(cellOf(page, "codex", "computerUse"))).toEqual({ integration: "Native", problem: "Engine not installed", fix: null });
+    expect(saidIn(cellOf(page, "devin", "computerUse"))).toEqual({ integration: "—", problem: "No display to control", fix: null });
     // A bundle is named for what it is kept with, and explained once, over the table.
-    expect(saidIn(cellOf(page, "codex", "browserUse"))).toEqual({ integration: "Native", verified: false, problem: "Kept with its Computer Use", fix: null });
+    expect(saidIn(cellOf(page, "codex", "browserUse"))).toEqual({ integration: "Native", problem: "Kept with its Computer Use", fix: null });
     // A reason this window has no words for, as the host wrote it.
-    expect(saidIn(cellOf(page, "agy", "computerUse"))).toEqual({ integration: "Native", verified: false, problem: "Its launcher is pinned by policy.", fix: "Ask whoever manages this machine." });
+    expect(saidIn(cellOf(page, "agy", "computerUse"))).toEqual({ integration: "Native", problem: "Its launcher is pinned by policy.", fix: "Ask whoever manages this machine." });
 
     const quiet = [...page.querySelectorAll<HTMLElement>(".capability-cell")].filter((one) => one.dataset.attention === undefined);
     expect(quiet).toHaveLength(5);
@@ -762,7 +823,7 @@ describe("Settings → Capabilities: what each harness uses", () => {
   it("keeps under Details what the host notes of a row that is not shown in it", async () => {
     const host = capabilitiesHost({ verified, settings: bothChosen });
     const page = await openCapabilities(host);
-    await press(button(page, "Verify"));
+    await press(button(page, "Run checks"));
     expect(linesOf(diagnostic(page, "notes"))).toEqual([
       "Codex: Reviewed ConsensFlow Computer Use engine (agent-desktop) is not installed on this host.",
       "Pi: Pi's own browser server still starts with it, and is not used.",
@@ -777,7 +838,7 @@ describe("Settings → Capabilities: what each harness uses", () => {
     const host = capabilitiesHost({ verified, settings: bothChosen });
     const page = await openCapabilities(host);
     expect(page.querySelector(".capability-relaunch")).toBeNull();
-    await press(button(page, "Verify"));
+    await press(button(page, "Run checks"));
     const flagged = [...page.querySelectorAll<HTMLElement>(".capability-row[data-harness]")].filter((one) => one.querySelector(".capability-relaunch")).map((one) => one.dataset.harness);
     expect(flagged).toEqual(["claude", "codex"]);
     const mark = harnessOf(page, "claude")?.querySelector<HTMLElement>('[role="rowheader"] .capability-relaunch');
@@ -785,15 +846,16 @@ describe("Settings → Capabilities: what each harness uses", () => {
     expect(mark?.title).toBe("Its running terminals keep the integration they started with. Relaunch them for the change to reach them.");
   });
 
-  it("says why a Verify was refused, and keeps the table it had", async () => {
+  it("says why the checks did not run where the host refused, and keeps the table it had", async () => {
     const host = capabilitiesHost({ verified });
     const page = await openCapabilities(host);
-    host.refuseNext("hostCapabilitiesVerify", "another Verify is still running");
-    await press(button(page, "Verify"));
-    expect(alertOf(page)).toBe("Not verified: another Verify is still running");
-    expect(diagnostic(page, "verify")?.textContent).toContain("Not verified since host start.");
+    host.refuseNext("hostCapabilitiesVerify", "another run is still under way");
+    await press(button(page, "Run checks"));
+    expect(alertOf(page)).toBe("Checks did not run: another run is still under way");
+    expect(statusOf(page)).toBe("");
+    expect(diagnostic(page, "checks")?.textContent).toContain("Not run since host start.");
     expect(cellOf(page, "claude", "browserUse")?.dataset.state).toBe("enabled");
-    expect(button(page, "Verify")?.disabled).toBe(false);
+    expect(button(page, "Run checks")?.disabled).toBe(false);
   });
 
   it("draws no table for a host that names no harness, and still offers the two choices", async () => {
@@ -802,8 +864,8 @@ describe("Settings → Capabilities: what each harness uses", () => {
     expect(page.querySelector(".capability-table")).toBeNull();
     expect(page.querySelector(".capabilities > .dialog-note")?.textContent).toBe("The host reported no harnesses.");
     expect(page.querySelectorAll(".capability-choice")).toHaveLength(2);
-    await press(button(page, "Verify"));
-    expect(statusOf(page)).toBe("Verified. Nothing needs attention.");
+    await press(button(page, "Run checks"));
+    expect(statusOf(page)).toBe("Checks complete. Nothing needs attention.");
   });
 });
 
@@ -848,10 +910,10 @@ describe("Settings → Capabilities: a harness that keeps its two integrations t
     expect(notices[0]?.dataset.reason).toBe("nativeCoupled");
     expect(notices[0]?.querySelector("span")?.textContent).toBe("Codex bundles Browser Use and Computer Use together and stays Native until both are set to ConsensFlow.");
     // The row names it and leaves the telling to the notice: the host's sentence is not repeated in it.
-    expect(saidIn(cellOf(page, "codex", "browserUse"))).toEqual({ integration: "Native", verified: false, problem: "Kept with its Computer Use", fix: null });
-    expect(saidIn(cellOf(page, "codex", "computerUse"))).toEqual({ integration: "Native", verified: false, problem: null, fix: null });
+    expect(saidIn(cellOf(page, "codex", "browserUse"))).toEqual({ integration: "Native", problem: "Kept with its Computer Use", fix: null });
+    expect(saidIn(cellOf(page, "codex", "computerUse"))).toEqual({ integration: "Native", problem: null, fix: null });
     expect(panel(page)?.textContent).not.toContain("or both to Native");
-    expect(buttonsOf(page)).toEqual(["Switch both", "Verify"]);
+    expect(buttonsOf(page)).toEqual(["Switch both", "Run checks"]);
     expect(button(page, "Switch both")?.className).toBe("quiet-button");
 
     const letGo = host.hold("hostCapabilitiesSet");
@@ -866,7 +928,7 @@ describe("Settings → Capabilities: a harness that keeps its two integrations t
 
     expect(host.settings()).toEqual({ browserUse: "consensflow", computerUse: "consensflow", revision: 1 });
     expect(coupledOf(page)).toEqual([]);
-    expect(saidIn(cellOf(page, "codex", "browserUse"))).toEqual({ integration: "ConsensFlow", verified: false, problem: null, fix: null });
+    expect(saidIn(cellOf(page, "codex", "browserUse"))).toEqual({ integration: "ConsensFlow", problem: null, fix: null });
     expect(saidIn(cellOf(page, "codex", "computerUse")).integration).toBe("ConsensFlow");
     // What changed is what is said.
     expect(statusOf(page)).toBe("Saved. Computer Use on Local is now ConsensFlow.");
@@ -893,10 +955,10 @@ describe("Settings → Capabilities: a harness that keeps its two integrations t
     expect(notices[0]?.textContent).toBe("Codex bundles Browser Use and Computer Use together and stays Native until both ConsensFlow replacements are ready and selected.");
     expect(notices[0]?.querySelector("button")).toBeNull();
     expect(button(page, "Switch both")).toBeUndefined();
-    expect(buttonsOf(page)).toEqual(["Verify"]);
+    expect(buttonsOf(page)).toEqual(["Run checks"]);
     // The row that waits is named for what it is kept with; the one that failed keeps its own reason.
-    expect(saidIn(cellOf(page, "codex", "browserUse"))).toEqual({ integration: "Native", verified: false, problem: "Kept with its Computer Use", fix: null });
-    expect(saidIn(cellOf(page, "codex", "computerUse"))).toEqual({ integration: "Native", verified: false, problem: "Engine not installed", fix: null });
+    expect(saidIn(cellOf(page, "codex", "browserUse"))).toEqual({ integration: "Native", problem: "Kept with its Computer Use", fix: null });
+    expect(saidIn(cellOf(page, "codex", "computerUse"))).toEqual({ integration: "Native", problem: "Engine not installed", fix: null });
     // Said once: the host's sentence for the row is the notice.
     expect(panel(page)?.textContent?.match(/bundles Browser Use and Computer Use together/g)).toHaveLength(1);
   });
@@ -931,7 +993,7 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
     expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
     expect(chipOf(page, "browserUse")?.dataset.tone).toBe("ok");
     expect(readiness(page, "browserUse")?.textContent).toBe("Ready");
-    expect(buttonsOf(page)).toEqual(["Verify"]);
+    expect(buttonsOf(page)).toEqual(["Run checks"]);
   });
 
   it("has the host install the runtime the moment ConsensFlow is picked for Browser Use, says so while it runs, and shows it ready", async () => {
@@ -940,7 +1002,7 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
     const page = await openCapabilities(host, { onSaid: (words) => said.push(words) });
     // Left to the harnesses: nothing of ConsensFlow's runtime is shown, and nothing is to be pressed for it.
     expect(readiness(page, "browserUse")).toBeNull();
-    expect(buttonsOf(page)).toEqual(["Verify"]);
+    expect(buttonsOf(page)).toEqual(["Run checks"]);
     expect(opsOf(host)).toEqual(["hostCapabilitiesGet"]);
 
     const letGo = host.hold("hostBrowserProvision");
@@ -959,7 +1021,7 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
     // The host's "run setup" is this window's to do: it is not said beside the window doing it.
     expect(panel(page)?.textContent).not.toContain("Run setup");
     // One thing at a time: nothing is there to press for a second install, and nothing else is asked of the host meanwhile.
-    expect([...(panel(page)?.querySelectorAll("button") ?? [])].map((one) => [one.textContent, one.disabled])).toEqual([["Verify", true]]);
+    expect([...(panel(page)?.querySelectorAll("button") ?? [])].map((one) => [one.textContent, one.disabled])).toEqual([["Run checks", true]]);
     expect([...page.querySelectorAll<HTMLInputElement>(".capability-option input")].every(locked)).toBe(true);
     await press(option(page, "computerUse", "consensflow"));
     expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet", "hostBrowserProvision"]);
@@ -972,8 +1034,8 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
     expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
     expect(chipOf(page, "browserUse")?.dataset.tone).toBe("ok");
     expect(readiness(page, "browserUse")?.querySelector(".capability-progress")).toBeNull();
-    expect(diagnostic(page, "browser")?.textContent).toContain("Disposable sessions, which Verify checks: verified.");
-    expect([...(panel(page)?.querySelectorAll("button") ?? [])].map((one) => [one.textContent, one.disabled])).toEqual([["Verify", false]]);
+    expect(diagnostic(page, "browser")?.textContent).toContain("Disposable sessions, which Run checks tests: passed.");
+    expect([...(panel(page)?.querySelectorAll("button") ?? [])].map((one) => [one.textContent, one.disabled])).toEqual([["Run checks", false]]);
     expect(said).toEqual(["Browser Use on Local is now ConsensFlow.", "ConsensFlow browser runtime is ready on Local."]);
     expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet", "hostBrowserProvision"]);
   });
@@ -984,7 +1046,7 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
     await press(option(page, "browserUse", "consensflow"));
     expect(statusOf(page)).toBe("Saved. Browser Use on Local is now ConsensFlow.");
     expect(opsOf(ready)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet"]);
-    expect(buttonsOf(page)).toEqual(["Verify"]);
+    expect(buttonsOf(page)).toEqual(["Run checks"]);
 
     clear();
     // Computer Use needs no browser runtime, and neither does Native.
@@ -1013,7 +1075,7 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
     expect(hostSaid(page, "browserUse")).toBe(state === "failed" ? "npm exited with code 1" : null);
     // It stands in the way of what was chosen: said in the colour of that.
     expect(chipOf(page, "browserUse")?.dataset.tone).toBe(state === "failed" ? "danger" : "warn");
-    expect(buttonsOf(page)).toEqual([act, "Verify"]);
+    expect(buttonsOf(page)).toEqual([act, "Run checks"]);
     expect(button(page, act)?.className).toBe("quiet-button");
 
     const letGo = host.hold("hostBrowserProvision");
@@ -1026,7 +1088,7 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
     await settle();
     expect(statusOf(page)).toBe("ConsensFlow browser runtime is ready on Local.");
     expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
-    expect(buttonsOf(page)).toEqual(["Verify"]);
+    expect(buttonsOf(page)).toEqual(["Run checks"]);
     expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostBrowserProvision"]);
   });
 
@@ -1045,7 +1107,7 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
     // Why, as the host found it (a Node.js that is there and too old is not called missing), and what to do, in its words.
     expect(hostSaid(page, "browserUse")).toBe(HOST_NO_NODE);
     expect(fixesOf(page, "browserUse")).toEqual([NEEDS_NODE]);
-    expect(buttonsOf(page)).toEqual(["Verify"]);
+    expect(buttonsOf(page)).toEqual(["Run checks"]);
     // What to do is said in words, not as a command to paste into a terminal.
     expect(panel(page)?.textContent).not.toMatch(/npm (--prefix|install)|playwright-core/);
   });
@@ -1064,7 +1126,7 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
     const page = await openCapabilities(host);
     await press(option(page, "browserUse", "consensflow"));
     expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet"]);
-    expect(buttonsOf(page)).toEqual(["Verify"]);
+    expect(buttonsOf(page)).toEqual(["Run checks"]);
     expect(chipOf(page, "browserUse")?.textContent).toBe("Not installed");
     expect(hostSaid(page, "browserUse")).toBe("This host is reached through a local proxy.");
   });
@@ -1090,7 +1152,7 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
     expect(chipOf(page, "browserUse")?.textContent).toBe("Install failed");
     expect(chipOf(page, "browserUse")?.dataset.tone).toBe("danger");
     expect(hostSaid(page, "browserUse")).toBe("getaddrinfo ENOTFOUND registry.npmjs.org");
-    expect(button(page, "Verify")?.disabled).toBe(false);
+    expect(button(page, "Run checks")?.disabled).toBe(false);
     expect(said).toEqual(["Browser Use on Local is now ConsensFlow."]);
 
     // Pressed, Repair asks again, and what was said of the failure is over.
@@ -1188,8 +1250,8 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
     expect(chipOf(page, "browserUse")?.textContent).toBe("Installing");
     expect(hostSaid(page, "browserUse")).toBe(HOST_INSTALLING);
     expect(readiness(page, "browserUse")?.querySelector(".capability-progress")).not.toBeNull();
-    // Nothing to press for it, and no Verify to run against a half-installed runtime.
-    expect([...(panel(page)?.querySelectorAll("button") ?? [])].map((one) => [one.textContent, one.disabled])).toEqual([["Verify", true]]);
+    // Nothing to press for it, and no checks to run against a half-installed runtime.
+    expect([...(panel(page)?.querySelectorAll("button") ?? [])].map((one) => [one.textContent, one.disabled])).toEqual([["Run checks", true]]);
     // The choices are the host's to take all the same, and picking ConsensFlow again asks for no install.
     await press(option(page, "browserUse", "native"));
     await press(option(page, "browserUse", "consensflow"));
@@ -1207,7 +1269,7 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
     expect(opsOf(host).slice(3)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesGet"]);
     expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
     expect(status?.textContent).not.toBe(INSTALLING);
-    expect(button(page, "Verify")?.disabled).toBe(false);
+    expect(button(page, "Run checks")?.disabled).toBe(false);
 
     // Ended: the host is not read again for it.
     await act(async () => void vi.advanceTimersByTime(30_000));
@@ -1237,14 +1299,14 @@ describe("Settings → Capabilities: the way to the host's CF4 browser", () => {
   it("is offered beside the runtime's state while Browser Use is ConsensFlow, and not while it is Native", async () => {
     const host = capabilitiesHost(chosen);
     const page = await openCapabilities(host, { host: BROWSER_HOST });
-    expect(buttonsOf(page)).toEqual(["Open CF4 browser", "Verify"]);
-    // Discreet: a link in the line of the state, not a button beside Verify.
+    expect(buttonsOf(page)).toEqual(["Open CF4 browser", "Run checks"]);
+    // Discreet: a link in the line of the state, not a button beside Run checks.
     expect(open(page)?.className).toBe("link-button");
     expect(open(page)?.closest(".capability-readiness")?.getAttribute("data-capability")).toBe("browserUse");
 
     await press(option(page, "browserUse", "native"));
     expect(open(page)).toBeUndefined();
-    expect(buttonsOf(page)).toEqual(["Verify"]);
+    expect(buttonsOf(page)).toEqual(["Run checks"]);
     await press(option(page, "browserUse", "consensflow"));
     expect(open(page)).toBeDefined();
   });
@@ -1297,7 +1359,7 @@ describe("Settings → Capabilities: Details", () => {
     const page = await openCapabilities(capabilitiesHost({ runtime: READY_RUNTIME, computer: MAC_READY }));
     expect(details(page)?.open).toBe(false);
     expect(details(page)?.querySelector("summary")?.textContent).toBe("Details");
-    expect([...(details(page)?.querySelectorAll("dt") ?? [])].map((one) => one.textContent)).toEqual(["Host", "Browser runtime", "Desktop control", "Verify"]);
+    expect([...(details(page)?.querySelectorAll("dt") ?? [])].map((one) => one.textContent)).toEqual(["Host", "Browser runtime", "Desktop control", "Checks"]);
     // Nothing to set or press in it.
     expect(details(page)?.querySelectorAll("button, input, select, a")).toHaveLength(0);
     await act(async () => {
@@ -1314,25 +1376,25 @@ describe("Settings → Capabilities: Details", () => {
     expect(linesOf(diagnostic(headless, "host"))).toEqual(["linux/x86_64 · headless, no desktop session · settings revision 0", "Signed-in browsing in a CF4 browser is not supported on this host."]);
   });
 
-  it("keeps apart the disposable sessions Verify checks and the browser signed-in sessions run in, which it does not", async () => {
+  it("keeps apart the disposable sessions Run checks tests and the browser signed-in sessions run in, which it does not", async () => {
     const host = capabilitiesHost({ runtime: READY_RUNTIME, settings: { browserUse: "consensflow" } });
     const page = await openCapabilities(host);
     const browser = diagnostic(page, "browser");
-    expect(linesOf(browser).slice(0, 2)).toEqual(["Ready · Playwright 1.66.0 · Chromium 1259", "Disposable sessions, which Verify checks: not verified."]);
+    expect(linesOf(browser).slice(0, 2)).toEqual(["Ready · Playwright 1.66.0 · Chromium 1259", "Disposable sessions, which Run checks tests: not passed."]);
     // The vendor's own browser, by name, in ConsensFlow's profile and never the owner's.
     const vendor = "Signed-in sessions use Google Chrome, a vendor-signed browser. It runs in ConsensFlow's isolated profile, never your personal profiles.";
     expect(signedIn(page)?.dataset.kind).toBe("vendorSigned");
     expect(signedIn(page)?.dataset.tone).toBeUndefined();
     expect(signedIn(page)?.textContent).toBe(vendor);
 
-    // A Verify brings the disposable line up to date, and leaves the signed-in one as it was.
-    await press(button(page, "Verify"));
-    expect(linesOf(diagnostic(page, "browser"))[1]).toBe("Disposable sessions, which Verify checks: verified.");
+    // A run of checks brings the disposable line up to date, and leaves the signed-in one as it was.
+    await press(button(page, "Run checks"));
+    expect(linesOf(diagnostic(page, "browser"))[1]).toBe("Disposable sessions, which Run checks tests: passed.");
     expect(signedIn(page)?.textContent).toBe(vendor);
-    // Still two choices and one Verify: no engine or browser to pick.
+    // Still two choices and one Run checks: no engine or browser to pick.
     expect(panel(page)?.querySelectorAll("select, textarea")).toHaveLength(0);
     expect(panel(page)?.querySelectorAll("input")).toHaveLength(4);
-    expect(buttonsOf(page)).toEqual(["Verify"]);
+    expect(buttonsOf(page)).toEqual(["Run checks"]);
   });
 
   it("is where the runtime is told of while Browser Use is Native, and nowhere else", async () => {
@@ -1551,13 +1613,13 @@ describe("Settings → Capabilities: ConsensFlow's desktop control", () => {
     expect(panel(page)?.querySelectorAll("select, textarea")).toHaveLength(0);
     expect(panel(page)?.querySelectorAll("input")).toHaveLength(4);
     expect(panel(page)?.querySelectorAll('input:not([type="radio"])')).toHaveLength(0);
-    expect(buttonsOf(page)).toEqual(["Verify"]);
+    expect(buttonsOf(page)).toEqual(["Run checks"]);
     // Read-only: it shows what a probe found, and asks the OS for nothing.
     expect(readiness(page, "computerUse")?.querySelectorAll("button, input, select, a")).toHaveLength(0);
     expect(opsOf(host)).toEqual(["hostCapabilitiesGet"]);
   });
 
-  it("is brought up to date by Verify: what was missing and is there now is said no more", async () => {
+  it("is brought up to date by Run checks: what was missing and is there now is said no more", async () => {
     let granted = false;
     const host = capabilitiesHost({ ...chosen, computer: MAC_DENIED });
     const request = host.bridge.request;
@@ -1569,7 +1631,7 @@ describe("Settings → Capabilities: ConsensFlow's desktop control", () => {
     const page = await openCapabilities(host);
     expect(desktopSays(page).state).toBe("Accessibility not granted");
     granted = true;
-    await press(button(page, "Verify"));
+    await press(button(page, "Run checks"));
     expect(readiness(page, "computerUse")).toBeNull();
     expect(linesOf(diagnostic(page, "desktop"))[2]).toContain("Accessibility granted");
   });
@@ -1644,7 +1706,7 @@ describe("the preview's made-up host", () => {
     expect(view.rows.find((one) => one.reason === "nativeNotProbed")?.remediation).toBe(NATIVE_NOTE);
   });
 
-  it("at ?preview=capabilities-ready, has both set to ConsensFlow, installed and verified: nothing needs attention", async () => {
+  it("at ?preview=capabilities-ready, has both set to ConsensFlow, installed and checked: nothing needs attention, and no cell is marked for it", async () => {
     const link = preview("capabilities-ready");
     const view = await viewOf(link, { op: "hostCapabilitiesGet" });
     expect(view.settings).toMatchObject({ browserUse: "consensflow", computerUse: "consensflow" });
@@ -1653,12 +1715,13 @@ describe("the preview's made-up host", () => {
 
     const page = await mount(<CapabilitiesSection bridge={link} supported canBrowserUse hostLabel="Local" />);
     expect(harnessesOf(page)).toEqual(["claude", "codex", "pi", "devin"]);
-    expect(page.querySelectorAll(".capability-verified")).toHaveLength(8);
+    expect(ticks(page)).toEqual([]);
+    expect(coverage(page)).toEqual(["Claude Code", "Codex", "Pi", "Devin"].map((name) => `${name}: Browser passed · Computer passed`));
     expect(page.querySelector('[data-attention="true"], .capability-coupled, .capability-problem')).toBeNull();
     expect(page.querySelector(".capability-absent")?.textContent).toBe("Not installed: Muse Code, Antigravity");
     expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
     expect(readiness(page, "computerUse")).toBeNull();
-    expect([...page.querySelectorAll("button")].map((one) => one.textContent)).toEqual(["Open CF4 browser", "Verify"]);
+    expect([...page.querySelectorAll("button")].map((one) => one.textContent)).toEqual(["Open CF4 browser", "Run checks"]);
   });
 
   it("at ?preview=capabilities-codex-missing, has no desktop engine: Codex keeps both of its own, and no Switch both would put that right", async () => {
@@ -1759,11 +1822,11 @@ describe("CapabilitiesSection, by itself", () => {
     const page = await mount(
       <CapabilitiesSection bridge={host.bridge} supported hostLabel="Local" onCapabilitiesView={(view) => told.push([view.settings.computerUse, view.settings.revision, view.computerRuntime !== undefined])} />,
     );
-    // Read, saved, verified: each as the host then holds it.
+    // Read, saved, checked: each as the host then holds it.
     expect(told).toEqual([["native", 0, true]]);
     await press(option(page, "computerUse", "consensflow"));
     expect(told.at(-1)).toEqual(["consensflow", 1, true]);
-    await press(button(page, "Verify"));
+    await press(button(page, "Run checks"));
     expect(told).toHaveLength(3);
     // Not of a save the host refused: it holds what it held.
     host.refuseNext("hostCapabilitiesSet", "the settings file is read-only");
@@ -1780,8 +1843,8 @@ describe("CapabilitiesSection, by itself", () => {
     host.refuseNext("hostCapabilitiesSet", "no");
     await press(option(page, "browserUse", "native"));
     expect(states).toEqual(["saving", "idle", "saving", "refused"]);
-    // A Verify is no save: closing does not wait for it.
-    await press(button(page, "Verify"));
+    // A run of checks is no save: closing does not wait for it.
+    await press(button(page, "Run checks"));
     expect(states).toEqual(["saving", "idle", "saving", "refused"]);
   });
 

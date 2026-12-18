@@ -90,12 +90,18 @@ button:disabled { opacity: .45; cursor: default; }
   text-shadow: 0 0 14px rgba(139, 92, 246, .7);
 }
 .brand-mark { flex: none; display: block; }
-/* Machine switcher pill & menu in the command bar (`RM-14`). */
-.machine-switcher { position: relative; }
+/* Machine switcher pill & menu in the command bar (`RM-14`). Where the bar has no room left at
+   all, after the project's name is cut as short as it goes, a long machine name and its state
+   are cut short too, neither to less than a few letters: the pill is a grid, whose columns are
+   never narrower than the least their words may take. */
+.machine-switcher { position: relative; display: flex; }
 .machine-trigger {
-  display: inline-flex;
+  flex: 1 1 auto;
+  display: grid;
+  grid-auto-flow: column;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   padding: 4px 10px;
   border-radius: 999px;
   border: 1px solid var(--line);
@@ -110,7 +116,7 @@ button:disabled { opacity: .45; cursor: default; }
 .machine-dot[data-tone="ok"] { background: var(--ok); }
 .machine-dot[data-tone="waiting"], .machine-dot[data-tone="warn"] { background: var(--amber); }
 .machine-dot[data-tone="bad"] { background: var(--danger); }
-.machine-label { font-weight: 600; }
+.machine-label { min-width: 3ch; font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
 .machine-os {
   padding: 1px 5px;
   border-radius: 4px;
@@ -118,7 +124,7 @@ button:disabled { opacity: .45; cursor: default; }
   font: 10px/1.3 var(--mono);
   color: var(--muted);
 }
-.machine-status { font: 11px var(--mono); color: var(--muted); }
+.machine-status { min-width: 6ch; font: 11px var(--mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
 .machine-status[data-tone="warn"], .machine-status[data-tone="waiting"] { color: var(--amber); }
 .machine-status[data-tone="bad"] { color: var(--danger); }
 .machine-menu {
@@ -152,13 +158,18 @@ button:disabled { opacity: .45; cursor: default; }
 .machine-option-name { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; font-size: 12px; }
 .machine-option-meta { font: 11px var(--mono); color: var(--muted); }
 .machine-menu-sep { border: 0; border-top: 1px solid var(--line-soft); margin: 4px 2px; }
-.session-id { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
-/* Where the bar runs out of room the folder is cut short first, then the name: neither is ever
-   drawn over the buttons beside it. The folder gives way a million times as readily, so the name
-   loses not even the part of a pixel that would draw its ellipsis while the folder still shows. */
-.session-id h1 { margin: 0; min-width: 0; font-size: 15px; font-weight: 600; letter-spacing: -.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* What says which project is open stands in the bar's own row, each part giving way for itself.
+   Where the bar runs out of room the folder is cut short first, then who holds the desktop
+   (desktop.css), then the project's name, and last the machine's: none is ever drawn over the
+   buttons beside it. Each gives way a million times as readily as the next, so none loses even
+   the part of a pixel that would draw its ellipsis while the one before it still shows. The
+   name is never cut to less than a few letters. */
+.session-id { display: contents; }
+/* The smaller letters beside the name stand on its line of writing: the bar centres what is in it. */
+.session-id > :is(.project-shared, .project-directory) { margin-top: 3px; }
+.session-id h1 { flex-shrink: 1e6; margin: 0; min-width: 4ch; font-size: 15px; font-weight: 600; letter-spacing: -.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .project-directory {
-  flex-shrink: 1000000;
+  flex-shrink: 1e21;
   font: 11px var(--mono);
   color: var(--muted);
   overflow: hidden;
@@ -172,18 +183,24 @@ button:disabled { opacity: .45; cursor: default; }
 .quiet-button[data-waiting="true"] { border-color: var(--amber); color: var(--amber); }
 /* A narrow window keeps the bar's one row (the app's own is never under 960px wide): first what
    is in it draws closer and the name beside the mark goes, then a machine that is connected is
-   told by its name and its lamp alone. One that is not keeps its words, and the project's name
-   is cut short for them. Under 760px the bar wraps instead (see dialogs.css). */
-@media (min-width: 761px) and (max-width: 1280px) {
+   told by its name and its lamp alone (and Computer Use by what a press does, see desktop.css),
+   then the bar's buttons draw closer still. A machine that is not connected keeps its words, and
+   the project's name is cut short for them. Under 760px the bar wraps instead (see dialogs.css). */
+@media (min-width: 761px) and (max-width: 1500px) {
   .command-bar { gap: 8px; }
   .brand-name { display: none; }
 }
-@media (min-width: 761px) and (max-width: 1100px) {
+@media (min-width: 761px) and (max-width: 1320px) {
   .machine-os, .machine-status[data-tone="ok"] { display: none; }
 }
+@media (min-width: 761px) and (max-width: 1180px) {
+  .command-bar { gap: 6px; padding-inline: 12px; }
+  .command-bar > :is(.quiet-button, .primary-button) { padding-inline: 9px; }
+}
 /* Said of the window itself: that what it shows is a preview, or comes through a dev server.
-   Cut short, as the project's folder is, where the bar has no room for all of it. */
+   Cut short, as the project's folder is and as readily, where the bar has no room for all of it. */
 .bar-note {
+  flex-shrink: 1e21;
   min-width: 0;
   padding: 2px 8px;
   border: 1px solid rgba(252, 211, 77, .4);
@@ -387,7 +404,7 @@ button:disabled { opacity: .45; cursor: default; }
 .project-name + .project-shared { margin-top: -3px; }
 /* Over the board it sits between the name and the folder: lit, to be read apart from the folder,
    and where the bar is narrow the folder is cut short before it, and it before the name. */
-.session-id .project-shared { flex-shrink: 1000; color: var(--text); }
+.session-id .project-shared { flex-shrink: 1e18; color: var(--text); }
 /* Over the board, of a project shown while it is archived. */
 .project-state {
   flex: none;

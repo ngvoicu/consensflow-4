@@ -1,6 +1,9 @@
-// What the window knows of a host's Desktop Lease (`[BCU-09]`), apart from how it is drawn: the
-// target it names, when the bar shows and in which state, which of two snapshots is the newer,
-// and the Stop sent to a machine before the window leaves it.
+// What the window knows of a host's Desktop Lease (`[BCU-09]`), apart from how it is drawn: when
+// the Computer Use control shows, in which state and what a press on it does, which of two
+// snapshots is the newer, and the Stop sent to a machine before the window leaves it.
+//
+// The host's words are its own: Computer Use is "armed" there while it is enabled here, and a
+// Stop "latches" until the person enables it again. The person is told neither word.
 //
 // Every control (Arm, Renew, Stop) is pinned to the host and boot it was meant for, and to the
 // shell's connection it was pressed on. The host refuses one that names another host or boot, and
@@ -10,7 +13,7 @@ import type { DesktopLeaseSnapshot } from "../../bindings/DesktopLeaseSnapshot";
 import type { Bridge } from "../../host/bridge";
 import type { LinkState } from "../../host/link";
 
-/** How long the host keeps desktop control armed without hearing from the window, and how often the window renews it. */
+/** How long the host keeps Computer Use enabled without hearing from the window, and how often the window renews it. */
 export const SUPERVISE_TTL_MS = 3000;
 export const SUPERVISE_RENEW_MS = 1000;
 /** How long leaving a machine waits for the Stop it sends first: a host that does not answer does not hold the window there. */
@@ -33,12 +36,7 @@ export function desktopConnectionKnown({ connectionGen, requireConnectionGen }: 
   return connectionGen !== undefined || !requireConnectionGen;
 }
 
-/** The target, said in full wherever desktop control is shown: never a bare "Desktop". */
-export function desktopTargetLabel(isRemote: boolean, hostLabel: string, sessionLabel?: string): string {
-  return [isRemote ? "Desktop" : "This laptop", hostLabel, ...(sessionLabel ? [sessionLabel] : [])].join(" · ");
-}
-
-/** Whether anything of the lease is under way or left over: armed, held, queued for, stopped, or not cleaned up. */
+/** Whether anything of the lease is under way or left over: enabled, held, queued for, stopped, or not cleaned up. */
 export function desktopLeaseActive(snapshot: DesktopLeaseSnapshot | null): boolean {
   return (
     snapshot !== null &&
@@ -108,8 +106,8 @@ export function desktopLeaseTold(was: DesktopLeaseTold | null, next: DesktopLeas
   return { snapshot: next, reach };
 }
 
-/** The states the bar tells apart, each by its own word and mark. */
-export type DesktopBarState =
+/** The states of Computer Use on a host that the window tells apart. */
+export type ComputerUseState =
   | "checking"
   | "disconnected"
   | "unconfirmed"
@@ -119,16 +117,16 @@ export type DesktopBarState =
   | "running"
   | "held"
   | "stopped"
-  | "armed"
-  | "unarmed";
+  | "enabled"
+  | "off";
 
 /**
- * The state shown for a lease. `connected` is whether the host is reached ({@link desktopReached}),
- * and `confirmed` whether the snapshot was told on the reach as it now is: one from before a drop
- * or a lost heartbeat says nothing sure of the host now, so it is never shown as armed, held or
+ * The state of a lease. `connected` is whether the host is reached ({@link desktopReached}), and
+ * `confirmed` whether the snapshot was told on the reach as it now is: one from before a drop or
+ * a lost heartbeat says nothing sure of the host now, so it is never shown as enabled, held or
  * running, and nothing is renewed on its word.
  */
-export function desktopBarState(snapshot: DesktopLeaseSnapshot | null, connected: boolean, confirmed: boolean): DesktopBarState {
+export function computerUseState(snapshot: DesktopLeaseSnapshot | null, connected: boolean, confirmed: boolean): ComputerUseState {
   if (!connected) {
     return desktopLeaseActive(snapshot) ? "unconfirmed" : "disconnected";
   }
@@ -145,8 +143,29 @@ export function desktopBarState(snapshot: DesktopLeaseSnapshot | null, connected
     case "held":
       return snapshot.state;
     default:
-      return snapshot.stopLatched || snapshot.state === "stoppedLatched" ? "stopped" : snapshot.armed ? "armed" : "unarmed";
+      return snapshot.stopLatched || snapshot.state === "stoppedLatched" ? "stopped" : snapshot.armed ? "enabled" : "off";
   }
+}
+
+/** What a press on the one Computer Use control does. */
+export type ComputerUseAct = "enable" | "disable" | "stop";
+
+/**
+ * What the lease leaves to do about it, ending what is live first: Stop while an agent has the
+ * desktop, waits for it, or is being stopped; Disable while it is only enabled; Enable while
+ * nothing stands in its way. Nothing while another host holds the desktop or its cleanup failed
+ * with nothing live: neither is this window's to change.
+ */
+export function computerUseAct(snapshot: DesktopLeaseSnapshot | null): ComputerUseAct | null {
+  if (snapshot === null) {
+    return null;
+  }
+  if (desktopControlLive(snapshot)) {
+    const inUse = snapshot.holder !== null || snapshot.queue.length > 0 || snapshot.state === "held" || snapshot.state === "running" || snapshot.state === "stopping";
+    return inUse ? "stop" : "disable";
+  }
+  const blocked = snapshot.cleanupPending || snapshot.state === "stopping" || snapshot.state === "externalBusy" || snapshot.state === "cleanupFailed";
+  return blocked ? null : "enable";
 }
 
 /** What a Stop came to. */
@@ -195,11 +214,11 @@ export async function stopDesktop(
   }
 }
 
-/** Said after a machine was left with desktop control live on it, until the person dismisses it. */
+/** Said after a machine was left with Computer Use live on it, until the person dismisses it. */
 export interface PriorTargetWarning {
   id: number;
-  /** The target left, as it was named when it was left. */
-  target: string;
+  /** The machine left, as the machine selector named it when it was left. */
+  host: string;
   /** What the Stop sent to it came to. */
   result: Pick<DesktopStopResult, "stop" | "why">;
 }
@@ -245,13 +264,11 @@ export async function departDesktop(
     : { first, late: null };
 }
 
-/** Whether the bar has anything to show: a warning of a machine left, or this host's desktop control. */
-export function showsDesktopControlBar(of: {
-  supported: boolean;
-  computerUseConsensFlow: boolean;
-  snapshot: DesktopLeaseSnapshot | null;
-  priorTargets: readonly PriorTargetWarning[];
-}): boolean {
-  // A warning is of the machine left: shown whatever the one now selected can do, reached or not.
-  return of.priorTargets.length > 0 || (of.supported && (of.computerUseConsensFlow || desktopLeaseActive(of.snapshot)));
+/**
+ * Whether the host's Computer Use control is in the command bar: the host knows Computer Use, and
+ * it is set to ConsensFlow there or something of its lease is under way. Left at Native with
+ * nothing under way there is nothing to enable, and nothing is drawn.
+ */
+export function showsComputerUse(of: { supported: boolean; computerUseConsensFlow: boolean; snapshot: DesktopLeaseSnapshot | null }): boolean {
+  return of.supported && (of.computerUseConsensFlow || desktopLeaseActive(of.snapshot));
 }

@@ -3,9 +3,8 @@
    wins by coming later, only by naming more. Every colour is one of tokens.css's, or a tint
    mixed from one, so a change of theme there is a change here. */
 
-/* A state: a mark and a word in the state's colour. The mark differs by shape, not by colour alone.
-   The desktop bar's state (desktop.css) is one of these too. */
-.capability-state, .capability-chip, .browser-auth-state {
+/* A state: a mark and a word in the state's colour. */
+.capability-chip, .browser-auth-state {
   --state: var(--muted);
   display: inline-flex;
   align-items: center;
@@ -18,7 +17,6 @@
   font: 600 11px/1.5 var(--ui);
   white-space: nowrap;
 }
-.capability-glyph { flex: none; width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
 
 /* Which host is acted on: said beside the CF4 browser's title, as Settings says it in its head. */
 .browser-host {
@@ -179,10 +177,7 @@
 .capability-integration { font-weight: 600; color: var(--text); }
 .capability-integration[data-integration="consensflow"] { color: var(--violet); }
 .capability-integration[data-integration="none"] { font-weight: 400; color: var(--muted); }
-.capability-verified, .capability-none { font-size: 11.5px; white-space: nowrap; }
-.capability-verified { color: var(--ok); }
-.capability-verified::before { content: "✓"; margin-right: 3px; }
-.capability-none { color: var(--muted); }
+.capability-none { font-size: 11.5px; white-space: nowrap; color: var(--muted); }
 .capability-problem { margin: 0; font-size: 12px; color: var(--amber); overflow-wrap: anywhere; }
 .capability-absent { margin: 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 

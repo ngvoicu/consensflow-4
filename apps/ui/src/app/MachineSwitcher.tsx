@@ -129,6 +129,8 @@ export function MachineSwitcher({
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={`Active machine: ${label}`}
+        // Its name and state in full: either is cut short where the bar has no room for it.
+        title={`${label} · ${status.label}`}
         disabled={switching}
         onClick={() => setOpen((was) => !was)}
       >

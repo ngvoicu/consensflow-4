@@ -6,6 +6,7 @@ import type { CapabilityKind } from "../../bindings/CapabilityKind";
 import type { CapabilityMode } from "../../bindings/CapabilityMode";
 import type { DesktopReadinessView } from "../../bindings/DesktopReadinessView";
 import type { HarnessCapabilityRow } from "../../bindings/HarnessCapabilityRow";
+import type { HarnessCapabilityState } from "../../bindings/HarnessCapabilityState";
 import type { HarnessEffectiveIntegration } from "../../bindings/HarnessEffectiveIntegration";
 import type { HostCapabilitiesView } from "../../bindings/HostCapabilitiesView";
 import type { HostRequest } from "../../bindings/HostRequest";
@@ -13,8 +14,10 @@ import type { Bridge } from "../../host/bridge";
 import { BrowserAuthDialog } from "../browser/BrowserAuthDialog";
 import { PersistentBrowserNotice } from "../browser/BrowserAuthPanel";
 import { harnessName } from "../words";
-import type { SaveState } from "./SpecsDefaultsSection";
 import "../../styles/capabilities.css";
+
+/** A settings section's save state, told to the dialog so closing waits for a save in flight. */
+export type SaveState = "idle" | "saving" | "refused";
 
 /** The two capabilities a host is set for: what each is called, its column in the table, and what each of its two choices means. */
 const CAPABILITIES: ReadonlyArray<{ kind: CapabilityKind; title: string; column: string; means: Record<CapabilityMode, string> }> = [
@@ -330,7 +333,11 @@ function CoupledNotices({ rows, idle, onSwitchBoth }: { rows: readonly HarnessCa
   );
 }
 
-/** What one harness gets for one capability: the integration, that it was verified, and where it is not what was chosen, why and what to do. */
+/**
+ * What one harness gets for one capability: the integration, and where it is not what was chosen,
+ * why and what to do. Never a mark that it was checked: the checks do not reach every harness
+ * alike, so what they covered is said row by row under Details ({@link checkOf}).
+ */
 function HarnessCell({ row, column }: { row: HarnessCapabilityRow | undefined; column: string }) {
   const attention = row !== undefined && needsAttention(row);
   const fix = row === undefined ? undefined : fixOf(row);
@@ -344,7 +351,6 @@ function HarnessCell({ row, column }: { row: HarnessCapabilityRow | undefined; c
         <span className="capability-integration" data-integration={row?.effectiveIntegration ?? "none"}>
           {row ? integrationName(row.effectiveIntegration) : INTEGRATIONS.none}
         </span>
-        {row?.state === "working" ? <span className="capability-verified">Verified</span> : null}
         {row?.reason === NO_NATIVE ? <span className="capability-none">none of its own</span> : null}
         {attention ? <p className="capability-problem">{problemOf(row)}</p> : null}
         {fix !== undefined ? <p className="capability-fix">{fix}</p> : null}
@@ -411,16 +417,42 @@ function notesOf(harnesses: readonly Harness[]): Array<{ words: string; of: stri
   return [...notes].map(([words, rows]) => ({ words, of: listed(namesOf(rows)) }));
 }
 
+/** What the checks came to for a row, by the state the host gives it. */
+const CHECKS: Record<HarnessCapabilityState, string> = {
+  working: "passed",
+  unverified: "not covered",
+  enabled: "not checked",
+  unavailable: "not available",
+  unsupported: "not supported",
+};
+/** Why the checks did not cover a row, where the host says which of the two it is. */
+const NOT_COVERED: Record<string, string> = {
+  nativeNotProbed: "a harness's own is never probed",
+  surfaceNotProbed: "its launch surface was not probed",
+};
+
+/**
+ * What the last run of checks came to for one harness and one capability. The probes do not
+ * reach every harness alike: a harness's own integration is never probed, and a launch surface
+ * only where probing it starts nothing of the person's. A state of a newer host, which this
+ * window has no words for, is shown as the host wrote it.
+ */
+function checkOf(row: HarnessCapabilityRow): string {
+  const words = (CHECKS as Record<string, string | undefined>)[row.state] ?? row.state;
+  const why = row.state === "unverified" ? NOT_COVERED[row.reason] : undefined;
+  return why === undefined ? words : `${words} (${why})`;
+}
+
 /**
  * Everything the host found that is not needed to choose: the machine, ConsensFlow's browser
  * runtime and the browser signed-in sessions run in, its desktop control and what macOS grants
- * it, the host's notes on each harness, and what Verify checks and when it last did. Closed
- * until it is asked for.
+ * it, the host's notes on each harness, and the checks: what they test, when they last ran, and
+ * what that run came to for each harness. Closed until it is asked for.
  */
 function Diagnostics({ view, harnesses, hostLabel, probesId }: { view: HostCapabilitiesView; harnesses: readonly Harness[]; hostLabel: string; probesId: string }) {
   const { browserRuntime: browser, computerRuntime: desktop } = view;
   const notes = notesOf(harnesses);
-  const verifiedAt = view.verifiedAtMs === undefined ? null : new Date(view.verifiedAtMs);
+  const checkedAt = view.verifiedAtMs === undefined ? null : new Date(view.verifiedAtMs);
   const granted = (yes: boolean, otherwise: string) => (yes ? "granted" : otherwise);
   return (
     <details className="capability-diagnostics">
@@ -442,7 +474,7 @@ function Diagnostics({ view, harnesses, hostLabel, probesId }: { view: HostCapab
               <p>
                 {RUNTIME_STATES[browser.state] ?? browser.state} · {pinnedTo(browser)}
               </p>
-              <p>Disposable sessions, which Verify checks: {browser.disposableVerified ? "verified" : "not verified"}.</p>
+              <p>Disposable sessions, which Run checks tests: {browser.disposableVerified ? "passed" : "not passed"}.</p>
               <PersistentBrowserNotice kind={browser.persistentBrowserKind} label={browser.persistentBrowserLabel} notice={browser.persistentBrowserNotice} hostLabel={hostLabel} />
             </dd>
           </div>
@@ -492,19 +524,31 @@ function Diagnostics({ view, harnesses, hostLabel, probesId }: { view: HostCapab
             </dd>
           </div>
         ) : null}
-        <div data-diagnostic="verify">
-          <dt>Verify</dt>
+        <div data-diagnostic="checks">
+          <dt>Checks</dt>
           <dd>
-            <p id={probesId}>Checks disposable browser automation, desktop readiness and harness launch surfaces. Local probes only: no model calls, no tab inspection, no OS prompts.</p>
+            <p id={probesId}>
+              Local probes of disposable browser automation, desktop readiness and harness launch surfaces: no model calls, no tab inspection, no OS prompts. What they reach differs by
+              harness.
+            </p>
             <p>
-              {verifiedAt ? (
+              {checkedAt ? (
                 <>
-                  Last verified <time dateTime={verifiedAt.toISOString()}>{verifiedAt.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "medium" })}</time>.
+                  Last run <time dateTime={checkedAt.toISOString()}>{checkedAt.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "medium" })}</time>.
                 </>
               ) : (
-                "Not verified since host start."
+                "Not run since host start."
               )}
             </p>
+            {/* What that run came to, harness by harness: only of a run, and of the choices it was run for. */}
+            {checkedAt
+              ? harnesses.map(([harness, rows]) => (
+                  <p key={harness} data-check={harness}>
+                    <b>{harnessName(harness)}:</b>{" "}
+                    {CAPABILITIES.flatMap(({ kind, column }) => rows.filter((row) => row.capability === kind).map((row) => `${column} ${checkOf(row)}`)).join(" · ")}
+                  </p>
+                ))
+              : null}
           </dd>
         </div>
       </dl>
@@ -525,12 +569,13 @@ function Diagnostics({ view, harnesses, hostLabel, probesId }: { view: HostCapab
  * nothing, unless something is to be done before the desktop can be controlled.
  *
  * Then a row for each harness installed here: what a terminal started now gets for each of the
- * two, that a Verify passed, a relaunch its running terminals need, and where it does not get
- * what was chosen, why and what to do. A harness that keeps both of its own because the two
- * come as one is said once over the table, with Switch both where that is all it takes.
+ * two, a relaunch its running terminals need, and where it does not get what was chosen, why and
+ * what to do. A harness that keeps both of its own because the two come as one is said once over
+ * the table, with Switch both where that is all it takes.
  *
- * Everything else the host found is under Details. One Verify runs the host's local probes and
- * brings it all up to date.
+ * Everything else the host found is under Details. Run checks runs the host's local probes and
+ * brings it all up to date; what they covered, which differs by harness, is said there too and
+ * never as a mark on the table.
  *
  * Read when it is first shown (the dialog draws it then, not before). A host too old for it is
  * told so and asked nothing.
@@ -564,7 +609,7 @@ export function CapabilitiesSection({
   onSaid?: ((words: string) => void) | undefined;
   /** Told of each save: sent, refused, or over. */
   onSaveState?: ((state: SaveState) => void) | undefined;
-  /** Told of the capabilities each time the host answers with them: read, saved, verified or installed. */
+  /** Told of the capabilities each time the host answers with them: read, saved, checked or installed. */
   onCapabilitiesView?: ((view: HostCapabilitiesView) => void) | undefined;
 }) {
   const [view, setView] = useState<HostCapabilitiesView | null>(null);
@@ -572,8 +617,8 @@ export function CapabilitiesSection({
   const [problem, setProblem] = useState<string | null>(null);
   const [asked, setAsked] = useState(0);
   /** What is sent and not answered. One at a time, so the host's answers are shown in the order it gave them. */
-  const [busy, setBusy] = useState<{ act: "save"; change: Partial<Record<CapabilityKind, CapabilityMode>> } | { act: "verify" } | { act: "install" } | null>(null);
-  /** What the last save, install or Verify came to. */
+  const [busy, setBusy] = useState<{ act: "save"; change: Partial<Record<CapabilityKind, CapabilityMode>> } | { act: "check" } | { act: "install" } | null>(null);
+  /** What the last save, install or run of checks came to. */
   const [outcome, setOutcome] = useState<{ ok: boolean; words: string } | null>(null);
   const [browserOpen, setBrowserOpen] = useState(false);
   const browserButton = useRef<HTMLButtonElement>(null);
@@ -737,11 +782,12 @@ export function CapabilitiesSection({
     }
   };
 
-  const verify = async () => {
+  /** Has the host run its local probes, and shows what it then holds. */
+  const runChecks = async () => {
     if (busy !== null) {
       return;
     }
-    setBusy({ act: "verify" });
+    setBusy({ act: "check" });
     setOutcome(null);
     const answer = await tell(bridge, { op: "hostCapabilitiesVerify" });
     if (!here.current) {
@@ -749,12 +795,12 @@ export function CapabilitiesSection({
     }
     setBusy(null);
     if (!answer.ok) {
-      setOutcome({ ok: false, words: `Not verified: ${answer.why}` });
+      setOutcome({ ok: false, words: `Checks did not run: ${answer.why}` });
       return;
     }
     took(answer.view);
     const attention = answer.view.rows.filter((row) => row.reason !== NOT_INSTALLED && needsAttention(row)).length;
-    setOutcome({ ok: true, words: attention === 0 ? "Verified. Nothing needs attention." : `Verified. ${attention} ${attention === 1 ? "needs" : "need"} attention.` });
+    setOutcome({ ok: true, words: `Checks complete. ${attention === 0 ? "Nothing needs" : attention === 1 ? "1 needs" : `${attention} need`} attention.` });
   };
 
   const idle = busy === null && connected;
@@ -823,15 +869,15 @@ export function CapabilitiesSection({
               {outcome.words}
             </p>
           ) : null}
-          {/* There before a save, an install or a Verify, to be heard when one fills it. */}
+          {/* There before a save, an install or a run of checks, to be heard when one fills it. */}
           <p className="dialog-note" role="status" data-tone={installing ? "pending" : undefined}>
             {installing ? installingSaid(hostLabel) : outcome?.ok ? outcome.words : null}
           </p>
-          {!connected ? <p className="dialog-note">Not connected to the host. Nothing can be saved or verified until it is back.</p> : null}
+          {!connected ? <p className="dialog-note">Not connected to the host. Nothing can be saved or checked until it is back.</p> : null}
         </div>
         <div className="settings-foot-actions">
-          <button type="button" className="primary-button" aria-describedby={probesId} disabled={!idle || installing} onClick={() => void verify()}>
-            {busy?.act === "verify" ? "Verifying…" : "Verify"}
+          <button type="button" className="primary-button" aria-describedby={probesId} disabled={!idle || installing} onClick={() => void runChecks()}>
+            {busy?.act === "check" ? "Running checks…" : "Run checks"}
           </button>
         </div>
       </footer>

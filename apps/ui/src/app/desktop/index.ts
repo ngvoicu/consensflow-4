@@ -1,10 +1,4 @@
-export { DesktopControlBar, type DesktopControlBarProps } from "./DesktopControlBar";
-export {
-  departDesktop,
-  type DesktopLeaseTold,
-  desktopLeaseTold,
-  desktopReached,
-  desktopTargetLabel,
-  type PriorTargetWarning,
-  showsDesktopControlBar,
-} from "./desktopLease";
+export { ComputerUseControl } from "./ComputerUseControl";
+export { ComputerUseWarnings } from "./ComputerUseWarnings";
+export { departDesktop, type DesktopLeaseTold, desktopLeaseTold, desktopReached, type PriorTargetWarning } from "./desktopLease";
+export { useComputerUse } from "./useComputerUse";
