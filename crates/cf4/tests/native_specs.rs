@@ -638,6 +638,41 @@ fn chief_and_lead_keep_specs_and_every_other_role_only_reads_them() {
     }
 }
 
+/// `T-1916`: a spec shows its linked tasks' Decisions and Verifications as it is read, beside what
+/// is linked to it by hand — each entry once, saying which — on the command line and over MCP.
+#[tokio::test]
+async fn a_spec_shows_its_linked_tasks_decisions_beside_what_is_linked_by_hand() {
+    let (host, slug) = host_with_project().await;
+    let person: &[(&str, &str)] = &[];
+    let chief = host.live_grant(&slug, "chief", None).await;
+    let chief_env = [("CF4_MEMBER", chief.as_str()), ("CF4_ROLE", "chief")];
+    ok(&host, &slug, person, &["spec", "create", "evidence", "--title", "Evidence"], "").await;
+    ok(&host, &slug, &chief_env, &["task", "new", "Build", "--brief", "Build it", "--to", "w1"], "").await;
+    let worker = host.live_grant(&slug, "w1", Some(1)).await;
+    let worker_env = [("CF4_MEMBER", worker.as_str()), ("CF4_ROLE", "worker")];
+    for (kind, summary) in [("decision", "Pick SQLite"), ("finding", "Disk is slow")] {
+        let save = ["memory", "save", "--kind", kind, "--topic", "choice", "--summary", summary];
+        ok(&host, &slug, &worker_env, &save, "").await;
+    }
+
+    ok(&host, &slug, person, &["spec", "link-task", "evidence", "T-1"], "").await;
+    let derived = ok(&host, &slug, person, &["spec", "get", "evidence"], "").await;
+    assert!(derived.ends_with("Linked memory:\n  M-1  decision/choice  (via T-1)  Pick SQLite\n"), "{derived}");
+
+    for handle in ["M-1", "M-2"] {
+        ok(&host, &slug, person, &["spec", "link-memory", "evidence", handle], "").await;
+    }
+    let both = "Linked memory:\n  M-1  decision/choice  (linked, via T-1)  Pick SQLite\n  \
+                M-2  finding/choice  (linked)  Disk is slow\n";
+    let shown = ok(&host, &slug, person, &["spec", "get", "evidence"], "").await;
+    assert!(shown.ends_with(both), "{shown}");
+    let answers =
+        mcp(&host, &slug, &worker, "worker", &[tool_call(1, "spec_get", json!({ "slug": "evidence" }))]).await;
+    let over_mcp = answers[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(over_mcp.ends_with(both), "{over_mcp}");
+    host.stop().await;
+}
+
 #[test]
 fn a_blind_view_never_prints_status_priority_acceptors_tasks_or_memory() {
     let criterion = |seq, text: &str| SpecCriterionView {
@@ -683,6 +718,8 @@ fn a_blind_view_never_prints_status_priority_acceptors_tasks_or_memory() {
             limitation: cf_proto::MemoryLimitation::NoneStated,
             verdict: Some(cf_proto::MemoryVerdict::Fail),
             attempt: None,
+            explicit_link: true,
+            via_task_id: Some("T-4".into()),
         }],
         progress: SpecProgressView { criteria_total: 2, criteria_accepted: 2, tasks_total: 1, ..Default::default() },
         created_at_ms: 1,

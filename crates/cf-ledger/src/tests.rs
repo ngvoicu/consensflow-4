@@ -5378,7 +5378,7 @@ fn layout_45_upgrade_to_46_backfills_source_cancelled_and_enforces_withdraw_chec
 }
 
 /// Verifies `task_set_state(Cancelled)` + `task_delete` cancellation preservation, atomic
-/// `memory_withdraw` / `supersedes` conflict rejection, and `spec_current_memory_seqs` exclusion
+/// `memory_withdraw` / `supersedes` conflict rejection, and `spec_current_memory` exclusion
 /// of cancelled-deleted, withdrawn, and superseded entries (`[OE-10]`, `[OE-11]`).
 #[test]
 fn memory_cancel_delete_withdraw_conflicts_and_spec_current_memory_links() {
@@ -5474,10 +5474,180 @@ fn memory_cancel_delete_withdraw_conflicts_and_spec_current_memory_links() {
         Err(LedgerError::MemoryAlreadySuperseded)
     ));
 
-    // `spec_current_memory_seqs` returns ONLY active non-superseded, non-withdrawn, non-cancelled
+    // `spec_current_memory` returns ONLY active non-superseded, non-withdrawn, non-cancelled
     // linked entries (`m_done` detached-from-completed and `m_sup_new`), excluding `m_cancel`
     // (deleted cancelled task), `m_withdraw`, and `m_sup_old`!
-    assert_eq!(store.spec_current_memory_seqs(p.id, spec.id).unwrap(), vec![m_done.seq, m_sup_new.seq]);
+    let current: Vec<(i64, bool, Option<i64>)> = store
+        .spec_current_memory(p.id, spec.id)
+        .unwrap()
+        .into_iter()
+        .map(|entry| (entry.record.seq, entry.explicit_link, entry.via_task_id))
+        .collect();
+    assert_eq!(current, [(m_done.seq, true, None), (m_sup_new.seq, true, None)]);
+}
+
+/// A spec shows the current Decisions and Verifications of its directly linked tasks, derived as
+/// it is read, beside what is linked to it by hand: each record once, with where it came from;
+/// never copied into `spec_memory_links`, never across projects (`T-1916`).
+#[test]
+fn spec_memory_derives_linked_tasks_decisions_and_verifications_at_read_time() {
+    use cf_proto::{
+        MemoryAttempt, MemoryBasis, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryScope, MemoryTopic,
+        MemoryVerdict, NativeSpecPriority, NativeSpecStatus,
+    };
+
+    let store = Ledger::in_memory().unwrap();
+    let p = store.project_add("derive", "Derive", "/tmp/derive", 10).unwrap();
+    let q = store.project_add("other", "Other", "/tmp/other", 10).unwrap();
+    let add = |project_id: i64, task: Option<i64>, kind: MemoryKind, supersedes_id: Option<i64>| {
+        store
+            .memory_add(&NewMemoryRecord {
+                project_id,
+                author_id: None,
+                author_name: "you",
+                author_role: "person",
+                created_at_ms: 20,
+                origin: MemoryOrigin::Save,
+                scope: if task.is_some() { MemoryScope::Task } else { MemoryScope::Project },
+                source_task_id: task,
+                kind,
+                topic: MemoryTopic::Choice,
+                summary: None,
+                limitation: MemoryLimitation::Unknown,
+                basis: MemoryBasis::Reported,
+                task_outcome: None,
+                attempt: (kind == MemoryKind::Attempt).then_some(MemoryAttempt::Tried),
+                verdict: (kind == MemoryKind::Verification).then_some(MemoryVerdict::Pass),
+                supersedes_id,
+            })
+            .unwrap()
+    };
+    let spec_in = |project_id: i64, slug: &str| {
+        store
+            .spec_create(&NewProjectSpec {
+                project_id,
+                slug,
+                title: slug,
+                status: NativeSpecStatus::Active,
+                priority: NativeSpecPriority::Medium,
+                objective: "",
+                body_md: "",
+                milestones_json: "[]",
+                criteria: &[],
+                now_ms: 25,
+            })
+            .unwrap()
+    };
+    let shown = |project_id: i64, spec_id: i64| -> Vec<(i64, bool, Option<i64>)> {
+        let entries = store.spec_current_memory(project_id, spec_id).unwrap();
+        entries.into_iter().map(|entry| (entry.record.seq, entry.explicit_link, entry.via_task_id)).collect()
+    };
+
+    let spec = spec_in(p.id, "evidence");
+    let linked = store.task_add(p.id, "Linked", "b", 11).unwrap();
+    let late = store.task_add(p.id, "Linked later", "b", 11).unwrap();
+    let dropped = store.task_add(p.id, "Cancelled", "b", 11).unwrap();
+    let done = store.task_add(p.id, "Finished then deleted", "b", 11).unwrap();
+    let decision = add(p.id, Some(linked.id), MemoryKind::Decision, None);
+    let verification = add(p.id, Some(linked.id), MemoryKind::Verification, None);
+    let finding = add(p.id, Some(linked.id), MemoryKind::Finding, None);
+    let attempt = add(p.id, Some(linked.id), MemoryKind::Attempt, None);
+    let replaced = add(p.id, Some(linked.id), MemoryKind::Decision, None);
+    let replacement = add(p.id, Some(linked.id), MemoryKind::Decision, Some(replaced.id));
+    let outgrown = add(p.id, Some(linked.id), MemoryKind::Decision, None);
+    let project_rule = add(p.id, None, MemoryKind::Decision, Some(outgrown.id));
+    let withdrawn = add(p.id, Some(linked.id), MemoryKind::Verification, None);
+    let from_late = add(p.id, Some(late.id), MemoryKind::Decision, None);
+    let from_dropped = add(p.id, Some(dropped.id), MemoryKind::Decision, None);
+    let done_derived = add(p.id, Some(done.id), MemoryKind::Verification, None);
+    let done_both = add(p.id, Some(done.id), MemoryKind::Verification, None);
+    store.memory_withdraw(p.id, withdrawn.id, 30, "chief", "chief").unwrap();
+    for task in [&linked, &dropped, &done] {
+        assert!(store.spec_link_task(p.id, spec.id, task.id).unwrap());
+    }
+
+    // Only the linked tasks' current Decisions and Verifications show: a finding or attempt does
+    // not, a superseded or withdrawn record does not, nor a replacement from no linked task.
+    let derived = |rec: &MemoryRecord| (rec.seq, false, rec.source_task_id);
+    assert_eq!(
+        shown(p.id, spec.id),
+        [&decision, &verification, &replacement, &from_dropped, &done_derived, &done_both].map(derived)
+    );
+
+    // A cancelled task's records go while it is still linked, and stay gone once it is deleted.
+    store.task_set_state(dropped.id, TaskState::Cancelled, 31).unwrap();
+    assert_eq!(store.spec_task_ids(p.id, spec.id).unwrap(), [linked.id, dropped.id, done.id]);
+    assert_eq!(shown(p.id, spec.id), [&decision, &verification, &replacement, &done_derived, &done_both].map(derived));
+    store.task_delete(dropped.id, 32).unwrap();
+    // A finished task's deleted: its link goes with it, so only a record linked by hand stays.
+    store.task_set_state(done.id, TaskState::Finished, 33).unwrap();
+    assert!(store.spec_link_memory(p.id, spec.id, done_both.seq).unwrap());
+    store.task_delete(done.id, 34).unwrap();
+    assert_eq!(
+        shown(p.id, spec.id),
+        [derived(&decision), derived(&verification), derived(&replacement), (done_both.seq, true, None)]
+    );
+
+    // Linked by hand: any kind, each record once with both marks when it is also derived.
+    for rec in [&decision, &finding, &attempt, &project_rule] {
+        assert!(store.spec_link_memory(p.id, spec.id, rec.seq).unwrap());
+    }
+    let via = Some(linked.id);
+    assert_eq!(
+        shown(p.id, spec.id),
+        [
+            (decision.seq, true, via),
+            (verification.seq, false, via),
+            (finding.seq, true, None),
+            (attempt.seq, true, None),
+            (replacement.seq, false, via),
+            (project_rule.seq, true, None),
+            (done_both.seq, true, None),
+        ]
+    );
+
+    // A task linked later shows at once; unlinked, its derived-only record goes at once.
+    assert!(store.spec_link_task(p.id, spec.id, late.id).unwrap());
+    assert!(shown(p.id, spec.id).contains(&(from_late.seq, false, Some(late.id))));
+    assert!(store.spec_unlink_task(p.id, spec.id, late.id).unwrap());
+    assert!(!shown(p.id, spec.id).iter().any(|(seq, ..)| *seq == from_late.seq));
+
+    // Unlinking the task keeps what was linked by hand; unlinking a record by hand keeps it while
+    // its task is linked.
+    assert!(store.spec_unlink_memory(p.id, spec.id, decision.seq).unwrap());
+    assert!(shown(p.id, spec.id).contains(&(decision.seq, false, via)));
+    assert!(store.spec_link_memory(p.id, spec.id, decision.seq).unwrap());
+    assert!(store.spec_unlink_task(p.id, spec.id, linked.id).unwrap());
+    let by_hand = [&decision, &finding, &attempt, &project_rule, &done_both].map(|rec| (rec.seq, true, None));
+    assert_eq!(shown(p.id, spec.id), by_hand);
+
+    // Nothing derived was ever copied into the explicit links.
+    let explicit = [&decision, &finding, &attempt, &project_rule, &done_both].map(|rec| rec.seq);
+    assert_eq!(store.spec_memory_seqs(p.id, spec.id).unwrap(), explicit);
+
+    // Another project's spec, task and memory never cross over, even through forged link rows.
+    let other_spec = spec_in(q.id, "evidence");
+    let other_task = store.task_add(q.id, "Other", "b", 11).unwrap();
+    let other_decision = add(q.id, Some(other_task.id), MemoryKind::Decision, None);
+    assert!(store.spec_link_task(q.id, other_spec.id, other_task.id).unwrap());
+    assert_eq!(shown(q.id, other_spec.id), [(other_decision.seq, false, Some(other_task.id))]);
+    assert!(shown(q.id, spec.id).is_empty());
+    assert!(shown(p.id, other_spec.id).is_empty());
+    store
+        .conn()
+        .execute(
+            "INSERT INTO spec_task_links (spec_id, task_id) VALUES (?1, ?2);",
+            rusqlite::params![spec.id, other_task.id],
+        )
+        .unwrap();
+    store
+        .conn()
+        .execute(
+            "INSERT INTO spec_memory_links (spec_id, memory_id) VALUES (?1, ?2);",
+            rusqlite::params![spec.id, other_decision.id],
+        )
+        .unwrap();
+    assert_eq!(shown(p.id, spec.id), by_hand);
 }
 
 /// Rebuilding `project_memory` during the layout 45 -> 46 upgrade MUST preserve the prior

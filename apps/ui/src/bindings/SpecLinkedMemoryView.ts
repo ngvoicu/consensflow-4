@@ -7,10 +7,19 @@ import type { MemoryTopic } from "./MemoryTopic";
 import type { MemoryVerdict } from "./MemoryVerdict";
 
 /**
- * Derived summary of one CF4 Memory entry linked to a Native Spec.
+ * Derived summary of one current CF4 Memory entry a Native Spec shows: linked to it by hand, a
+ * Decision or Verification of a task linked to it, or both — each entry once.
  */
 export type SpecLinkedMemoryView = { 
 /**
  * `M-<seq>`.
  */
-handle: string, kind: MemoryKind, topic: MemoryTopic, author: string, authorRole: string, createdAtMs: number, summary?: string, basis: MemoryBasis, limitation: MemoryLimitation, verdict?: MemoryVerdict, attempt?: MemoryAttempt, };
+handle: string, kind: MemoryKind, topic: MemoryTopic, author: string, authorRole: string, createdAtMs: number, summary?: string, basis: MemoryBasis, limitation: MemoryLimitation, verdict?: MemoryVerdict, attempt?: MemoryAttempt, 
+/**
+ * Linked to the spec by hand (`spec_link_memory`).
+ */
+explicitLink?: boolean, 
+/**
+ * `T-<n>`: the linked task this entry is a Decision or Verification of.
+ */
+viaTaskId?: string, };

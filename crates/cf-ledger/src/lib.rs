@@ -39,7 +39,7 @@ pub use reminders::{Reminder, ReminderSet};
 pub use schema::SCHEMA_VERSION;
 pub use specs::{
     decode_spec_milestones, encode_spec_milestones, NeutralCriterion, NeutralSpec, NewProjectSpec, ProjectSpec,
-    SpecCriterion, SpecCriterionInputRow, UpdateProjectSpec,
+    SpecCriterion, SpecCriterionInputRow, SpecMemoryEntry, UpdateProjectSpec,
 };
 pub use tasks::{HandoffOutcome, HandoffRequest, HandoffRun};
 

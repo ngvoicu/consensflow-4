@@ -756,6 +756,17 @@ pub fn render_spec_view(spec: &NativeSpecView) -> String {
         let _ = writeln!(out, "Linked memory:");
         for memory in &spec.linked_memory {
             let mut line = format!("  {}  {}/{}", memory.handle, memory.kind.word(), memory.topic.word());
+            // How it came to the spec: linked by hand, from a linked task, or both.
+            match (memory.explicit_link, &memory.via_task_id) {
+                (true, Some(task)) => {
+                    let _ = write!(line, "  (linked, via {task})");
+                }
+                (true, None) => line.push_str("  (linked)"),
+                (false, Some(task)) => {
+                    let _ = write!(line, "  (via {task})");
+                }
+                (false, None) => {}
+            }
             if let Some(verdict) = memory.verdict {
                 let _ = write!(line, "  [{}]", verdict.word());
             }
@@ -995,6 +1006,8 @@ mod tests {
                 limitation: MemoryLimitation::NoneStated,
                 verdict: Some(MemoryVerdict::Pass),
                 attempt: Some(MemoryAttempt::Succeeded),
+                explicit_link: false,
+                via_task_id: None,
             }],
             progress: SpecProgressView {
                 criteria_total: 3,
@@ -1028,6 +1041,38 @@ mod tests {
         ] {
             assert!(shown.contains(says), "missing {says:?} in:\n{shown}");
         }
+    }
+
+    #[test]
+    fn each_memory_entry_says_once_whether_it_was_linked_came_from_a_linked_task_or_both() {
+        let full = full_view();
+        let entry = |handle: &str, kind, explicit_link, via_task_id: Option<&str>| SpecLinkedMemoryView {
+            handle: handle.into(),
+            kind,
+            verdict: None,
+            attempt: None,
+            summary: None,
+            explicit_link,
+            via_task_id: via_task_id.map(str::to_owned),
+            ..full.linked_memory[0].clone()
+        };
+        let view = NativeSpecView {
+            linked_memory: vec![
+                entry("M-1", MemoryKind::Finding, true, None),
+                entry("M-2", MemoryKind::Decision, false, Some("T-1807")),
+                entry("M-3", MemoryKind::Verification, true, Some("T-1807")),
+                entry("M-4", MemoryKind::Decision, false, None),
+            ],
+            ..full
+        };
+        let shown = render_spec_view(&view);
+        assert!(
+            shown.ends_with(
+                "Linked memory:\n  M-1  finding/test  (linked)\n  M-2  decision/test  (via T-1807)\n  \
+                 M-3  verification/test  (linked, via T-1807)\n  M-4  decision/test\n"
+            ),
+            "{shown}"
+        );
     }
 
     #[test]

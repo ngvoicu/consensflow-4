@@ -496,7 +496,8 @@ pub struct SpecLinkedTaskView {
     pub blocked_by_paused_spec: bool,
 }
 
-/// Derived summary of one CF4 Memory entry linked to a Native Spec.
+/// Derived summary of one current CF4 Memory entry a Native Spec shows: linked to it by hand, a
+/// Decision or Verification of a task linked to it, or both — each entry once.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -520,6 +521,14 @@ pub struct SpecLinkedMemoryView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub attempt: Option<crate::memory::MemoryAttempt>,
+    /// Linked to the spec by hand (`spec_link_memory`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub explicit_link: bool,
+    /// `T-<n>`: the linked task this entry is a Decision or Verification of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub via_task_id: Option<String>,
 }
 
 /// Live derived progress counters computed strictly from stored criteria and linked Board tasks.
@@ -728,6 +737,30 @@ mod tests {
         let blind_json = serde_json::to_value(&blind_view).unwrap();
         assert_eq!(blind_json["blindProjected"], serde_json::json!(true));
         assert_eq!(serde_json::from_value::<NativeSpecView>(blind_json).unwrap(), blind_view);
+    }
+
+    #[test]
+    fn linked_memory_provenance_is_optional_on_the_wire() {
+        // An older host sends neither field; a view with neither set sends neither.
+        let older = serde_json::json!({
+            "handle": "M-1",
+            "kind": "decision",
+            "topic": "choice",
+            "author": "chief",
+            "authorRole": "chief",
+            "createdAtMs": 5,
+            "basis": "reported",
+            "limitation": "none_stated",
+        });
+        let neither = serde_json::from_value::<SpecLinkedMemoryView>(older.clone()).unwrap();
+        assert_eq!((neither.explicit_link, neither.via_task_id.as_deref()), (false, None));
+        assert_eq!(serde_json::to_value(&neither).unwrap(), older);
+
+        let both = SpecLinkedMemoryView { explicit_link: true, via_task_id: Some("T-1807".to_owned()), ..neither };
+        let json = serde_json::to_value(&both).unwrap();
+        assert_eq!(json["explicitLink"], true);
+        assert_eq!(json["viaTaskId"], "T-1807");
+        assert_eq!(serde_json::from_value::<SpecLinkedMemoryView>(json).unwrap(), both);
     }
 
     #[test]
