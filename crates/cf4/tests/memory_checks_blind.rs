@@ -1056,7 +1056,9 @@ async fn oe07_mcp_counsel_and_blind_isolation_across_cli_mcp_remote_proxy_and_ra
 #[tokio::test]
 async fn global_host_events_never_leak_to_blind_cli_or_member_sessions_including_under_lag() {
     let host = MiniHost::start().await;
-    let (person, _) = HostClient::connect(&host.socket, "tester").await.unwrap();
+    let (person, hello) = HostClient::connect(&host.socket, "tester").await.unwrap();
+    // Desktop control names the host and boot it means (`T-1752`).
+    let HostResponse::Hello { host_id, boot_id, .. } = hello else { panic!("expected Hello, got {hello:?}") };
     let mut person_sub = person.subscribe();
 
     let chief = ("chief", MemberRole::Chief, None, "cli-idle");
@@ -1139,8 +1141,8 @@ async fn global_host_events_never_leak_to_blind_cli_or_member_sessions_including
     let b = start_project(&person, &host.project_dir, "privatebeta", &[chief]).await;
     match person
         .request(HostRequest::DesktopSuperviseArm {
-            expected_host_id: None,
-            expected_boot_id: None,
+            expected_host_id: Some(host_id.clone()),
+            expected_boot_id: Some(boot_id.clone()),
             ttl_ms: Some(15_000),
         })
         .await
@@ -1149,10 +1151,17 @@ async fn global_host_events_never_leak_to_blind_cli_or_member_sessions_including
         HostResponse::DesktopLeaseStatus { snapshot } => assert!(snapshot.armed),
         other => panic!("expected desktop lease status, got {other:?}"),
     }
-    let _ = person
-        .request(HostRequest::DesktopLeaseForceStop { expected_host_id: None, expected_boot_id: None })
+    match person
+        .request(HostRequest::DesktopLeaseForceStop {
+            expected_host_id: Some(host_id),
+            expected_boot_id: Some(boot_id),
+        })
         .await
-        .unwrap();
+        .unwrap()
+    {
+        HostResponse::DesktopStopAck { snapshot, .. } => assert!(!snapshot.armed),
+        other => panic!("expected desktop stop acknowledgement, got {other:?}"),
+    }
     for i in 0..80 {
         let _ = board_call(
             &person,

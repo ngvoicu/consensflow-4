@@ -2129,8 +2129,20 @@ mod tests {
             ),
             (
                 "desktop",
+                MemberRole::Worker,
+                vec!["desktop", "inspect", "win-1", "--max-depth", "4", "--max-nodes", "50"],
+                json!({ "op": "inspectWindow", "windowHandle": "win-1", "maxDepth": 4, "maxNodes": 50 }),
+            ),
+            (
+                "desktop",
                 MemberRole::Chief,
                 vec!["desktop", "invoke-control", "el-2"],
+                json!({ "op": "invokeControl", "elementHandle": "el-2" }),
+            ),
+            (
+                "desktop",
+                MemberRole::Lead,
+                vec!["desktop", "invoke", "el-2"],
                 json!({ "op": "invokeControl", "elementHandle": "el-2" }),
             ),
             (

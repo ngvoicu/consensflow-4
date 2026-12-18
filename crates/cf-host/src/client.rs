@@ -871,7 +871,11 @@ mod tests {
         };
 
         // Wait until the host socket is bound before opening a raw client connection.
-        let (ready, _) = connect_when_ready(&sock, "ready").await;
+        let (ready, ready_hello) = connect_when_ready(&sock, "ready").await;
+        let (host_id, boot_id) = match ready_hello {
+            HostResponse::Hello { host_id, boot_id, .. } => (host_id, boot_id),
+            other => panic!("expected Hello, got {other:?}"),
+        };
         drop(ready);
 
         // Raw client arms supervision and disconnects abruptly: host disarms cleanly.
@@ -890,7 +894,11 @@ mod tests {
         };
         let req = WireFrame::Request {
             id: 1,
-            req: HostRequest::DesktopSuperviseArm { expected_host_id: None, expected_boot_id: None, ttl_ms: Some(30_000) },
+            req: HostRequest::DesktopSuperviseArm {
+                expected_host_id: Some(host_id.clone()),
+                expected_boot_id: Some(boot_id.clone()),
+                ttl_ms: Some(30_000),
+            },
         };
         let line = format!("{}\n{}\n", serde_json::to_string(&hello).unwrap(), serde_json::to_string(&req).unwrap());
         raw.write_all(line.as_bytes()).await.unwrap();
@@ -909,7 +917,11 @@ mod tests {
         // Re-arming on the new connection succeeds cleanly.
         match next
             .request_timeout(
-                HostRequest::DesktopSuperviseArm { expected_host_id: None, expected_boot_id: None, ttl_ms: Some(10_000) },
+                HostRequest::DesktopSuperviseArm {
+                    expected_host_id: Some(host_id),
+                    expected_boot_id: Some(boot_id),
+                    ttl_ms: Some(10_000),
+                },
                 Duration::from_secs(2),
             )
             .await

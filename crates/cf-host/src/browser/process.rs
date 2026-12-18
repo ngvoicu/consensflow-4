@@ -654,9 +654,115 @@ pub fn reconcile_orphans(data_dir: &Path) -> usize {
     reconcile_orphans_with_linux_inspector(data_dir, cf_process::identity::inspect_linux_recorded_leader)
 }
 
-pub(super) fn reconcile_orphans_with_linux_inspector<F>(data_dir: &Path, mut inspect_linux_leader: F) -> usize
+pub(super) fn reconcile_orphans_with_linux_inspector<F>(data_dir: &Path, inspect_linux_leader: F) -> usize
 where
     F: FnMut(u32, u32, u64, u32, bool) -> cf_process::identity::LinuxRecordedLeaderState,
+{
+    reconcile_orphans_with_inspectors(data_dir, inspect_linux_leader, inspect_legacy_leader)
+}
+
+/// What a legacy record's leader is now, for a record with `started_at` alone and no
+/// `(start_unique, start_version)`. Mirrors [`cf_process::identity::LinuxRecordedLeaderState`],
+/// with the process's start time as `ps` prints it (the very form `started_at` was recorded in)
+/// standing in for the kernel identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LegacyLeaderState {
+    /// The recorded leader still runs: its pid, with the recorded start time.
+    AliveMatching,
+    /// The recorded leader has ended and is not yet collected. Its pid, and so its group's number,
+    /// is still its own: `has_live_group_members` alone authorizes ending its group.
+    ZombieMatching { has_live_group_members: bool },
+    /// The recorded leader is already collected while live processes remain in its group's
+    /// number. That number may have been given to another group since, whose leader was collected
+    /// too (`T-1728`): never signalled; the record and its temp dir are kept until the group
+    /// empties or the host reboots.
+    ReapedWithUnconfirmedGroupMembers,
+    /// Its pid belongs to another process now, or the leader is gone with nothing live in its group.
+    GoneOrReused,
+}
+
+impl LegacyLeaderState {
+    /// Whether the recorded leader's tree is confirmed as its own and has something to end.
+    const fn authorizes_tree_end(self) -> bool {
+        matches!(self, Self::AliveMatching | Self::ZombieMatching { has_live_group_members: true })
+    }
+}
+
+/// One process as `ps -axo pid=,pgid=,stat=,lstart=` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListedProcess {
+    pid: u32,
+    group: u32,
+    /// Ended and waiting to be collected (`Z`).
+    zombie: bool,
+    /// When it started, as `ps` prints it, its words joined by single spaces.
+    started: String,
+}
+
+fn parse_process_listing(listing: &str) -> Vec<ListedProcess> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let pid = words.next()?.parse().ok()?;
+            let group = words.next()?.parse().ok()?;
+            let zombie = words.next()?.starts_with('Z');
+            let started = words.collect::<Vec<_>>().join(" ");
+            (!started.is_empty()).then_some(ListedProcess { pid, group, zombie, started })
+        })
+        .collect()
+}
+
+/// Classifies a legacy record's leader `pid` (recorded in `group`, started at `started_at`) from
+/// one listing of every process, `me` being this host.
+fn classify_legacy_leader(
+    pid: u32,
+    group: u32,
+    started_at: &str,
+    me: u32,
+    listed: &[ListedProcess],
+) -> LegacyLeaderState {
+    let started_at = started_at.split_whitespace().collect::<Vec<_>>().join(" ");
+    let my_group = listed.iter().find(|p| p.pid == me).map(|p| p.group);
+    let owns_group = group == pid && group > 1 && group != me && my_group != Some(group);
+    let has_live_group_members =
+        owns_group && listed.iter().any(|p| p.pid > 1 && p.pid != me && p.pid != pid && !p.zombie && p.group == group);
+    match listed.iter().find(|p| p.pid == pid) {
+        Some(leader) if leader.started != started_at => LegacyLeaderState::GoneOrReused,
+        Some(leader) if leader.zombie => LegacyLeaderState::ZombieMatching { has_live_group_members },
+        Some(_) => LegacyLeaderState::AliveMatching,
+        None if has_live_group_members => LegacyLeaderState::ReapedWithUnconfirmedGroupMembers,
+        None => LegacyLeaderState::GoneOrReused,
+    }
+}
+
+/// Inspects a legacy record's leader against one `ps` listing; `None` when the listing cannot be
+/// read. Unix only: Windows ends a recorded tree through its job object.
+fn inspect_legacy_leader(pid: u32, group: u32, started_at: &str) -> Option<LegacyLeaderState> {
+    let done = cf_process::Program::new("ps").args(["-axo", "pid=,pgid=,stat=,lstart="]).output().ok()?;
+    let listed = parse_process_listing(&String::from_utf8_lossy(&done.stdout));
+    (done.success() && !listed.is_empty())
+        .then(|| classify_legacy_leader(pid, group, started_at, std::process::id(), &listed))
+}
+
+/// Ends `root`'s tree: whether it ended within 3 s (or had nothing to end), and whether anything
+/// was signalled.
+fn end_recorded_tree(root: &cf_process::tree::Root) -> (bool, bool) {
+    match cf_process::tree::end(root) {
+        cf_process::tree::Ending::Nothing => (true, false),
+        cf_process::tree::Ending::Under(handle) => (join_within(handle, Instant::now() + Duration::from_secs(3)), true),
+        cf_process::tree::Ending::Unknown => (false, false),
+    }
+}
+
+fn reconcile_orphans_with_inspectors<F, G>(
+    data_dir: &Path,
+    mut inspect_linux_leader: F,
+    mut inspect_legacy_leader: G,
+) -> usize
+where
+    F: FnMut(u32, u32, u64, u32, bool) -> cf_process::identity::LinuxRecordedLeaderState,
+    G: FnMut(u32, u32, &str) -> Option<LegacyLeaderState>,
 {
     let browser_root = browser_root_for_reconcile(data_dir);
     let manifest_path = browser_root.join(OWNED_PROCESSES_FILE);
@@ -808,20 +914,48 @@ where
                     group: rec.group,
                     session: rec.session,
                 };
-                match cf_process::tree::end(&root) {
-                    cf_process::tree::Ending::Nothing => {
-                        tree_confirmed = true;
-                    }
-                    cf_process::tree::Ending::Under(handle) => {
-                        if join_within(handle, Instant::now() + Duration::from_secs(3)) {
-                            reaped += 1;
+                // Unix: `tree::end` signals whatever is in the recorded group once its leader is
+                // gone, so the leader's ownership is confirmed first, as for `(unique, version)`
+                // records above. Windows ends the tree through its own job object.
+                let leader = if cfg!(windows) {
+                    Some(LegacyLeaderState::AliveMatching)
+                } else {
+                    inspect_legacy_leader(rec.pid, rec.group, started)
+                };
+                match leader {
+                    Some(state) if state.authorizes_tree_end() => {
+                        let (tree_ok, terminated_any) = end_recorded_tree(&root);
+                        let helpers_remain = !cfg!(windows)
+                            && inspect_legacy_leader(rec.pid, rec.group, started).is_none_or(|after| {
+                                after.authorizes_tree_end()
+                                    || after == LegacyLeaderState::ReapedWithUnconfirmedGroupMembers
+                            });
+                        if tree_ok && !helpers_remain {
+                            if terminated_any {
+                                reaped += 1;
+                            }
                             tree_confirmed = true;
                         } else {
                             still_alive = true;
                             tree_confirmed = false;
                         }
                     }
-                    cf_process::tree::Ending::Unknown => {
+                    Some(LegacyLeaderState::ReapedWithUnconfirmedGroupMembers) => {
+                        tracing::warn!(
+                            pid = rec.pid,
+                            group = rec.group,
+                            record_id = %rec.record_id,
+                            "skipping orphan signalling for reaped legacy leader with unconfirmed live process-group members; retaining recovery entry"
+                        );
+                        still_alive = true;
+                        tree_confirmed = false;
+                    }
+                    Some(_) => {
+                        // Gone, reused, or a zombie with nothing live in its group.
+                        tree_confirmed = true;
+                    }
+                    // The process listing could not be read: nothing is confirmed either way.
+                    None => {
                         tree_confirmed = false;
                     }
                 }
@@ -1354,4 +1488,269 @@ fn stop_entries(
         }
     }
     (stopped, pending, retained)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STARTED: &str = "Fri Dec 18 06:53:59 2026";
+
+    fn listed(pid: u32, group: u32, zombie: bool, started: &str) -> ListedProcess {
+        ListedProcess { pid, group, zombie, started: started.to_owned() }
+    }
+
+    #[test]
+    fn process_listing_reads_zombies_and_start_times_as_ps_prints_them() {
+        let listing = "    1     1 Ss   Thu Dec 17 09:38:11 2026    \n\
+                       64286 64277 Z    Fri Dec 18 06:53:59 2026    \n\
+                       not a process\n\
+                       12 12 S\n";
+        assert_eq!(
+            parse_process_listing(listing),
+            vec![listed(1, 1, false, "Thu Dec 17 09:38:11 2026"), listed(64286, 64277, true, STARTED)]
+        );
+    }
+
+    /// `T-1745`: a legacy `started_at`-only record's group is ended only for a leader still
+    /// confirmed as the recorded one; an already-collected leader with live processes in its
+    /// group's number is never signalled.
+    #[test]
+    fn legacy_leader_classification_authorizes_ending_only_a_confirmed_leader() {
+        use LegacyLeaderState::{AliveMatching, GoneOrReused, ReapedWithUnconfirmedGroupMembers, ZombieMatching};
+        const ME: u32 = 50;
+        const LEADER: u32 = 700;
+        let host = listed(ME, ME, false, "Thu Dec 17 09:00:00 2026");
+        let live_member = listed(701, LEADER, false, "Fri Dec 18 06:54:00 2026");
+        let zombie_member = listed(702, LEADER, true, "Fri Dec 18 06:54:01 2026");
+        let classify = |rows: &[ListedProcess]| classify_legacy_leader(LEADER, LEADER, STARTED, ME, rows);
+
+        // Already-collected leader, a live process in its group's number: unconfirmed.
+        let reaped = classify(&[host.clone(), live_member.clone()]);
+        assert_eq!(reaped, ReapedWithUnconfirmedGroupMembers);
+        assert!(!reaped.authorizes_tree_end());
+        // Gone leader with nothing live in its group (a zombie member is not live).
+        assert_eq!(classify(std::slice::from_ref(&host)), GoneOrReused);
+        assert_eq!(classify(&[host.clone(), zombie_member.clone()]), GoneOrReused);
+        // The recorded leader still runs, its start time padded as `ps` pads it.
+        let alive = classify_legacy_leader(
+            LEADER,
+            LEADER,
+            "Fri Dec 18  06:53:59 2026 ",
+            ME,
+            &[host.clone(), listed(LEADER, LEADER, false, STARTED)],
+        );
+        assert_eq!(alive, AliveMatching);
+        assert!(alive.authorizes_tree_end());
+        // The recorded leader is a zombie: its group is its own, ended only while something lives in it.
+        let zombie_leader = listed(LEADER, LEADER, true, STARTED);
+        let with_member = classify(&[host.clone(), zombie_leader.clone(), live_member.clone()]);
+        assert_eq!(with_member, ZombieMatching { has_live_group_members: true });
+        assert!(with_member.authorizes_tree_end());
+        let empty = classify(&[host.clone(), zombie_leader, zombie_member]);
+        assert_eq!(empty, ZombieMatching { has_live_group_members: false });
+        assert!(!empty.authorizes_tree_end());
+        // Its pid with another start time is another process's, whatever lives in its group.
+        let reused = listed(LEADER, LEADER, false, "Fri Dec 18 07:00:00 2026");
+        assert_eq!(classify(&[host.clone(), reused, live_member.clone()]), GoneOrReused);
+        // A leader of no group of its own, or one in the host's own group: no group member counts.
+        assert_eq!(
+            classify_legacy_leader(LEADER, ME, STARTED, ME, &[host.clone(), listed(701, ME, false, STARTED)]),
+            GoneOrReused
+        );
+        let host_in_leaders_group = listed(ME, LEADER, false, "Thu Dec 17 09:00:00 2026");
+        assert_eq!(classify(&[host_in_leaders_group, live_member]), GoneOrReused);
+    }
+
+    #[cfg(unix)]
+    mod unix {
+        use std::ffi::OsString;
+        use std::io::BufRead as _;
+
+        use super::super::*;
+
+        /// A process the test started, ended at drop unless it is gone already.
+        struct Helper(cf_process::identity::Identity);
+
+        impl Helper {
+            fn alive(&self) -> bool {
+                is_same_live_process(self.0.pid, Some(self.0.unique), Some(self.0.version))
+            }
+        }
+
+        impl Drop for Helper {
+            fn drop(&mut self) {
+                if self.alive() {
+                    let _ = cf_process::identity::end_now(&self.0);
+                    wait_until_gone(self.0.pid, self.0.unique, self.0.version, Duration::from_secs(3));
+                }
+            }
+        }
+
+        fn sleep_bin() -> &'static str {
+            if Path::new("/bin/sleep").is_file() {
+                "/bin/sleep"
+            } else {
+                "/usr/bin/sleep"
+            }
+        }
+
+        /// Rewrites `tracked`'s record as a legacy one: `started_at` alone, no `(unique, version)`.
+        fn as_legacy_record(tracked: &TrackedChild) -> OwnedProcessRecord {
+            assert!(tracked.record.started_at.is_some() && tracked.record.boot_id.is_some(), "{:?}", tracked.record);
+            let legacy = OwnedProcessRecord { start_unique: None, start_version: None, ..tracked.record.clone() };
+            record_owned_process(&tracked.browser_root, &legacy).unwrap();
+            legacy
+        }
+
+        /// A `/bin/sh` leading a group of its own, recorded as a legacy record, that has started a
+        /// helper in that group and ends once its stdin closes.
+        fn spawn_leader_with_helper(browser_root: &Path, temp: &Path) -> (TrackedChild, Helper) {
+            std::fs::create_dir_all(temp).unwrap();
+            std::fs::write(temp.join("keep.txt"), b"keep").unwrap();
+            let script =
+                format!("{} 30 </dev/null >/dev/null 2>&1 & printf '%s\\n' \"$!\"; read _go; exit 0", sleep_bin());
+            let mut tracked = spawn_tracked(TrackedSpawn {
+                kind: OwnedProcessKind::Adapter,
+                program: PathBuf::from("/bin/sh"),
+                args: vec![OsString::from("-c"), OsString::from(script)],
+                cwd: None,
+                env: Vec::new(),
+                clear_env: false,
+                stdio: SpawnStdio::PipedAll,
+                hide_window: true,
+                browser_root: browser_root.to_path_buf(),
+                owned_temp_root: Some(temp.to_path_buf()),
+            })
+            .unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(tracked.child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+            let helper_pid: u32 = line.trim().parse().expect("helper pid");
+            let helper = Helper(cf_process::identity::of(helper_pid).expect("live helper"));
+            as_legacy_record(&tracked);
+            (tracked, helper)
+        }
+
+        fn retained(browser_root: &Path, record_id: &str) -> bool {
+            read_manifest(&browser_root.join(OWNED_PROCESSES_FILE)).records.iter().any(|r| r.record_id == record_id)
+        }
+
+        fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn leader_state(tracked: &TrackedChild) -> Option<LegacyLeaderState> {
+            let started = tracked.record.started_at.as_deref().unwrap();
+            inspect_legacy_leader(tracked.record.pid, tracked.record.group, started)
+        }
+
+        /// `T-1745`: a legacy record whose leader was already collected while a live process
+        /// remains in its group is kept, with its temp dir, and nothing is signalled; once the
+        /// group empties, it is cleaned up.
+        #[test]
+        fn legacy_record_with_reaped_leader_and_live_group_member_is_retained_unsignalled() {
+            let tmp = tempfile::tempdir().unwrap();
+            let browser_root = tmp.path().join("browser");
+            let temp = browser_root.join("tmp").join("legacy-reaped");
+            let (mut leader, helper) = spawn_leader_with_helper(&browser_root, &temp);
+            drop(leader.child.stdin.take());
+            assert!(leader.child.wait().unwrap().success());
+            assert_eq!(leader_state(&leader), Some(LegacyLeaderState::ReapedWithUnconfirmedGroupMembers));
+
+            assert_eq!(reconcile_orphans(tmp.path()), 0);
+            assert!(helper.alive(), "a live process in an unconfirmed group must never be signalled");
+            assert!(retained(&browser_root, &leader.record.record_id), "the unconfirmed record must be kept");
+            assert!(temp.join("keep.txt").is_file(), "the unconfirmed record's temp dir must be kept");
+
+            drop(helper);
+            wait_for("the group to empty", || leader_state(&leader) == Some(LegacyLeaderState::GoneOrReused));
+            assert_eq!(reconcile_orphans(tmp.path()), 0);
+            assert!(!retained(&browser_root, &leader.record.record_id));
+            assert!(!temp.exists());
+        }
+
+        /// `T-1745`: when the process listing cannot be read, nothing about a legacy record's
+        /// leader is confirmed: nothing is signalled, and the record and its temp dir are kept.
+        #[test]
+        fn legacy_record_is_kept_unsignalled_when_its_leader_cannot_be_inspected() {
+            let tmp = tempfile::tempdir().unwrap();
+            let browser_root = tmp.path().join("browser");
+            let temp = browser_root.join("tmp").join("legacy-unreadable");
+            let (mut leader, helper) = spawn_leader_with_helper(&browser_root, &temp);
+            let mut inspected = 0;
+            let reaped = reconcile_orphans_with_inspectors(
+                tmp.path(),
+                |_, _, _, _, _| panic!("a legacy record has no (unique, version) to inspect"),
+                |pid, group, started| {
+                    inspected += 1;
+                    assert_eq!(
+                        (pid, group, Some(started)),
+                        (leader.record.pid, leader.record.group, leader.record.started_at.as_deref())
+                    );
+                    None
+                },
+            );
+            assert_eq!((reaped, inspected), (0, 1));
+            assert!(matches!(leader.child.try_wait(), Ok(None)), "the leader must not be signalled");
+            assert!(helper.alive(), "the helper must not be signalled");
+            assert!(retained(&browser_root, &leader.record.record_id));
+            assert!(temp.join("keep.txt").is_file());
+
+            drop(helper);
+            drop(leader.child.stdin.take());
+            assert!(leader.child.wait().unwrap().success());
+        }
+
+        /// `T-1745`: a legacy record whose leader is gone with nothing live in its group is
+        /// cleaned up without signalling anything.
+        #[test]
+        fn legacy_record_with_gone_leader_and_no_live_group_member_is_cleaned_up() {
+            let tmp = tempfile::tempdir().unwrap();
+            let browser_root = tmp.path().join("browser");
+            let temp = browser_root.join("tmp").join("legacy-gone");
+            let (mut leader, helper) = spawn_leader_with_helper(&browser_root, &temp);
+            drop(helper);
+            drop(leader.child.stdin.take());
+            assert!(leader.child.wait().unwrap().success());
+            wait_for("the group to empty", || leader_state(&leader) == Some(LegacyLeaderState::GoneOrReused));
+
+            assert_eq!(reconcile_orphans(tmp.path()), 0);
+            assert!(!retained(&browser_root, &leader.record.record_id));
+            assert!(!temp.exists());
+        }
+
+        /// `T-1745`: a legacy record whose leader still runs as recorded has its whole tree ended
+        /// and is cleaned up; so has one whose recorded leader is a zombie with a live helper.
+        #[test]
+        fn legacy_record_with_live_or_zombie_matching_leader_has_its_tree_ended() {
+            let tmp = tempfile::tempdir().unwrap();
+            let browser_root = tmp.path().join("browser");
+
+            let temp = browser_root.join("tmp").join("legacy-alive");
+            let (mut alive, helper) = spawn_leader_with_helper(&browser_root, &temp);
+            assert_eq!(leader_state(&alive), Some(LegacyLeaderState::AliveMatching));
+            assert_eq!(reconcile_orphans(tmp.path()), 1);
+            assert!(!helper.alive(), "the live leader's helper must be ended with its tree");
+            let status = alive.child.wait().unwrap();
+            assert!(!status.success(), "the live leader must have been signalled: {status:?}");
+            assert!(!retained(&browser_root, &alive.record.record_id));
+            assert!(!temp.exists());
+
+            let temp = browser_root.join("tmp").join("legacy-zombie");
+            let (mut zombie, helper) = spawn_leader_with_helper(&browser_root, &temp);
+            drop(zombie.child.stdin.take());
+            wait_for("the leader to become a zombie", || {
+                leader_state(&zombie) == Some(LegacyLeaderState::ZombieMatching { has_live_group_members: true })
+            });
+            assert_eq!(reconcile_orphans(tmp.path()), 1);
+            assert!(!helper.alive(), "the zombie leader's live helper must be ended");
+            assert!(zombie.child.wait().unwrap().success());
+            assert!(!retained(&browser_root, &zombie.record.record_id));
+            assert!(!temp.exists());
+        }
+    }
 }

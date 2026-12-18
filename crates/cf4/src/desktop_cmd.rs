@@ -32,6 +32,14 @@ pub(crate) const DESKTOP_COMMANDS: &[&str] = &[
     "desktop done",
 ];
 
+/// Concise `cf4 desktop` aliases, each with the subcommand it stands for.
+const DESKTOP_ALIASES: &[(&str, &str)] = &[("inspect", "inspect-window"), ("invoke", "invoke-control")];
+
+/// The `cf4 desktop` subcommand `word` names: the one an alias stands for, else `word` itself.
+pub(crate) fn subcommand_of(word: &str) -> &str {
+    DESKTOP_ALIASES.iter().find(|(alias, _)| *alias == word).map_or(word, |(_, command)| command)
+}
+
 /// Every MCP `desktop` `op` enum word (matching Protocol 25 camelCase).
 const MCP_OPS: &[&str] =
     &["listApps", "listWindows", "inspectWindow", "invokeControl", "setText", "scroll", "status", "done"];
@@ -254,18 +262,15 @@ impl<'a> DesktopArgs<'a> {
         match self.fields.get(key) {
             None => Ok(None),
             Some(Value::Null) => Err(self.wrong_type(key, "an integer between 1 and 255", &Value::Null)),
-            Some(val) => val
-                .as_u64()
-                .and_then(|n| u8::try_from(n).ok())
-                .filter(|n| *n > 0)
-                .map(Some)
-                .ok_or_else(|| {
+            Some(val) => {
+                val.as_u64().and_then(|n| u8::try_from(n).ok()).filter(|n| *n > 0).map(Some).ok_or_else(|| {
                     if val.is_number() {
                         self.invalid(key, "must be an integer between 1 and 255")
                     } else {
                         self.wrong_type(key, "an integer between 1 and 255", val)
                     }
-                }),
+                })
+            }
         }
     }
 
@@ -273,18 +278,15 @@ impl<'a> DesktopArgs<'a> {
         match self.fields.get(key) {
             None => Ok(None),
             Some(Value::Null) => Err(self.wrong_type(key, "an integer between 1 and 65535", &Value::Null)),
-            Some(val) => val
-                .as_u64()
-                .and_then(|n| u16::try_from(n).ok())
-                .filter(|n| *n > 0)
-                .map(Some)
-                .ok_or_else(|| {
+            Some(val) => {
+                val.as_u64().and_then(|n| u16::try_from(n).ok()).filter(|n| *n > 0).map(Some).ok_or_else(|| {
                     if val.is_number() {
                         self.invalid(key, "must be an integer between 1 and 65535")
                     } else {
                         self.wrong_type(key, "an integer between 1 and 65535", val)
                     }
-                }),
+                })
+            }
         }
     }
 
@@ -292,18 +294,15 @@ impl<'a> DesktopArgs<'a> {
         match self.fields.get(key) {
             None => Ok(None),
             Some(Value::Null) => Err(self.wrong_type(key, "a positive integer", &Value::Null)),
-            Some(val) => val
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .filter(|n| *n > 0)
-                .map(Some)
-                .ok_or_else(|| {
+            Some(val) => {
+                val.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0).map(Some).ok_or_else(|| {
                     if val.is_number() {
                         self.invalid(key, "must be a positive integer")
                     } else {
                         self.wrong_type(key, "a positive integer", val)
                     }
-                }),
+                })
+            }
         }
     }
 }
@@ -337,7 +336,9 @@ pub(crate) fn call_for(given: &Value) -> Result<BoardCall, CatalogError> {
 
     match op_word {
         "listApps" => Ok(BoardCall::DesktopRun { op: DesktopOp::ListApps }),
-        "listWindows" => Ok(BoardCall::DesktopRun { op: DesktopOp::ListWindows { app: args.opt_parsed("app", app_of)? } }),
+        "listWindows" => {
+            Ok(BoardCall::DesktopRun { op: DesktopOp::ListWindows { app: args.opt_parsed("app", app_of)? } })
+        }
         "inspectWindow" => Ok(BoardCall::DesktopRun {
             op: DesktopOp::InspectWindow {
                 window_handle: args.req_parsed("windowHandle", |s| handle_of(s, "a window handle"))?,
@@ -484,12 +485,33 @@ pub fn render_desktop_reply(result: &DesktopReply) -> String {
     out
 }
 
-/// Renders a `DesktopLeaseSnapshot` for `BoardReply::DesktopStatus` or `DesktopDone`.
+/// The desktop a lease snapshot is about, in the host's words for a desktop target
+/// (`<heading> · <host_label> · <session_label>`): the holder's host (`Local` when it has no label)
+/// and session when one holds it; else the session alone, when the host named one; else `heading`.
+fn lease_target_label(heading: &str, snapshot: &DesktopLeaseSnapshot) -> String {
+    fn named(label: Option<&str>) -> Option<&str> {
+        label.map(str::trim).filter(|label| !label.is_empty())
+    }
+    let host = snapshot.holder.as_ref().map(|holder| named(Some(&holder.host_label)).unwrap_or("Local"));
+    let session = named(snapshot.holder.as_ref().and_then(|holder| holder.session_label.as_deref()))
+        .or_else(|| named(snapshot.session_label.as_deref()));
+    [Some(heading), host, session].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+}
+
+/// Who holds or waits for the desktop: `<project> / @<member>`, with its task when it has one.
+fn lease_party(project_slug: &str, member: &str, task_id: Option<&str>) -> String {
+    let task = task_id.map(|task| format!(" ({task})")).unwrap_or_default();
+    format!("{project_slug} / @{member}{task}")
+}
+
+/// Renders a `DesktopLeaseSnapshot` for `BoardReply::DesktopStatus` or `DesktopDone`. Clock-free:
+/// the lease's expiry is said as a UTC time, never as time left.
 pub fn render_desktop_lease(heading: &str, snapshot: &DesktopLeaseSnapshot) -> String {
     let mut out = String::new();
     let _ = write!(
         out,
-        "{heading} [state={} · armed={} · epoch={} · rev={}]",
+        "{} [state={} · armed={} · epoch={} · rev={}]",
+        lease_target_label(heading, snapshot),
         lease_state_word(snapshot.state),
         snapshot.armed,
         snapshot.controller_epoch,
@@ -503,15 +525,21 @@ pub fn render_desktop_lease(heading: &str, snapshot: &DesktopLeaseSnapshot) -> S
     }
     let _ = writeln!(out);
     if let Some(holder) = &snapshot.holder {
-        let task = holder.task_id.as_deref().map(|t| format!(" ({t})")).unwrap_or_default();
-        let _ = writeln!(
-            out,
-            "Holder: {} / @{}{task} on {}",
-            holder.project_slug, holder.member, holder.host_label
-        );
+        let _ = write!(out, "Holder: {}", lease_party(&holder.project_slug, &holder.member, holder.task_id.as_deref()));
+        if let Some(mode) = holder.action_mode.as_deref().map(str::trim).filter(|mode| !mode.is_empty()) {
+            let _ = write!(out, " · mode {mode}");
+        }
+        if holder.expires_at_ms > 0 {
+            let _ = write!(out, " · expires {}", cf_engine::history::utc_seconds(holder.expires_at_ms));
+        }
+        let _ = writeln!(out);
     }
     if !snapshot.queue.is_empty() {
         let _ = writeln!(out, "Queue: {} waiting", snapshot.queue.len());
+        for waiter in &snapshot.queue {
+            let _ =
+                writeln!(out, "  - {}", lease_party(&waiter.project_slug, &waiter.member, waiter.task_id.as_deref()));
+        }
     }
     if let Some(detail) = snapshot.detail.as_deref().filter(|d| !d.trim().is_empty()) {
         let _ = writeln!(out, "Detail: {detail}");
@@ -596,6 +624,111 @@ mod tests {
         ] {
             let err = call_for(&bad).unwrap_err();
             assert!(!err.message.contains(CANARY), "leaked canary for {bad}: {}", err.message);
+        }
+    }
+
+    #[test]
+    fn aliases_stand_for_canonical_subcommands_only() {
+        assert_eq!(subcommand_of("inspect"), "inspect-window");
+        assert_eq!(subcommand_of("invoke"), "invoke-control");
+        assert_eq!(subcommand_of("status"), "status");
+        assert_eq!(subcommand_of("SECRET_CANARY"), "SECRET_CANARY");
+        for (alias, command) in DESKTOP_ALIASES {
+            assert!(DESKTOP_COMMANDS.contains(&format!("desktop {command}").as_str()), "{alias} -> {command}");
+            assert!(!DESKTOP_COMMANDS.contains(&format!("desktop {alias}").as_str()), "{alias} is no subcommand");
+        }
+        assert_eq!(DESKTOP_COMMANDS.len(), 8);
+    }
+
+    fn holder(host_label: &str, session_label: Option<&str>) -> cf_proto::DesktopLeaseHolder {
+        cf_proto::DesktopLeaseHolder {
+            host_id: "HOST_ID_CANARY".to_owned(),
+            host_label: host_label.to_owned(),
+            session_label: session_label.map(str::to_owned),
+            project_id: 987_654,
+            project_slug: "demo".to_owned(),
+            member: "w1".to_owned(),
+            task_id: Some("T-12".to_owned()),
+            action_mode: Some("semantic".to_owned()),
+            acquired_at_ms: 1_000,
+            // 2026-12-18 07:00:05 UTC.
+            expires_at_ms: 1_797_577_205_000,
+        }
+    }
+
+    fn snapshot(holder: Option<cf_proto::DesktopLeaseHolder>, session_label: Option<&str>) -> DesktopLeaseSnapshot {
+        DesktopLeaseSnapshot {
+            host_id: "HOST_ID_CANARY".to_owned(),
+            boot_id: "BOOT_ID_CANARY".to_owned(),
+            controller_epoch: 3,
+            state_revision: 17,
+            state: DesktopLeaseState::Running,
+            armed: true,
+            session_label: session_label.map(str::to_owned),
+            holder,
+            ..DesktopLeaseSnapshot::default()
+        }
+    }
+
+    /// `[BCU-09]`: a lease is said with its target as the host words one (`Desktop · <host> ·
+    /// <session>`), its holder's mode and expiry, and each member waiting; never the host's or
+    /// boot's ids, nor a project's number.
+    #[test]
+    fn lease_rendering_names_its_target_holder_mode_expiry_and_queue_and_no_ids() {
+        let held = snapshot(Some(holder("Studio", Some("Aqua"))), Some("Aqua"));
+        let mut queued = held.clone();
+        queued.queue = vec![
+            cf_proto::DesktopLeaseWaiter {
+                project_id: 987_655,
+                project_slug: "demo".to_owned(),
+                member: "w2".to_owned(),
+                task_id: Some("T-13".to_owned()),
+                queued_at_ms: 2_000,
+            },
+            cf_proto::DesktopLeaseWaiter {
+                project_id: 987_656,
+                project_slug: "other".to_owned(),
+                member: "fe1".to_owned(),
+                task_id: None,
+                queued_at_ms: 3_000,
+            },
+        ];
+        assert_eq!(
+            render_desktop_lease("Desktop", &queued),
+            "Desktop · Studio · Aqua [state=running · armed=true · epoch=3 · rev=17]\n\
+             Holder: demo / @w1 (T-12) · mode semantic · expires 2026-12-18 07:00:05 UTC\n\
+             Queue: 2 waiting\n  - demo / @w2 (T-13)\n  - other / @fe1\n"
+        );
+
+        let first_line = |heading: &str, snap: &DesktopLeaseSnapshot| {
+            render_desktop_lease(heading, snap).lines().next().unwrap().split(" [").next().unwrap().to_owned()
+        };
+        // The holder's session, else the host's; a holder's host with no label is the host's `Local`.
+        assert_eq!(
+            first_line("Desktop", &snapshot(Some(holder("Studio", None)), Some("Aqua"))),
+            "Desktop · Studio · Aqua"
+        );
+        assert_eq!(first_line("Desktop", &snapshot(Some(holder("Studio", None)), None)), "Desktop · Studio");
+        assert_eq!(
+            first_line("Desktop released", &snapshot(Some(holder("  ", None)), None)),
+            "Desktop released · Local"
+        );
+        // No holder: the session alone when the host named one, else the heading alone.
+        assert_eq!(first_line("Desktop", &snapshot(None, Some("Aqua"))), "Desktop · Aqua");
+        assert_eq!(first_line("Desktop released", &snapshot(None, None)), "Desktop released");
+
+        // No mode, no expiry, nothing waiting: none said.
+        let mut bare = holder("Studio", None);
+        (bare.action_mode, bare.expires_at_ms, bare.task_id) = (None, 0, None);
+        let rendered = render_desktop_lease("Desktop", &snapshot(Some(bare), None));
+        assert!(rendered.contains("Holder: demo / @w1\n"), "{rendered}");
+
+        for rendered in
+            [render_desktop_lease("Desktop", &queued), render_desktop_lease("Desktop", &snapshot(None, None))]
+        {
+            for id in ["HOST_ID_CANARY", "BOOT_ID_CANARY", "987654", "987655", "987656"] {
+                assert!(!rendered.contains(id), "{id} shown: {rendered}");
+            }
         }
     }
 }

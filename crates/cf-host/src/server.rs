@@ -21,7 +21,7 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::board::{BoardConfig, BoardRuntime, LinkConn};
-use crate::desktop::DesktopService;
+use crate::desktop::{DesktopCallOutcome, DesktopService};
 use crate::lease::LEASE_REAP_INTERVAL;
 use crate::registry::PaneRegistry;
 use crate::wire::{self, Accepted, LineRead, Listener};
@@ -442,7 +442,7 @@ impl HostServer {
         );
         let identity = Arc::new(HostIdentity::load(identity_dir.as_deref(), &host_env));
         self.desktop.seed_identity(&identity.host_id, &identity.boot_id, &identity.hostname);
-        self.desktop.seed_host_env(&host_env);
+        let _ = self.desktop.reconcile_on_open(&host_env);
 
         let board = if *shutdown_rx.borrow() {
             None
@@ -472,7 +472,10 @@ impl HostServer {
                 let mut ticker = tokio::time::interval(LEASE_REAP_INTERVAL);
                 loop {
                     tokio::select! {
-                        _ = ticker.tick() => { let _ = desktop_reaper.controller().expire_stale(); }
+                        _ = ticker.tick() => {
+                            let _ = desktop_reaper.controller().expire_stale().await;
+                            let _ = desktop_reaper.check_session_liveness().await;
+                        }
                         _ = wait_shutdown(&mut reaper_shutdown) => break,
                     }
                 }
@@ -523,6 +526,8 @@ impl HostServer {
         if let Some(reaper) = reaper {
             reaper.abort();
         }
+        // Close desktop admissions and drain/confirm active desktop workers BEFORE panes are killed (`BCU-09`).
+        let _ = self.desktop.shutdown_drain().await;
         // Every terminal is ended now, by the host: none of them ends by itself.
         if let Some(board) = &board {
             board.closing();
@@ -809,44 +814,103 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
     let conn_id = CLIENT_CONNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let conn = LinkConn::new();
     let (read_half, mut write_half) = tokio::io::split(stream);
-    // Split high-priority control lane from bounded display lane (`RM-02`).
+    // Split high-priority control lane from bounded display lane (`RM-02`), plus an acknowledged
+    // control lane for desktop replies that must confirm delivery before keeping a `Held` lease
+    // (`[BCU-09]`, Blocker #7).
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<WireFrame>(256);
+    let (ack_ctrl_tx, mut ack_ctrl_rx) = mpsc::channel::<(WireFrame, tokio::sync::oneshot::Sender<bool>)>(32);
     let (disp_tx, mut disp_rx) = mpsc::channel::<WireFrame>(128);
+    let (conn_closed_tx, conn_closed_rx) = watch::channel(false);
+
+    struct CloseOnDrop(watch::Sender<bool>);
+    impl Drop for CloseOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.send(true);
+        }
+    }
+    let close_signal = CloseOnDrop(conn_closed_tx.clone());
 
     let writer_link = conn.clone();
+    let writer_desktop = Arc::clone(&desktop);
+    let writer_closed_tx = conn_closed_tx;
+    let writer_closed_rx = conn_closed_rx.clone();
     let writer_task = tokio::spawn(async move {
+        let mut ack_open = true;
         let mut ctrl_open = true;
         let mut disp_open = true;
         loop {
-            let frame = tokio::select! {
+            let (frame, ack) = tokio::select! {
                 biased;
+                acked = ack_ctrl_rx.recv(), if ack_open => match acked {
+                    Some((frame, ack)) => (frame, Some(ack)),
+                    None => {
+                        ack_open = false;
+                        if !ctrl_open && !disp_open {
+                            break;
+                        }
+                        continue;
+                    }
+                },
                 ctrl = ctrl_rx.recv(), if ctrl_open => match ctrl {
-                    Some(frame) => frame,
+                    Some(frame) => (frame, None),
                     None => {
                         ctrl_open = false;
-                        if !disp_open {
+                        if !ack_open && !disp_open {
                             break;
                         }
                         continue;
                     }
                 },
                 disp = disp_rx.recv(), if disp_open => match disp {
-                    Some(frame) => frame,
+                    Some(frame) => (frame, None),
                     None => {
                         disp_open = false;
-                        if !ctrl_open {
+                        if !ack_open && !ctrl_open {
                             break;
                         }
                         continue;
                     }
                 },
             };
+            // Refuse to report delivery for an acknowledged desktop reply if the connection
+            // already closed on the read side before this frame reached the wire.
+            if let Some(ack_tx) = ack {
+                if *writer_closed_rx.borrow() {
+                    let _ = ack_tx.send(false);
+                    continue;
+                }
+                let Ok(mut line) = serde_json::to_string(&frame) else {
+                    let _ = ack_tx.send(false);
+                    continue;
+                };
+                line.push('\n');
+                let write_ok = write_half.write_all(line.as_bytes()).await.is_ok() && write_half.flush().await.is_ok();
+                let _ = ack_tx.send(write_ok);
+                if !write_ok {
+                    let _ = writer_closed_tx.send(true);
+                    writer_link.close();
+                    if let Some(rev) = writer_desktop.controller().begin_connection_closed(conn_id) {
+                        tokio::spawn(async move {
+                            let _ = rev.wait().await;
+                        });
+                    }
+                    break;
+                }
+                continue;
+            }
             let Ok(mut line) = serde_json::to_string(&frame) else {
                 continue;
             };
             line.push('\n');
             if write_half.write_all(line.as_bytes()).await.is_err() {
+                let _ = writer_closed_tx.send(true);
                 writer_link.close();
+                // Failed control writer on the supervising connection revokes immediately (`eval-bcu-05`).
+                if let Some(rev) = writer_desktop.controller().begin_connection_closed(conn_id) {
+                    tokio::spawn(async move {
+                        let _ = rev.wait().await;
+                    });
+                }
                 break;
             }
         }
@@ -860,6 +924,7 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
     let mut global_subs = GlobalSubscriptions::default();
     let mut member_scoped = false;
     let mut attached: HashMap<String, (u64, tokio::task::JoinHandle<()>)> = HashMap::new();
+    let mut desktop_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut viewer_bridge: Option<(mpsc::Sender<HostEvent>, tokio::task::JoinHandle<()>)> = None;
     let mut reader = BufReader::new(read_half);
     let mut line_buf = Vec::new();
@@ -1234,14 +1299,27 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
             }
             HostRequest::DesktopLeaseStatus => HostResponse::DesktopLeaseStatus { snapshot: desktop.snapshot() },
             HostRequest::DesktopLeaseForceStop { expected_host_id, expected_boot_id } => {
-                match desktop.controller().force_stop(expected_host_id.as_deref(), expected_boot_id.as_deref()) {
-                    Ok((received, completed, snapshot)) => {
-                        HostResponse::DesktopStopAck { received, completed, snapshot }
+                match desktop.controller().begin_force_stop(expected_host_id.as_deref(), expected_boot_id.as_deref()) {
+                    Ok(rev) => {
+                        let desktop_stop = Arc::clone(&desktop);
+                        let tx_clone = ctrl_tx.clone();
+                        tokio::spawn(async move {
+                            let completed = rev.wait().await;
+                            let snapshot = desktop_stop.snapshot();
+                            let res = HostResponse::DesktopStopAck {
+                                received: true,
+                                completed: completed
+                                    && !snapshot.cleanup_pending
+                                    && snapshot.state != cf_proto::DesktopLeaseState::ExternalBusy,
+                                snapshot,
+                            };
+                            let _ = tx_clone.send(WireFrame::Response { id, res }).await;
+                        });
+                        continue;
                     }
-                    Err(e) => HostResponse::Error {
-                        code: e.host_error_code().as_str().to_owned(),
-                        message: e.to_string(),
-                    },
+                    Err(e) => {
+                        HostResponse::Error { code: e.host_error_code().as_str().to_owned(), message: e.to_string() }
+                    }
                 }
             }
             HostRequest::DesktopSuperviseArm { expected_host_id, expected_boot_id, ttl_ms } => {
@@ -1252,10 +1330,9 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
                     ttl_ms,
                 ) {
                     Ok(snapshot) => HostResponse::DesktopLeaseStatus { snapshot },
-                    Err(e) => HostResponse::Error {
-                        code: e.host_error_code().as_str().to_owned(),
-                        message: e.to_string(),
-                    },
+                    Err(e) => {
+                        HostResponse::Error { code: e.host_error_code().as_str().to_owned(), message: e.to_string() }
+                    }
                 }
             }
             HostRequest::DesktopSuperviseRenew { expected_host_id, expected_boot_id, ttl_ms } => {
@@ -1266,27 +1343,91 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
                     ttl_ms,
                 ) {
                     Ok(snapshot) => HostResponse::DesktopLeaseStatus { snapshot },
-                    Err(e) => HostResponse::Error {
-                        code: e.host_error_code().as_str().to_owned(),
-                        message: e.to_string(),
-                    },
+                    Err(e) => {
+                        HostResponse::Error { code: e.host_error_code().as_str().to_owned(), message: e.to_string() }
+                    }
                 }
             }
             HostRequest::Board { member, project, call, session, op_id } => {
-                // Agent desktop calls MUST originate from an authenticated local member peer on
-                // this host; refuse remote SSH session modes and person-scoped board calls here
-                // too (`eval-bcu-05`).
-                if matches!(call, BoardCall::DesktopRun { .. } | BoardCall::DesktopStatus | BoardCall::DesktopDone)
-                    && (!matches!(principal, CallerPrincipal::LocalPeer { .. }) || member.is_none())
-                {
-                    let res = HostResponse::Error {
-                        code: HostErrorCode::NotAllowed.as_str().to_owned(),
-                        message: "agent desktop calls require an authenticated local team member terminal on this host"
-                            .to_owned(),
+                let is_desktop_call =
+                    matches!(call, BoardCall::DesktopRun { .. } | BoardCall::DesktopStatus | BoardCall::DesktopDone);
+                if is_desktop_call {
+                    // Agent desktop calls MUST originate from an authenticated local member peer
+                    // with a verified OS PID on this host; fail closed on missing PID, non-local
+                    // session mode, RemoteDesktop, or person-scoped calls (`eval-bcu-05`, Blocker #1).
+                    let peer_pid = match principal {
+                        CallerPrincipal::LocalPeer { pid: Some(pid) } if local && member.is_some() => pid,
+                        _ => {
+                            let res = HostResponse::Error {
+                                code: HostErrorCode::NotAllowed.as_str().to_owned(),
+                                message:
+                                    "agent desktop calls require an authenticated local team member terminal on this host"
+                                        .to_owned(),
+                            };
+                            if ctrl_tx.send(WireFrame::Response { id, res }).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
                     };
-                    if ctrl_tx.send(WireFrame::Response { id, res }).await.is_err() {
-                        break;
-                    }
+                    member_scoped = true;
+                    global_subs.abort();
+                    let Some(board) = board.clone() else {
+                        let res = HostResponse::Error {
+                            code: HostErrorCode::NoBoard.as_str().to_owned(),
+                            message: "this host runs no board".to_owned(),
+                        };
+                        if ctrl_tx.send(WireFrame::Response { id, res }).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    };
+                    // Bind desktop calls directly to this connection's disconnect watch so EOF or
+                    // control-writer loss immediately cancels queued/running ops and revokes any
+                    // unobserved hold if delivering the response fails (`[BCU-09]`, Blocker #7).
+                    let ack_tx_lane = ack_ctrl_tx.clone();
+                    let conn_closed = conn_closed_rx.clone();
+                    let desktop_ref = Arc::clone(&desktop);
+                    desktop_tasks.retain(|h| !h.is_finished());
+                    desktop_tasks.push(tokio::spawn(async move {
+                        let outcome = board
+                            .call_for_desktop(
+                                Some(peer_pid),
+                                member.as_deref(),
+                                project.as_deref(),
+                                call,
+                                Some(conn_closed.clone()),
+                            )
+                            .await;
+                        let (res, hold) = match outcome {
+                            Ok(DesktopCallOutcome { reply, hold }) => {
+                                (HostResponse::Board { reply: Box::new(reply) }, hold)
+                            }
+                            Err(e) => (HostResponse::Error { code: e.code().to_owned(), message: e.to_string() }, None),
+                        };
+                        let delivered = if *conn_closed.borrow() {
+                            false
+                        } else {
+                            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                            if ack_tx_lane.send((WireFrame::Response { id, res }, ack_tx)).await.is_err() {
+                                false
+                            } else {
+                                matches!(ack_rx.await, Ok(true))
+                            }
+                        };
+                        if !delivered {
+                            if let Some(hold) = hold {
+                                let _ = desktop_ref
+                                    .controller()
+                                    .revoke_unobserved_lease(
+                                        &hold.lease_id,
+                                        hold.lease_generation,
+                                        "desktop caller disconnected before reply was delivered",
+                                    )
+                                    .await;
+                            }
+                        }
+                    }));
                     continue;
                 }
                 // Keep multiplexed `RemoteDesktop` upstream subscriptions alive because desktop UI
@@ -1538,20 +1679,28 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
         }
     }
 
+    // Notify all in-flight desktop calls on this connection immediately before waiting for
+    // teardown so queued/running ops cancel and unobserved holds revoke cleanly (`Blocker #7`).
+    let _ = close_signal.0.send(true);
     for (pane_id, (_, forwarder)) in attached {
         forwarder.abort();
         panes.detach(&pane_id);
     }
-    let _ = desktop.controller().on_connection_closed(conn_id);
+    let _ = desktop.controller().on_connection_closed(conn_id).await;
     let browser_cleanup = Arc::clone(&browser);
     let _ = tokio::task::spawn_blocking(move || browser_cleanup.on_client_disconnect(conn_id)).await;
     if let Some((_, viewer_forwarder)) = viewer_bridge.take() {
         viewer_forwarder.abort();
     }
     global_subs.abort();
+    for task in desktop_tasks {
+        let _ = task.await;
+    }
+    drop(ack_ctrl_tx);
     drop(ctrl_tx);
     drop(disp_tx);
     let _ = writer_task.await;
+    drop(close_signal);
 }
 
 /// Global host-wide event subscriptions (`DesktopLeaseChanged` and `BoardChanged`, including
@@ -1624,6 +1773,33 @@ impl Drop for GlobalSubscriptions {
     fn drop(&mut self) {
         self.abort();
     }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+pub(crate) async fn serve_client_for_test(
+    stream: tokio::net::UnixStream,
+    principal: CallerPrincipal,
+    board: Option<Arc<BoardRuntime>>,
+    desktop: Arc<DesktopService>,
+    host_id: &str,
+    boot_id: &str,
+) {
+    let host_env = Arc::new(cf_base::env::Env::default());
+    let mut identity = HostIdentity::load(None, &host_env);
+    identity.host_id = host_id.to_owned();
+    identity.boot_id = boot_id.to_owned();
+    desktop.seed_identity(&identity.host_id, &identity.boot_id, &identity.hostname);
+    let ctx = Arc::new(ClientContext {
+        identity: Arc::new(identity),
+        host_env,
+        panes: Arc::new(PaneRegistry::new()),
+        desktop,
+        browser: Arc::new(crate::browser::BrowserService::new()),
+        board,
+        shutdown_tx: watch::channel(false).0,
+    });
+    handle_client(stream, principal, ctx).await;
 }
 
 #[cfg(test)]

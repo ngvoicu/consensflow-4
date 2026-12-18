@@ -18,6 +18,11 @@
 //! Only then do tool calls go, each with the pass. Before then, and for good once a step fails,
 //! each tool call is answered with why, typed, and nothing is sent. No step is tried twice.
 //!
+//! A `desktop` call alone does not go on that connection: the host takes none on a bound one
+//! (`eval-bcu-05`). It goes, with the pass, on an unbound connection made for it alone, under a
+//! name of its own (the host keeps `cf4 mcp member` for the bound line), let go once answered,
+//! never made anew.
+//!
 //! With its pass or role missing and its socket known, it binds once with what is missing left
 //! out, so that the host can tell which terminal's launch lacks it. Whatever the host answers, it
 //! is not bound, sends nothing more, and makes no call.
@@ -47,8 +52,13 @@ pub const CONNECT_WITHIN: Duration = Duration::from_secs(5);
 /// How long the host may take to answer a Bind, or a Ready.
 pub const HANDSHAKE_WITHIN: Duration = Duration::from_secs(5);
 
-/// What the client is told the host's connection is called.
+/// What the host is told the member's bound connection is called. The host keeps this name for
+/// that line alone: whatever follows such a hello goes to binding and the bound line, never to the
+/// host's other requests.
 const CLIENT_NAME: &str = "cf4 mcp member";
+/// What the host is told a desktop call's own connection is called: any name but [`CLIENT_NAME`],
+/// so that the call reaches the host's desktop dispatch, as `cf4 desktop`'s does.
+const DESKTOP_CLIENT_NAME: &str = "cf4-desktop-mcp";
 
 /// How long each step of the handshake may take: [`CONNECT_WITHIN`] and [`HANDSHAKE_WITHIN`],
 /// or a test's own.
@@ -199,11 +209,12 @@ fn handshake_says(code: &'static str) -> Option<&'static str> {
     }
 }
 
-/// The host on `socket`, within `bounds`: its connection, and what it advertised at hello.
-async fn connect(socket: &Path, bounds: Bounds) -> Result<(HostClient, Vec<String>), CallError> {
+/// The host on `socket`, greeted as `client_name`, within `bounds`: its connection, and what it
+/// advertised at hello.
+async fn connect(socket: &Path, client_name: &str, bounds: Bounds) -> Result<(HostClient, Vec<String>), CallError> {
     match tokio::time::timeout(
         bounds.connect,
-        HostClient::connect_with(socket, cf_host::HelloOptions::local(CLIENT_NAME)),
+        HostClient::connect_with(socket, cf_host::HelloOptions::local(client_name)),
     )
     .await
     {
@@ -272,7 +283,7 @@ fn reconnect_member(socket: PathBuf, member: String, role: MemberRole, bound: Bo
                     "this terminal's board connection was never ready, so it is not made anew",
                 ));
             };
-            let (client, capabilities) = connect(&socket, bounds).await?;
+            let (client, capabilities) = connect(&socket, CLIENT_NAME, bounds).await?;
             if !capabilities.iter().any(|advertised| advertised == MEMBER_MCP_CAPABILITY) {
                 return Err(unsupported());
             }
@@ -318,7 +329,7 @@ impl Member<'_> {
             let member = self.context.member.clone().ok();
             let role = self.context.role.ok();
             runtime.block_on(async move {
-                if let Ok((client, capabilities)) = connect(socket, bounds).await {
+                if let Ok((client, capabilities)) = connect(socket, CLIENT_NAME, bounds).await {
                     if capabilities.iter().any(|advertised| advertised == MEMBER_MCP_CAPABILITY) {
                         let _ = bind_on(&client, member, role, None, bounds.handshake).await;
                     }
@@ -330,7 +341,7 @@ impl Member<'_> {
             return Stage::Unbound(not_sent(&unsupported()));
         };
         let bound = runtime.block_on(async {
-            let (client, capabilities) = connect(socket, bounds).await?;
+            let (client, capabilities) = connect(socket, CLIENT_NAME, bounds).await?;
             if !capabilities.iter().any(|advertised| advertised == MEMBER_MCP_CAPABILITY) {
                 return Err(unsupported());
             }
@@ -378,15 +389,51 @@ impl Member<'_> {
     }
 }
 
+/// Whether `call` drives this host's desktop. The host takes none on a bound member connection
+/// (`eval-bcu-05`: desktop control is isolated from it), so each goes on a connection of its own
+/// ([`desktop_call`]).
+const fn is_desktop(call: &BoardCall) -> bool {
+    matches!(call, BoardCall::DesktopRun { .. } | BoardCall::DesktopStatus | BoardCall::DesktopDone)
+}
+
+/// A desktop call on a connection made for it alone, as `cf4 desktop` makes one: unbound, greeted
+/// as [`DESKTOP_CLIENT_NAME`], with the member line's pass and session, let go once answered. It is
+/// never made anew, so the call is never sent twice, and a host that does not advertise
+/// `computer-use` is asked nothing.
+async fn desktop_call(
+    socket: &Path,
+    bound_line: &Line,
+    bounds: Bounds,
+    call: BoardCall,
+    session: Option<String>,
+) -> Result<cf_proto::BoardReply, CallError> {
+    let (client, capabilities) = connect(socket, DESKTOP_CLIENT_NAME, bounds).await?;
+    let line = Line {
+        member: bound_line.member.clone(),
+        project: None,
+        session: bound_line.session.clone(),
+        capabilities: std::cell::RefCell::new(capabilities),
+        ..Line::new(client, None)
+    };
+    line.call_from(call, session).await
+}
+
 impl mcp::Board for Member<'_> {
     fn call(&mut self, call: BoardCall, session: Option<String>) -> Result<String, CatalogError> {
-        let (Some(runtime), Some(line), Ok(role)) = (&self.runtime, &self.line, self.context.role) else {
+        let (Some(runtime), Some(line), Ok(socket), Ok(role)) =
+            (&self.runtime, &self.line, &self.context.socket, self.context.role)
+        else {
             return Err(not_sent(&CallError::local(
                 CatalogError::LINK_NOT_READY,
                 "this terminal's board connection is not ready",
             )));
         };
-        let reply = runtime.block_on(line.call_from(call.clone(), session)).map_err(|why| why.tool_error())?;
+        let reply = if is_desktop(&call) {
+            runtime.block_on(desktop_call(socket, line, self.bounds, call.clone(), session))
+        } else {
+            runtime.block_on(line.call_from(call.clone(), session))
+        }
+        .map_err(|why| why.tool_error())?;
         let text = crate::render::reply_for_call(cf_engine::text::Channel::Mcp, Some(role), &call, &reply);
         if crate::not_done(&reply) {
             Err(CatalogError::new(CatalogError::BOARD_REFUSED, text))
@@ -476,6 +523,8 @@ mod tests {
         Ok,
         /// The board's reply.
         Board,
+        /// The board's reply to a desktop action that was not done.
+        DesktopNotDone,
         /// An error with this code, and the secret for its words.
         Err(&'static str),
         /// An answer of another kind.
@@ -505,8 +554,9 @@ mod tests {
     const YES_TO_ALL: Conn = healthy(9);
 
     /// A made-up host on a socket in a folder of its own under the project's `target/`: it serves
-    /// its connections one after another, the n-th as `conns[n]` says (any past them: closed,
-    /// unanswered), and keeps every request with its connection's number, until it is ended.
+    /// each connection as it comes, side by side with those still open, the n-th as `conns[n]`
+    /// says (any past them: closed, unanswered), and keeps every request, in the order heard, with
+    /// its connection's number, until it is ended.
     struct FakeHost {
         folder: tempfile::TempDir,
         socket: PathBuf,
@@ -528,6 +578,22 @@ mod tests {
             Answer::Bound(link) => HostResponse::MemberMcpBound { link },
             Answer::Ok => HostResponse::Ok,
             Answer::Board => HostResponse::Board { reply: Box::new(BoardReply::Heard) },
+            Answer::DesktopNotDone => HostResponse::Board {
+                reply: Box::new(BoardReply::DesktopRun {
+                    result: cf_proto::DesktopReply {
+                        ok: false,
+                        target_label: "Desktop · Studio".to_owned(),
+                        disposition: cf_proto::DesktopActionDisposition::NotDelivered,
+                        apps: Vec::new(),
+                        windows: Vec::new(),
+                        root: None,
+                        truncated: false,
+                        incomplete_reason: None,
+                        message: "another member holds the desktop".to_owned(),
+                        error_code: Some(cf_proto::DesktopErrorCode::Busy),
+                    },
+                }),
+            },
             Answer::Err(code) => HostResponse::Error { code: code.to_owned(), message: SECRET.to_owned() },
             Answer::Pong => HostResponse::Pong,
             Answer::Drop | Answer::Hang => return None,
@@ -540,59 +606,24 @@ mod tests {
             let socket = rel.join("host.sock");
             let listener = UnixListener::bind(&socket).unwrap();
             let serving = std::thread::spawn(move || {
-                let mut heard = Vec::new();
+                let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let mut served = Vec::new();
                 for n in 0.. {
-                    let Ok((stream, _)) = listener.accept() else { return heard };
-                    let mut write = stream.try_clone().unwrap();
-                    let conn = conns.get(n).copied();
-                    for line in BufReader::new(stream).lines() {
-                        let Ok(line) = line else { break };
-                        if line == "END" {
-                            return heard;
-                        }
-                        let Ok(cf_host::server::WireFrame::Request { id, req }) = serde_json::from_str(&line) else {
-                            break;
-                        };
-                        heard.push((n, req.clone()));
-                        let Some(conn) = conn else { break };
-                        let res = match req {
-                            HostRequest::Hello { .. } => serde_json::from_value(json!({
-                                "kind": "hello",
-                                "protocol_version": cf_proto::PROTOCOL_VERSION,
-                                "min_protocol": cf_proto::PROTOCOL_VERSION,
-                                "max_protocol": cf_proto::PROTOCOL_VERSION,
-                                "host_id": "h1",
-                                "boot_id": "b1",
-                                "host_version": "4.0.0",
-                                "host_pid": 1,
-                                "capabilities": conn.advertises,
-                            }))
-                            .ok(),
-                            HostRequest::MemberMcpBind { .. } => answer(conn.bind),
-                            HostRequest::MemberMcpReady => answer(conn.ready),
-                            HostRequest::Board { .. } => answer(conn.board),
-                            _ => answer(Answer::Err("invalid-frame")),
-                        };
-                        let gone = |answer: Answer| matches!(answer, Answer::Drop);
-                        let Some(res) = res else {
-                            let dropped = match req {
-                                HostRequest::MemberMcpBind { .. } => gone(conn.bind),
-                                HostRequest::MemberMcpReady => gone(conn.ready),
-                                HostRequest::Board { .. } => gone(conn.board),
-                                _ => true,
-                            };
-                            if dropped {
-                                break;
-                            }
-                            continue;
-                        };
-                        let frame = serde_json::to_string(&cf_host::server::WireFrame::Response { id, res }).unwrap();
-                        if write.write_all(format!("{frame}\n").as_bytes()).is_err() {
-                            break;
-                        }
+                    let Ok((stream, _)) = listener.accept() else { break };
+                    // Every client speaks first: its first line tells the end from a connection.
+                    let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                    let Some(Ok(first)) = lines.next() else { continue };
+                    if first == "END" {
+                        break;
                     }
+                    let (heard, conn) = (std::sync::Arc::clone(&heard), conns.get(n).copied());
+                    served.push(std::thread::spawn(move || serve(n, conn, stream, first, lines, &heard)));
                 }
-                heard
+                for connection in served {
+                    connection.join().unwrap();
+                }
+                let all = std::mem::take(&mut *heard.lock().unwrap());
+                all
             });
             Self { folder, socket, serving: Some(serving) }
         }
@@ -604,6 +635,61 @@ mod tests {
             end.write_all(b"END\n").unwrap();
             drop(end);
             self.serving.take().unwrap().join().unwrap()
+        }
+    }
+
+    /// Serves connection `n` as `conn` says, from its `first` line on.
+    fn serve(
+        n: usize,
+        conn: Option<Conn>,
+        stream: UnixStream,
+        first: String,
+        rest: std::io::Lines<BufReader<UnixStream>>,
+        heard: &std::sync::Mutex<Vec<(usize, HostRequest)>>,
+    ) {
+        let mut write = stream;
+        for line in std::iter::once(Ok(first)).chain(rest) {
+            let Ok(line) = line else { break };
+            let Ok(cf_host::server::WireFrame::Request { id, req }) = serde_json::from_str(&line) else {
+                break;
+            };
+            heard.lock().unwrap().push((n, req.clone()));
+            let Some(conn) = conn else { break };
+            let res = match req {
+                HostRequest::Hello { .. } => serde_json::from_value(json!({
+                    "kind": "hello",
+                    "protocol_version": cf_proto::PROTOCOL_VERSION,
+                    "min_protocol": cf_proto::PROTOCOL_VERSION,
+                    "max_protocol": cf_proto::PROTOCOL_VERSION,
+                    "host_id": "h1",
+                    "boot_id": "b1",
+                    "host_version": "4.0.0",
+                    "host_pid": 1,
+                    "capabilities": conn.advertises,
+                }))
+                .ok(),
+                HostRequest::MemberMcpBind { .. } => answer(conn.bind),
+                HostRequest::MemberMcpReady => answer(conn.ready),
+                HostRequest::Board { .. } => answer(conn.board),
+                _ => answer(Answer::Err("invalid-frame")),
+            };
+            let gone = |answer: Answer| matches!(answer, Answer::Drop);
+            let Some(res) = res else {
+                let dropped = match req {
+                    HostRequest::MemberMcpBind { .. } => gone(conn.bind),
+                    HostRequest::MemberMcpReady => gone(conn.ready),
+                    HostRequest::Board { .. } => gone(conn.board),
+                    _ => true,
+                };
+                if dropped {
+                    break;
+                }
+                continue;
+            };
+            let frame = serde_json::to_string(&cf_host::server::WireFrame::Response { id, res }).unwrap();
+            if write.write_all(format!("{frame}\n").as_bytes()).is_err() {
+                break;
+            }
         }
     }
 
@@ -1338,7 +1424,8 @@ mod tests {
     }
 
     /// What a host heard, by kind. A bind's pass and role are checked as the launch's, and a
-    /// board call's pass, with no project; anything else heard fails the test.
+    /// board call's pass, with no project; so is the name each connection was greeted by, as
+    /// [`greeted_as`] does; anything else heard fails the test.
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum Frame {
         Hello,
@@ -1368,7 +1455,33 @@ mod tests {
             }
             other => panic!("a member line sends no such frame: {other:?}"),
         };
+        greeted_as(heard);
         heard.iter().map(|(conn, req)| (*conn, frame(req))).collect()
+    }
+
+    /// The name each connection was greeted by, in the order they were heard. The host keeps
+    /// [`CLIENT_NAME`] for a bound line and sends whatever follows its hello there alone: a
+    /// connection that binds (first or made anew) is greeted by it, and one that carries a desktop
+    /// call by [`DESKTOP_CLIENT_NAME`].
+    fn greeted_as(heard: &[(usize, HostRequest)]) -> Vec<(usize, String)> {
+        let carries =
+            |conn: usize, what: fn(&HostRequest) -> bool| heard.iter().any(|(n, req)| *n == conn && what(req));
+        let names: Vec<(usize, String)> = heard
+            .iter()
+            .filter_map(|(conn, req)| match req {
+                HostRequest::Hello { client_name, .. } => Some((*conn, client_name.clone())),
+                _ => None,
+            })
+            .collect();
+        for (conn, name) in &names {
+            if carries(*conn, |req| matches!(req, HostRequest::MemberMcpBind { .. })) {
+                assert_eq!(name, CLIENT_NAME, "connection {conn} binds: {heard:?}");
+            }
+            if carries(*conn, |req| matches!(req, HostRequest::Board { call, .. } if is_desktop(call))) {
+                assert_eq!(name, DESKTOP_CLIENT_NAME, "connection {conn} carries a desktop call: {heard:?}");
+            }
+        }
+        names
     }
 
     fn board_as(call: BoardCall, session: &str, op_id: bool) -> Frame {
@@ -1598,5 +1711,174 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    fn tool_names(answers: &[Value], id: i64) -> Vec<String> {
+        let tools = by_id(answers, id)["result"]["tools"].as_array().unwrap().clone();
+        tools.iter().map(|tool| tool["name"].as_str().unwrap().to_owned()).collect()
+    }
+
+    const MEMBER_AND_DESKTOP: &[&str] = &[MEMBER_MCP_CAPABILITY, cf_proto::COMPUTER_USE_CAPABILITY];
+    /// A desktop call's own connection: a host that advertises Computer Use and answers its call.
+    const DESKTOP: Conn = Conn { advertises: MEMBER_AND_DESKTOP, ..YES_TO_ALL };
+
+    fn desktop(id: i64, op: &str) -> Value {
+        tool(id, "desktop", json!({ "op": op }))
+    }
+
+    /// `[BCU-09]`: the `desktop` tool is offered, alone of its kind, only to a member that is not
+    /// Counsel and whose launch set `CF4_COMPUTER_USE=consensflow` (the word the host's launch
+    /// writes); otherwise it is neither listed nor sent.
+    #[test]
+    fn computer_use_env_controls_a_single_desktop_tool_in_member_mcp() {
+        let lines = [initialize(1), initialized(), list(2), desktop(3, "status")];
+        for (role, value) in [
+            ("worker", None),
+            ("worker", Some("0")),
+            ("worker", Some("1")),
+            ("worker", Some("native")),
+            ("counsel", Some("consensflow")),
+        ] {
+            let host = FakeHost::new(vec![Conn { advertises: MEMBER_AND_DESKTOP, ..YES_TO_ALL }]);
+            let env =
+                launch(&host, &[("CF4_ROLE", Some(role.into())), ("CF4_COMPUTER_USE", value.map(OsString::from))]);
+            let (code, answers, err) = member_mcp(&env, &lines);
+            assert_eq!((code, err.as_str()), (0, ""));
+            let names = tool_names(&answers, 2);
+            assert!(!names.iter().any(|name| name.contains("desktop")), "{role} {value:?}: {names:?}");
+            assert_eq!(failed(&answers, 3).0, CatalogError::UNKNOWN_TOOL, "{role} {value:?}");
+            no_board_frame(&host.heard());
+        }
+
+        let host = FakeHost::new(vec![healthy(7), DESKTOP]);
+        let env = launch(&host, &[("CF4_COMPUTER_USE", Some("consensflow".into()))]);
+        let (code, answers, err) = member_mcp(&env, &lines);
+        assert_eq!((code, err.as_str()), (0, ""));
+        let names = tool_names(&answers, 2);
+        let desktop_tools: Vec<&String> = names.iter().filter(|name| name.contains("desktop")).collect();
+        assert_eq!(desktop_tools, ["desktop"], "{names:?}");
+        went(&answers, 3);
+    }
+
+    /// `eval-bcu-05`: a desktop call never goes on the member's bound connection, whose host
+    /// refuses it there. Each goes on an unbound connection of its own, greeted by a name of its
+    /// own (never the one the host keeps for the bound line), with the pass and no `op_id`, on a
+    /// host that advertises Computer Use; the bound connection carries on with every other call.
+    /// A desktop action not done is an error to the member.
+    #[test]
+    fn desktop_calls_go_on_an_unbound_connection_of_their_own() {
+        let env_on = |host: &FakeHost| launch(host, &[("CF4_COMPUTER_USE", Some("consensflow".into()))]);
+        let list_apps = || BoardCall::DesktopRun { op: cf_proto::DesktopOp::ListApps };
+        let unsent = |call: BoardCall| Frame::Board { call, session: None, op_id: false };
+
+        // The bound host advertises no Computer Use: each desktop connection's own hello decides.
+        let host = FakeHost::new(vec![healthy(7), DESKTOP, DESKTOP, DESKTOP]);
+        let lines =
+            [initialize(1), initialized(), desktop(2, "status"), inbox(3), desktop(4, "listApps"), desktop(5, "done")];
+        let (code, answers, err) = member_mcp(&env_on(&host), &lines);
+        assert_eq!((code, err.as_str()), (0, ""));
+        for id in 2..=5 {
+            went(&answers, id);
+        }
+        let host_heard = host.heard();
+        let heard = frames(&host_heard);
+        assert_eq!(heard[..3], [(0, Frame::Hello), (0, Frame::Bind { prior: None }), (0, Frame::Ready)], "{heard:?}");
+        assert_eq!(
+            heard[3..],
+            [
+                (1, Frame::Hello),
+                (1, unsent(BoardCall::DesktopStatus)),
+                (0, Frame::Board { call: BoardCall::Inbox, session: None, op_id: true }),
+                (2, Frame::Hello),
+                (2, unsent(list_apps())),
+                (3, Frame::Hello),
+                (3, unsent(BoardCall::DesktopDone)),
+            ],
+            "{heard:?}"
+        );
+        let names = greeted_as(&host_heard);
+        let desktop_name = DESKTOP_CLIENT_NAME.to_owned();
+        assert_eq!(
+            names,
+            [(0, CLIENT_NAME.to_owned()), (1, desktop_name.clone()), (2, desktop_name.clone()), (3, desktop_name)],
+        );
+
+        // A desktop action the host did not do is an error, in the board's own words.
+        let host = FakeHost::new(vec![healthy(7), Conn { board: Answer::DesktopNotDone, ..DESKTOP }]);
+        let (_, answers, _) = member_mcp(&env_on(&host), &[initialize(1), initialized(), desktop(2, "listApps")]);
+        let (code, text) = failed(&answers, 2);
+        assert_eq!(code, CatalogError::BOARD_REFUSED, "{text}");
+        assert!(text.contains("Desktop · Studio") && text.contains("busy"), "{text}");
+
+        // A desktop connection whose host does not advertise Computer Use is asked nothing.
+        let host = FakeHost::new(vec![healthy(7), YES_TO_ALL]);
+        let (_, answers, _) = member_mcp(&env_on(&host), &[initialize(1), initialized(), desktop(2, "status")]);
+        assert_eq!(failed(&answers, 2).0, CatalogError::HOST_UNSUPPORTED);
+        let heard = host.heard();
+        no_board_frame(&heard);
+        assert_eq!(greeted_as(&heard), [(0, CLIENT_NAME.to_owned()), (1, DESKTOP_CLIENT_NAME.to_owned())]);
+    }
+
+    /// `eval-bcu-05`: a desktop call whose own connection closes under it, or is never greeted,
+    /// is not sent again, nor its connection made anew: not even `status`, which only looks. Its
+    /// error names neither the socket nor the pass, and the bound connection carries on.
+    #[test]
+    fn a_desktop_call_closed_under_is_never_sent_again() {
+        let dropping = Conn { board: Answer::Drop, ..DESKTOP };
+        for (op, conns) in [
+            ("listApps", vec![healthy(7), dropping]),
+            ("status", vec![healthy(7), dropping]),
+            ("done", vec![healthy(7), dropping]),
+            // No answer to its hello: the connection is not made.
+            ("status", vec![healthy(7)]),
+        ] {
+            let greeted = conns.len() > 1;
+            let host = FakeHost::new(conns);
+            let socket = host.socket.to_string_lossy().into_owned();
+            let env = launch(&host, &[("CF4_COMPUTER_USE", Some("consensflow".into()))]);
+            let (code, answers, err) = member_mcp(&env, &[initialize(1), initialized(), desktop(2, op), inbox(3)]);
+            assert_eq!((code, err.as_str()), (0, ""));
+            let (_, text) = failed(&answers, 2);
+            assert!(!text.contains(&socket) && !text.contains("host.sock") && !text.contains(PASS), "{op}: {text}");
+            went(&answers, 3);
+            let heard = host.heard();
+            let desktop_frames =
+                heard.iter().filter(|(n, req)| *n != 0 && matches!(req, HostRequest::Board { .. })).count();
+            assert_eq!(desktop_frames, usize::from(greeted), "{op}: {heard:?}");
+            assert!(heard.iter().all(|(n, _)| *n <= 1), "{op}: no connection is made anew: {heard:?}");
+        }
+    }
+
+    /// `BC-04`, `eval-bcu-05`: a desktop call waits for the member's own connection as every call
+    /// does: before it is Ready, or once its bind is refused, the call is refused and no desktop
+    /// connection is made. The board failing on the desktop connection keeps its code.
+    #[test]
+    fn a_desktop_call_waits_for_the_ready_member_line_and_keeps_a_refusal_typed() {
+        let env_on = |host: &FakeHost| launch(host, &[("CF4_COMPUTER_USE", Some("consensflow".into()))]);
+        for (conns, ready_by) in [
+            // Before the client is initialized: bound, not Ready.
+            (vec![healthy(7), DESKTOP], None),
+            // A refused bind: never Ready.
+            (vec![Conn { bind: Answer::Err("grant-invalid"), ..healthy(7) }, DESKTOP], Some(initialized())),
+        ] {
+            let host = FakeHost::new(conns);
+            let lines: Vec<Value> =
+                [initialize(1)].into_iter().chain(ready_by.clone()).chain([desktop(2, "status")]).collect();
+            let (code, answers, err) = member_mcp(&env_on(&host), &lines);
+            assert_eq!((code, err.as_str()), (0, ""));
+            assert_eq!(by_id(&answers, 2)["result"]["isError"], true, "{ready_by:?}: {answers:?}");
+            let heard = host.heard();
+            assert!(heard.iter().all(|(n, _)| *n == 0), "{ready_by:?}: no desktop connection: {heard:?}");
+            no_board_frame(&heard);
+        }
+
+        // The board failing under the call: cf4's own words, none of the host's (`member_mcp`
+        // asserts no secret of the host's answer shows).
+        let host = FakeHost::new(vec![healthy(7), Conn { board: Answer::Err("board-failed"), ..DESKTOP }]);
+        let (code, answers, err) = member_mcp(&env_on(&host), &[initialize(1), initialized(), desktop(2, "done")]);
+        assert_eq!((code, err.as_str()), (0, ""));
+        let result = &by_id(&answers, 2)["result"];
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(result["_meta"]["errorCode"], CatalogError::BOARD_FAILED, "{result}");
     }
 }

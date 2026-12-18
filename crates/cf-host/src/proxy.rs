@@ -572,6 +572,7 @@ mod tests {
             .unwrap();
         lock_file.try_lock().unwrap();
         assert_eq!(peer_under_local_host(&sock, Some(std::process::id())).await, None, "held socket lock fails closed");
+        lock_file.unlock().unwrap();
         drop(lock_file);
         assert_eq!(peer_under_local_host(&sock, Some(std::process::id())).await, Some(false), "released lock allows");
 
@@ -863,6 +864,105 @@ mod tests {
 
         let _ = child.kill();
         let _ = child.wait();
+        upstream.close();
+    }
+
+    #[tokio::test]
+    async fn proxy_refuses_all_desktop_control_and_action_frames() {
+        use super::{handle_proxy_client, HelloOptions, HostSession, LocalSide};
+        use cf_proto::{BoardCall, DesktopOp, DesktopScrollDirection, DesktopTextMode, HostRequest};
+        use std::{sync::Arc, time::Duration};
+
+        let root = std::path::Path::new("../../target/test-scratch");
+        std::fs::create_dir_all(root).unwrap();
+        let tmp = tempfile::tempdir_in(root).unwrap();
+        let dir = root.join(tmp.path().file_name().unwrap());
+        let host = dir.join("up");
+        a_local_host(&host, std::process::id());
+        let (upstream, cached) = HostSession::connect_local(&host, HelloOptions::local("fixture")).await.unwrap();
+        let upstream = Arc::new(upstream);
+        let near = dir.join("near");
+        let mut listener = Listener::bind(&near).unwrap();
+
+        let client_task = tokio::spawn(crate::HostClient::connect(near.clone(), "cli"));
+        let (socket, pid) = listener.accept().await.unwrap();
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(handle_proxy_client(
+            socket,
+            pid,
+            upstream.clone(),
+            LocalSide { board: None, host_sockets: Vec::new() },
+            Some(cached),
+            shutdown,
+        ));
+        let (client, _) = client_task.await.unwrap().unwrap();
+
+        let mut requests = vec![
+            HostRequest::DesktopLeaseStatus,
+            HostRequest::DesktopLeaseForceStop {
+                expected_host_id: Some("remote".into()),
+                expected_boot_id: Some("boot".into()),
+            },
+            HostRequest::DesktopSuperviseArm {
+                expected_host_id: Some("remote".into()),
+                expected_boot_id: Some("boot".into()),
+                ttl_ms: Some(3_000),
+            },
+            HostRequest::DesktopSuperviseRenew {
+                expected_host_id: Some("remote".into()),
+                expected_boot_id: Some("boot".into()),
+                ttl_ms: Some(3_000),
+            },
+        ];
+
+        let ops = [
+            DesktopOp::ListApps,
+            DesktopOp::ListWindows { app: Some("Notes".into()) },
+            DesktopOp::InspectWindow { window_handle: "win-1".into(), max_depth: Some(4), max_nodes: Some(64) },
+            DesktopOp::InvokeControl { element_handle: "el-1".into() },
+            DesktopOp::SetText { element_handle: "el-2".into(), text: "hello".into(), mode: DesktopTextMode::Replace },
+            DesktopOp::Scroll {
+                element_handle: "el-3".into(),
+                direction: DesktopScrollDirection::Down,
+                amount: Some(3),
+            },
+        ];
+        for member in [None, Some("rg-member".to_owned())] {
+            for op in &ops {
+                requests.push(HostRequest::Board {
+                    member: member.clone(),
+                    project: Some("proj".into()),
+                    call: BoardCall::DesktopRun { op: op.clone() },
+                    session: None,
+                    op_id: None,
+                });
+            }
+            requests.push(HostRequest::Board {
+                member: member.clone(),
+                project: Some("proj".into()),
+                call: BoardCall::DesktopStatus,
+                session: None,
+                op_id: None,
+            });
+            requests.push(HostRequest::Board {
+                member,
+                project: Some("proj".into()),
+                call: BoardCall::DesktopDone,
+                session: None,
+                op_id: None,
+            });
+        }
+
+        for req in requests {
+            let reply = client.request_timeout(req.clone(), Duration::from_secs(5)).await.unwrap();
+            assert!(
+                matches!(reply, HostResponse::Error { ref code, .. } if code == "not-allowed"),
+                "proxy must refuse desktop frame {req:?}, got {reply:?}"
+            );
+        }
+
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
         upstream.close();
     }
 }

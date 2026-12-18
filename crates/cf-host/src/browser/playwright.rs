@@ -63,8 +63,15 @@ pub const ENGINE_NAME: &str = "playwright-library";
 
 /// Default startup timeout for the private JSON-RPC adapter `init` handshake.
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
-/// Bounded timeout for `self_test_in_env` disposable `init` + `close` verification.
+/// Warm `Verify` budget for the disposable self-test's adapter `init`. Windows gets more room
+/// because Defender scans the browser on launch.
+#[cfg(windows)]
+const SELF_TEST_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(not(windows))]
 const SELF_TEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Cold-start budget for the self-test right after provisioning, when the freshly unpacked
+/// browser launches for the first time and first-run antivirus scans can take long (`T-1729`).
+const PROVISION_SELF_TEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// Default per-action timeout for `perform`.
 const PERFORM_TIMEOUT: Duration = Duration::from_secs(35);
 /// Default per-diagnostic timeout for `diagnose`.
@@ -102,6 +109,12 @@ pub struct PlaywrightEngineConfig {
     /// `vendor_browser_override` executable (never applies to production `CF4_BROWSER_VENDOR_BIN`).
     #[cfg(test)]
     pub trust_vendor_override_for_tests: bool,
+    /// Test-only replacement for [`SELF_TEST_TIMEOUT`].
+    #[cfg(test)]
+    pub self_test_timeout_override: Option<Duration>,
+    /// Test-only replacement for [`PROVISION_SELF_TEST_TIMEOUT`].
+    #[cfg(test)]
+    pub provision_self_test_timeout_override: Option<Duration>,
 }
 
 #[cfg(test)]
@@ -217,6 +230,76 @@ impl PlaywrightLibraryEngine {
             revision_mismatch: managed.revision_mismatch,
             browser_executable: managed.executable,
             browser_version: managed.browser_version,
+        }
+    }
+
+    /// The warm `Verify` self-test budget ([`SELF_TEST_TIMEOUT`]).
+    fn self_test_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(timeout) = self.config.self_test_timeout_override {
+            return timeout;
+        }
+        SELF_TEST_TIMEOUT
+    }
+
+    /// The post-provisioning cold-start self-test budget ([`PROVISION_SELF_TEST_TIMEOUT`]).
+    fn provision_self_test_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(timeout) = self.config.provision_self_test_timeout_override {
+            return timeout;
+        }
+        PROVISION_SELF_TEST_TIMEOUT
+    }
+
+    /// Runs a real disposable adapter `init` + `close` round-trip, `init` bounded by `timeout`, and
+    /// verifies clean teardown so empty, non-executable, or broken runtimes never falsely report
+    /// `Working`.
+    fn self_test_in_env_with_timeout(&self, env: &Env, timeout: Duration) -> BrowserEngineProbe {
+        let probe = self.probe_in_env(env);
+        if !probe.available {
+            return probe;
+        }
+        let failed = |detail: String| BrowserEngineProbe {
+            available: false,
+            engine_name: ENGINE_NAME.to_owned(),
+            browser_version: probe.browser_version.clone(),
+            detail: Some(detail),
+        };
+        let rt = self.discover(env);
+        let Some(ref node_bin) = rt.node_bin else {
+            return failed("Node.js runtime disappeared before self-test".to_owned());
+        };
+        let script_path = match resolve_adapter_script(&rt) {
+            Ok(p) => p,
+            Err(err) => return failed(sanitize_error_message(&err.to_string())),
+        };
+        let launch = BrowserLaunchRequest {
+            mode: BrowserLaunchMode::Disposable,
+            session_key: format!("selftest-{}", uuid::Uuid::new_v4().simple()),
+            profile_dir: None,
+            url: None,
+        };
+        let session = match PipeBrowserSession::spawn_with_timeout(
+            node_bin,
+            &script_path,
+            rt.playwright_module.as_deref(),
+            rt.browser_executable.as_deref(),
+            &rt.browser_root,
+            &launch,
+            env,
+            self.effective_allow_no_sandbox(env),
+            timeout,
+        ) {
+            Ok(sess) => sess,
+            Err(err) => return failed(sanitize_error_message(&format!("browser engine self-test failed: {err}"))),
+        };
+
+        match session.close(2_000) {
+            Ok(BrowserShutdownState::Closed | BrowserShutdownState::AlreadyClosed) => probe,
+            Ok(BrowserShutdownState::CleanupPending { detail }) => {
+                failed(sanitize_error_message(&format!("browser engine self-test teardown incomplete: {detail}")))
+            }
+            Err(err) => failed(sanitize_error_message(&format!("browser engine self-test close failed: {err}"))),
         }
     }
 
@@ -656,8 +739,9 @@ impl BrowserEngine for PlaywrightLibraryEngine {
             return Err(err);
         }
 
-        // Step 3: Run a real disposable `self_test_in_env` before declaring success.
-        let probe = self.self_test_in_env(env);
+        // Step 3: Run a real disposable self-test before declaring success, with the cold-start
+        // budget: this is the freshly unpacked browser's first launch.
+        let probe = self.self_test_in_env_with_timeout(env, self.provision_self_test_timeout());
         if probe.available {
             *self.last_provision_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             Ok(probe)
@@ -668,80 +752,9 @@ impl BrowserEngine for PlaywrightLibraryEngine {
         }
     }
 
-    /// Runs a real disposable adapter `init` + `close` round-trip within a bounded 5s timeout and
-    /// verifies clean teardown so empty, non-executable, or broken runtimes never falsely report
-    /// `Working`.
+    /// Runs the disposable self-test with the warm `Verify` budget ([`SELF_TEST_TIMEOUT`]).
     fn self_test_in_env(&self, env: &Env) -> BrowserEngineProbe {
-        let probe = self.probe_in_env(env);
-        if !probe.available {
-            return probe;
-        }
-        let rt = self.discover(env);
-        let Some(ref node_bin) = rt.node_bin else {
-            return BrowserEngineProbe {
-                available: false,
-                engine_name: ENGINE_NAME.to_owned(),
-                browser_version: probe.browser_version,
-                detail: Some("Node.js runtime disappeared before self-test".to_owned()),
-            };
-        };
-        let script_path = match resolve_adapter_script(&rt) {
-            Ok(p) => p,
-            Err(err) => {
-                return BrowserEngineProbe {
-                    available: false,
-                    engine_name: ENGINE_NAME.to_owned(),
-                    browser_version: probe.browser_version,
-                    detail: Some(sanitize_error_message(&err.to_string())),
-                };
-            }
-        };
-        let launch = BrowserLaunchRequest {
-            mode: BrowserLaunchMode::Disposable,
-            session_key: format!("selftest-{}", uuid::Uuid::new_v4().simple()),
-            profile_dir: None,
-            url: None,
-        };
-        let allow_no_sandbox = self.effective_allow_no_sandbox(env);
-        let session = match PipeBrowserSession::spawn_with_timeout(
-            node_bin,
-            &script_path,
-            rt.playwright_module.as_deref(),
-            rt.browser_executable.as_deref(),
-            &rt.browser_root,
-            &launch,
-            env,
-            allow_no_sandbox,
-            SELF_TEST_TIMEOUT,
-        ) {
-            Ok(sess) => sess,
-            Err(err) => {
-                return BrowserEngineProbe {
-                    available: false,
-                    engine_name: ENGINE_NAME.to_owned(),
-                    browser_version: probe.browser_version,
-                    detail: Some(sanitize_error_message(&format!("browser engine self-test failed: {err}"))),
-                };
-            }
-        };
-
-        match session.close(2_000) {
-            Ok(BrowserShutdownState::Closed | BrowserShutdownState::AlreadyClosed) => probe,
-            Ok(BrowserShutdownState::CleanupPending { detail }) => BrowserEngineProbe {
-                available: false,
-                engine_name: ENGINE_NAME.to_owned(),
-                browser_version: probe.browser_version,
-                detail: Some(sanitize_error_message(&format!(
-                    "browser engine self-test teardown incomplete: {detail}"
-                ))),
-            },
-            Err(err) => BrowserEngineProbe {
-                available: false,
-                engine_name: ENGINE_NAME.to_owned(),
-                browser_version: probe.browser_version,
-                detail: Some(sanitize_error_message(&format!("browser engine self-test close failed: {err}"))),
-            },
-        }
+        self.self_test_in_env_with_timeout(env, self.self_test_timeout())
     }
 
     /// Computes a stable SHA-256 fingerprint over resolved Node, Playwright module/version,
@@ -1798,5 +1811,109 @@ impl OwnedBrowserSession for ManualBrowserSession {
 impl Drop for ManualBrowserSession {
     fn drop(&mut self) {
         let _ = self.close(3000);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_test_budgets_are_bounded_and_the_cold_start_one_is_longer() {
+        let warm = if cfg!(windows) { Duration::from_secs(10) } else { Duration::from_secs(5) };
+        assert_eq!(SELF_TEST_TIMEOUT, warm);
+        assert_eq!(PROVISION_SELF_TEST_TIMEOUT, Duration::from_secs(20));
+        let engine = PlaywrightLibraryEngine::new();
+        assert_eq!(engine.self_test_timeout(), SELF_TEST_TIMEOUT);
+        assert_eq!(engine.provision_self_test_timeout(), PROVISION_SELF_TEST_TIMEOUT);
+    }
+
+    /// `T-1729`: the self-test right after provisioning gets the cold-start budget, so a browser
+    /// whose first launch is slow (Windows Defender unpacking it) still provisions, while a warm
+    /// `Verify` keeps its tighter bound and a cold start past its own bound still fails.
+    #[cfg(unix)]
+    #[test]
+    fn provisioning_self_test_uses_the_cold_start_budget_and_verify_keeps_the_warm_one() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref()), ("PATH", "/usr/bin:/bin")]);
+        let executable = |path: &Path, body: &str| {
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        // An adapter whose `init` answers only after a slow first launch.
+        let slow_adapter = tmp.path().join("slow-adapter.sh");
+        executable(
+            &slow_adapter,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -z "$id" ] && id=1
+  case "$line" in
+    *'"method":"init"'*)
+      sleep 1
+      printf '{"id":%s,"ok":true,"result":{"ready":true}}\n' "$id"
+      ;;
+    *'"method":"close"'*)
+      printf '{"id":%s,"ok":true,"result":{"closed":true}}\n' "$id"
+      exit 0
+      ;;
+    *)
+      printf '{"id":%s,"ok":true,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        );
+        // An `npm` that installs a `playwright-core` whose CLI (run by `/bin/sh` as "node")
+        // installs nothing and succeeds.
+        let fake_npm = tmp.path().join("fake-npm.sh");
+        executable(
+            &fake_npm,
+            r#"#!/bin/sh
+set -eu
+prefix=""
+prev=""
+for a in "$@"; do
+  [ "$prev" = "--prefix" ] && prefix="$a"
+  prev="$a"
+done
+mkdir -p "$prefix/node_modules/playwright-core"
+printf 'exit 0\n' > "$prefix/node_modules/playwright-core/cli.js"
+"#,
+        );
+
+        let engine_for = |root: &str, cold: Duration| {
+            PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
+                env_override: Some(env.clone()),
+                browser_root_override: Some(tmp.path().join(root)),
+                node_override: Some(PathBuf::from("/bin/sh")),
+                npm_override: Some(fake_npm.clone()),
+                adapter_script_override: Some(slow_adapter.clone()),
+                disable_vendor_discovery: true,
+                provision_timeout_override: Some(Duration::from_secs(20)),
+                self_test_timeout_override: Some(Duration::from_millis(150)),
+                provision_self_test_timeout_override: Some(cold),
+                ..PlaywrightEngineConfig::default()
+            })
+        };
+
+        // Warm `Verify` enforces its tighter bound on the slow first launch.
+        let engine = engine_for("cold-ok", Duration::from_secs(15));
+        let warm = engine.self_test_in_env(&env);
+        assert!(!warm.available, "warm self-test must time out within its bound: {warm:?}");
+        assert!(warm.detail.as_deref().is_some_and(|d| d.contains("self-test failed")), "{warm:?}");
+
+        // Provisioning's self-test gets the cold-start budget and succeeds on the same launch.
+        let provisioned = engine.provision_in_env(&env).expect("cold-start self-test must pass after provisioning");
+        assert!(provisioned.available, "{provisioned:?}");
+
+        // A cold start past its own bound still fails provisioning and is recorded as failed.
+        let engine = engine_for("cold-too-short", Duration::from_millis(150));
+        let err = engine.provision_in_env(&env).expect_err("cold-start budget must still be enforced");
+        assert!(matches!(err, BrowserProvisionError::Failed(ref msg) if msg.contains("self-test")), "{err:?}");
+        assert!(engine.active_provision_failure(&env).is_some());
     }
 }

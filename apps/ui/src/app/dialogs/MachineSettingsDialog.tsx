@@ -27,7 +27,7 @@ export function MachineSettingsDialog({
   appVersion,
   hasActiveAgents,
   onUpdated,
-  onRemoved,
+  onRemove,
   onClose,
   onPauseReconnect,
   onResumeReconnect,
@@ -40,7 +40,11 @@ export function MachineSettingsDialog({
   appVersion: string;
   hasActiveAgents: boolean;
   onUpdated: (note: string, stagedOnly?: boolean) => void;
-  onRemoved: () => void;
+  /**
+   * Removes the machine. It is the one the window is on, so removing it leaves it: that is the
+   * window's to do, with what it has to do on the machine first. Rejects with why it was not removed.
+   */
+  onRemove: (machineId: string) => Promise<void>;
   onClose: () => void;
   /** Holds off the window's reconnecting while the local host is restarted on purpose. */
   onPauseReconnect?: () => void;
@@ -197,8 +201,7 @@ export function MachineSettingsDialog({
     setBusy("remove");
     setError(null);
     try {
-      await machines.remove(profile.id);
-      onRemoved();
+      await onRemove(profile.id);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -393,7 +396,7 @@ export function MachineSettingsDialog({
                       ? "Agents are running — remove anyway"
                       : "Yes, remove machine"}
                 </button>
-                <button type="button" className="quiet-button" onClick={() => setConfirmRemove(false)}>
+                <button type="button" className="quiet-button" disabled={busy !== null} onClick={() => setConfirmRemove(false)}>
                   Keep it
                 </button>
               </div>

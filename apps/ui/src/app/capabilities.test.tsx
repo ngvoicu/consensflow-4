@@ -7,6 +7,9 @@
 // Choosing ConsensFlow for Browser Use also has the host install ConsensFlow's browser runtime
 // (m-5361, Choice B), and the section keeps apart what Verify checks (disposable sessions) and
 // the browser signed-in sessions run in (G1).
+//
+// Under the browser's, what the host's probe found of ConsensFlow's desktop control (BCU-09): the
+// session, the engine, and on macOS the two permissions kept apart. Still two choices and no more.
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -14,6 +17,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BrowserRuntimeState } from "../bindings/BrowserRuntimeState";
 import type { BrowserRuntimeStatusView } from "../bindings/BrowserRuntimeStatusView";
 import type { CapabilityKind } from "../bindings/CapabilityKind";
+import type { DesktopReadinessView } from "../bindings/DesktopReadinessView";
 import type { HarnessCapabilityRow } from "../bindings/HarnessCapabilityRow";
 import type { HostCapabilitiesView } from "../bindings/HostCapabilitiesView";
 import type { HostRequest } from "../bindings/HostRequest";
@@ -142,8 +146,9 @@ const CFT_NOTICE = "Using Chrome for Testing (trusted content only; no vendor au
  * counts a revision) and answers each of its requests with the whole view. `rows` says what its
  * table holds for the choices it has; `verified` is what a Verify finds. Given a `runtime`, it
  * tells of ConsensFlow's browser runtime too, as a host that knows of one does: an install makes
- * it ready, and a Verify of a ready one verifies its disposable sessions. It can be slow to
- * answer (`hold`), refuse (`refuseNext`), and change its runtime by itself (`become`).
+ * it ready, and a Verify of a ready one verifies its disposable sessions. Given a `computer`, it
+ * tells what its probe found of ConsensFlow's desktop control. It can be slow to answer (`hold`),
+ * refuse (`refuseNext`), and change its runtime by itself (`become`).
  */
 function capabilitiesHost(
   opts: {
@@ -152,6 +157,7 @@ function capabilitiesHost(
     facts?: Partial<Pick<HostCapabilitiesView, "hostPlatform" | "isHeadless" | "authBrowserSupported">>;
     settings?: Partial<HostCapabilitiesView["settings"]>;
     runtime?: BrowserRuntimeStatusView;
+    computer?: DesktopReadinessView;
   } = {},
 ) {
   const sent: CapabilitiesRequest[] = [];
@@ -171,6 +177,7 @@ function capabilitiesHost(
     authBrowserSupported: true,
     ...opts.facts,
     ...(runtime ? { browserRuntime: runtime } : {}),
+    ...(opts.computer ? { computerRuntime: opts.computer } : {}),
   });
   const request = async (req: HostRequest): Promise<HostResponse> => {
     if (req.op === "board") {
@@ -506,7 +513,7 @@ describe("Settings → Capabilities", () => {
     const page = await openCapabilities(host);
     const verify = button(page, "Verify");
     const caption = document.getElementById(verify?.getAttribute("aria-describedby") ?? "");
-    expect(caption?.textContent).toBe("Verify checks disposable browser automation and harness launch surfaces. Local probes only — no model calls, no tab inspection.");
+    expect(caption?.textContent).toBe("Verify checks disposable browser automation, desktop readiness and harness launch surfaces. Local probes only — no model calls, no tab inspection, no OS prompts.");
     expect(page.querySelector(".capability-verified")?.textContent).toContain("Not verified since host start.");
     expect(page.querySelector(".capability-verified time")).toBeNull();
     expect(new Set([...page.querySelectorAll("tbody tr")].map((one) => one.getAttribute("data-state")))).toEqual(new Set(["enabled"]));
@@ -1024,7 +1031,7 @@ describe("Settings → Capabilities: what Verify checks, and the browser signed-
 
     // What Verify is for, said where it is pressed.
     const caption = document.getElementById(button(page, "Verify")?.getAttribute("aria-describedby") ?? "");
-    expect(caption?.textContent).toBe("Verify checks disposable browser automation and harness launch surfaces. Local probes only — no model calls, no tab inspection.");
+    expect(caption?.textContent).toBe("Verify checks disposable browser automation, desktop readiness and harness launch surfaces. Local probes only — no model calls, no tab inspection, no OS prompts.");
     const disposable = factOf(page, "Disposable sessions");
     expect(disposable?.textContent).toBe("Not verified Isolated browsers ConsensFlow starts and throws away. Checked by Verify.");
     expect(disposable?.querySelector<HTMLElement>(".capability-runtime-state")?.dataset.tone).toBeUndefined();
@@ -1115,6 +1122,270 @@ describe("Settings → Capabilities: what Verify checks, and the browser signed-
   });
 });
 
+/** A Mac at its screen with ConsensFlow's engine in place: Accessibility granted, Screen Recording not. */
+const MAC_READY: DesktopReadinessView = {
+  sessionClass: "macos-aqua",
+  engineAvailable: true,
+  engineName: "cf-desktop",
+  engineVersion: "1.4.1",
+  semanticSupported: true,
+  imageSupported: false,
+  inputSupported: true,
+  accessibilityGranted: true,
+  screenRecordingGranted: false,
+  responsibleApp: "ConsensFlow.app",
+  evidenceLevel: "probe-only",
+  relaunchRequired: false,
+};
+/** The same Mac before Accessibility is granted, in the host's words for it. */
+const MAC_DENIED: DesktopReadinessView = {
+  ...MAC_READY,
+  semanticSupported: false,
+  inputSupported: false,
+  accessibilityGranted: false,
+  reason: "Accessibility is not granted to ConsensFlow.app.",
+  remediation: "Open System Settings → Privacy & Security → Accessibility and switch on ConsensFlow.app.",
+};
+/** A Windows host started as a service: no desktop in its session, whatever is installed. */
+const SESSION_0: DesktopReadinessView = {
+  sessionClass: "windows-session-0",
+  engineAvailable: false,
+  engineName: "cf-desktop",
+  engineVersion: "1.4.1",
+  semanticSupported: false,
+  imageSupported: false,
+  inputSupported: false,
+  evidenceLevel: "probe-only",
+  relaunchRequired: false,
+  reason: "The host runs in Session 0, which has no interactive desktop.",
+  remediation: "Run the ConsensFlow host in your signed-in session (User mode) instead of at boot.",
+};
+/** What a host built without an engine tells (`cf-host`'s own words). */
+const NO_ENGINE: DesktopReadinessView = {
+  sessionClass: "macos-aqua",
+  engineAvailable: false,
+  engineName: "none",
+  semanticSupported: false,
+  imageSupported: false,
+  inputSupported: false,
+  evidenceLevel: "probe-only",
+  relaunchRequired: false,
+  reason: "ConsensFlow Computer Use engine adapter is not installed in this build yet.",
+  remediation: "Use Native Computer Use or wait for the Computer Use adapter.",
+};
+const desktopOf = (page: ParentNode) => [...page.querySelectorAll<HTMLElement>(".capability-runtime")].find((one) => one.querySelector("h4")?.textContent === "ConsensFlow desktop") ?? null;
+/** One line of the desktop's summary, by what it is headed. */
+const desktopFact = (page: ParentNode, heading: string) => {
+  const card = desktopOf(page);
+  return card ? factOf(card, heading) : null;
+};
+const pillsOf = (fact: ParentNode | null) => [...(fact?.querySelectorAll<HTMLElement>(".capability-runtime-state") ?? [])].map((one) => [one.textContent, one.getAttribute("data-tone")]);
+
+describe("Settings → Capabilities: ConsensFlow's desktop control", () => {
+  it("says nothing of a desktop for a host that tells of none", async () => {
+    const host = capabilitiesHost({ settings: { computerUse: "consensflow" }, runtime: READY_RUNTIME });
+    const page = await openCapabilities(host);
+    expect(desktopOf(page)).toBeNull();
+    expect(page.querySelectorAll(".capability-runtime")).toHaveLength(1);
+  });
+
+  it("stands right under the browser's, with the session, the engine and what it can do", async () => {
+    const host = capabilitiesHost({ settings: { computerUse: "consensflow" }, runtime: READY_RUNTIME, computer: MAC_READY });
+    const page = await openCapabilities(host);
+    const cards = [...page.querySelectorAll(".capability-runtime")];
+    expect(cards.map((one) => one.querySelector("h4")?.textContent)).toEqual(["ConsensFlow browser", "ConsensFlow desktop"]);
+    expect(cards[0]?.nextElementSibling).toBe(cards[1]);
+    expect(pillsOf(desktopFact(page, "Session"))).toEqual([["Interactive", "ok"]]);
+    expect(desktopFact(page, "Session")?.textContent).toContain("Interactive macOS (Aqua)");
+    const engine = desktopFact(page, "Desktop engine");
+    expect(pillsOf(engine)).toEqual([["Ready", "ok"]]);
+    expect(engine?.textContent).toContain("cf-desktop 1.4.1");
+    expect(engine?.querySelector(".capability-runtime-pinned")?.textContent).toBe("Semantic control supported · Input supported · Screen images not supported · Evidence: probe-only");
+    // Nothing is wrong, so nothing is to be done.
+    expect(engine?.querySelector(".capability-prerequisite")).toBeNull();
+    expect(engine?.querySelector(".capability-runtime-means")).toBeNull();
+  });
+
+  it("keeps the two macOS permissions apart: semantic control is ready with Accessibility alone", async () => {
+    const host = capabilitiesHost({ settings: { computerUse: "consensflow" }, computer: MAC_READY });
+    const page = await openCapabilities(host);
+    const permissions = desktopFact(page, "Permissions");
+    // Screen Recording is optional: not granted is said, and is never a warning.
+    expect(pillsOf(permissions)).toEqual([
+      ["Granted", "ok"],
+      ["Not granted (optional)", null],
+    ]);
+    const lines = [...(permissions?.querySelectorAll("p") ?? [])].map((one) => one.textContent);
+    expect(lines[0]).toBe("Granted Accessibility: reading and pressing controls by what they are (semantic control).");
+    expect(lines[1]).toBe("Not granted (optional) Screen Recording: only for reading the screen as an image.");
+    expect(lines).toContain("Semantic Accessibility control works without Screen Recording.");
+    expect(lines).toContain("macOS grants these to ConsensFlow.app, the app responsible for ConsensFlow's host on Local.");
+    expect(permissions?.querySelector("code")?.textContent).toBe("ConsensFlow.app");
+    expect(pillsOf(desktopFact(page, "Desktop engine"))).toEqual([["Ready", "ok"]]);
+  });
+
+  it("says nothing of working without Screen Recording where both are granted, or where Accessibility is not", async () => {
+    const both = await openCapabilities(capabilitiesHost({ computer: { ...MAC_READY, screenRecordingGranted: true, imageSupported: true } }));
+    expect(pillsOf(desktopFact(both, "Permissions"))).toEqual([
+      ["Granted", "ok"],
+      ["Granted", "ok"],
+    ]);
+    expect(desktopOf(both)?.textContent).not.toContain("works without Screen Recording");
+    expect(desktopFact(both, "Desktop engine")?.textContent).toContain("Screen images supported");
+    act(() => root?.unmount());
+    const neither = await openCapabilities(capabilitiesHost({ computer: { ...MAC_DENIED, screenRecordingGranted: false } }));
+    expect(desktopOf(neither)?.textContent).not.toContain("works without Screen Recording");
+  });
+
+  it("where Accessibility is not granted: unavailable, with the host's reason, what to do on this host, and the app to grant it to", async () => {
+    const host = capabilitiesHost({ settings: { computerUse: "consensflow" }, computer: MAC_DENIED });
+    const page = await openCapabilities(host, { hostLabel: "Build Mac", isRemote: true });
+    const engine = desktopFact(page, "Desktop engine");
+    expect(pillsOf(engine)).toEqual([["Unavailable", "warn"]]);
+    expect(engine?.querySelector(".capability-runtime-means")?.textContent).toBe("Accessibility is not granted to ConsensFlow.app.");
+    expect(engine?.querySelector(".capability-prerequisite")?.textContent).toBe(
+      "What to do on Build Mac: Open System Settings → Privacy & Security → Accessibility and switch on ConsensFlow.app.",
+    );
+    expect(engine?.querySelector(".capability-runtime-pinned")?.textContent).toContain("Semantic control not supported · Input not supported");
+    const permissions = desktopFact(page, "Permissions");
+    expect(pillsOf(permissions)).toEqual([
+      ["Not granted", "warn"],
+      ["Not granted (optional)", null],
+    ]);
+    expect(permissions?.textContent).toContain("macOS grants these to ConsensFlow.app, the app responsible for ConsensFlow's host on Build Mac.");
+  });
+
+  it("warns of what is missing only while Computer Use is ConsensFlow: on Native nothing stands in the way", async () => {
+    const host = capabilitiesHost({ computer: MAC_DENIED });
+    const page = await openCapabilities(host);
+    expect(pillsOf(desktopFact(page, "Desktop engine"))).toEqual([["Unavailable", null]]);
+    expect(pillsOf(desktopFact(page, "Permissions"))[0]).toEqual(["Not granted", null]);
+    await press(option(page, "computerUse", "consensflow"));
+    expect(pillsOf(desktopFact(page, "Desktop engine"))).toEqual([["Unavailable", "warn"]]);
+    expect(pillsOf(desktopFact(page, "Permissions"))[0]).toEqual(["Not granted", "warn"]);
+  });
+
+  it("is honest about Windows Session 0: no desktop, unavailable, and what to do about it", async () => {
+    const host = capabilitiesHost({ settings: { computerUse: "consensflow" }, facts: { hostPlatform: "windows/x86_64", isHeadless: true }, computer: SESSION_0 });
+    const page = await openCapabilities(host, { hostLabel: "Windows Box", isRemote: true });
+    expect(pillsOf(desktopFact(page, "Session"))).toEqual([["No desktop", "warn"]]);
+    expect(desktopFact(page, "Session")?.textContent).toContain("Windows Session 0 (no desktop)");
+    const engine = desktopFact(page, "Desktop engine");
+    expect(pillsOf(engine)).toEqual([["Unavailable", "warn"]]);
+    expect(engine?.textContent).toContain("The host runs in Session 0, which has no interactive desktop.");
+    expect(engine?.querySelector(".capability-prerequisite")?.textContent).toBe(
+      "What to do on Windows Box: Run the ConsensFlow host in your signed-in session (User mode) instead of at boot.",
+    );
+    // Windows has no such permissions to tell of: none are shown.
+    expect(desktopFact(page, "Permissions")).toBeNull();
+    expect(desktopOf(page)?.textContent).not.toContain("Ready");
+  });
+
+  it("never calls an engine ready in a session with no desktop, whatever else the host says of it", async () => {
+    const host = capabilitiesHost({ settings: { computerUse: "consensflow" }, computer: { ...MAC_READY, sessionClass: "macos-headless" } });
+    const page = await openCapabilities(host);
+    expect(desktopFact(page, "Session")?.textContent).toContain("Headless macOS (no GUI session)");
+    expect(pillsOf(desktopFact(page, "Desktop engine"))).toEqual([["Unavailable", "warn"]]);
+  });
+
+  it("never calls an engine ready beside an Accessibility that is not granted, whatever the engine says it supports", async () => {
+    const host = capabilitiesHost({ settings: { computerUse: "consensflow" }, computer: { ...MAC_READY, accessibilityGranted: false } });
+    const page = await openCapabilities(host);
+    expect(pillsOf(desktopFact(page, "Desktop engine"))).toEqual([["Unavailable", "warn"]]);
+    expect(pillsOf(desktopFact(page, "Permissions"))[0]).toEqual(["Not granted", "warn"]);
+    // Off macOS there is no such permission to have: its absence stands in no one's way.
+    act(() => root?.unmount());
+    const { accessibilityGranted: _a, screenRecordingGranted: _s, responsibleApp: _r, ...plain } = MAC_READY;
+    const windows = await openCapabilities(capabilitiesHost({ settings: { computerUse: "consensflow" }, computer: { ...plain, sessionClass: "windows-interactive" } }));
+    expect(pillsOf(desktopFact(windows, "Desktop engine"))).toEqual([["Ready", "ok"]]);
+    expect(desktopFact(windows, "Permissions")).toBeNull();
+  });
+
+  it("says not installed of a host built without an engine, in the host's words, and names no engine", async () => {
+    const host = capabilitiesHost({ settings: { computerUse: "consensflow" }, computer: NO_ENGINE });
+    const page = await openCapabilities(host);
+    const engine = desktopFact(page, "Desktop engine");
+    expect(pillsOf(engine)).toEqual([["Not installed", "warn"]]);
+    expect(engine?.querySelector("p")?.textContent?.trim()).toBe("Not installed");
+    expect(engine?.textContent).toContain("ConsensFlow Computer Use engine adapter is not installed in this build yet.");
+    expect(engine?.querySelector(".capability-prerequisite")?.textContent).toBe("What to do on Local: Use Native Computer Use or wait for the Computer Use adapter.");
+    // An engine that is installed and cannot be used is unavailable, not missing.
+    act(() => root?.unmount());
+    const broken = await openCapabilities(capabilitiesHost({ computer: { ...NO_ENGINE, engineName: "cf-desktop" } }));
+    expect(pillsOf(desktopFact(broken, "Desktop engine"))).toEqual([["Unavailable", null]]);
+  });
+
+  it("says when a relaunch is needed, and of which app", async () => {
+    const host = capabilitiesHost({ settings: { computerUse: "consensflow" }, computer: { ...MAC_READY, relaunchRequired: true } });
+    const page = await openCapabilities(host);
+    const notes = [...(desktopFact(page, "Desktop engine")?.querySelectorAll(".capability-prerequisite") ?? [])].map((one) => one.textContent);
+    expect(notes).toEqual(["Relaunch needed. Quit and reopen ConsensFlow.app on Local for the change to take effect."]);
+    act(() => root?.unmount());
+    const { responsibleApp: _, ...unnamed } = MAC_READY;
+    const other = await openCapabilities(capabilitiesHost({ computer: { ...unnamed, relaunchRequired: true } }));
+    expect(desktopFact(other, "Desktop engine")?.querySelector(".capability-prerequisite")?.textContent).toBe(
+      "Relaunch needed. Quit and reopen ConsensFlow on Local for the change to take effect.",
+    );
+  });
+
+  it.each([
+    ["macos-aqua", "Interactive macOS (Aqua)", "Interactive"],
+    ["macos-headless", "Headless macOS (no GUI session)", "No desktop"],
+    ["windows-interactive", "Interactive Windows session", "Interactive"],
+    ["windows-session-0", "Windows Session 0 (no desktop)", "No desktop"],
+    ["linux-x11", "Interactive Linux (X11)", "Interactive"],
+    ["linux-wayland", "Interactive Linux (Wayland)", "Interactive"],
+    ["linux-headless", "Headless Linux (no display)", "No desktop"],
+  ])("says the session %s in plain words", async (sessionClass, words, mark) => {
+    const page = await openCapabilities(capabilitiesHost({ computer: { ...MAC_READY, sessionClass } }));
+    const session = desktopFact(page, "Session");
+    expect(session?.textContent?.trim()).toBe(`${mark} ${words}`);
+  });
+
+  it("shows a session it has no words for as the host wrote it", async () => {
+    // What the host writes for an OS it does not know: `<os>-unknown`.
+    const page = await openCapabilities(capabilitiesHost({ computer: { ...MAC_READY, sessionClass: "freebsd-unknown" } }));
+    expect(desktopFact(page, "Session")?.textContent?.trim()).toBe("freebsd-unknown");
+    expect(pillsOf(desktopFact(page, "Session"))).toEqual([]);
+  });
+
+  it("is no third choice: still two choices, no engine to pick, and nothing to press in it", async () => {
+    const host = capabilitiesHost({ settings: { computerUse: "consensflow" }, runtime: READY_RUNTIME, computer: MAC_DENIED });
+    const page = await openCapabilities(host);
+    expect([...page.querySelectorAll(".capability-choice legend")].map((one) => one.textContent)).toEqual(["Browser Use", "Computer Use"]);
+    for (const choice of page.querySelectorAll(".capability-choice")) {
+      expect([...choice.querySelectorAll(".capability-option")].map((one) => one.textContent)).toEqual(["Native", "ConsensFlow"]);
+    }
+    expect(panel(page)?.querySelectorAll("select, textarea")).toHaveLength(0);
+    expect(panel(page)?.querySelectorAll("input")).toHaveLength(4);
+    expect(panel(page)?.querySelectorAll('input:not([type="radio"])')).toHaveLength(0);
+    expect([...(panel(page)?.querySelectorAll("button") ?? [])].map((one) => one.textContent)).toEqual(["Verify"]);
+    // Read-only: it shows what a probe found, and asks the OS for nothing.
+    expect(desktopOf(page)?.querySelectorAll("button, input, select, a")).toHaveLength(0);
+    expect(opsOf(host)).toEqual(["hostCapabilitiesGet"]);
+  });
+
+  it("is brought up to date by Verify, whose caption says it probes the desktop too and prompts for nothing", async () => {
+    let granted = false;
+    const host = capabilitiesHost({ settings: { computerUse: "consensflow" }, computer: MAC_DENIED });
+    const request = host.bridge.request;
+    // The person grants Accessibility in System Settings; the next probe finds it.
+    host.bridge.request = async (req) => {
+      const answer = await request(req);
+      return granted && answer.kind === "hostCapabilities" ? { ...answer, view: { ...answer.view, computerRuntime: MAC_READY } } : answer;
+    };
+    const page = await openCapabilities(host);
+    expect(pillsOf(desktopFact(page, "Desktop engine"))).toEqual([["Unavailable", "warn"]]);
+    expect(page.querySelector(".capability-verified > span")?.textContent).toBe(
+      "Verify checks disposable browser automation, desktop readiness and harness launch surfaces. Local probes only — no model calls, no tab inspection, no OS prompts.",
+    );
+    granted = true;
+    await press(button(page, "Verify"));
+    expect(pillsOf(desktopFact(page, "Desktop engine"))).toEqual([["Ready", "ok"]]);
+    expect(desktopOf(page)?.querySelector(".capability-prerequisite")).toBeNull();
+  });
+});
+
 describe("the preview's made-up host", () => {
   it("keeps the choices it is given, installs its browser runtime when asked, and names the browser signed-in sessions run in", async () => {
     vi.useFakeTimers();
@@ -1141,6 +1412,32 @@ describe("the preview's made-up host", () => {
     const browser = await link.request({ op: "browserAuthStatus" });
     expect(browser).toMatchObject({ kind: "browserAuth", session: { state: "idle", persistentBrowserKind: "vendorSigned", persistentBrowserLabel: "Google Chrome", persistentBrowserNotice: VENDOR_NOTICE } });
   });
+
+  it("tells what a probe found of its desktop: a Mac at its screen, Accessibility granted and Screen Recording not", async () => {
+    const link = fixtureLink();
+    const answer = await link.request({ op: "hostCapabilitiesGet" });
+    expect(answer).toMatchObject({
+      kind: "hostCapabilities",
+      view: { computerRuntime: { sessionClass: "macos-aqua", engineAvailable: true, semanticSupported: true, accessibilityGranted: true, screenRecordingGranted: false, relaunchRequired: false } },
+    });
+    const page = await mount(<CapabilitiesSection bridge={link} supported hostLabel="Local" />);
+    expect(pillsOf(desktopFact(page, "Desktop engine"))).toEqual([["Ready", "ok"]]);
+    expect(desktopOf(page)?.textContent).toContain("Semantic Accessibility control works without Screen Recording.");
+  });
+
+  it("tells whoever opened Settings of the capabilities as the host answers them, and asks the host nothing more for it", async () => {
+    const host = capabilitiesHost();
+    const told: Array<[computerUse: string, revision: number]> = [];
+    const page = await openCapabilities(host, { onCapabilitiesView: (view) => told.push([view.settings.computerUse, view.settings.revision]) });
+    // As read when the section was first shown, then as the host answered the save.
+    expect(told).toEqual([["native", 0]]);
+    await press(option(page, "computerUse", "consensflow"));
+    expect(told).toEqual([
+      ["native", 0],
+      ["consensflow", 1],
+    ]);
+    expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet"]);
+  });
 });
 
 describe("CapabilitiesSection, by itself", () => {
@@ -1151,6 +1448,24 @@ describe("CapabilitiesSection, by itself", () => {
     // No way to the machine's settings was given: none is offered.
     expect(page.querySelector("button")).toBeNull();
     expect(host.sent).toEqual([]);
+  });
+
+  it("tells whoever drew it of the capabilities each time the host answers with them", async () => {
+    const host = capabilitiesHost({ computer: MAC_READY });
+    const told: Array<[computerUse: string, revision: number, desktop: boolean]> = [];
+    const page = await mount(
+      <CapabilitiesSection bridge={host.bridge} supported hostLabel="Local" onCapabilitiesView={(view) => told.push([view.settings.computerUse, view.settings.revision, view.computerRuntime !== undefined])} />,
+    );
+    // Read, saved, verified: each as the host then holds it.
+    expect(told).toEqual([["native", 0, true]]);
+    await press(option(page, "computerUse", "consensflow"));
+    expect(told.at(-1)).toEqual(["consensflow", 1, true]);
+    await press(button(page, "Verify"));
+    expect(told).toHaveLength(3);
+    // Not of a save the host refused: it holds what it held.
+    host.refuseNext("hostCapabilitiesSet", "the settings file is read-only");
+    await press(option(page, "computerUse", "native"));
+    expect(told).toHaveLength(3);
   });
 
   it("tells whoever drew it of each save: sent, refused, or over", async () => {

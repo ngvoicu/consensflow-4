@@ -50,11 +50,19 @@ impl Scene {
         let dir = scratch.join(tmp.path().file_name().unwrap()).join("fixture");
         let path = dir.join("host");
         let host_env = Arc::new(cf_base::env::Env::default());
+        let identity = Arc::new(HostIdentity::load(None, &host_env));
+        let desktop = Arc::clone(team.rt.desktop());
+        desktop.seed_identity(&identity.host_id, &identity.boot_id, &identity.hostname);
+        let lock_env = cf_base::env::Env::from_pairs([(
+            crate::desktop::session_lock::DESKTOP_LOCK_PATH_ENV,
+            dir.join("desktop.lock").to_string_lossy().as_ref(),
+        )]);
+        desktop.seed_host_env(&lock_env);
         let ctx = Arc::new(ClientContext {
-            identity: Arc::new(HostIdentity::load(None, &host_env)),
+            identity,
             host_env,
             panes: Arc::new(PaneRegistry::new()),
-            desktop: Arc::clone(team.rt.desktop()),
+            desktop,
             browser: Arc::clone(team.rt.browser()),
             board: Some(team.rt.clone()),
             shutdown_tx: watch::channel(false).0,
@@ -690,10 +698,12 @@ async fn global_events_restricted_to_verified_person_sessions() {
     let trigger_events = |ctx: &Arc<ClientContext>, desktop: &Arc<DesktopService>, label: &str| {
         let desktop = Arc::clone(desktop);
         let board = ctx.board.clone().unwrap();
+        let host_id = ctx.identity.host_id.clone();
+        let boot_id = ctx.identity.boot_id.clone();
         let label = label.to_owned();
         async move {
-            let _ = desktop.controller().supervise_arm(999, None, None, Some(5_000)).unwrap();
-            let _ = desktop.controller().force_stop(None, None).unwrap();
+            let _ = desktop.controller().supervise_arm(999, Some(&host_id), Some(&boot_id), Some(5_000)).unwrap();
+            let _ = desktop.controller().force_stop(Some(&host_id), Some(&boot_id)).unwrap();
             board
                 .handle(
                     None,

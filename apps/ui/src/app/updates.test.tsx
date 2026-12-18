@@ -1069,7 +1069,7 @@ describe("Restart local host", () => {
         appVersion="4.0.0-alpha.7"
         hasActiveAgents={false}
         onUpdated={spies.onUpdated}
-        onRemoved={() => undefined}
+        onRemove={async () => undefined}
         onClose={() => undefined}
         onPauseReconnect={spies.onPauseReconnect}
         onResumeReconnect={spies.onResumeReconnect}

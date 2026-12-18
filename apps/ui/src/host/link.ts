@@ -58,7 +58,8 @@ type FromHost =
 /** The part of the shell's interface the link uses: handed in, so a test can stand in. */
 export interface ShellCalls {
   connect(onMessage: (message: FromHost) => void): Promise<HostResponse>;
-  request(request: HostRequest): Promise<HostResponse>;
+  /** `expectedConnectionGen`: the connection of the shell's the request is for, where it is for one only. */
+  request(request: HostRequest, expectedConnectionGen?: number): Promise<HostResponse>;
 }
 
 const BACKOFF_STEPS_MS = [500, 1000, 2000, 5000, 15_000] as const;
@@ -455,7 +456,7 @@ export class ShellLink implements Link {
     return () => this.eventListeners.delete(listener);
   }
 
-  request(request: HostRequest): Promise<HostResponse> {
+  request(request: HostRequest, expectedConnectionGen?: number): Promise<HostResponse> {
     const isNonReplayableBoard = request.op === "board" && NON_REPLAYABLE_BOARD_CALLS.has(request.call.call);
     const outgoing: HostRequest =
       request.op === "board" && !request.op_id && DURABLE_BOARD_MUTATIONS.has(request.call.call)
@@ -472,9 +473,9 @@ export class ShellLink implements Link {
       }
     }
     if (outgoing.op !== "board" || !outgoing.op_id || isNonReplayableBoard) {
-      return this.shell.request(outgoing);
+      return this.shell.request(outgoing, expectedConnectionGen);
     }
-    return this.requestKeyed(outgoing);
+    return this.requestKeyed(outgoing, expectedConnectionGen);
   }
 
   private hostCan(capability: string): boolean {
@@ -495,7 +496,7 @@ export class ShellLink implements Link {
    * reconnects to the same host if it still supports the change. A request answered by the host,
    * even with an error, is never sent again.
    */
-  private async requestKeyed(outgoing: HostRequest): Promise<HostResponse> {
+  private async requestKeyed(outgoing: HostRequest, expectedConnectionGen?: number): Promise<HostResponse> {
     if (outgoing.op === "board") {
       const missing = this.missingNeed(outgoing.call);
       if (missing) {
@@ -506,7 +507,7 @@ export class ShellLink implements Link {
     const hostIdBefore = this.hostId;
     const strictHostId = outgoing.op === "board" && requiresStrictHostId(outgoing.call);
     try {
-      return await this.shell.request(outgoing);
+      return await this.shell.request(outgoing, expectedConnectionGen);
     } catch (error) {
       if (this.disposed || this.reconnectPaused || !isTransportDrop(error)) {
         throw error;
@@ -519,7 +520,7 @@ export class ShellLink implements Link {
           throw new Error(missing.refusedAgain);
         }
       }
-      return this.shell.request(outgoing);
+      return this.shell.request(outgoing, expectedConnectionGen);
     }
   }
 

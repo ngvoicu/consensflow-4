@@ -1262,6 +1262,9 @@ struct TerminalSlot {
     /// is made until the pane is in `live` (which then holds it), or the start failed: no cleanup
     /// deletes it meanwhile ([`BoardRuntime::remove_launch_dir_if_unused`]).
     launching_dir: Option<PathBuf>,
+    /// Monotonic turn counter for this terminal slot, incremented on each newly begun turn so
+    /// human Stop can block same-turn desktop reentry without blocking subsequent turns (`BCU-09`).
+    desktop_turn_seq: u64,
 }
 
 /// A coordinator attention note, and the harness and model of the terminal it was about: a turn
@@ -1679,6 +1682,7 @@ impl BoardRuntime {
         };
         let runtime = Arc::new(runtime);
         runtime.browser.seed_host_env(&runtime.cfg.env);
+        runtime.desktop.seed_host_env(&runtime.cfg.env);
         let browser_reconcile_dir = runtime.cfg.env.path("CF4_BROWSER_ROOT").unwrap_or_else(|| runtime.cf_home());
         let _ = runtime.browser.reconcile_orphans(&browser_reconcile_dir);
         // A Switch that waited for a turn to end, kept across the host that ended: no terminal
@@ -1789,6 +1793,7 @@ impl BoardRuntime {
                 }
             }
             self.held_joins_paused(project_id);
+            let _ = self.desktop.fence_project(project_id, "project paused");
         } else {
             all.remove(&project_id);
         }
@@ -1810,6 +1815,13 @@ impl BoardRuntime {
         let updated = self.board.ledger().host_capabilities_set(browser_use, computer_use)?;
         if before.as_ref() != Some(&updated) {
             self.verified_capabilities_bump_and_set(None);
+            if before.as_ref().map(|b| b.computer_use) != Some(updated.computer_use)
+                && updated.computer_use != cf_proto::CapabilityMode::ConsensFlow
+            {
+                let _ = self
+                    .desktop
+                    .revoke_capability_change_sync(Some(&self.rt), "host computer_use switched away from ConsensFlow");
+            }
         }
         Ok(updated)
     }
@@ -2017,6 +2029,392 @@ impl BoardRuntime {
         self.launched_capabilities.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_launched_computer_for_test(
+        &self,
+        member_id: i64,
+        task_id: Option<i64>,
+        effective: cf_proto::HarnessEffectiveIntegration,
+    ) {
+        let key = PaneKey { member: member_id, task: task_id };
+        if let Some(entry) =
+            self.launched_capabilities.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(&key)
+        {
+            entry.effective_computer = effective;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_desktop_turn_for_test(&self, member_id: i64, task_id: Option<i64>) {
+        let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = PaneKey { member: member_id, task: task_id };
+        if let Some(slot) = self.slots().get_mut(&key) {
+            slot.desktop_turn_seq = slot.desktop_turn_seq.wrapping_add(1);
+            if let Some(live) = slot.live.as_mut() {
+                live.telling.status(self.uptime_ms().as_u64(), Some(ProgramState::Working));
+            }
+        }
+    }
+
+    /// Sets the member's live turn state (`Working` vs `Idle`) in integration tests while
+    /// preserving the exact same `desktop_turn_seq` and turn-end fencing semantics as `watchers.rs`.
+    #[cfg(test)]
+    pub(crate) fn set_desktop_in_turn_for_test(&self, member_id: i64, task_id: Option<i64>, in_turn: bool) {
+        let rev = {
+            let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let key = PaneKey { member: member_id, task: task_id };
+            let ended = if let Some(slot) = self.slots().get_mut(&key) {
+                if let Some(live) = slot.live.as_mut() {
+                    let was_in_turn = live.telling.in_turn();
+                    let next = if in_turn { ProgramState::Working } else { ProgramState::Idle };
+                    let _ = live.telling.status(self.uptime_ms().as_u64(), Some(next));
+                    if live.telling.in_turn() && !was_in_turn {
+                        slot.desktop_turn_seq = slot.desktop_turn_seq.wrapping_add(1);
+                    }
+                    was_in_turn && !live.telling.in_turn()
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            ended.then(|| self.desktop.fence_member(member_id, task_id, "turn ended"))
+        };
+        if let Some(rev) = rev {
+            let _ = rev.wait_sync(Some(&self.rt));
+        }
+    }
+
+    /// Returns the OS process ID of `(member_id, task_id)`'s live registered pane root for tests.
+    #[cfg(test)]
+    pub(crate) fn live_pane_pid_for_test(&self, member_id: i64, task_id: Option<i64>) -> Option<u32> {
+        let key = PaneKey { member: member_id, task: task_id };
+        let pane_id = self.slots().get(&key).and_then(|s| s.live.as_ref()).map(|l| l.pane_id.clone())?;
+        self.pane_program(&pane_id).map(|root| root.pid)
+    }
+
+    pub(crate) fn rt_handle(&self) -> &tokio::runtime::Handle {
+        &self.rt
+    }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn is_project_paused(&self, project_id: i64) -> bool {
+        self.is_paused(project_id)
+    }
+
+    pub(crate) fn is_project_archived(&self, project_id: i64) -> bool {
+        self.is_archived(project_id)
+    }
+
+    pub(crate) fn ledger_member(&self, member_id: i64) -> Result<Option<Member>, BoardError> {
+        Ok(self.board.ledger().member(member_id)?)
+    }
+
+    pub(crate) fn member_holds_open_task(
+        &self,
+        member_id: i64,
+        project_id: i64,
+        task_id: i64,
+    ) -> Result<bool, BoardError> {
+        Ok(self.board.ledger().open_tasks_of(member_id)?.iter().any(|t| t.id == task_id && t.project_id == project_id))
+    }
+
+    pub(crate) fn lookup_run_grant(&self, token: &str) -> Result<Option<cf_ledger::RunGrant>, BoardError> {
+        Ok(self.board.ledger().run_grant_lookup(token)?)
+    }
+
+    /// Resolves caller, blind-task gate, project, and incarnation under a brief `self.turn` lock
+    /// for an incoming local desktop call (`[BCU-09]`, Blocker #1).
+    pub(crate) fn resolve_desktop_call_init(
+        &self,
+        pass: &str,
+        project: Option<&str>,
+        call: &BoardCall,
+    ) -> Result<crate::desktop::board_bridge::DesktopCallInit, BoardError> {
+        let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.is_closing() {
+            return Err(BoardError::Refused("host is shutting down: desktop call refused".to_owned()));
+        }
+        if !pass.starts_with(GRANT_PREFIX) {
+            return Err(BoardError::NotAllowed("a team member calls with its terminal's pass".to_owned()));
+        }
+        let (caller, validated_run_gen) = self.board.caller_with_run_gen(Some(pass))?;
+        // Persisted `--blind` gate MUST run before any project/task/lease lookup.
+        let _ = self.authorize_blind_call(&caller, call)?;
+        let member = match &caller {
+            Caller::Person => {
+                return Err(BoardError::NotAllowed(
+                    "desktop tool calls require an authenticated local team member terminal; use desktop control status/stop instead"
+                        .to_owned(),
+                ));
+            }
+            Caller::Member(member) => {
+                if member.role.is_counsel() {
+                    return Err(BoardError::NotAllowed(
+                        "Counsel is read-only and cannot invoke desktop tools".to_owned(),
+                    ));
+                }
+                member
+            }
+        };
+        let Some(grant_run_gen) = validated_run_gen else {
+            return Err(BoardError::NotAllowed(
+                "a team member must invoke desktop tools with a live terminal run grant".to_owned(),
+            ));
+        };
+        let in_project = self.project_for(&caller, project)?;
+        if in_project.archived {
+            return Err(BoardError::Refused(
+                "this project is archived: desktop tools cannot run on an archived project".to_owned(),
+            ));
+        }
+        let Some(project_incarnation) = self.lookup_live_project_incarnation(&in_project) else {
+            return Err(BoardError::NotFound(format!("unknown project {:?}", in_project.slug)));
+        };
+        Ok(crate::desktop::board_bridge::DesktopCallInit {
+            project_id: in_project.id,
+            project_slug: in_project.slug,
+            project_incarnation,
+            member_id: member.id,
+            member_name: member.name.clone(),
+            task_db_id: member.scope,
+            grant_run_gen,
+        })
+    }
+
+    /// Captures the live pane root and all sibling pane roots for a desktop caller while holding
+    /// `self.turn`, WITHOUT touching MCP link state or firing `Bound`/`Fault` transitions.
+    #[allow(clippy::too_many_arguments)]
+    fn snapshot_desktop_peer_roots(
+        &self,
+        member_id: i64,
+        task_id: Option<i64>,
+        grant_run_gen: i64,
+        grant_token: &str,
+        member_name: &str,
+        pinned_pane_id: Option<&str>,
+        expected_turn_epoch: Option<u64>,
+    ) -> Result<(String, cf_process::tree::Root, Vec<cf_process::tree::Root>), BoardError> {
+        if self.is_closing() {
+            return Err(BoardError::Refused("host is shutting down: desktop call refused".to_owned()));
+        }
+        let key = PaneKey { member: member_id, task: task_id };
+        let pane_id = {
+            let slots = self.slots();
+            let Some(slot) = slots.get(&key) else {
+                return Err(BoardError::Refused(format!("{member_name}'s terminal is gone: desktop call refused")));
+            };
+            let Some(live) = slot.live.as_ref() else {
+                return Err(BoardError::Refused(format!("{member_name}'s terminal is gone: desktop call refused")));
+            };
+            if let Some(pinned) = pinned_pane_id {
+                if live.pane_id != pinned {
+                    return Err(BoardError::Refused(format!(
+                        "{member_name}'s terminal pane changed: desktop call refused"
+                    )));
+                }
+            }
+            if live.grant != grant_token || live.run_gen().is_some_and(|live_gen| live_gen != grant_run_gen) {
+                return Err(BoardError::Refused(format!(
+                    "{member_name}'s previous terminal run is gone: desktop call refused"
+                )));
+            }
+            if !live.telling.in_turn() {
+                return Err(BoardError::Refused(format!(
+                    "@{member_name} is not in an active turn: desktop call refused"
+                )));
+            }
+            if let Some(expected_epoch) = expected_turn_epoch {
+                if slot.desktop_turn_seq != expected_epoch {
+                    return Err(BoardError::Refused(format!(
+                        "@{member_name}'s turn ended before desktop call dispatched: desktop call refused"
+                    )));
+                }
+            }
+            live.pane_id.clone()
+        };
+        if !self.panes.get(&pane_id).is_some_and(|pane| pane.snapshot().alive) {
+            return Err(BoardError::Refused(format!("{member_name}'s terminal is gone: desktop call refused")));
+        }
+        let programs = self.programs();
+        let Some(target_root) = programs.known.iter().find(|p| p.pane_id == pane_id).map(|p| p.program.clone()) else {
+            return Err(BoardError::NotAllowed(format!(
+                "peer ancestry for @{member_name}'s terminal could not be verified: desktop call refused"
+            )));
+        };
+        let other_roots = programs.known.iter().filter(|p| p.pane_id != pane_id).map(|p| p.program.clone()).collect();
+        Ok((pane_id, target_root, other_roots))
+    }
+
+    /// Verifies BOTH OS peer-ancestry (reusing the exact same two-phase lock-free process walk as
+    /// `board/member_link/verify.rs:142-172` WITHOUT firing MCP link `Bound`/`Fault` transitions!)
+    /// AND every live-turn / grant / project / capability precondition atomically serialized
+    /// against `BoardRuntime` transitions under a brief `self.turn` lock (`[BCU-09]`, Blocker #1).
+    ///
+    /// NEVER holds `self.turn` during the OS process walk, queue waits, or adapter execution!
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_desktop_peer_and_live_turn(
+        &self,
+        project_id: i64,
+        project_slug: &str,
+        project_incarnation: u64,
+        member_id: i64,
+        member_name: &str,
+        task_id: Option<i64>,
+        grant_run_gen: i64,
+        grant_token: &str,
+        peer_pid: u32,
+        pinned_pane_id: Option<&str>,
+        expected_turn_epoch: Option<u64>,
+    ) -> Result<crate::desktop::board_bridge::DesktopLiveAuth, BoardError> {
+        // Phase 1: brief `self.turn` snapshot of target pane root + sibling roots.
+        let (target_pane_id, target_root, other_roots) = {
+            let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.snapshot_desktop_peer_roots(
+                member_id,
+                task_id,
+                grant_run_gen,
+                grant_token,
+                member_name,
+                pinned_pane_id,
+                expected_turn_epoch,
+            )?
+        };
+
+        // Phase 2: lock-free OS process-tree ancestry proof (mirrors `member_link/verify.rs:155-164`).
+        // A failed OS walk (`None`) is NEVER treated as a positive or negative match.
+        if cf_process::tree::is_under(peer_pid, std::slice::from_ref(&target_root)) != Some(true) {
+            return Err(BoardError::NotAllowed(format!(
+                "peer process {peer_pid} is not inside @{member_name}'s live terminal pane: desktop call refused"
+            )));
+        }
+        if !other_roots.is_empty() && cf_process::tree::is_under(peer_pid, &other_roots) != Some(false) {
+            return Err(BoardError::NotAllowed(format!(
+                "peer process {peer_pid} ancestry is ambiguous across member terminals: desktop call refused"
+            )));
+        }
+
+        // Phase 3: re-acquire `self.turn` briefly for the pure read-only revalidation snapshot
+        // so concurrent turn-end/stop/revoke/pane-swap transitions cannot race past dispatch!
+        let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.is_closing() {
+            return Err(BoardError::Refused("host is shutting down: desktop call refused".to_owned()));
+        }
+        if !self.is_project_incarnation_live(project_id, project_incarnation) {
+            return Err(BoardError::NotFound(format!("unknown project {project_slug:?}")));
+        }
+        if self.is_project_paused(project_id) {
+            return Err(BoardError::Refused(format!(
+                "project {project_slug:?} is closed or paused: desktop call refused"
+            )));
+        }
+        if self.is_project_archived(project_id) {
+            return Err(BoardError::Refused(
+                "this project is archived: desktop tools cannot run on an archived project".to_owned(),
+            ));
+        }
+
+        let Some(live_member) = self.ledger_member(member_id)? else {
+            return Err(BoardError::NotFound(format!("unknown team member @{member_name}")));
+        };
+        if live_member.left || live_member.stopped || live_member.project_id != project_id {
+            return Err(BoardError::Refused(format!("@{member_name} is stopped or removed: desktop call refused")));
+        }
+        if live_member.role.is_counsel() {
+            return Err(BoardError::NotAllowed("Counsel is read-only and cannot invoke desktop tools".to_owned()));
+        }
+        if let Some(tid) = task_id {
+            if !self.member_holds_open_task(member_id, project_id, tid)? {
+                return Err(BoardError::Refused(format!(
+                    "@{member_name} no longer holds task {}: desktop call refused",
+                    cf_proto::board::task_label(tid)
+                )));
+            }
+        }
+
+        let Some(grant) = self.lookup_run_grant(grant_token)? else {
+            return Err(BoardError::Refused(format!("@{member_name}'s run grant is gone: desktop call refused")));
+        };
+        if grant.revoked_at_ms.is_some()
+            || grant.run_gen != grant_run_gen
+            || grant.member_id != member_id
+            || grant.task_id != task_id
+        {
+            return Err(BoardError::Refused(format!(
+                "@{member_name}'s run grant was revoked or superseded: desktop call refused"
+            )));
+        }
+
+        if self.host_capabilities_get()?.computer_use != cf_proto::CapabilityMode::ConsensFlow {
+            return Err(BoardError::Refused(
+                "host Computer Use is not set to ConsensFlow: desktop call refused".to_owned(),
+            ));
+        }
+        match self.caller_effective_computer_with_run(member_id, task_id) {
+            Some((cf_proto::HarnessEffectiveIntegration::ConsensFlow, live_gen)) if live_gen == grant_run_gen => {}
+            Some((_, live_gen)) if live_gen != grant_run_gen => {
+                return Err(BoardError::Refused(format!(
+                    "{member_name}'s previous terminal run is gone: desktop call refused"
+                )));
+            }
+            _ => {
+                return Err(BoardError::Refused(
+                    "ConsensFlow Computer Use is not enabled for this terminal session".to_owned(),
+                ));
+            }
+        }
+
+        let key = PaneKey { member: member_id, task: task_id };
+        let turn_epoch = {
+            let slots = self.slots();
+            let Some(slot) = slots.get(&key) else {
+                return Err(BoardError::Refused(format!("{member_name}'s terminal is gone: desktop call refused")));
+            };
+            let Some(live) = slot.live.as_ref() else {
+                return Err(BoardError::Refused(format!("{member_name}'s terminal is gone: desktop call refused")));
+            };
+            if live.pane_id != target_pane_id || pinned_pane_id.is_some_and(|p| live.pane_id != p) {
+                return Err(BoardError::Refused(format!(
+                    "{member_name}'s terminal pane changed: desktop call refused"
+                )));
+            }
+            if live.grant != grant_token || live.run_gen().is_some_and(|live_gen| live_gen != grant_run_gen) {
+                return Err(BoardError::Refused(format!(
+                    "{member_name}'s previous terminal run is gone: desktop call refused"
+                )));
+            }
+            if !live.telling.in_turn() {
+                return Err(BoardError::Refused(format!(
+                    "@{member_name} is not in an active turn: desktop call refused"
+                )));
+            }
+            let epoch = slot.desktop_turn_seq;
+            if let Some(expected_epoch) = expected_turn_epoch {
+                if epoch != expected_epoch {
+                    return Err(BoardError::Refused(format!(
+                        "@{member_name}'s turn ended before desktop call dispatched: desktop call refused"
+                    )));
+                }
+            }
+            epoch
+        };
+
+        if !self.panes.get(&target_pane_id).is_some_and(|pane| pane.snapshot().alive) {
+            return Err(BoardError::Refused(format!("{member_name}'s terminal is gone: desktop call refused")));
+        }
+        // Re-verify the exact OS root hasn't changed since Phase 2 (mirrors `member_link/verify.rs:169-172`).
+        if self.pane_program(&target_pane_id).as_ref() != Some(&target_root) {
+            return Err(BoardError::NotAllowed(format!(
+                "peer ancestry for @{member_name}'s terminal changed during verification: desktop call refused"
+            )));
+        }
+
+        Ok(crate::desktop::board_bridge::DesktopLiveAuth { pane_id: target_pane_id, turn_epoch })
+    }
+
     /// What a restart of this host would cut, across all its projects (`UPD-17`). Every live
     /// member terminal (its pane still alive) that is in a turn, running its harness's own
     /// command, or not yet at rest ([`Telling::at_rest`]) is a blocker; `active_turns` counts
@@ -2086,6 +2484,8 @@ impl BoardRuntime {
     /// of them live now is kept, for [`BoardRuntime::closed`].
     pub fn closing(&self) {
         self.closing.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Drain desktop admissions and active desktop workers BEFORE panes are killed (`BCU-09`).
+        let _ = self.desktop.shutdown_drain_sync(Some(&self.rt));
         // A run a waiting manual move is bound to: pinned before every terminal is ended, and its
         // end proven by [`BoardRuntime::closed`]; the next host makes the move on it (`QM-05`).
         drop({
@@ -2108,6 +2508,7 @@ impl BoardRuntime {
         for (member_id, terminal) in lived {
             warn_err("member_processes_closed", self.board.ledger().member_processes_closed(member_id, terminal));
         }
+        let _ = self.desktop.shutdown_drain_sync(Some(&self.rt));
         let _ = self.browser.stop_all_sessions();
     }
 

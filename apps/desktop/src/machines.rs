@@ -145,7 +145,9 @@ pub fn release_public_keys(env: &Env) -> Result<Option<Vec<Vec<u8>>>, String> {
         .map_err(|e| format!("invalid embedded release public keys: {e}"))
 }
 
-/// Records the latest `Hello` metadata for a saved remote machine in `machines.json`.
+/// Records the latest `Hello` metadata for a saved remote machine in `machines.json`. A saved
+/// host identity is pinned: a `Hello` from another host records nothing, so the next connection
+/// refuses it until the person reviews the machine (`BCU-09`).
 pub fn record_machine_seen(cf_home: &Path, machine_id: &str, hello: &HostHelloInfo) {
     let Ok(mut reg) = MachineRegistry::load(cf_home) else {
         return;
@@ -153,8 +155,11 @@ pub fn record_machine_seen(cf_home: &Path, machine_id: &str, hello: &HostHelloIn
     let Some(profile) = reg.find_mut(machine_id) else {
         return;
     };
-    if !hello.host_id.is_empty() {
-        profile.last_host_id = Some(hello.host_id.clone());
+    match profile.last_host_id.as_deref().filter(|pinned| !pinned.is_empty()) {
+        Some(pinned) if pinned != hello.host_id => return,
+        Some(_) => {}
+        None if hello.host_id.is_empty() => {}
+        None => profile.last_host_id = Some(hello.host_id.clone()),
     }
     if !hello.os.is_empty() {
         profile.last_os = Some(hello.os.clone());

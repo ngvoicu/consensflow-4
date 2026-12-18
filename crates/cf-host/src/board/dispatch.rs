@@ -271,6 +271,9 @@ struct Changes {
     /// A project whose change is announced only once it is committed with its receipt: a
     /// question dismissed, a Counsel's draft revised.
     touched_after_commit: Option<Project>,
+    /// Desktop revocations fenced under `self.turn` whose worker exit confirmation runs off-turn
+    /// (`BCU-09`).
+    desktop_revocations: Vec<crate::lease::DesktopRevocation>,
 }
 
 pub(super) struct InboxRead {
@@ -404,7 +407,11 @@ impl BoardRuntime {
     /// receipt replay across CLI, MCP, remote transport, and raw `HostRequest::Board` frames.
     /// Exhaustively classifies every [`BoardCall`] variant so new calls fail to compile until
     /// explicitly reviewed for blind-task isolation.
-    fn authorize_blind_call(&self, caller: &Caller, call: &BoardCall) -> Result<Option<cf_ledger::Task>, BoardError> {
+    pub(super) fn authorize_blind_call(
+        &self,
+        caller: &Caller,
+        call: &BoardCall,
+    ) -> Result<Option<cf_ledger::Task>, BoardError> {
         let Some(own_blind) = self.board.blind_caller_task(caller)? else {
             return Ok(None);
         };
@@ -917,6 +924,12 @@ impl BoardRuntime {
         let is_desktop_call =
             matches!(call, BoardCall::DesktopRun { .. } | BoardCall::DesktopStatus | BoardCall::DesktopDone);
         if is_desktop_call {
+            if bound.is_some() {
+                return Err(BoardError::NotAllowed(
+                    "desktop tools are isolated from the member MCP connection; use the local cf4 desktop CLI"
+                        .to_owned(),
+                ));
+            }
             if matches!(&caller, Caller::Member(member) if member.role.is_counsel()) {
                 return Err(BoardError::NotAllowed("Counsel is read-only and cannot invoke desktop tools".to_owned()));
             }
@@ -940,7 +953,7 @@ impl BoardRuntime {
                     "this project is archived: desktop tools cannot run on an archived project".to_owned(),
                 ));
             }
-            let reply = self.handle_desktop(&caller, validated_run_gen, &in_project, call)?;
+            let reply = self.handle_desktop(&caller, pass, validated_run_gen, None, &in_project, call)?;
             return Ok((caller, reply));
         }
         let looks = only_looks(&call);
@@ -1568,6 +1581,22 @@ impl BoardRuntime {
                     .off_turn(&mut _turn, || recheck.runs.iter().map(|(_, run)| self.end_protected_run(run)).collect());
                 self.finish_unconfirmed_protected_rechecks(&recheck, &gone, result.as_mut().ok());
             }
+            let desktop_revs = std::mem::take(&mut changes.desktop_revocations);
+            if !desktop_revs.is_empty() {
+                let desktop_gone = self.off_turn(&mut _turn, || {
+                    desktop_revs.into_iter().fold(true, |acc, rev| acc & rev.wait_sync(Some(&self.rt)))
+                });
+                if !desktop_gone {
+                    if let Ok(
+                        BoardReply::MemberStopped { all_ended, .. }
+                        | BoardReply::ProjectClosed { all_ended, .. }
+                        | BoardReply::ProjectRemoved { all_ended, .. },
+                    ) = result.as_mut()
+                    {
+                        *all_ended = false;
+                    }
+                }
+            }
             if let Some((member, run)) = changes.seat_retry.take() {
                 // Its outcome is the reply: a failed or unconfirmed stop starts nothing.
                 let key = PaneKey { member: run.member_id, task: run.task_id };
@@ -1723,7 +1752,11 @@ impl BoardRuntime {
                 "revoke_slot_grants_reprobe",
                 self.board.ledger().run_grant_revoke_for(key.member, key.task, self.board.now()),
             );
-            let gone = self.off_turn(turn, || self.end_taken_pane(key, None) && self.start_blocked(key).is_none());
+            let gone = self.off_turn(turn, || {
+                self.end_taken_pane(key, None)
+                    && self.desktop.revoke_member_sync(Some(&self.rt), key.member, key.task, "reprobe leftovers")
+                    && self.start_blocked(key).is_none()
+            });
             if gone {
                 clear_confirmed_slot(key);
             }
@@ -1811,17 +1844,18 @@ impl BoardRuntime {
         project: &Project,
         cancelled: &cf_ledger::Task,
         pre_conv: Option<Arc<said::Pending>>,
-    ) -> Result<(), BoardError> {
+    ) -> Result<Option<crate::lease::DesktopRevocation>, BoardError> {
         let board = &self.board;
         let Some(assignee_id) = cancelled.assignee else {
-            return Ok(());
+            return Ok(None);
         };
         let is_coordinator =
             board.ledger().member(assignee_id)?.is_some_and(|member| member.standing() && member.role.coordinates());
         if is_coordinator {
-            return Ok(());
+            return Ok(None);
         }
         let now = board.now();
+        let desktop_rev = self.desktop.fence_member(assignee_id, Some(cancelled.id), "task cancelled");
         warn_err("revoke_grant_cancel", board.ledger().run_grant_revoke_for(assignee_id, Some(cancelled.id), now));
         let key = PaneKey { member: assignee_id, task: Some(cancelled.id) };
         let member = board.ledger().member(assignee_id).ok().flatten();
@@ -1854,7 +1888,7 @@ impl BoardRuntime {
         } else if let Some(dir) = cleanup {
             self.remove_launch_dir_if_unused(&dir);
         }
-        Ok(())
+        Ok(Some(desktop_rev))
     }
 
     pub(super) fn task_id(text: &str) -> Result<i64, BoardError> {
@@ -1960,6 +1994,7 @@ impl BoardRuntime {
                 Board::may_resume_or_close(caller, "remove a project")?;
                 // Pause first so the delivery loop starts nothing while terminals are being ended.
                 self.set_paused(project.id, true);
+                changes.desktop_revocations.push(self.desktop.fence_project(project.id, "project removed"));
                 let now = self.board.now();
                 let (mut ended, mut all_ended) = (Vec::new(), true);
                 let members = board.ledger().members(project.id)?;
@@ -2520,6 +2555,7 @@ impl BoardRuntime {
                 // What its terminals left on the screen goes with it, and all grants are revoked.
                 let now = self.board.now();
                 for gone in std::iter::once(&removal.member).chain(backup.as_ref()) {
+                    changes.desktop_revocations.push(self.desktop.fence_member(gone.id, None, "member removed"));
                     self.pin_bound_ends(&mut changes.bound, gone.id);
                     warn_err("revoke_member_grants", board.ledger().run_grant_revoke_all_for_member(gone.id, now));
                     self.end_panes_of(gone.id);
@@ -2566,6 +2602,7 @@ impl BoardRuntime {
                 self.held_joins_stopped(member.id);
                 // A run a waiting manual move is bound to is that move's stop (`QM-05`).
                 self.pin_bound_ends(&mut changes.bound, member.id);
+                changes.desktop_revocations.push(self.desktop.fence_member(member.id, None, "member stopped"));
                 warn_err(
                     "revoke_member_grants_stop",
                     board.ledger().run_grant_revoke_all_for_member(member.id, self.board.now()),
@@ -2641,6 +2678,7 @@ impl BoardRuntime {
                 // Paused first: nothing is started again for what is unread while its
                 // terminals are being ended.
                 self.set_paused(project.id, true);
+                changes.desktop_revocations.push(self.desktop.fence_project(project.id, "project closed"));
                 let now = self.board.now();
                 let (mut ended, mut all_ended) = (Vec::new(), true);
                 let mut recheck_runs = Vec::new();
@@ -3035,7 +3073,19 @@ impl BoardRuntime {
                 shown(found)
             }
             BoardCall::TaskAccept { task_id, outcome } => {
-                self.accept_with_outcome(caller, project, Self::task_id(&task_id)?, outcome)
+                let tid = Self::task_id(&task_id)?;
+                let assignee = board.ledger().task(tid)?.and_then(|t| t.assignee);
+                let reply = self.accept_with_outcome(caller, project, tid, outcome)?;
+                if let Some(assignee_id) = assignee {
+                    if board.ledger().member(assignee_id)?.is_some_and(|m| !m.standing()) {
+                        changes.desktop_revocations.push(self.desktop.fence_member(
+                            assignee_id,
+                            Some(tid),
+                            "task accepted",
+                        ));
+                    }
+                }
+                Ok(reply)
             }
             BoardCall::TaskRework { task_id, note } => {
                 task(board.rework(caller, project, Self::task_id(&task_id)?, &note)?)
@@ -3069,7 +3119,9 @@ impl BoardRuntime {
                 }
                 let (cancelled, cascaded) = board.task_cancel(caller, project, id, reason.as_deref())?;
                 for one in (!already_cancelled).then_some(&cancelled).into_iter().chain(&cascaded) {
-                    self.cancelled_terminal_ended(project, one, pre_convs.remove(&one.id))?;
+                    if let Some(rev) = self.cancelled_terminal_ended(project, one, pre_convs.remove(&one.id))? {
+                        changes.desktop_revocations.push(rev);
+                    }
                 }
                 self.wake.notify_one();
                 let mut cancelled_view = board.task_view(&cancelled)?;
@@ -3589,7 +3641,7 @@ impl BoardRuntime {
                 let run_gen = pass
                     .and_then(|token| self.board.ledger().run_grant_lookup(token).ok().flatten())
                     .map(|grant| grant.run_gen);
-                self.handle_desktop(caller, run_gen, project, call)
+                self.handle_desktop(caller, pass, run_gen, None, project, call)
             }
             call @ (BoardCall::NativeSpecList { .. }
             | BoardCall::NativeSpecGet { .. }

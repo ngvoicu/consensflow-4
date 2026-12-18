@@ -52,6 +52,9 @@ pub(crate) struct VerifiedCapabilitiesCache {
     /// Disposable engine self-test probe outcome recorded during `Verify` when `BrowserUse` is
     /// `ConsensFlow`, or by provisioning (`None` when `BrowserUse` is `Native` and no self-test ran).
     pub(crate) browser_self_test: Option<BrowserEngineProbe>,
+    /// Local zero-prompt Computer Use readiness check recorded during `Verify` when `ComputerUse`
+    /// is `ConsensFlow` and both engine availability and semantic support are confirmed.
+    pub(crate) computer_self_test_passed: bool,
     pub(crate) verified_at_ms: u64,
     pub(crate) probe_outcomes: BTreeMap<String, SurfaceProbeOutcome>,
 }
@@ -117,6 +120,18 @@ pub(crate) fn desktop_session_kind(os: &str, env: &Env) -> DesktopSessionKind {
     }
 }
 
+/// Maps a probed `DesktopReadinessView::session_class` into [`DesktopSessionKind`] for capability
+/// planning (`[BCU-09]`).
+pub(crate) fn desktop_session_kind_for_class(session_class: &str) -> DesktopSessionKind {
+    match session_class.trim() {
+        "macos-aqua" | "windows-interactive" | "linux-x11" | "linux-wayland" => DesktopSessionKind::Interactive,
+        "macos-headless" | "linux-headless" => DesktopSessionKind::NoDisplay,
+        "windows-session-0" => DesktopSessionKind::Session0,
+        "macos-locked" | "windows-locked" | "windows-disconnected" => DesktopSessionKind::Locked,
+        _ => DesktopSessionKind::Unknown,
+    }
+}
+
 /// Whether CF4-managed persistent authenticated browser sign-in is in scope for this platform
 /// (`m-4556`: local desktop, remote desktop, and headless Linux via interactive remote viewer;
 /// conservative on headless Windows/macOS when no interactive desktop session is present).
@@ -149,34 +164,45 @@ pub(crate) fn engine_readiness(
     browser_probe: &BrowserEngineProbe,
     browser_self_test_passed: bool,
 ) -> EngineReadiness {
-    runtime_engine_readiness(os, env, browser_probe, None, browser_self_test_passed)
+    let computer_runtime =
+        crate::desktop::agent_desktop::probe_local_readiness(os, std::env::consts::ARCH, env, "", "Local");
+    runtime_engine_readiness(os, env, browser_probe, None, Some(&computer_runtime), browser_self_test_passed, false)
 }
 
 /// [`engine_readiness`], with an unavailable browser engine explained by the host's browser
-/// `runtime` status when it is known (see [`browser_engine_state`]).
-///
-/// Computer Use honestly reports `UnsupportedMachine` on headless/Session 0 hosts and
-/// `EngineMissing` on interactive hosts in `alpha.35` — never falsely claiming `Working`.
+/// `runtime` status and Computer Use readiness mapped directly from `computer_runtime` (`[BCU-09]`).
 fn runtime_engine_readiness(
     os: &str,
     env: &Env,
     browser_probe: &BrowserEngineProbe,
     runtime: Option<&BrowserRuntimeStatusView>,
+    computer_runtime: Option<&cf_proto::DesktopReadinessView>,
     browser_self_test_passed: bool,
+    computer_self_test_passed: bool,
 ) -> EngineReadiness {
-    let computer = match desktop_session_kind(os, env) {
-        DesktopSessionKind::NoDisplay => CapabilityEngineState::UnsupportedMachine {
-            reason: "noDisplay",
-            detail: "Computer Use requires an interactive graphical desktop session.".to_owned(),
-        },
-        DesktopSessionKind::Session0 => CapabilityEngineState::UnsupportedMachine {
-            reason: "session0",
-            detail: "Start the host from the signed-in desktop session.".to_owned(),
-        },
-        DesktopSessionKind::Interactive | DesktopSessionKind::Locked | DesktopSessionKind::Unknown => {
-            CapabilityEngineState::EngineMissing {
-                detail: "ConsensFlow Computer Use engine is not installed in this release.".to_owned(),
-            }
+    let (computer, computer_verified) = match computer_runtime {
+        Some(readiness) => {
+            let state = computer_engine_state(readiness);
+            let verified = computer_self_test_passed && readiness.engine_available && readiness.semantic_supported;
+            (state, verified)
+        }
+        None => {
+            let fallback = match desktop_session_kind(os, env) {
+                DesktopSessionKind::NoDisplay => CapabilityEngineState::UnsupportedMachine {
+                    reason: "noDisplay",
+                    detail: "Computer Use requires an interactive graphical desktop session.".to_owned(),
+                },
+                DesktopSessionKind::Session0 => CapabilityEngineState::UnsupportedMachine {
+                    reason: "session0",
+                    detail: "Start the host from the signed-in desktop session.".to_owned(),
+                },
+                DesktopSessionKind::Interactive | DesktopSessionKind::Locked | DesktopSessionKind::Unknown => {
+                    CapabilityEngineState::EngineMissing {
+                        detail: "ConsensFlow Computer Use engine is not installed on this host.".to_owned(),
+                    }
+                }
+            };
+            (fallback, false)
         }
     };
 
@@ -184,7 +210,74 @@ fn runtime_engine_readiness(
         browser: browser_engine_state(browser_probe, runtime),
         computer,
         browser_self_test_passed: browser_probe.available && browser_self_test_passed,
-        computer_self_test_passed: false,
+        computer_self_test_passed: computer_verified,
+    }
+}
+
+/// Maps a local [`cf_proto::DesktopReadinessView`] into the planner's [`CapabilityEngineState`]
+/// for Computer Use (`[BCU-09]`).
+fn computer_engine_state(readiness: &cf_proto::DesktopReadinessView) -> CapabilityEngineState {
+    let class = readiness.session_class.as_str();
+    match class {
+        "macos-headless" | "linux-headless" => CapabilityEngineState::UnsupportedMachine {
+            reason: "noDisplay",
+            detail: readiness
+                .reason
+                .clone()
+                .unwrap_or_else(|| "Computer Use requires an interactive graphical desktop session.".to_owned()),
+        },
+        "macos-locked" => CapabilityEngineState::UnsupportedMachine {
+            reason: "noDisplay",
+            detail: readiness.remediation.clone().or_else(|| readiness.reason.clone()).unwrap_or_else(|| {
+                "macOS desktop screen is locked; unlock the desktop before using Computer Use.".to_owned()
+            }),
+        },
+        "windows-session-0" | "windows-disconnected" | "windows-locked" => {
+            let fallback = match class {
+                "windows-disconnected" => {
+                    "Windows session is disconnected; reconnect to the signed-in interactive desktop session."
+                }
+                "windows-locked" => {
+                    "Windows desktop is locked or showing a secure prompt; unlock the desktop before using Computer Use."
+                }
+                _ => "Start the host from the signed-in desktop session.",
+            };
+            CapabilityEngineState::UnsupportedMachine {
+                reason: "session0",
+                detail: readiness
+                    .remediation
+                    .clone()
+                    .or_else(|| readiness.reason.clone())
+                    .unwrap_or_else(|| fallback.to_owned()),
+            }
+        }
+        _ if crate::desktop::is_headless_session_class(class) => CapabilityEngineState::UnsupportedMachine {
+            reason: "noDisplay",
+            detail: readiness
+                .reason
+                .clone()
+                .unwrap_or_else(|| "Computer Use requires an interactive graphical desktop session.".to_owned()),
+        },
+        _ if !readiness.engine_available => CapabilityEngineState::EngineMissing {
+            detail: readiness
+                .reason
+                .clone()
+                .unwrap_or_else(|| "ConsensFlow Computer Use engine is not installed on this host.".to_owned()),
+        },
+        _ if readiness.accessibility_granted == Some(false) => CapabilityEngineState::PermissionMissing {
+            detail: readiness
+                .reason
+                .clone()
+                .unwrap_or_else(|| "Operating-system Accessibility permission is not granted.".to_owned()),
+            remediation: readiness.remediation.clone(),
+        },
+        _ if readiness.engine_available && readiness.semantic_supported => CapabilityEngineState::Ready,
+        _ => CapabilityEngineState::EngineMissing {
+            detail: readiness
+                .reason
+                .clone()
+                .unwrap_or_else(|| "ConsensFlow Computer Use engine is not ready on this host.".to_owned()),
+        },
     }
 }
 
@@ -272,9 +365,23 @@ struct HostScanSnapshot {
 
 impl HostScanSnapshot {
     /// Engine readiness for this scan, from the disposable self-test when one ran.
-    fn engine(&self, os: &str, env: &Env, browser_self_test: Option<&BrowserEngineProbe>) -> EngineReadiness {
+    fn engine(
+        &self,
+        os: &str,
+        env: &Env,
+        browser_self_test: Option<&BrowserEngineProbe>,
+        computer_self_test_passed: bool,
+    ) -> EngineReadiness {
         let (probe, self_test_passed) = browser_self_test.map_or((&self.browser_probe, false), |p| (p, p.available));
-        runtime_engine_readiness(os, env, probe, Some(&self.browser_runtime), self_test_passed)
+        runtime_engine_readiness(
+            os,
+            env,
+            probe,
+            Some(&self.browser_runtime),
+            Some(&self.computer_runtime),
+            self_test_passed,
+            computer_self_test_passed,
+        )
     }
 }
 
@@ -289,7 +396,6 @@ fn collect_host_scan(
     env: &Env,
     installed: Option<&ProvisionLockGuard>,
 ) -> HostScanSnapshot {
-    let desktop = desktop_session_kind(&identity.os, env);
     let browser_probe = browser.probe_in_env(env);
     let runtime_fp = browser.runtime_fingerprint_in_env(env);
     let browser_runtime = match installed {
@@ -308,7 +414,10 @@ fn collect_host_scan(
             }
         },
     };
-    let computer_runtime = desktop_ref.probe_in_env(env, &identity.host_id, &identity.hostname);
+    let computer_runtime =
+        desktop_ref.probe_in_env_for_platform(env, &identity.host_id, &identity.hostname, &identity.os, &identity.arch);
+    let computer_runtime_fp = desktop_ref.runtime_fingerprint_in_env(env);
+    let desktop = desktop_session_kind_for_class(&computer_runtime.session_class);
     let folders = Folders::of(env);
 
     let launches_root = board
@@ -320,12 +429,17 @@ fn collect_host_scan(
     let mut harnesses = Vec::with_capacity(6);
     let mut per_harness_fingerprints = BTreeMap::new();
     let desktop_str = format!("{desktop:?}");
-    let mut fp_parts: Vec<(&str, String)> = Vec::with_capacity(10);
+    let mut fp_parts: Vec<(&str, String)> = Vec::with_capacity(12);
     fp_parts.push(("desktop", desktop_str));
     fp_parts.push(("browser_runtime", runtime_fp));
     // Runtime state, Playwright version, Chromium revisions, and the persistent browser this host
     // signs in with, none of which the runtime files alone show.
     fp_parts.push(("browser_runtime_status", format!("{browser_runtime:?}")));
+    // Include Computer Use readiness (session class, binary availability, OS permissions) AND helper
+    // binary path/size/mtime/SHA-256 + manifest digest so replacing the binary immediately
+    // invalidates cached `Verify` results (`[BCU-09]`, Blocker #14).
+    fp_parts.push(("computer_runtime", format!("{computer_runtime:?}")));
+    fp_parts.push(("computer_runtime_binary", computer_runtime_fp));
     fp_parts.push(("agy_hook_path", if launch_dir_has_percent { "unsupported" } else { "ok" }.to_owned()));
 
     for meta in cf_harness::all_meta() {
@@ -367,10 +481,12 @@ fn view_of(
     live_launched: &[LaunchedCapabilities],
 ) -> HostCapabilitiesView {
     let host_platform = format!("{}/{}", identity.os, identity.arch);
-    let headless = is_headless(&identity.os, env);
+    let headless = is_headless(&identity.os, env)
+        || crate::desktop::is_headless_session_class(&snapshot.computer_runtime.session_class);
     let machine_label = format!("{} ({host_platform})", identity.hostname);
     let browser_self_test = verified.and_then(|v| v.browser_self_test.as_ref());
-    let engine = snapshot.engine(&identity.os, env, browser_self_test);
+    let computer_self_test_passed = verified.is_some_and(|v| v.computer_self_test_passed);
+    let engine = snapshot.engine(&identity.os, env, browser_self_test, computer_self_test_passed);
 
     let mut rows = Vec::with_capacity(12);
     for scanned in &snapshot.harnesses {
@@ -483,10 +599,31 @@ pub(crate) fn handle_request_with_desktop(
                 Ok(settings) => {
                     let self_test =
                         (settings.browser_use == CapabilityMode::ConsensFlow).then(|| browser.self_test_in_env(env));
+                    let fallback_desktop;
+                    let desktop_ref = match desktop {
+                        Some(svc) => svc,
+                        None => match board {
+                            Some(b) => b.desktop().as_ref(),
+                            None => {
+                                fallback_desktop = crate::desktop::DesktopService::new();
+                                &fallback_desktop
+                            }
+                        },
+                    };
+                    let computer_self_test = (settings.computer_use == CapabilityMode::ConsensFlow).then(|| {
+                        desktop_ref.self_test_in_env_for_platform(
+                            env,
+                            &identity.host_id,
+                            &identity.hostname,
+                            &identity.os,
+                            &identity.arch,
+                        )
+                    });
                     verified_view(
                         settings,
                         HostServices { board, browser, desktop, identity, env },
                         self_test,
+                        computer_self_test,
                         Verification::Requested { since },
                     )
                 }
@@ -566,12 +703,13 @@ struct HostServices<'a> {
 }
 
 /// Verifies the host as scanned now: runs the zero-cost surface probes against the engine
-/// readiness `browser_self_test` shows (none ran under Native Browser Use), caches the result for
-/// this scan as `verification` allows, and returns the verified view.
+/// readiness `browser_self_test` and `computer_self_test` show (none ran under Native), caches the
+/// result for this scan as `verification` allows, and returns the verified view.
 fn verified_view(
     settings: HostCapabilitiesSettings,
     host: HostServices<'_>,
     browser_self_test: Option<BrowserEngineProbe>,
+    computer_self_test: Option<Result<cf_proto::DesktopReadinessView, crate::desktop::DesktopEngineError>>,
     verification: Verification<'_>,
 ) -> HostResponse {
     let HostServices { board, browser, desktop, identity, env } = host;
@@ -580,7 +718,13 @@ fn verified_view(
         Verification::Provisioned(guard) => Some(guard),
     };
     let snapshot = collect_host_scan(board, browser, desktop, identity, env, installed);
-    let engine = snapshot.engine(&identity.os, env, browser_self_test.as_ref());
+    let computer_self_test_passed = settings.computer_use == CapabilityMode::ConsensFlow
+        && snapshot.computer_runtime.engine_available
+        && snapshot.computer_runtime.semantic_supported
+        && computer_self_test
+            .as_ref()
+            .is_some_and(|res| matches!(res, Ok(view) if view.engine_available && view.semantic_supported));
+    let engine = snapshot.engine(&identity.os, env, browser_self_test.as_ref(), computer_self_test_passed);
     let probe_outcomes = run_verify_probes(settings, identity, env, &snapshot, &engine);
     let verified = VerifiedCapabilitiesCache {
         revision: settings.revision,
@@ -588,6 +732,7 @@ fn verified_view(
         per_harness_fingerprints: snapshot.per_harness_fingerprints.clone(),
         browser_engine_state: snapshot.browser_engine_state.clone(),
         browser_self_test,
+        computer_self_test_passed,
         verified_at_ms: SystemClock.now_ms(),
         probe_outcomes,
     };
@@ -652,6 +797,7 @@ fn provision_locked(
             settings,
             HostServices { board, browser, desktop, identity, env },
             Some(self_test),
+            None,
             Verification::Provisioned(guard),
         ),
         Err(failed) => {
@@ -3536,5 +3682,421 @@ cp -R '{template}' "$prefix/node_modules/playwright-core"
         assert_session0(&verified);
         assert!(runtime_of(&verified).disposable_verified);
         assert_eq!(row_of(&verified, "agy", CapabilityKind::BrowserUse).state, HarnessCapabilityState::Working);
+    }
+
+    #[test]
+    fn computer_engine_state_maps_every_session_permission_and_engine_readiness_case() {
+        let base = |session_class: &str| cf_proto::DesktopReadinessView {
+            session_class: session_class.to_owned(),
+            engine_available: true,
+            engine_name: "agent-desktop".to_owned(),
+            engine_version: None,
+            semantic_supported: true,
+            image_supported: false,
+            input_supported: true,
+            accessibility_granted: Some(true),
+            screen_recording_granted: Some(false),
+            responsible_app: Some("ConsensFlow".to_owned()),
+            evidence_level: "os-preflight".to_owned(),
+            relaunch_required: false,
+            reason: None,
+            remediation: None,
+        };
+
+        assert!(matches!(
+            computer_engine_state(&base("macos-headless")),
+            CapabilityEngineState::UnsupportedMachine { reason: "noDisplay", .. }
+        ));
+        assert!(matches!(
+            computer_engine_state(&base("linux-headless")),
+            CapabilityEngineState::UnsupportedMachine { reason: "noDisplay", .. }
+        ));
+        for win_blocked in ["windows-session-0", "windows-disconnected", "windows-locked"] {
+            assert!(
+                matches!(
+                    computer_engine_state(&base(win_blocked)),
+                    CapabilityEngineState::UnsupportedMachine { reason: "session0", .. }
+                ),
+                "expected session0 UnsupportedMachine for {win_blocked}"
+            );
+        }
+
+        // Engine missing -> EngineMissing.
+        let missing = cf_proto::DesktopReadinessView {
+            engine_available: false,
+            engine_name: "none".to_owned(),
+            semantic_supported: false,
+            input_supported: false,
+            ..base("macos-aqua")
+        };
+        assert!(matches!(computer_engine_state(&missing), CapabilityEngineState::EngineMissing { .. }));
+
+        // Engine installed + AX denied -> PermissionMissing with remediation.
+        let ax_denied = cf_proto::DesktopReadinessView {
+            semantic_supported: false,
+            input_supported: false,
+            accessibility_granted: Some(false),
+            reason: Some("AX denied".to_owned()),
+            remediation: Some("Grant AX in System Settings".to_owned()),
+            ..base("macos-aqua")
+        };
+        assert_eq!(
+            computer_engine_state(&ax_denied),
+            CapabilityEngineState::PermissionMissing {
+                detail: "AX denied".to_owned(),
+                remediation: Some("Grant AX in System Settings".to_owned()),
+            }
+        );
+
+        // Engine installed + AX granted + optional Screen Recording missing -> Ready!
+        assert_eq!(computer_engine_state(&base("macos-aqua")), CapabilityEngineState::Ready);
+        assert!(matches!(
+            computer_engine_state(&base("macos-locked")),
+            CapabilityEngineState::UnsupportedMachine { reason: "noDisplay", .. }
+        ));
+        assert_eq!(desktop_session_kind_for_class("macos-locked"), DesktopSessionKind::Locked);
+        assert_eq!(desktop_session_kind_for_class("windows-locked"), DesktopSessionKind::Locked);
+        assert_eq!(desktop_session_kind_for_class("windows-disconnected"), DesktopSessionKind::Locked);
+        assert_eq!(desktop_session_kind_for_class("linux-wayland"), DesktopSessionKind::Interactive);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn computer_use_verify_runs_reviewed_self_test_rejects_inert_and_invalidates_on_binary_replace() {
+        use std::sync::Mutex;
+
+        use crate::desktop::agent_desktop::{write_reviewed_manifest, AgentDesktopConfig, AgentDesktopEngine};
+        use crate::desktop::preflight::PreflightOverride;
+        use crate::desktop::{Desktop, DesktopService, ProbeContext};
+
+        struct SwitchableDesktop {
+            inner: Mutex<Arc<AgentDesktopEngine>>,
+        }
+        impl Desktop for SwitchableDesktop {
+            fn probe(
+                &self,
+                cx: ProbeContext,
+            ) -> crate::desktop::BoxFuture<'_, Result<cf_proto::DesktopReadinessView, crate::desktop::DesktopEngineError>>
+            {
+                let engine = Arc::clone(&self.inner.lock().unwrap());
+                Box::pin(async move { engine.probe(cx).await })
+            }
+            fn self_test(
+                &self,
+                cx: ProbeContext,
+            ) -> crate::desktop::BoxFuture<'_, Result<cf_proto::DesktopReadinessView, crate::desktop::DesktopEngineError>>
+            {
+                let engine = Arc::clone(&self.inner.lock().unwrap());
+                Box::pin(async move { engine.self_test(cx).await })
+            }
+            fn runtime_fingerprint(&self, env: &Env) -> String {
+                self.inner.lock().unwrap().runtime_fingerprint_in_env(env)
+            }
+            fn execute(
+                &self,
+                _cx: crate::desktop::ActionContext,
+                _op: cf_proto::DesktopOp,
+            ) -> crate::desktop::BoxFuture<'_, Result<cf_proto::DesktopReply, crate::desktop::DesktopEngineError>>
+            {
+                Box::pin(async move { Err(crate::desktop::DesktopEngineError::unsupported("unused in probe test")) })
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let bin = tmp.path().join("bin");
+        let runtime_dir = tmp.path().join("runtime");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+
+        let claude_init_resp =
+            r#"{"type":"control_response","response":{"subtype":"success","request_id":"cf4-init","response":{}}}"#;
+        let claude_mcp_resp = r#"{"type":"control_response","response":{"subtype":"success","request_id":"cf4-mcp","response":{"mcpServers":[{"name":"cf-board","status":"connected"}]}}}"#;
+        write_executable(
+            &bin,
+            "claude",
+            &format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"cf4-init"'*) printf '%s\n' '{claude_init_resp}' ;;
+    *'"cf4-mcp"'*) printf '%s\n' '{claude_mcp_resp}'; exit 0 ;;
+  esac
+done
+"#
+            ),
+        );
+        write_executable(&bin, "codex", "#!/bin/sh\nprintf '[{\"name\":\"cf-board\",\"enabled\":true}]\\n'\n");
+        for name in ["pi", "devin", "muse", "agy"] {
+            write_executable(&bin, name, "#!/bin/sh\nexit 0\n");
+        }
+
+        // (a) Install an INERT/dummy executable (`echo ok; exit 0`) even WITH a valid manifest!
+        let ad_invoked = tmp.path().join("ad-invoked.log");
+        let ad_bin = write_executable(
+            &runtime_dir,
+            "agent-desktop",
+            &format!("#!/bin/sh\necho \"$*\" >> '{}'\necho ok\nexit 0\n", ad_invoked.display()),
+        );
+        write_reviewed_manifest(&ad_bin);
+
+        let env = Env::from_pairs([
+            ("HOME", home.to_string_lossy().as_ref()),
+            ("PATH", format!("{}:/usr/bin:/bin", bin.display()).as_str()),
+            ("TERM_PROGRAM", "iTerm.app"),
+        ]);
+
+        let adapter = Arc::new(SwitchableDesktop {
+            inner: Mutex::new(Arc::new(AgentDesktopEngine::with_config(AgentDesktopConfig {
+                binary_override: Some(ad_bin.clone()),
+                preflight_override: Some(PreflightOverride::ready_for("macos")),
+                ..AgentDesktopConfig::default()
+            }))),
+        });
+        let desktop = Arc::new(DesktopService::with_adapter(Arc::clone(&adapter) as Arc<dyn Desktop>));
+
+        let ledger = cf_ledger::Ledger::open(&tmp.path().join("board.sqlite3")).unwrap();
+        let cfg = crate::BoardConfig {
+            ledger_path: tmp.path().join("board.sqlite3"),
+            launches_root: tmp.path().join("launches"),
+            cf4: "/usr/bin/true".into(),
+            env: env.clone(),
+            harnesses: cf_harness::all(),
+            leftovers: crate::Leftovers::default(),
+            #[cfg(feature = "fault-inject")]
+            crash_at: None,
+        };
+        let board = BoardRuntime::open_with_services(
+            ledger,
+            Arc::new(SystemClock),
+            cfg,
+            &tmp.path().join("host.sock"),
+            Arc::new(crate::PaneRegistry::new()),
+            Arc::new(BrowserService::with_engine(Arc::new(ReadyMockBrowserEngine))),
+            Arc::clone(&desktop),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        board.host_capabilities_set(Some(CapabilityMode::ConsensFlow), Some(CapabilityMode::ConsensFlow)).unwrap();
+        let identity = mac_identity();
+
+        // 1. Static HostCapabilitiesGet NEVER executes `agent-desktop` and NEVER reaches `Working`!
+        let pre = view_from(handle_request_with_desktop(
+            HostRequest::HostCapabilitiesGet,
+            Some(&board),
+            board.browser(),
+            Some(desktop.as_ref()),
+            &identity,
+            &env,
+        ));
+        assert_eq!(pre.verified_at_ms, None);
+        assert!(!ad_invoked.exists(), "HostCapabilitiesGet must NEVER execute agent-desktop!");
+        assert!(pre.computer_runtime.as_ref().is_some_and(|r| r.engine_available && r.semantic_supported));
+        assert_eq!(row_of(&pre, "claude", CapabilityKind::ComputerUse).state, HarnessCapabilityState::Enabled);
+        assert_eq!(
+            row_of(&pre, "claude", CapabilityKind::ComputerUse).effective_integration,
+            HarnessEffectiveIntegration::ConsensFlow
+        );
+
+        // 2. HostCapabilitiesVerify against an inert `echo ok` / `exit 0` script MUST FAIL self-test
+        //    and NEVER reach `Working`!
+        let inert_verify = view_from(handle_request_with_desktop(
+            HostRequest::HostCapabilitiesVerify,
+            Some(&board),
+            board.browser(),
+            Some(desktop.as_ref()),
+            &identity,
+            &env,
+        ));
+        assert!(!board.verified_capabilities_get().unwrap().computer_self_test_passed);
+        assert_ne!(
+            row_of(&inert_verify, "claude", CapabilityKind::ComputerUse).state,
+            HarnessCapabilityState::Working,
+            "inert echo ok script MUST NEVER reach Working!"
+        );
+        assert_ne!(
+            row_of(&inert_verify, "codex", CapabilityKind::ComputerUse).state,
+            HarnessCapabilityState::Working,
+            "inert echo ok script MUST NEVER reach Working!"
+        );
+        let invoked_args = std::fs::read_to_string(&ad_invoked).unwrap();
+        assert!(invoked_args.contains("--json cf4-self-test"), "Verify must run --json cf4-self-test: {invoked_args}");
+        assert!(!invoked_args.contains("version"), "Verify must NEVER invoke upstream `version`: {invoked_args}");
+
+        // 3. Install a verified reviewed mock helper passing `--json cf4-self-test` -> Verify
+        //    records `computer_self_test_passed == true` and reaches `Working`!
+        let _ = std::fs::remove_file(&ad_invoked);
+        write_executable(
+            &runtime_dir,
+            "agent-desktop",
+            &format!(
+                r#"#!/bin/sh
+echo "$*" >> '{log}'
+if [ "$1" = "--json" ] && [ "$2" = "cf4-self-test" ] && [ "$DO_NOT_TRACK" = "1" ]; then
+  printf '{{"ok":true,"cf4Reviewed":true,"macLegacySweepRemoved":true,"semanticReady":true,"version":"1.4.1-cf4"}}\n'
+  exit 0
+fi
+exit 1
+"#,
+                log = ad_invoked.display()
+            ),
+        );
+        write_reviewed_manifest(&ad_bin);
+
+        let verified = view_from(handle_request_with_desktop(
+            HostRequest::HostCapabilitiesVerify,
+            Some(&board),
+            board.browser(),
+            Some(desktop.as_ref()),
+            &identity,
+            &env,
+        ));
+        assert!(verified.verified_at_ms.is_some());
+        assert!(board.verified_capabilities_get().unwrap().computer_self_test_passed);
+        assert_eq!(row_of(&verified, "claude", CapabilityKind::ComputerUse).state, HarnessCapabilityState::Working);
+        assert_eq!(row_of(&verified, "codex", CapabilityKind::ComputerUse).state, HarnessCapabilityState::Working);
+
+        // Subsequent HostCapabilitiesGet preserves cached `Working` without re-running self-test!
+        let calls_after_verify = std::fs::read_to_string(&ad_invoked).unwrap().lines().count();
+        let cached_get = view_from(handle_request_with_desktop(
+            HostRequest::HostCapabilitiesGet,
+            Some(&board),
+            board.browser(),
+            Some(desktop.as_ref()),
+            &identity,
+            &env,
+        ));
+        assert!(cached_get.verified_at_ms.is_some());
+        assert_eq!(row_of(&cached_get, "claude", CapabilityKind::ComputerUse).state, HarnessCapabilityState::Working);
+        assert_eq!(
+            std::fs::read_to_string(&ad_invoked).unwrap().lines().count(),
+            calls_after_verify,
+            "cached HostCapabilitiesGet must not re-execute self-test"
+        );
+
+        // 4. Replacing the helper binary (even WITH a freshly updated valid manifest!) changes
+        //    helper binary SHA-256 + manifest digest in `combined_fingerprint` -> IMMEDIATELY
+        //    invalidates cached `Working` state!
+        write_executable(
+            &runtime_dir,
+            "agent-desktop",
+            &format!(
+                r#"#!/bin/sh
+# replaced helper binary v2
+echo "$*" >> '{log}'
+if [ "$1" = "--json" ] && [ "$2" = "cf4-self-test" ] && [ "$DO_NOT_TRACK" = "1" ]; then
+  printf '{{"ok":true,"cf4Reviewed":true,"macLegacySweepRemoved":true,"semanticReady":true,"version":"1.4.2-cf4"}}\n'
+  exit 0
+fi
+exit 1
+"#,
+                log = ad_invoked.display()
+            ),
+        );
+        write_reviewed_manifest(&ad_bin);
+
+        let after_replace = view_from(handle_request_with_desktop(
+            HostRequest::HostCapabilitiesGet,
+            Some(&board),
+            board.browser(),
+            Some(desktop.as_ref()),
+            &identity,
+            &env,
+        ));
+        assert_eq!(
+            after_replace.verified_at_ms, None,
+            "replacing helper binary MUST immediately invalidate cached Verify state!"
+        );
+        assert_eq!(
+            row_of(&after_replace, "claude", CapabilityKind::ComputerUse).state,
+            HarnessCapabilityState::Enabled,
+            "replaced binary must drop from Working back to Enabled until re-verified"
+        );
+
+        // Re-verify succeeds again, then revoking Accessibility permission invalidates cache -> `permissionMissing`!
+        let re_verified = view_from(handle_request_with_desktop(
+            HostRequest::HostCapabilitiesVerify,
+            Some(&board),
+            board.browser(),
+            Some(desktop.as_ref()),
+            &identity,
+            &env,
+        ));
+        assert_eq!(row_of(&re_verified, "claude", CapabilityKind::ComputerUse).state, HarnessCapabilityState::Working);
+
+        let mut denied_ov = PreflightOverride::ready_for("macos");
+        denied_ov.accessibility_granted = Some(Some(false));
+        *adapter.inner.lock().unwrap() = Arc::new(AgentDesktopEngine::with_config(AgentDesktopConfig {
+            binary_override: Some(ad_bin.clone()),
+            preflight_override: Some(denied_ov),
+            ..AgentDesktopConfig::default()
+        }));
+        let after_ax_revoked = view_from(handle_request_with_desktop(
+            HostRequest::HostCapabilitiesGet,
+            Some(&board),
+            board.browser(),
+            Some(desktop.as_ref()),
+            &identity,
+            &env,
+        ));
+        assert_eq!(after_ax_revoked.verified_at_ms, None, "permission change must invalidate Verify cache");
+        let cu_denied = row_of(&after_ax_revoked, "claude", CapabilityKind::ComputerUse);
+        assert_eq!(cu_denied.state, HarnessCapabilityState::Unavailable);
+        assert_eq!(cu_denied.reason, "permissionMissing");
+
+        // 5. Locking a macOS session (`macos-locked`) reports Unsupported + `is_headless = true` with honest remediation!
+        let mut mac_locked_ov = PreflightOverride::ready_for("macos");
+        mac_locked_ov.session_class = Some("macos-locked".to_owned());
+        mac_locked_ov.reason = Some(Some("macOS desktop screen is locked.".to_owned()));
+        mac_locked_ov.remediation = Some(Some("Unlock the macOS desktop before using Computer Use.".to_owned()));
+        *adapter.inner.lock().unwrap() = Arc::new(AgentDesktopEngine::with_config(AgentDesktopConfig {
+            binary_override: Some(ad_bin.clone()),
+            preflight_override: Some(mac_locked_ov),
+            ..AgentDesktopConfig::default()
+        }));
+        let mac_locked_view = view_from(handle_request_with_desktop(
+            HostRequest::HostCapabilitiesGet,
+            Some(&board),
+            board.browser(),
+            Some(desktop.as_ref()),
+            &identity,
+            &env,
+        ));
+        assert!(mac_locked_view.is_headless, "macos-locked must mark view.is_headless = true");
+        let cu_mac_locked = row_of(&mac_locked_view, "claude", CapabilityKind::ComputerUse);
+        assert_eq!(cu_mac_locked.state, HarnessCapabilityState::Unsupported);
+        assert!(
+            cu_mac_locked.remediation.as_deref().unwrap_or("").contains("Unlock the macOS desktop"),
+            "macos-locked must preserve honest remediation: {cu_mac_locked:?}"
+        );
+
+        // 6. Locking a Windows session reports Unsupported / session0 with honest remediation and is_headless=true.
+        let mut locked_ov = PreflightOverride::ready_for("windows");
+        locked_ov.session_class = Some("windows-locked".to_owned());
+        locked_ov.reason = Some(Some("Windows input desktop is 'Winlogon'.".to_owned()));
+        locked_ov.remediation = Some(Some("Unlock the Windows desktop.".to_owned()));
+        *adapter.inner.lock().unwrap() = Arc::new(AgentDesktopEngine::with_config(AgentDesktopConfig {
+            binary_override: Some(ad_bin),
+            preflight_override: Some(locked_ov),
+            ..AgentDesktopConfig::default()
+        }));
+        let win_id = HostIdentity { os: "windows".into(), arch: "x86_64".into(), ..mac_identity() };
+        let locked_view = view_from(handle_request_with_desktop(
+            HostRequest::HostCapabilitiesGet,
+            Some(&board),
+            board.browser(),
+            Some(desktop.as_ref()),
+            &win_id,
+            &env,
+        ));
+        assert!(locked_view.is_headless, "windows-locked must mark view.is_headless = true");
+        let cu_locked = row_of(&locked_view, "agy", CapabilityKind::ComputerUse);
+        assert_eq!(cu_locked.state, HarnessCapabilityState::Unsupported);
+        assert_eq!(cu_locked.reason, "session0");
+        assert!(
+            cu_locked.remediation.as_deref().unwrap_or("").contains("Unlock the Windows desktop"),
+            "locked desktop must preserve honest remediation note: {cu_locked:?}"
+        );
     }
 }
