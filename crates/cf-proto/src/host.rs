@@ -97,9 +97,10 @@ use crate::osc7501::Osc7501Record;
 // `HostCapabilitiesView::computer_runtime`, agent `BoardCall::DesktopRun` / `DesktopStatus` /
 // `DesktopDone` (`"computer-use"` capability), and the previewed Native Specs import board calls
 // with their wire types and capability.
-// 26: `v4.0.0-alpha.38` removed Native Specs import: its preview and apply board calls and replies,
-// their six wire types, and the capability that gated them. Export and every other Native Specs
-// call stay as they were.
+// 26: `v4.0.0-alpha.38`: removed Native Specs import (its preview and apply board calls and replies,
+// six wire types, and `"native-specs-import"` capability — export and every other Native Specs call
+// stay as they were) and added typed `BrowserAction::FillFields` (`BrowserFillField` /
+// `BrowserFillFieldResult` / optional batch receipt fields on `BrowserActionResult`).
 pub const PROTOCOL_VERSION: u32 = 26;
 pub const MIN_PROTOCOL_VERSION: u32 = 26;
 /// Only send `MemberMcpBind` and `MemberMcpReady` to a host advertising this capability.
