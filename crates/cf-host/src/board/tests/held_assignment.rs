@@ -1524,3 +1524,162 @@ async fn m6074_new_backup_for_held_lead_swaps_once_via_stop_guard_and_respects_p
         pane.assert_runs();
     }
 }
+
+/// `m-6074` (`@r1` P1): adding a backup MUST NOT terminate a Lead's newer active/retrying turn.
+/// A fresh message retries a held Lead without ending its `Held(NoBackup)` fact until
+/// `standing_success`; starting the retry clears `refused_through` (and an active turn has
+/// `telling.in_turn() == true`). Adding a backup in either state must leave the Lead's pane
+/// running untouched.
+#[tokio::test]
+async fn m6074_new_backup_does_not_cut_held_lead_during_message_retry() {
+    // 1. Fresh message starts a retry pane (`refused_through` cleared, `Held(NoBackup)` still in SQLite).
+    {
+        let e = Ends::new(MemberRole::Lead);
+        let pane = e.pane(e.key);
+        fail(&e, &pane, spent());
+        let ledger = e.rt.board.ledger();
+        assert_eq!(ledger.refusal(e.seat, None).unwrap().unwrap().coverage, RefusalCoverage::Held(HeldWhy::NoBackup));
+        assert!(e.slot(e.key, |s| s.refused_through.is_some()));
+
+        // Chief writes a fresh note to the held Lead, triggering the normal message-retry path.
+        let chief_pass = pass_of(&e, chief(&e));
+        ask(
+            &e,
+            Some(&chief_pass),
+            None,
+            BoardCall::Say { to: "seat".into(), body: "Try again.".into(), task_id: None },
+        )
+        .unwrap();
+        e.passes();
+        e.until(|e| e.slot(e.key, |s| s.live.as_ref().is_some_and(|live| live.pane_id != pane.id))).await;
+        pane.assert_ended();
+        let retry_pane_id = e.slot(e.key, |s| s.live.as_ref().unwrap().pane_id.clone());
+        // Retry launched: `refused_through` is cleared while `Held(NoBackup)` still stands until `standing_success`.
+        assert!(e.slot(e.key, |s| s.refused_through.is_none()));
+        assert_eq!(ledger.refusal(e.seat, None).unwrap().unwrap().coverage, RefusalCoverage::Held(HeldWhy::NoBackup));
+
+        // Adding a backup now MUST NOT cut the retrying Lead pane or swap runs!
+        let reply = ask(
+            &e,
+            None,
+            Some("B-lead-retry"),
+            BoardCall::MemberBackup {
+                of: "seat".into(),
+                name: Some("seat-b".into()),
+                harness: "stand".into(),
+                model: Some("alt-model".into()),
+                effort: None,
+                read: None,
+                args: vec![],
+            },
+        )
+        .unwrap();
+        assert!(matches!(reply, BoardReply::Member { ref member } if member.name == "seat-b"));
+        assert_eq!(
+            e.slot(e.key, |s| s.live.as_ref().map(|l| l.pane_id.clone())),
+            Some(retry_pane_id),
+            "retrying Lead pane must stay alive and uncut"
+        );
+        assert_eq!(ledger.refusal(e.seat, None).unwrap().unwrap().coverage, RefusalCoverage::Held(HeldWhy::NoBackup));
+        assert_eq!(ledger.member(e.seat).unwrap().unwrap().model, None);
+    }
+
+    // 2. Active in-turn Lead pane (`telling.in_turn() == true`) even if `refused_through` is set -> must not cut.
+    {
+        let e = Ends::new(MemberRole::Lead);
+        let pane = e.pane(e.key);
+        fail(&e, &pane, spent());
+        e.live(e.key, |live| {
+            live.telling.status(2, Some(ProgramState::Working));
+        });
+        assert!(e.slot(e.key, |s| s.live.as_ref().is_some_and(|l| l.telling.in_turn())));
+        ask(
+            &e,
+            None,
+            Some("B-lead-busy"),
+            BoardCall::MemberBackup {
+                of: "seat".into(),
+                name: Some("seat-b".into()),
+                harness: "stand".into(),
+                model: Some("alt-model".into()),
+                effort: None,
+                read: None,
+                args: vec![],
+            },
+        )
+        .unwrap();
+        pane.assert_runs();
+        assert_eq!(
+            e.rt.board.ledger().refusal(e.seat, None).unwrap().unwrap().coverage,
+            RefusalCoverage::Held(HeldWhy::NoBackup)
+        );
+    }
+}
+
+/// `m-6074` (`@r1` P2): if a joined new-backup transfer fails inside SQLite (e.g. an aborted
+/// message insert while writing the moved brief), the rollback must NOT strand the earlier
+/// committed `pending_handoffs` stage — the stage is settled cleanly so `Start`, a fresh note,
+/// or `task_assign` can still recover the held task.
+#[tokio::test]
+async fn m6074_new_backup_joined_transfer_abort_settles_stage_without_stranding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut e = Ends::new(MemberRole::Worker);
+    let (rt, db) = file_runtime_at(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    e.rt = rt;
+    Arc::get_mut(&mut e.rt).unwrap().harnesses.insert(e.stand.id(), e.stand.clone());
+    Arc::get_mut(&mut e.rt).unwrap().began = Instant::now() - Duration::from_secs(300);
+    e.project = project_of(&e.rt, tmp.path(), "p");
+    let [_, owner] = [("chief", MemberRole::Chief), ("owner", MemberRole::Lead)].map(|(name, role)| {
+        let id = member_on(&e.rt, &e.project, name, role, "stand", None, None).id;
+        let live = dummy_live_pane(name, name, Telling::new(Way::Typed { enter_after_ms: 250 }, 0, 0));
+        e.rt.slots().entry(PaneKey::own(id)).or_default().live = Some(live);
+        id
+    });
+    e.owner = owner;
+    let seat = member_on(&e.rt, &e.project, "seat", MemberRole::Worker, "stand", None, None);
+    e.seat = seat.id;
+    e.key = routed_task_on(&e.rt, &e.project, &seat);
+    let task_id = e.key.task.unwrap();
+    e.rt.board.ledger().task_set_given_by(task_id, Some(owner)).unwrap();
+
+    let pane = e.pane(e.key);
+    let mut reply_rx = None;
+    let trigger_conn = rusqlite::Connection::open(&db).unwrap();
+    during_hold(&e, &pane, |scope| {
+        reply_rx = Some(asked(
+            scope,
+            &e,
+            |h| h.is_some_and(|h| !h.blocked && h.asked_by == Party::Board),
+            || ask(&e, None, Some("B-abort"), add_backup_call("seat", "seat-b", "stand", vec![])),
+        ));
+        // Abort any insert into `messages` while the joined transfer tries to write the moved brief.
+        trigger_conn
+            .execute_batch(
+                "CREATE TRIGGER test_abort_brief_insert BEFORE INSERT ON messages
+                 BEGIN SELECT RAISE(ABORT, 'simulated brief insert failure'); END;",
+            )
+            .unwrap();
+    });
+    let reply = reply_rx.unwrap().recv_timeout(PATIENCE).unwrap().unwrap();
+    assert!(matches!(reply, BoardReply::Member { ref member } if member.name == "seat-b"));
+    trigger_conn.execute_batch("DROP TRIGGER test_abort_brief_insert;").unwrap();
+
+    let ledger = e.rt.board.ledger();
+    // Stage MUST be settled (never left stranded), task stays cleanly held on primary.
+    assert!(ledger.pending_handoff_get(task_id).unwrap().is_none(), "joined stage must not be stranded");
+    assert_eq!(ledger.task(task_id).unwrap().unwrap().assignee, Some(e.seat));
+    assert_eq!(
+        ledger.refusal(e.seat, Some(task_id)).unwrap().unwrap().coverage,
+        RefusalCoverage::Held(HeldWhy::NoBackup)
+    );
+    assert_eq!(ledger.refusal(e.seat, Some(task_id)).unwrap().unwrap().stage_id, None);
+    let backup_id = ledger.member_by_name(e.project.id, "seat-b").unwrap().unwrap().id;
+    assert!(ledger.unread_for_member(backup_id).unwrap().is_empty());
+
+    // Subsequent recovery is NOT wedged: a fresh note or `task_assign` can recover the held task.
+    assert!(e.rt.held_restart(e.key, super::super::held_recovery::Relaunch::Message).is_some());
+    assert!(e.rt.held_restart(e.key, super::super::held_recovery::Relaunch::Start).is_some());
+    let _w4 = target(&e);
+    let moved = ask(&e, None, Some("A-recover"), assign(&e, "w4")).unwrap();
+    assert_eq!(view(&moved).assignee.as_deref(), Some("w4"));
+}

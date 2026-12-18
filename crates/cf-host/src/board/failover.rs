@@ -1035,7 +1035,6 @@ impl BoardRuntime {
         if self.start_blocked(key).is_some()
             || ledger.switch_of(primary.id)?.is_some()
             || !self.automatic_swap_allowed(primary.id)
-            || self.slots().get(&key).is_some_and(|s| s.exchange.is_some() || s.change_at_rest || s.start_as_new)
         {
             return Ok(());
         }
@@ -1048,8 +1047,34 @@ impl BoardRuntime {
         if self.board.refusal_reserve(primary)?.as_ref().ok() != Some(backup) {
             return Ok(());
         }
-        let Some(pane) = self.slots().get(&key).and_then(|s| s.live.as_ref()).map(|l| l.pane_id.clone()) else {
-            return Ok(());
+        // Only auto-swap a Lead whose pane is still waiting on this refusal (`refused_through` is
+        // set by `mark_standing_refusal` and cleared by any successful retry launch in
+        // `lifecycle.rs`), and never terminate a newer active turn, command, or in-flight check.
+        let pane = {
+            let slots = self.slots();
+            let Some(slot) = slots.get(&key) else {
+                return Ok(());
+            };
+            if slot.refused_through.is_none()
+                || slot.exchange.is_some()
+                || slot.change_at_rest
+                || slot.start_as_new
+                || slot.launching_dir.is_some()
+            {
+                return Ok(());
+            }
+            let Some(live) = slot.live.as_ref() else {
+                return Ok(());
+            };
+            if live.telling.in_turn()
+                || live.command_running()
+                || live.refusal_check
+                || live.error_check
+                || live.early_read.is_some()
+            {
+                return Ok(());
+            }
+            live.pane_id.clone()
         };
         let gate = self.input_owner.gate(&pane);
         let Ok(held) = gate.try_lock() else {
@@ -1142,55 +1167,36 @@ impl BoardRuntime {
             self.announce(primary.id);
             let confirmed = self.off_turn(turn, || word.heard());
             let authorized = self.take_board_held_join(task.id, stage);
-            let current = ledger
-                .pending_handoff_get(task.id)?
-                .is_some_and(|h| h.stage_id == stage && !h.blocked && !h.after_turn);
-            if !current || self.closing.load(std::sync::atomic::Ordering::SeqCst) {
-                return Ok(());
-            }
-            let proven_now = ledger
-                .latest_stop(primary.id, Some(task.id))?
-                .is_some_and(|s| s.run == run && s.proven_at_ms.is_some())
-                && !ledger.stop_unproven(primary.id, Some(task.id))?;
-            if confirmed && proven_now {
-                let still_allowed = authorized
-                    && !self.is_paused(project.id)
-                    && !self.is_archived(project.id)
-                    && self.start_blocked(key).is_none()
-                    && self
-                        .slots()
-                        .get(&key)
-                        .is_none_or(|s| s.live.is_none() && s.launching_dir.is_none() && !s.ends_unconfirmed);
-                let backup_ok = ledger
-                    .member(backup.id)?
-                    .is_some_and(|b| !(task.blind == Some(true) && self.member_names_a_conversation(&b)));
-                if still_allowed && backup_ok {
-                    let mut copy = None;
-                    let moved = ledger.atomic(|| -> Result<Option<Member>, BoardError> {
-                        copy = self.active_copy(key);
-                        let moved = self.board.move_held_to_new_backup(task.id, stage)?;
-                        if moved.is_none() && ledger.pending_handoff_get(task.id)?.is_some_and(|h| h.stage_id == stage)
-                        {
-                            ledger.pending_handoff_discard(task.id, stage)?;
-                        }
-                        Ok(moved)
-                    })?;
-                    if let Some(moved) = moved {
-                        if let Some(copy) = copy {
-                            self.copy_scheduled(vec![copy], None);
-                        }
-                        self.forget_slot(key);
-                        self.announce(moved.id);
-                        self.announce(primary.id);
-                        self.touched(project);
+            let settled = self.settle_backup_recovery_join(
+                project, primary, backup, &task, &fact, key, &run, stage, confirmed, authorized,
+            );
+            if let Err(err) = settled {
+                // Never leave a committed joined stage stranded if settling failed mid-flight.
+                tracing::warn!(
+                    member_id = primary.id,
+                    task_id = task.id,
+                    stage,
+                    error = %err,
+                    "new-backup joined recovery failed; settling remaining stage"
+                );
+                if ledger.pending_handoff_get(task.id).ok().flatten().is_some_and(|h| h.stage_id == stage && !h.blocked)
+                {
+                    if confirmed {
+                        warn_err("discard_backup_recovery_stage", ledger.pending_handoff_discard(task.id, stage));
+                    } else {
+                        warn_err(
+                            "block_backup_recovery_stage",
+                            ledger.pending_handoff_finish(
+                                task.id,
+                                stage,
+                                HandoffOutcome::Blocked,
+                                None,
+                                self.board.now(),
+                            ),
+                        );
                     }
-                } else if ledger.pending_handoff_get(task.id)?.is_some_and(|h| h.stage_id == stage) {
-                    ledger.pending_handoff_discard(task.id, stage)?;
+                    self.announce(primary.id);
                 }
-            } else {
-                self.block_backup_recovery(primary, backup, task.id, stage, &fact)?;
-                self.announce(primary.id);
-                self.touched(project);
             }
             return Ok(());
         }
@@ -1255,6 +1261,82 @@ impl BoardRuntime {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn settle_backup_recovery_join(
+        self: &Arc<Self>,
+        project: &Project,
+        primary: &Member,
+        backup: &Member,
+        task: &cf_ledger::Task,
+        fact: &Refusal,
+        key: PaneKey,
+        run: &StopRun,
+        stage: i64,
+        confirmed: bool,
+        authorized: bool,
+    ) -> Result<(), BoardError> {
+        let ledger = self.board.ledger();
+        let current =
+            ledger.pending_handoff_get(task.id)?.is_some_and(|h| h.stage_id == stage && !h.blocked && !h.after_turn);
+        if !current || self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
+        let proven_now =
+            ledger.latest_stop(primary.id, Some(task.id))?.is_some_and(|s| s.run == *run && s.proven_at_ms.is_some())
+                && !ledger.stop_unproven(primary.id, Some(task.id))?;
+        if confirmed && proven_now {
+            let still_allowed = authorized
+                && !self.is_paused(project.id)
+                && !self.is_archived(project.id)
+                && self.start_blocked(key).is_none()
+                && self
+                    .slots()
+                    .get(&key)
+                    .is_none_or(|s| s.live.is_none() && s.launching_dir.is_none() && !s.ends_unconfirmed);
+            let backup_ok = ledger
+                .member(backup.id)?
+                .is_some_and(|b| !(task.blind == Some(true) && self.member_names_a_conversation(&b)));
+            if still_allowed && backup_ok {
+                let mut copy = None;
+                let moved = match ledger.atomic(|| -> Result<Option<Member>, BoardError> {
+                    copy = self.active_copy(key);
+                    self.board.move_held_to_new_backup(task.id, stage)
+                }) {
+                    Ok(moved) => moved,
+                    Err(err) => {
+                        tracing::warn!(
+                            member_id = primary.id,
+                            task_id = task.id,
+                            stage,
+                            error = %err,
+                            "new-backup joined transfer rolled back; settling stage"
+                        );
+                        None
+                    }
+                };
+                if let Some(moved) = moved {
+                    if let Some(copy) = copy {
+                        self.copy_scheduled(vec![copy], None);
+                    }
+                    self.forget_slot(key);
+                    self.announce(moved.id);
+                    self.announce(primary.id);
+                    self.touched(project);
+                    return Ok(());
+                }
+            }
+            if ledger.pending_handoff_get(task.id)?.is_some_and(|h| h.stage_id == stage && !h.blocked) {
+                ledger.pending_handoff_discard(task.id, stage)?;
+                self.announce(primary.id);
+            }
+            return Ok(());
+        }
+        self.block_backup_recovery(primary, backup, task.id, stage, fact)?;
+        self.announce(primary.id);
+        self.touched(project);
+        Ok(())
+    }
+
     fn block_backup_recovery(
         &self,
         primary: &Member,
@@ -1265,7 +1347,7 @@ impl BoardRuntime {
     ) -> Result<(), BoardError> {
         let ledger = self.board.ledger();
         let now = self.board.now();
-        ledger.atomic(|| {
+        let should_notify = ledger.atomic(|| -> Result<bool, BoardError> {
             let still_current = ledger
                 .pending_handoff_get(task_id)?
                 .is_some_and(|h| h.stage_id == stage && !h.blocked && !h.after_turn)
@@ -1274,27 +1356,34 @@ impl BoardRuntime {
                 if ledger.pending_handoff_get(task_id)?.is_some_and(|h| h.stage_id == stage) {
                     ledger.pending_handoff_discard(task_id, stage)?;
                 }
-                return Ok(());
+                return Ok(false);
             }
             ledger.pending_handoff_finish(task_id, stage, HandoffOutcome::Blocked, None, now)?;
-            if ledger.task(task_id)?.is_some_and(|t| !t.told) {
-                let detail = match fact.provider_reset_ms.filter(|&at| at > now) {
-                    Some(at) => {
-                        let minutes = at.saturating_sub(now).div_ceil(60_000);
-                        format!("{}; resets in about {} h {} min", fact.heading, minutes / 60, minutes % 60)
-                    }
-                    None => fact.heading.clone(),
-                };
-                let cause = Cause::ProviderRefusal {
-                    kind: RefusalCause::from_ledger(fact.kind),
-                    detail: &detail,
-                    said: None,
-                    backup_why: None,
-                };
-                self.board.failover_blocked_notice(primary.id, task_id, &backup.name, &cause)?;
-                ledger.task_set_told(task_id, true)?;
-            }
-            Ok(())
-        })
+            Ok(ledger.task(task_id)?.is_some_and(|t| !t.told))
+        })?;
+        if should_notify {
+            let detail = match fact.provider_reset_ms.filter(|&at| at > now) {
+                Some(at) => {
+                    let minutes = at.saturating_sub(now).div_ceil(60_000);
+                    format!("{}; resets in about {} h {} min", fact.heading, minutes / 60, minutes % 60)
+                }
+                None => fact.heading.clone(),
+            };
+            let cause = Cause::ProviderRefusal {
+                kind: RefusalCause::from_ledger(fact.kind),
+                detail: &detail,
+                said: None,
+                backup_why: None,
+            };
+            let notified = ledger.atomic(|| -> Result<(), BoardError> {
+                if ledger.task(task_id)?.is_some_and(|t| !t.told) {
+                    self.board.failover_blocked_notice(primary.id, task_id, &backup.name, &cause)?;
+                    ledger.task_set_told(task_id, true)?;
+                }
+                Ok(())
+            });
+            warn_err("backup_recovery_blocked_notice", notified);
+        }
+        Ok(())
     }
 }

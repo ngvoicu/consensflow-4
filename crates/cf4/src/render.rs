@@ -1481,7 +1481,8 @@ fn reply_at(
         }
     }
     // After a committed reassignment of a held/refused task to another member, make the scope
-    // explicit in both CLI and MCP replies without claiming restored quota or readiness (`m-6074`).
+    // explicit in both CLI and MCP replies without claiming restored quota or readiness, and
+    // keeping wording role-safe whether `from` is a primary or a custom-named backup (`m-6074`).
     if let (BoardCall::TaskAssign { .. }, BoardReply::Task { task }) = (call, reply) {
         if let Some(refusal) = &task.refusal {
             if let Coverage::Moved { to, .. } = &refusal.coverage {
@@ -1493,9 +1494,10 @@ fn reply_at(
                 {
                     let _ = writeln!(
                         out,
-                        "{} moved to @{to}. You can still assign new work to @{from}, including by name. CF4 will try \
-                         @{from} first and use its current backup if needed and eligible.",
-                        task.id
+                        "{} moved to @{to}. This move is for {} only: you can still assign new work to @{from}'s \
+                         slot as usual (by role/tier, or by primary name). CF4 tries the primary first and uses its \
+                         current backup if needed and eligible.",
+                        task.id, task.id
                     );
                 }
             }
@@ -5929,8 +5931,9 @@ mod tests {
             reply_at(channel, role, &call, &BoardReply::Task { task: task.clone() }, NOW)
         };
         let chief = Some(MemberRole::Chief);
-        let moved_scope = "T-9 moved to @w4. You can still assign new work to @w3, including by name. CF4 will try \
-                           @w3 first and use its current backup if needed and eligible.\n";
+        let moved_scope = "T-9 moved to @w4. This move is for T-9 only: you can still assign new work to @w3's slot \
+                           as usual (by role/tier, or by primary name). CF4 tries the primary first and uses its \
+                           current backup if needed and eligible.\n";
         for channel in [Channel::Cli, Channel::Mcp] {
             assert_eq!(
                 said(&moved, channel, chief),
@@ -6022,6 +6025,22 @@ mod tests {
             refusal: Some(refused(Coverage::Moved { to: "w3".to_owned(), by: Some("chief".to_owned()) })),
             ..moved.clone()
         };
+        // Custom-named backup origin (e.g. `@spare` -> `@w4`, and `@spare` -> `@w1`): guidance must
+        // stay role-safe on both CLI and MCP without promising direct named assignment to `@spare`
+        // or claiming `@spare` is tried first / has its own backup.
+        let from_custom_backup = TaskView {
+            assignee: Some("w4".to_owned()),
+            refusal: Some(TaskRefusalView {
+                member: "spare".to_owned(),
+                heading: "Usage limit reached".to_owned(),
+                at_ms: today(14, 2),
+                coverage: Coverage::Moved { to: "w4".to_owned(), by: Some("chief".to_owned()) },
+            }),
+            ..moved.clone()
+        };
+        let custom_backup_scope = "T-9 moved to @w4. This move is for T-9 only: you can still assign new work to \
+                                   @spare's slot as usual (by role/tier, or by primary name). CF4 tries the primary \
+                                   first and uses its current backup if needed and eligible.\n";
         for channel in [Channel::Cli, Channel::Mcp] {
             for role in [Some(MemberRole::Chief), Some(MemberRole::Lead), None] {
                 let committed = said(&moved, channel, role);
@@ -6031,10 +6050,17 @@ mod tests {
                         && !committed.to_ascii_lowercase().contains("ready"),
                     "must never claim restored quota or immediate readiness: {committed}"
                 );
+                let backup_out = said(&from_custom_backup, channel, role);
+                assert!(backup_out.ends_with(custom_backup_scope), "{channel:?}/{role:?}: {backup_out}");
+                assert!(
+                    !backup_out.contains("to @spare, including by name") && !backup_out.contains("try @spare first"),
+                    "{channel:?}/{role:?} must stay role-safe for a custom-named backup: {backup_out}"
+                );
                 for non_commit in [&blocked, &held, &moving, &interrupted, &normal, &same_member] {
                     let out = said(non_commit, channel, role);
                     assert!(
-                        !out.contains("You can still assign new work"),
+                        !out.contains("You can still assign new work")
+                            && !out.contains("you can still assign new work"),
                         "{channel:?}/{role:?} must not emit move confirmation for {non_commit:?}: {out}"
                     );
                 }
