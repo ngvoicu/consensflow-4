@@ -429,6 +429,43 @@ pub fn auto_answer_unrecognized_body(
     )
 }
 
+/// Told to the user once when a member's harness waits on a prompt the board could answer, but
+/// input or an unsent draft in its terminal kept the board from typing past its wait limit.
+pub fn auto_answer_deferred_body(role: MemberRole, name: &str, summary: &str, task: Option<&str>) -> String {
+    let who = role_subject(role, name);
+    let (on, screen) = (on_task(task), screen_command(role, name, task));
+    let summary = ended(summary);
+    format!(
+        "{who}{on} is waiting on a prompt the board did not answer because input is held in its \
+         terminal: {summary} Open its terminal ({screen}) and answer it there."
+    )
+}
+
+fn blocked_waits_phrase(kind: Option<cf_proto::BlockedKind>) -> &'static str {
+    match kind {
+        Some(cf_proto::BlockedKind::Permission) => "waiting for permission approval",
+        Some(cf_proto::BlockedKind::Question) => "waiting for an answer to a prompt",
+        _ => "waiting for input",
+    }
+}
+
+fn child_label(child_id: &str) -> Option<String> {
+    const MOST: usize = 64;
+    let clean: String = child_id
+        .chars()
+        .map(|c| if matches!(c, '\n' | '\r' | '\t') { ' ' } else { c })
+        .filter(|c| !c.is_control())
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(match trimmed.char_indices().nth(MOST - 1) {
+        Some((cut, _)) if trimmed.chars().count() > MOST => format!("{}…", &trimmed[..cut]),
+        _ => trimmed.to_owned(),
+    })
+}
+
 /// Told to the user once when a member's harness has waited a while on a permission, a
 /// question, or input of another kind in its own terminal, which nobody answers there.
 pub fn member_blocked_body(
@@ -440,17 +477,41 @@ pub fn member_blocked_body(
 ) -> String {
     let who = role_subject(role, name);
     let (on, screen) = (on_task(task), screen_command(role, name, task));
-    let waits = match kind {
-        Some(cf_proto::BlockedKind::Permission) => "waiting for permission approval",
-        Some(cf_proto::BlockedKind::Question) => "waiting for an answer to a prompt",
-        _ => "waiting for input",
-    };
+    let waits = blocked_waits_phrase(kind);
     match detail_line(detail) {
         Some(detail) => format!(
             "{who}{on} is {waits} in its terminal: {} Open its terminal ({screen}) and answer it there.",
             ended(&detail)
         ),
         None => format!("{who}{on} is {waits} in its terminal. Open its terminal ({screen}) and answer it there."),
+    }
+}
+
+/// Told to the user once when a sub-agent inside a member's terminal has waited a while on a
+/// permission, a question, or input of another kind (`Osc7501Record` with `id: Some(_)`).
+pub fn member_child_blocked_body(
+    role: MemberRole,
+    name: &str,
+    child_id: &str,
+    kind: Option<cf_proto::BlockedKind>,
+    detail: Option<&str>,
+    task: Option<&str>,
+) -> String {
+    let who = role_subject(role, name);
+    let (on, screen) = (on_task(task), screen_command(role, name, task));
+    let waits = blocked_waits_phrase(kind);
+    let child = match child_label(child_id) {
+        Some(label) => format!("a sub-agent ({label})"),
+        None => "a sub-agent".to_owned(),
+    };
+    match detail_line(detail) {
+        Some(detail) => format!(
+            "{who}{on} has {child} {waits} in its terminal: {} Open its terminal ({screen}) and answer it there.",
+            ended(&detail)
+        ),
+        None => {
+            format!("{who}{on} has {child} {waits} in its terminal. Open its terminal ({screen}) and answer it there.")
+        }
     }
 }
 

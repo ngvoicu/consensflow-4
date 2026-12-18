@@ -396,10 +396,19 @@ struct LivePane {
     /// Counts each block of this terminal's that the person may be told of, and each end of one:
     /// a wait timed for one block tells of no other ([`BoardRuntime::blocked_notice_after`]).
     blocked_seq: u64,
-    /// The block that stands now, as its harness reports it (its kind, and what it said with
-    /// it), and whether the person was told of it: told once while it stands, with one wait
-    /// timed for it. Forgotten once it is over.
-    blocked_state: Option<(Option<cf_proto::BlockedKind>, Option<String>, bool)>,
+    /// The block that stands now, as its harness reports it (its kind, what it said with it, the
+    /// pane's monotonic `blocked_seq` wait id, and whether the person was told of it): told once
+    /// while it stands, with one wait timed for it. Forgotten once it is over or superseded.
+    blocked_state: Option<RootBlocked>,
+    /// Whether a root turn is active for child-block retirement, matching `cf_engine::Telling`
+    /// (`Working` sets true, `Blocked`/`Error` preserve, `Idle`/`Done`/`None` clear).
+    child_turn_active: bool,
+    /// Monotonic sequence across child/sub-agent blocks tracked for this terminal
+    /// ([`BoardRuntime::child_blocked_notices_after`]).
+    child_blocked_seq: u64,
+    /// Active child/sub-agent blocks keyed by OSC 7501 child `id`, bounded to
+    /// [`watchers::MAX_TRACKED_CHILD_BLOCKS`].
+    child_blocked: std::collections::BTreeMap<String, ChildBlocked>,
     /// The words of a permission block its launch says waits on nobody
     /// ([`cf_harness::StatusSource::passive_permission_block`]): taken for what it is
     /// ([`LivePane::taken`]) wherever its harness's report is heard or shown.
@@ -433,6 +442,37 @@ struct LivePane {
     link: Option<MemberLink>,
     /// The one first delivery this run may be given before its link is proven.
     first: FirstAttempt,
+}
+
+/// One tracked root block on a terminal (`Osc7501Record` with `id: None`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RootBlocked {
+    pub(super) kind: Option<cf_proto::BlockedKind>,
+    pub(super) msg: Option<String>,
+    pub(super) wait_seq: Option<u64>,
+    pub(super) notified: bool,
+}
+
+/// Lifecycle phase of one tracked child/sub-agent block on a terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChildBlockPhase {
+    /// Armed timer waiting for `stands`; carries its unique generation `seq`.
+    Pending(u64),
+    /// Delivery suppressed only while root reports the exact same `(kind, msg)` block.
+    Mirrored,
+    /// Already told to the person while this `(kind, msg)` stands.
+    Notified,
+    /// Invalidated by a genuine root turn end without a child clear; kept until the child clears
+    /// or changes `(kind, msg)` so next-turn snapshots do not replay it.
+    Retired,
+}
+
+/// One tracked child/sub-agent block on a terminal (`Osc7501Record` with `id: Some(_)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ChildBlocked {
+    pub(super) kind: Option<cf_proto::BlockedKind>,
+    pub(super) msg: Option<String>,
+    pub(super) phase: ChildBlockPhase,
 }
 
 /// What a harness reports, as the board takes it: the permission block its launch says waits on

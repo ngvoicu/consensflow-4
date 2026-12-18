@@ -390,9 +390,29 @@ pub struct StatusSource {
     pub passive_permission_block: Option<&'static str>,
 }
 
-/// What one line of a harness's record says of its status: its state, and the line of text
-/// it would have sent with it ([`Harness::status_in_record`]).
-pub type StatusInRecord = fn(&str) -> Option<(cf_proto::ProgramState, Option<String>)>;
+/// Structured lifecycle status parsed from one line of a harness's session record
+/// ([`Harness::status_in_record`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordStatus {
+    pub state: cf_proto::ProgramState,
+    pub kind: Option<cf_proto::BlockedKind>,
+    pub msg: Option<String>,
+}
+
+impl RecordStatus {
+    /// A non-blocked status (or one with no [`cf_proto::BlockedKind`]).
+    pub fn of(state: cf_proto::ProgramState, msg: Option<String>) -> Self {
+        Self { state, kind: None, msg }
+    }
+
+    /// A blocked status waiting on a permission, question, or sign-in.
+    pub fn blocked(kind: cf_proto::BlockedKind, msg: Option<String>) -> Self {
+        Self { state: cf_proto::ProgramState::Blocked, kind: Some(kind), msg }
+    }
+}
+
+/// What one line of a harness's record says of its status ([`Harness::status_in_record`]).
+pub type StatusInRecord = fn(&str) -> Option<RecordStatus>;
 
 /// One launch, complete. What the agent said as a turn ends is read from the harness's own
 /// record ([`Harness::record_entries`]), and, where the record has none yet, is the line of

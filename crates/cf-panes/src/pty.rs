@@ -391,6 +391,12 @@ impl PaneHandle {
         self.state.lock().map(|guard| guard.native_osc7501_seen).unwrap_or(false)
     }
 
+    /// Monotonic counter incremented whenever root enters `Idle`/`Done`/`Error` (or clears),
+    /// preserved across back-to-back `Done` -> `Working` batches in one PTY read (`T-1825`).
+    pub fn prompt_epoch(&self) -> u64 {
+        self.state.lock().map(|guard| guard.status.prompt_epoch()).unwrap_or(0)
+    }
+
     /// Applies a structured fallback lifecycle status (e.g. tailed from Muse Code's `session.jsonl`
     /// on Windows where upstream Muse omits the OSC 7501 startup probe). Returns `false` once the
     /// pane has exited or emitted any native OSC 7501 status, so native OSC 7501 always wins.
