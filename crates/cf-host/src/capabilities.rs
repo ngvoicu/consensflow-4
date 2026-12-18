@@ -3974,10 +3974,9 @@ done
             "inert echo ok script MUST NEVER reach Working!"
         );
         let invoked_args = std::fs::read_to_string(&ad_invoked).unwrap();
-        assert!(invoked_args.contains("--json cf4-self-test"), "Verify must run --json cf4-self-test: {invoked_args}");
-        assert!(!invoked_args.contains("version"), "Verify must NEVER invoke upstream `version`: {invoked_args}");
+        assert_eq!(invoked_args.trim(), "version", "Verify must run manifest-verified `version`: {invoked_args}");
 
-        // 3. Install a verified reviewed mock helper passing `--json cf4-self-test` -> Verify
+        // 3. Install a verified reviewed mock helper passing `agent-desktop version` -> Verify
         //    records `computer_self_test_passed == true` and reaches `Working`!
         let _ = std::fs::remove_file(&ad_invoked);
         write_executable(
@@ -3986,13 +3985,15 @@ done
             &format!(
                 r#"#!/bin/sh
 echo "$*" >> '{log}'
-if [ "$1" = "--json" ] && [ "$2" = "cf4-self-test" ] && [ "$DO_NOT_TRACK" = "1" ]; then
-  printf '{{"ok":true,"cf4Reviewed":true,"macLegacySweepRemoved":true,"semanticReady":true,"version":"1.4.1-cf4"}}\n'
+if [ "$1" = "version" ] && [ "$DO_NOT_TRACK" = "1" ]; then
+  printf '{{"version":"2.7","ok":true,"command":"version","data":{{"os":"{os}","target":"{arch}","version":"1.4.1"}}}}\n'
   exit 0
 fi
 exit 1
 "#,
-                log = ad_invoked.display()
+                log = ad_invoked.display(),
+                os = std::env::consts::OS,
+                arch = std::env::consts::ARCH,
             ),
         );
         write_reviewed_manifest(&ad_bin);
@@ -4038,13 +4039,15 @@ exit 1
                 r#"#!/bin/sh
 # replaced helper binary v2
 echo "$*" >> '{log}'
-if [ "$1" = "--json" ] && [ "$2" = "cf4-self-test" ] && [ "$DO_NOT_TRACK" = "1" ]; then
-  printf '{{"ok":true,"cf4Reviewed":true,"macLegacySweepRemoved":true,"semanticReady":true,"version":"1.4.2-cf4"}}\n'
+if [ "$1" = "version" ] && [ "$DO_NOT_TRACK" = "1" ]; then
+  printf '{{"version":"2.7","ok":true,"command":"version","data":{{"os":"{os}","target":"{arch}","version":"1.4.2"}}}}\n'
   exit 0
 fi
 exit 1
 "#,
-                log = ad_invoked.display()
+                log = ad_invoked.display(),
+                os = std::env::consts::OS,
+                arch = std::env::consts::ARCH,
             ),
         );
         write_reviewed_manifest(&ad_bin);

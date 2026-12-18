@@ -4,12 +4,13 @@
 //! 1. [`FakeDesktopAdapter`] — in-memory controllable adapter enforcing the full handle, snapshot
 //!    invalidation, redaction, pre-gate/post-gate cancellation, and zero-stray-events contract.
 //! 2. [`AgentDesktopEngine`] — real production subprocess adapter driven by a reviewed mock
-//!    executable script with matching `.manifest.json` + SHA-256 (validating qualified `--window`
-//!    / `--pid-birth` / `--snapshot` / `--ref` args, stdin-only `SetText` including >128 KiB
-//!    blocked-stdin cancel racing, password/protected redaction, pre-gate vs post-gate Stop,
-//!    grandchild process-group SIGKILL, held-input zero-stray-events, oversized tree replies,
-//!    unconfirmable teardown failures, and real `SIGKILL` forced host death via independent Unix
-//!    EOF watchdog).
+//!    executable script speaking the exact `agent-desktop v1.4.1` CLI/JSON protocol with matching
+//!    `.manifest.json` + SHA-256 (validating `version` self-test, `snapshot --window-id`,
+//!    qualified positional `@<snapshot_id>:eN` refs for `click`/`set-value`/`type`/`scroll`,
+//!    stdin-only `SetText` including >128 KiB blocked-stdin cancel racing, password/protected
+//!    redaction, pre-gate vs post-gate Stop, grandchild process-group SIGKILL, held-input
+//!    zero-stray-events, oversized tree replies, unconfirmable teardown failures, and real
+//!    `SIGKILL` forced host death via independent Unix EOF watchdog).
 
 use std::future::Future as _;
 use std::path::Path;
@@ -77,7 +78,7 @@ trait ContractBackend: Send + Sync {
     fn zero_descendants_probe(&self) -> Arc<dyn Fn() -> bool + Send + Sync>;
     fn assert_zero_surviving_descendants(&self);
     fn assert_stdin_set_text_and_no_argv_secret(&self, expected_secret: &str);
-    fn assert_zero_version_calls(&self);
+    fn assert_no_legacy_or_prompting_cli_calls(&self);
 }
 
 // ---------------------------------------------------------------------------
@@ -100,7 +101,6 @@ struct FakeDesktopAdapter {
     active_calls: AtomicUsize,
     max_concurrent: AtomicUsize,
     total_calls: AtomicUsize,
-    version_calls: AtomicUsize,
     last_set_text_stdin: Mutex<Option<String>>,
     last_argv_log: Mutex<Vec<String>>,
     descendants_alive: AtomicBool,
@@ -114,7 +114,6 @@ impl FakeDesktopAdapter {
             active_calls: AtomicUsize::new(0),
             max_concurrent: AtomicUsize::new(0),
             total_calls: AtomicUsize::new(0),
-            version_calls: AtomicUsize::new(0),
             last_set_text_stdin: Mutex::new(None),
             last_argv_log: Mutex::new(Vec::new()),
             descendants_alive: AtomicBool::new(false),
@@ -314,7 +313,7 @@ impl Desktop for FakeDesktopAdapter {
             let target_label = format_target_label(&cx.host_label, cx.session_label.as_deref());
             match op {
                 DesktopOp::ListApps => {
-                    self.last_argv_log.lock().unwrap().push("--json list-apps".to_owned());
+                    self.last_argv_log.lock().unwrap().push("list-apps".to_owned());
                     let h = self.handles.mint(
                         &scope,
                         HandleKind::App,
@@ -343,7 +342,7 @@ impl Desktop for FakeDesktopAdapter {
                     })
                 }
                 DesktopOp::ListWindows { .. } => {
-                    self.last_argv_log.lock().unwrap().push("--json list-windows".to_owned());
+                    self.last_argv_log.lock().unwrap().push("list-windows".to_owned());
                     let h = self.handles.mint(
                         &scope,
                         HandleKind::Window,
@@ -377,10 +376,7 @@ impl Desktop for FakeDesktopAdapter {
                     let bw = bound_win.expect("window handle validated above");
                     let snap_id =
                         self.handles.begin_window_snapshot(&scope, &bw.pid_birth_tag, &bw.window_id, "fake-snap-1")?;
-                    self.last_argv_log
-                        .lock()
-                        .unwrap()
-                        .push(format!("--json snapshot --window {} --pid-birth {}", bw.window_id, bw.pid_birth_tag));
+                    self.last_argv_log.lock().unwrap().push(format!("snapshot --window-id {}", bw.window_id));
                     let oversized = matches!(*self.mode.lock().unwrap(), FakeMode::OversizedTree);
                     if oversized {
                         let big_val = "A".repeat(4_096);
@@ -504,7 +500,7 @@ impl Desktop for FakeDesktopAdapter {
                     })
                 }
                 DesktopOp::InvokeControl { .. } => {
-                    self.last_argv_log.lock().unwrap().push("--json press --ref @e1".to_owned());
+                    self.last_argv_log.lock().unwrap().push("click @fake-snap-1:e1".to_owned());
                     Ok(DesktopReply {
                         ok: true,
                         target_label,
@@ -519,10 +515,11 @@ impl Desktop for FakeDesktopAdapter {
                     })
                 }
                 DesktopOp::SetText { text, mode, .. } => {
-                    self.last_argv_log
-                        .lock()
-                        .unwrap()
-                        .push(format!("--json type --ref @e2 --mode {} --stdin", mode.word()));
+                    let subcmd = match mode {
+                        DesktopTextMode::Replace => "set-value",
+                        DesktopTextMode::Insert => "type",
+                    };
+                    self.last_argv_log.lock().unwrap().push(format!("{subcmd} @fake-snap-1:e2 --stdin"));
                     *self.last_set_text_stdin.lock().unwrap() = Some(text);
                     Ok(DesktopReply {
                         ok: true,
@@ -541,7 +538,7 @@ impl Desktop for FakeDesktopAdapter {
                     self.last_argv_log
                         .lock()
                         .unwrap()
-                        .push(format!("--json scroll --ref @e5 --direction {}", direction.word()));
+                        .push(format!("scroll @fake-snap-1:e5 --direction {}", direction.word()));
                     Ok(DesktopReply {
                         ok: true,
                         target_label,
@@ -724,8 +721,11 @@ impl ContractBackend for FakeBackend {
         }
     }
 
-    fn assert_zero_version_calls(&self) {
-        assert_eq!(self.adapter.version_calls.load(Ordering::SeqCst), 0);
+    fn assert_no_legacy_or_prompting_cli_calls(&self) {
+        for line in self.adapter.last_argv_log.lock().unwrap().iter() {
+            assert!(!line.contains("--json"), "unexpected legacy --json flag: {line}");
+            assert!(!line.contains("permissions"), "unexpected prompting permissions call: {line}");
+        }
     }
 }
 
@@ -815,35 +815,39 @@ impl MockAgentDesktopBackend {
         std::fs::write(&mode_file, "normal").unwrap();
         std::fs::write(&snap_seq_file, "0").unwrap();
 
+        let mock_os = std::env::consts::OS;
+        let mock_arch = std::env::consts::ARCH;
         let bin_path = dir.join("mock-agent-desktop");
         let script = format!(
             r#"#!/bin/sh
-# Reviewed mock agent-desktop CLI exercising all 6 typed ops, qualified target flags,
-# stdin-only SetText, password redaction, grandchild process-group spawning, held-input
-# event streaming (without reading stdin), oversized tree replies, and cf4-self-test.
+# Reviewed mock speaking the exact `agent-desktop v1.4.1` CLI/JSON protocol for all 6 typed ops,
+# `version` self-test, qualified positional `@<snapshot_id>:eN` refs, stdin-only `set-value`/`type`,
+# password redaction, grandchild process-group spawning, held-input event streaming (without
+# reading stdin), and oversized tree replies.
 printf '%s\n' "$*" >> '{argv_log}'
 env > '{env_log}'
 MODE=$(cat '{mode_file}' 2>/dev/null || printf 'normal')
 
 # Verify clean child env & parent-liveness FD presence on every invocation.
 if [ -z "$AGENT_DESKTOP_HOME" ] || [ "$DO_NOT_TRACK" != "1" ] || [ -z "$CF4_DESKTOP_PARENT_FD" ]; then
-  printf '{{"ok":false,"error":{{"code":"invalid","message":"missing required runtime env"}}}}\n'
+  printf '{{"version":"2.7","ok":false,"command":"unknown","error":{{"code":"INVALID_ARGS","message":"missing required runtime env","disposition":{{"delivery":"not_delivered","retry":"safe"}}}}}}\n'
   exit 2
 fi
 if [ -n "$CF4_SECRET_LEAK" ] || [ -n "$ANTHROPIC_API_KEY" ] || [ -n "$HTTP_PROXY" ]; then
-  printf '{{"ok":false,"error":{{"code":"invalid","message":"secret env leaked into child"}}}}\n'
+  printf '{{"version":"2.7","ok":false,"command":"unknown","error":{{"code":"INVALID_ARGS","message":"secret env leaked into child","disposition":{{"delivery":"not_delivered","retry":"safe"}}}}}}\n'
   exit 3
 fi
 
-# Strip leading --json
+# Real `agent-desktop v1.4.1` NEVER accepts a global `--json` flag!
 if [ "$1" = "--json" ]; then
-  shift
+  printf '{{"version":"2.7","ok":false,"command":"unknown","error":{{"code":"INVALID_ARGS","message":"unexpected --json flag","disposition":{{"delivery":"not_delivered","retry":"safe"}}}}}}\n'
+  exit 2
 fi
 CMD="$1"
 shift
 
-if [ "$CMD" = "cf4-self-test" ]; then
-  printf '{{"ok":true,"cf4Reviewed":true,"macLegacySweepRemoved":true,"semanticReady":true,"version":"1.4.1-cf4"}}\n'
+if [ "$CMD" = "version" ]; then
+  printf '{{"version":"2.7","ok":true,"command":"version","data":{{"os":"{mock_os}","target":"{mock_arch}","version":"1.4.1"}}}}\n'
   exit 0
 fi
 
@@ -878,31 +882,33 @@ if [ "$MODE" = "late" ]; then
   while [ ! -f '{late_release_file}' ]; do
     /bin/sleep 0.01
   done
-  printf '{{"ok":true,"data":{{"disposition":"deliveredVerified"}}}}\n'
+  printf '{{"version":"2.7","ok":true,"command":"%s","data":{{"disposition":{{"delivery":"delivered_verified","retry":"unsafe"}}}}}}\n' "$CMD"
   exit 0
 fi
 
-# Validate qualified target arguments forwarded by `AgentDesktopEngine` (`Blocker #12`).
 require_arg() {{
-  case "$*" in
-    *"$1"*) ;;
+  NEED="$1"
+  shift
+  case " $* " in
+    *" $NEED "*) ;;
     *)
-      printf '{{"ok":false,"error":{{"code":"invalid","message":"missing qualified flag"}}}}\n'
+      printf '{{"version":"2.7","ok":false,"command":"%s","error":{{"code":"INVALID_ARGS","message":"missing required flag","disposition":{{"delivery":"not_delivered","retry":"safe"}}}}}}\n' "$CMD"
       exit 4
       ;;
   esac
 }}
 
-require_active_snapshot() {{
+require_qualified_ref() {{
+  REF_ARG="$1"
   EXPECTED_SNAP=$(cat '{active_snap_file}' 2>/dev/null || printf '')
   if [ -z "$EXPECTED_SNAP" ]; then
-    printf '{{"ok":false,"error":{{"code":"stale_target","message":"no active snapshot"}}}}\n'
+    printf '{{"version":"2.7","ok":false,"command":"%s","error":{{"code":"SNAPSHOT_NOT_FOUND","message":"no active snapshot","disposition":{{"delivery":"not_delivered","retry":"safe"}}}}}}\n' "$CMD"
     exit 5
   fi
-  case "$*" in
-    *"--snapshot $EXPECTED_SNAP"*) ;;
+  case "$REF_ARG" in
+    "@$EXPECTED_SNAP:"*) ;;
     *)
-      printf '{{"ok":false,"error":{{"code":"stale_target","message":"snapshot mismatch"}}}}\n'
+      printf '{{"version":"2.7","ok":false,"command":"%s","error":{{"code":"STALE_REF","message":"snapshot mismatch","disposition":{{"delivery":"not_delivered","retry":"safe"}}}}}}\n' "$CMD"
       exit 5
       ;;
   esac
@@ -910,14 +916,13 @@ require_active_snapshot() {{
 
 case "$CMD" in
   list-apps)
-    printf '{{"ok":true,"data":{{"apps":[{{"ref":"com.example.Notes","name":"Notes","bundleId":"com.example.Notes","windowCount":1,"pidBirthTag":"101:1000"}}]}}}}\n'
+    printf '{{"version":"2.7","ok":true,"command":"list-apps","data":{{"apps":[{{"name":"Notes","pid":101,"process_instance":"macos-proc-v1:1000:1","bundle_id":"com.example.Notes"}}]}}}}\n'
     ;;
   list-windows)
-    printf '{{"ok":true,"data":{{"windows":[{{"ref":"@win1","appName":"Notes","title":"Scratchpad","pidBirthTag":"101:1000","focused":true,"minimized":false}}]}}}}\n'
+    printf '{{"version":"2.7","ok":true,"command":"list-windows","data":[{{"id":"w-101","app_name":"Notes","title":"Scratchpad","pid":101,"process_instance":"macos-proc-v1:1000:1","is_focused":true,"minimized":null,"accessible":true,"visible":true}}]}}\n'
     ;;
   snapshot)
-    require_arg "--window" "$@"
-    require_arg "--pid-birth" "$@"
+    require_arg "--window-id" "$@"
     SEQ=$(cat '{snap_seq_file}' 2>/dev/null || printf '0')
     SEQ=$((SEQ + 1))
     printf '%s' "$SEQ" > '{snap_seq_file}'
@@ -925,46 +930,36 @@ case "$CMD" in
     printf '%s' "$SNAP_ID" > '{active_snap_file}'
     if [ "$MODE" = "oversized" ]; then
       PAD=$(printf '%0.sX' $(seq 1 3500))
-      printf '{{"ok":true,"data":{{"snapshotId":"%s","root":{{"ref":"@root","role":"window","label":"Oversized","children":[' "$SNAP_ID"
+      printf '{{"version":"2.7","ok":true,"command":"snapshot","data":{{"app":"Notes","window":{{"id":"w-101","title":"Oversized"}},"snapshot_id":"%s","complete":true,"tree":{{"ref_id":"@%s:root","role":"window","name":"Oversized","children":[' "$SNAP_ID" "$SNAP_ID"
       i=0
       while [ "$i" -lt 120 ]; do
         if [ "$i" -gt 0 ]; then printf ','; fi
-        printf '{{"ref":"@big%s","role":"textbox","label":"Big %s","value":"%s"}}' "$i" "$i" "$PAD"
+        printf '{{"ref_id":"@%s:big%s","role":"textfield","name":"Big %s","value":"%s"}}' "$SNAP_ID" "$i" "$i" "$PAD"
         i=$((i + 1))
       done
       printf ']}}}}}}\n'
     else
-      printf '{{"ok":true,"data":{{"snapshotId":"%s","root":{{"ref":"@root","role":"window","label":"Scratchpad","state":["focused"],"children":[{{"ref":"@e1","role":"button","label":"Submit","state":["enabled"],"actions":["press"]}},{{"ref":"@e2","role":"textbox","label":"Note","state":["enabled"],"value":"visible-note"}},{{"ref":"@e3","role":"AXSecureTextField","label":"Password","state":["enabled","protected"],"value":"{pw}"}},{{"ref":"@e4","role":"textfield","label":"API Token","state":["enabled","masked"],"value":"{tok}"}},{{"ref":"@e5","role":"scrollarea","label":"Feed","state":["enabled"]}}]}}}}}}\n' "$SNAP_ID"
+      printf '{{"version":"2.7","ok":true,"command":"snapshot","data":{{"app":"Notes","window":{{"id":"w-101","title":"Scratchpad"}},"snapshot_id":"%s","complete":true,"tree":{{"ref_id":"@%s:root","role":"window","name":"Scratchpad","states":["focused"],"children":[{{"ref_id":"@%s:e1","role":"button","name":"Submit","states":["enabled"],"available_actions":["press"]}},{{"ref_id":"@%s:e2","role":"textfield","name":"Note","states":["enabled"],"value":"visible-note"}},{{"ref_id":"@%s:e3","role":"AXSecureTextField","name":"Password","states":["enabled","protected"],"value":"{pw}"}},{{"ref_id":"@%s:e4","role":"textfield","name":"API Token","states":["enabled","masked"],"value":"{tok}"}},{{"ref_id":"@%s:e5","role":"scrollarea","name":"Feed","states":["enabled"]}}]}}}}}}\n' "$SNAP_ID" "$SNAP_ID" "$SNAP_ID" "$SNAP_ID" "$SNAP_ID" "$SNAP_ID" "$SNAP_ID"
     fi
     ;;
-  press)
-    require_arg "--window" "$@"
-    require_arg "--pid-birth" "$@"
-    require_arg "--snapshot" "$@"
-    require_active_snapshot "$@"
-    require_arg "--ref" "$@"
-    printf '{{"ok":true,"data":{{"disposition":"deliveredVerified"}}}}\n'
+  click)
+    require_qualified_ref "$1"
+    printf '{{"version":"2.7","ok":true,"command":"click","data":{{"action":"click","disposition":{{"delivery":"delivered_verified","retry":"unsafe"}}}}}}\n'
     ;;
-  type)
-    require_arg "--window" "$@"
-    require_arg "--pid-birth" "$@"
-    require_arg "--snapshot" "$@"
-    require_active_snapshot "$@"
-    require_arg "--ref" "$@"
+  set-value|type)
+    require_qualified_ref "$1"
+    require_arg "--stdin" "$@"
     # Read text STRICTLY from stdin!
     cat > '{stdin_log}'
-    printf '{{"ok":true,"data":{{"disposition":"deliveredVerified"}}}}\n'
+    printf '{{"version":"2.7","ok":true,"command":"%s","data":{{"action":"%s","disposition":{{"delivery":"delivered_verified","retry":"unsafe"}}}}}}\n' "$CMD" "$CMD"
     ;;
   scroll)
-    require_arg "--window" "$@"
-    require_arg "--pid-birth" "$@"
-    require_arg "--snapshot" "$@"
-    require_active_snapshot "$@"
-    require_arg "--ref" "$@"
-    printf '{{"ok":true,"data":{{"disposition":"deliveredVerified"}}}}\n'
+    require_qualified_ref "$1"
+    require_arg "--direction" "$@"
+    printf '{{"version":"2.7","ok":true,"command":"scroll","data":{{"action":"scroll","disposition":{{"delivery":"delivered_verified","retry":"unsafe"}}}}}}\n'
     ;;
   *)
-    printf '{{"ok":false,"error":{{"code":"unsupported","message":"unknown subcommand"}}}}\n'
+    printf '{{"version":"2.7","ok":false,"command":"%s","error":{{"code":"ACTION_NOT_SUPPORTED","message":"unknown subcommand","disposition":{{"delivery":"not_delivered","retry":"safe"}}}}}}\n' "$CMD"
     exit 1
     ;;
 esac
@@ -979,6 +974,8 @@ esac
             snap_seq_file = snap_seq_file.display(),
             active_snap_file = active_snap_file.display(),
             stdin_log = stdin_log.display(),
+            mock_os = mock_os,
+            mock_arch = mock_arch,
             pw = SECRET_PASSWORD_CANARY,
             tok = SECRET_PROTECTED_CANARY,
         );
@@ -1006,6 +1003,7 @@ esac
 
         let engine = AgentDesktopEngine::with_config(AgentDesktopConfig {
             binary_override: None, // Discover via CF4_AGENT_DESKTOP_BIN + verified `.manifest.json`!
+            current_exe_override: None,
             preflight_override: Some(PreflightOverride::ready_for(std::env::consts::OS)),
             kill_verify_timeout: Some(Duration::from_millis(800)),
             simulate_cleanup_failure: Some(Arc::clone(&simulate_cleanup_failure)),
@@ -1213,10 +1211,11 @@ impl ContractBackend for MockAgentDesktopBackend {
         assert_eq!(stdin_got, expected_secret, "SetText payload must arrive strictly via stdin");
         let argv_got = std::fs::read_to_string(&self.argv_log).unwrap();
         assert!(!argv_got.contains(expected_secret), "SetText payload MUST NEVER appear in argv: {argv_got}");
-        assert!(argv_got.contains("--window @win1"), "qualified --window arg missing: {argv_got}");
-        assert!(argv_got.contains("--pid-birth 101:1000"), "qualified --pid-birth arg missing: {argv_got}");
-        assert!(argv_got.contains("--snapshot helper-snap-"), "helper-returned --snapshot arg missing: {argv_got}");
-        assert!(argv_got.contains("--ref @e2"), "qualified --ref arg missing: {argv_got}");
+        assert!(argv_got.contains("snapshot --window-id w-101"), "snapshot --window-id arg missing: {argv_got}");
+        assert!(
+            argv_got.contains("set-value @helper-snap-1:e2 --stdin"),
+            "qualified set-value --stdin arg missing: {argv_got}"
+        );
         let env_got = std::fs::read_to_string(&self.env_log).unwrap();
         assert!(env_got.contains("DO_NOT_TRACK=1"), "child env missing DO_NOT_TRACK=1");
         assert!(env_got.contains("AGENT_DESKTOP_HOME="), "child env missing AGENT_DESKTOP_HOME");
@@ -1225,12 +1224,13 @@ impl ContractBackend for MockAgentDesktopBackend {
         assert!(!env_got.contains("HTTP_PROXY"), "proxy var leaked into child env");
     }
 
-    fn assert_zero_version_calls(&self) {
+    fn assert_no_legacy_or_prompting_cli_calls(&self) {
         if let Ok(argv_got) = std::fs::read_to_string(&self.argv_log) {
             for line in argv_got.lines() {
+                assert!(!line.split_whitespace().any(|w| w == "--json"), "unexpected legacy --json flag: {line}");
                 assert!(
-                    !line.split_whitespace().any(|w| w == "version"),
-                    "agent-desktop `version` MUST NEVER be invoked: {line}"
+                    !line.split_whitespace().any(|w| w == "cf4-self-test" || w == "permissions"),
+                    "unexpected legacy/prompting subcommand: {line}"
                 );
             }
         }
@@ -1360,8 +1360,8 @@ async fn run_shared_desktop_contract_suite(backend: &dyn ContractBackend) {
     });
 
     // -----------------------------------------------------------------------
-    // 1. Negative guard: `probe()` MUST NEVER invoke `agent-desktop version` (or any subprocess),
-    //    and `self_test_in_env` runs `--json cf4-self-test` cleanly!
+    // 1. Negative guard: `probe()` MUST NEVER spawn any subprocess, and
+    //    `self_test_in_env` verifies the manifest-checked binary via `version`!
     // -----------------------------------------------------------------------
     let readiness = svc.probe_in_env(&env, "host-a", "Mac-A");
     assert!(readiness.engine_available && readiness.semantic_supported);
@@ -1369,7 +1369,8 @@ async fn run_shared_desktop_contract_suite(backend: &dyn ContractBackend) {
     let self_tested = svc.self_test_in_env(&env, "host-a", "Mac-A").expect("reviewed helper self-test must pass");
     assert!(self_tested.engine_available && self_tested.semantic_supported);
     assert_eq!(self_tested.evidence_level, "self-test");
-    backend.assert_zero_version_calls();
+    assert!(self_tested.engine_version.is_some(), "self_test must capture engine_version");
+    backend.assert_no_legacy_or_prompting_cli_calls();
 
     // -----------------------------------------------------------------------
     // 2. End-to-end typed ops + password redaction + stdin-only SetText +
@@ -2090,7 +2091,7 @@ async fn run_shared_desktop_contract_suite(backend: &dyn ContractBackend) {
     for secret in [SECRET_PASSWORD_CANARY, SECRET_PROTECTED_CANARY, SECRET_SETTEXT_CANARY] {
         assert!(!all_events_json.contains(secret), "secret {secret} leaked into public lease events!");
     }
-    backend.assert_zero_version_calls();
+    backend.assert_no_legacy_or_prompting_cli_calls();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

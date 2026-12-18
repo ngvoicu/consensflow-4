@@ -1,0 +1,137 @@
+diff --git a/crates/macos/src/system/process/legacy_host.rs b/crates/macos/src/system/process/legacy_host.rs
+index 1c21b3d..5a5f6b1 100644
+--- a/crates/macos/src/system/process/legacy_host.rs
++++ b/crates/macos/src/system/process/legacy_host.rs
+@@ -1,52 +1,24 @@
++//! MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-18):
++//! Disabled `stop_legacy_command_hosts()` as a no-op so no code path in this
++//! binary can scan user PIDs or issue `SIGKILL` to external processes.
++//!
+ //! Stops command hosts that earlier agent-desktop versions left running.
+ 
++#[cfg(test)]
+ use std::mem::{MaybeUninit, size_of};
+ 
+-use super::process_arguments::{
+-    PROC_UID_ONLY, argument_buffer, arguments, list_pids, read_arguments,
+-};
++#[cfg(test)]
++use super::process_arguments::arguments;
+ 
++#[cfg(test)]
+ const HOST_MARKER: &[u8] = b"AGENT_DESKTOP_INTERNAL_COMMAND_HOST=1";
++#[cfg(test)]
+ const HOST_SOCKET_PREFIX: &[u8] = b"AGENT_DESKTOP_INTERNAL_HOST_SOCKET=";
+-const CS_OPS_IDENTITY: u32 = 11;
+-const IDENTITY_BUFFER_LEN: usize = 512;
+-const BLOB_HEADER_LEN: usize = 8;
+ 
+-unsafe extern "C" {
+-    fn csops(
+-        pid: libc::pid_t,
+-        ops: u32,
+-        useraddr: *mut libc::c_void,
+-        usersize: usize,
+-    ) -> libc::c_int;
+-}
+-
+-/// Stops this user's marked agent-desktop hosts. A host must have a legacy socket endpoint or no
+-/// command arguments, and its owner, start time and code-signing identity must be verifiable.
+-pub fn stop_legacy_command_hosts() {
+-    let uid = unsafe { libc::geteuid() };
+-    let own_pid = std::process::id() as libc::pid_t;
+-    let Some(mut buffer) = argument_buffer() else {
+-        return;
+-    };
+-    for pid in list_pids(PROC_UID_ONLY, uid).unwrap_or_default() {
+-        if pid <= 0 || pid == own_pid || !has_legacy_host_shape(pid, &mut buffer) {
+-            continue;
+-        }
+-        let Some(started_at) = process_start_time(pid, uid) else {
+-            continue;
+-        };
+-        if !is_agent_desktop(pid) {
+-            continue;
+-        }
+-        if has_legacy_host_shape(pid, &mut buffer)
+-            && process_start_time(pid, uid) == Some(started_at)
+-        {
+-            unsafe { libc::kill(pid, libc::SIGKILL) };
+-        }
+-    }
+-}
++/// ConsensFlow 4 patch: disabled no-op (unscoped legacy process sweep removed).
++pub fn stop_legacy_command_hosts() {}
+ 
++#[cfg(test)]
+ fn is_legacy_host(procargs: &[u8]) -> bool {
+     let Some((argument_count, mut rest)) = arguments(procargs) else {
+         return false;
+@@ -76,31 +48,14 @@ fn is_legacy_host(procargs: &[u8]) -> bool {
+     false
+ }
+ 
+-/// Whether a `CS_OPS_IDENTITY` blob names an agent-desktop build: an 8-byte big-endian magic and
+-/// length header followed by the NUL-terminated identifier.
+-fn blob_names_agent_desktop(blob: &[u8]) -> bool {
+-    let Some(identifier) = blob.get(BLOB_HEADER_LEN..) else {
+-        return false;
+-    };
+-    let Some(end) = identifier.iter().position(|byte| *byte == 0) else {
+-        return false;
+-    };
+-    let identifier = &identifier[..end];
+-    identifier == b"agent-desktop" || identifier.starts_with(b"agent_desktop-")
+-}
+-
+-fn is_agent_desktop(pid: libc::pid_t) -> bool {
+-    let mut blob = [0u8; IDENTITY_BUFFER_LEN];
+-    let read = unsafe { csops(pid, CS_OPS_IDENTITY, blob.as_mut_ptr().cast(), blob.len()) };
+-    read == 0 && blob_names_agent_desktop(&blob)
+-}
+-
++#[cfg(test)]
+ fn process_start_time(pid: libc::pid_t, uid: libc::uid_t) -> Option<(u64, u64)> {
+     let info = process_info(pid)?;
+     (info.pbi_pid == pid as u32 && info.pbi_uid == uid && info.pbi_status != libc::SZOMB)
+         .then_some((info.pbi_start_tvsec, info.pbi_start_tvusec))
+ }
+ 
++#[cfg(test)]
+ fn process_info(pid: libc::pid_t) -> Option<libc::proc_bsdinfo> {
+     let mut info = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+     let size = size_of::<libc::proc_bsdinfo>() as i32;
+@@ -116,10 +71,6 @@ fn process_info(pid: libc::pid_t) -> Option<libc::proc_bsdinfo> {
+     (read == size).then(|| unsafe { info.assume_init() })
+ }
+ 
+-fn has_legacy_host_shape(pid: libc::pid_t, buffer: &mut [u8]) -> bool {
+-    read_arguments(pid, buffer).is_some_and(is_legacy_host)
+-}
+-
+ #[cfg(test)]
+ #[path = "legacy_host_tests.rs"]
+ mod tests;
+diff --git a/src/main.rs b/src/main.rs
+index 38dac7b..f99f384 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,3 +1,7 @@
++// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-18):
++// Removed the macOS startup call to `agent_desktop_macos::stop_legacy_command_hosts()`
++// so normal CLI invocations never sweep or SIGKILL sibling user processes.
++
+ #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+ 
+ mod batch;
+@@ -55,8 +59,8 @@ fn run_command() -> ExitCode {
+     if let Some(exit_code) = agent_desktop_macos::permission_guide_from_env() {
+         return ExitCode::from(exit_code);
+     }
+-    #[cfg(target_os = "macos")]
+-    agent_desktop_macos::stop_legacy_command_hosts();
++    // ConsensFlow 4 patch: `agent_desktop_macos::stop_legacy_command_hosts()` is
++    // intentionally omitted so this helper never scans or kills other user processes.
+     run()
+ }
+ 

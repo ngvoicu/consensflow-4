@@ -98,10 +98,104 @@ cleanup() {
 }
 trap cleanup EXIT
 
+verify_patched_agent_desktop_binary() {
+    AD_BIN="$APP/Contents/MacOS/agent-desktop"
+    [ -f "$AD_BIN" ] && [ ! -L "$AD_BIN" ] && [ -x "$AD_BIN" ] || {
+        echo "sign-macos.sh: missing regular executable $AD_BIN" >&2
+        exit 1
+    }
+    if strings "$AD_BIN" | grep -Fq 'AGENT_DESKTOP_INTERNAL_COMMAND_HOST'; then
+        echo "sign-macos.sh: refusing unpatched agent-desktop binary containing AGENT_DESKTOP_INTERNAL_COMMAND_HOST" >&2
+        exit 1
+    fi
+    if nm -n "$AD_BIN" 2>/dev/null | grep -Fq 'stop_legacy_command_hosts'; then
+        echo "sign-macos.sh: refusing unpatched agent-desktop binary containing stop_legacy_command_hosts symbol" >&2
+        exit 1
+    fi
+}
+
+verify_third_party_notices() {
+    NOTICES="$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
+    [ -f "$NOTICES" ] && [ ! -L "$NOTICES" ] && [ -s "$NOTICES" ] || {
+        echo "sign-macos.sh: missing Apache-2.0 license notice $NOTICES" >&2
+        exit 1
+    }
+    if ! grep -Fq 'Apache License' "$NOTICES" || ! grep -Fq 'agent-desktop' "$NOTICES"; then
+        echo "sign-macos.sh: $NOTICES is missing required Apache-2.0 / agent-desktop notice text" >&2
+        exit 1
+    fi
+}
+
+write_agent_desktop_manifest() {
+    verify_patched_agent_desktop_binary
+    verify_third_party_notices
+    AD_BIN="$APP/Contents/MacOS/agent-desktop"
+    AD_MANIFEST="$APP/Contents/Resources/agent-desktop.manifest.json"
+    if [ -e "$APP/Contents/MacOS/agent-desktop.manifest.json" ]; then
+        echo "sign-macos.sh: stray Contents/MacOS/agent-desktop.manifest.json violates Apple bundle rules" >&2
+        exit 1
+    fi
+    mkdir -p "$APP/Contents/Resources"
+    AD_SHA=$(shasum -a 256 "$AD_BIN" | awk '{print $1}')
+    cat > "$AD_MANIFEST" <<EOF
+{
+  "schemaVersion": 1,
+  "cf4Reviewed": true,
+  "macLegacySweepRemoved": true,
+  "sha256": "$AD_SHA"
+}
+EOF
+    chmod 644 "$AD_MANIFEST"
+}
+
+verify_agent_desktop_manifest() {
+    verify_patched_agent_desktop_binary
+    verify_third_party_notices
+    AD_BIN="$APP/Contents/MacOS/agent-desktop"
+    AD_MANIFEST="$APP/Contents/Resources/agent-desktop.manifest.json"
+    if [ -e "$APP/Contents/MacOS/agent-desktop.manifest.json" ]; then
+        echo "sign-macos.sh: forbidden Contents/MacOS/agent-desktop.manifest.json present" >&2
+        exit 1
+    fi
+    python3 - "$AD_BIN" "$AD_MANIFEST" <<'PY'
+import hashlib, json, os, sys
+bin_path, manifest_path = sys.argv[1:]
+if os.path.islink(manifest_path) or not os.path.isfile(manifest_path):
+    sys.exit(f"sign-macos.sh: missing regular manifest {manifest_path}")
+if os.path.islink(bin_path) or not os.path.isfile(bin_path):
+    sys.exit(f"sign-macos.sh: missing regular binary {bin_path}")
+data = json.load(open(manifest_path, "rb"))
+actual = hashlib.sha256(open(bin_path, "rb").read()).hexdigest()
+if (
+    data.get("schemaVersion") != 1
+    or data.get("cf4Reviewed") is not True
+    or data.get("macLegacySweepRemoved") is not True
+    or data.get("sha256") != actual
+):
+    sys.exit(f"sign-macos.sh: agent-desktop manifest mismatch for {bin_path}: {data!r} vs sha256={actual}")
+PY
+}
+
 run_signed_smoke() {
     echo "Running signed-bundle native smoke test on $APP..."
+    codesign --verify --strict "$APP/Contents/MacOS/agent-desktop"
+    verify_agent_desktop_manifest
     SMOKE="$SCRATCH/smoke"
-    mkdir -p "$SMOKE"
+    mkdir -p "$SMOKE/ad-home"
+    AD_VER_JSON=$(AGENT_DESKTOP_HOME="$SMOKE/ad-home" DO_NOT_TRACK=1 "$APP/Contents/MacOS/agent-desktop" version)
+    python3 - "$AD_VER_JSON" <<'PY'
+import json, sys
+doc = json.loads(sys.argv[1])
+data = doc.get("data") or {}
+if (
+    doc.get("ok") is not True
+    or doc.get("command") != "version"
+    or data.get("os") != "macos"
+    or not isinstance(data.get("version"), str)
+    or "." not in data["version"]
+):
+    sys.exit(f"sign-macos.sh: unexpected signed agent-desktop version response: {doc!r}")
+PY
     CONSENSFLOW4_HOME="$SMOKE/home" "$APP/Contents/MacOS/cf-host" --socket "$SMOKE/host.sock" &
     HPID=$!
     i=0
@@ -114,8 +208,10 @@ run_signed_smoke() {
         echo "sign-macos.sh: signed cf-host did not bind socket" >&2
         exit 1
     fi
-    CONSENSFLOW4_HOME="$SMOKE/home" CF4_SOCKET="$SMOKE/host.sock" "$APP/Contents/MacOS/cf4" project list >/dev/null
-    CONSENSFLOW4_HOME="$SMOKE/home" CF4_SOCKET="$SMOKE/host.sock" "$APP/Contents/MacOS/cf4" host stop >/dev/null
+    env -u CF4_PASS -u CF4_PROJECT -u CF4_MEMBER -u CF4_ROLE \
+        CONSENSFLOW4_HOME="$SMOKE/home" CF4_SOCKET="$SMOKE/host.sock" "$APP/Contents/MacOS/cf4" project list >/dev/null
+    env -u CF4_PASS -u CF4_PROJECT -u CF4_MEMBER -u CF4_ROLE \
+        CONSENSFLOW4_HOME="$SMOKE/home" CF4_SOCKET="$SMOKE/host.sock" "$APP/Contents/MacOS/cf4" host stop >/dev/null
     wait "$HPID" || true
     rm -rf "$SMOKE"
     echo "Signed-bundle smoke test: PASSED"
@@ -176,14 +272,17 @@ notarize_and_check() {
 
 if [ "$ADHOC" -eq 1 ]; then
     echo "Signing $APP inside-out (ad-hoc, --timestamp=none; skipping notarization)..."
-    for bin in cf-host cf4; do
-        if [ -f "$APP/Contents/MacOS/$bin" ]; then
-            codesign --force --timestamp=none --identifier "${BUNDLE_ID}.${bin}" --sign - "$APP/Contents/MacOS/$bin"
-            codesign --verify --strict "$APP/Contents/MacOS/$bin"
-        fi
+    verify_patched_agent_desktop_binary
+    verify_third_party_notices
+    for bin in cf-host cf4 agent-desktop; do
+        [ -f "$APP/Contents/MacOS/$bin" ] || { echo "sign-macos.sh: missing $APP/Contents/MacOS/$bin" >&2; exit 1; }
+        codesign --force --timestamp=none --identifier "${BUNDLE_ID}.${bin}" --sign - "$APP/Contents/MacOS/$bin"
+        codesign --verify --strict "$APP/Contents/MacOS/$bin"
     done
+    write_agent_desktop_manifest
     codesign --force --timestamp=none --entitlements "$ENTITLEMENTS" --sign - "$APP"
     codesign --verify --deep --strict "$APP"
+    verify_agent_desktop_manifest
     make_update_tar
 
     if [ "$SMOKE_NATIVE" -eq 1 ]; then
@@ -259,22 +358,28 @@ if [ -z "$IDENTITY" ]; then
 fi
 echo "Using Developer ID Application identity: $IDENTITY"
 
-# Inside-out signing: non-main Mach-Os first (hardened runtime, no entitlements), then .app with Entitlements.plist.
-for bin in cf-host cf4; do
-    if [ -f "$APP/Contents/MacOS/$bin" ]; then
-        codesign --force --timestamp --options runtime \
-            --identifier "${BUNDLE_ID}.${bin}" \
-            --sign "$IDENTITY" --keychain "$KEYCHAIN" \
-            "$APP/Contents/MacOS/$bin"
-        codesign --verify --strict "$APP/Contents/MacOS/$bin"
-    fi
+# Inside-out signing: verify patched agent-desktop provenance and Apache-2.0 notices first, sign
+# non-main Mach-Os (hardened runtime, no entitlements), seal Contents/Resources/agent-desktop.manifest.json
+# for the signed Mach-O, then sign .app with Entitlements.plist.
+verify_patched_agent_desktop_binary
+verify_third_party_notices
+for bin in cf-host cf4 agent-desktop; do
+    [ -f "$APP/Contents/MacOS/$bin" ] || { echo "sign-macos.sh: missing $APP/Contents/MacOS/$bin" >&2; exit 1; }
+    codesign --force --timestamp --options runtime \
+        --identifier "${BUNDLE_ID}.${bin}" \
+        --sign "$IDENTITY" --keychain "$KEYCHAIN" \
+        "$APP/Contents/MacOS/$bin"
+    codesign --verify --strict "$APP/Contents/MacOS/$bin"
 done
+
+write_agent_desktop_manifest
 
 codesign --force --timestamp --options runtime \
     --entitlements "$ENTITLEMENTS" \
     --sign "$IDENTITY" --keychain "$KEYCHAIN" \
     "$APP"
 codesign --verify --deep --strict "$APP"
+verify_agent_desktop_manifest
 
 # Verify signed bundle executes cleanly under Hardened Runtime BEFORE first notarization.
 if [ "$SMOKE_NATIVE" -eq 1 ]; then

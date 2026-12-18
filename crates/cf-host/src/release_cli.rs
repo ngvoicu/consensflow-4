@@ -7,9 +7,11 @@
 //!   target URL against the allowed download prefix, and optionally local files against their pins.
 //! - `check-mac-archive` audits a macOS `.app.tar.gz` before it is published: only plain files and
 //!   directories under the bundle, no macOS metadata (extended attributes, AppleDouble files,
-//!   `.DS_Store`), no setuid/setgid/sticky or world-writable modes, the three programs present and
-//!   executable, and every Mach-O inside built for the requested architecture with a minimum macOS
-//!   no newer than allowed. It reads the archive as a stream and writes nothing.
+//!   `.DS_Store`), no setuid/setgid/sticky or world-writable modes, the four programs present and
+//!   executable, `Contents/Resources/agent-desktop.manifest.json` matching the bundled
+//!   `Contents/MacOS/agent-desktop` SHA-256 (with no stray manifest under `Contents/MacOS/`), and
+//!   every Mach-O inside built for the requested architecture with a minimum macOS no newer than
+//!   allowed. It reads the archive as a stream and writes nothing.
 //!
 //! Each subcommand returns a short summary for the caller to print; every flag is checked, and an
 //! unknown or repeated one is refused.
@@ -70,8 +72,18 @@ const FAT_MAGIC_64: u32 = 0xcafe_babf;
 /// file shares the magic, with its class-file version where `nfat_arch` would be).
 const MAX_FAT_ARCHES: u32 = 20;
 
-/// The three programs every ConsensFlow 4 bundle carries in `Contents/MacOS`.
-const BUNDLE_PROGRAMS: [&str; 3] = ["cf-desktop", "cf-host", "cf4"];
+/// The four programs every ConsensFlow 4 bundle carries in `Contents/MacOS`.
+const BUNDLE_PROGRAMS: [&str; 4] = ["cf-desktop", "cf-host", "cf4", "agent-desktop"];
+/// Index of `agent-desktop` within [`BUNDLE_PROGRAMS`].
+const AGENT_DESKTOP_PROGRAM_INDEX: usize = 3;
+/// Relative bundle path where the reviewed `agent-desktop` manifest must live (Apple TN2206).
+const AGENT_DESKTOP_MANIFEST_REL: &str = "Contents/Resources/agent-desktop.manifest.json";
+/// Forbidden non-code manifest path inside `Contents/MacOS/` (Apple TN2206).
+const FORBIDDEN_MACOS_MANIFEST_REL: &str = "Contents/MacOS/agent-desktop.manifest.json";
+/// Relative bundle path where the Apache-2.0 / third-party license notices must live (§4(a)).
+const THIRD_PARTY_NOTICES_REL: &str = "Contents/Resources/THIRD_PARTY_NOTICES.md";
+/// Largest `THIRD_PARTY_NOTICES.md` read by `check-mac-archive`.
+const MAX_THIRD_PARTY_NOTICES_BYTES: u64 = 256 * 1024;
 /// Largest `Info.plist` read.
 const MAX_INFO_PLIST_BYTES: u64 = 1024 * 1024;
 /// Largest public key file read by `verify-feed --pubkey`.
@@ -670,9 +682,15 @@ pub fn check_mac_archive(reader: impl Read, check: &MacArchiveCheck) -> Result<M
     let mut archive = tar::Archive::new(stream);
 
     let info_plist_path = format!("{bundle}/Contents/Info.plist");
+    let agent_desktop_manifest_path = format!("{bundle}/{AGENT_DESKTOP_MANIFEST_REL}");
+    let forbidden_macos_manifest_path = format!("{bundle}/{FORBIDDEN_MACOS_MANIFEST_REL}");
+    let notices_path = format!("{bundle}/{THIRD_PARTY_NOTICES_REL}");
     let program_paths: Vec<String> = BUNDLE_PROGRAMS.iter().map(|p| format!("{bundle}/Contents/MacOS/{p}")).collect();
     let mut programs_seen = [false; BUNDLE_PROGRAMS.len()];
     let mut info_plist: Option<Vec<u8>> = None;
+    let mut agent_desktop_sha256: Option<String> = None;
+    let mut agent_desktop_manifest: Option<Vec<u8>> = None;
+    let mut third_party_notices: Option<Vec<u8>> = None;
     let mut seen = HashSet::new();
     let mut entries = 0usize;
     let mut expanded: u64 = 0;
@@ -728,6 +746,11 @@ pub fn check_mac_archive(reader: impl Read, check: &MacArchiveCheck) -> Result<M
         }
         let program = program_paths.iter().position(|p| *p == path);
         let is_plist = path == info_plist_path;
+        let is_ad_manifest = path == agent_desktop_manifest_path;
+        let is_notices = path == notices_path;
+        if path == forbidden_macos_manifest_path {
+            return refuse(&format!("{name:?} must live in Contents/Resources, not Contents/MacOS"));
+        }
         let mut limited = (&mut entry).take(remaining.saturating_add(1));
         let mut head = Vec::with_capacity(4);
         (&mut limited).take(4).read_to_end(&mut head).map_err(|e| format!("archive refused: reading {name:?}: {e}"))?;
@@ -736,7 +759,7 @@ pub fn check_mac_archive(reader: impl Read, check: &MacArchiveCheck) -> Result<M
                 u32::from_be_bytes([head[0], head[1], head[2], head[3]]),
                 MH_MAGIC | MH_CIGAM | MH_MAGIC_64 | MH_CIGAM_64 | FAT_MAGIC | FAT_MAGIC_64
             );
-        let read = if looks_mach_o || is_plist || program.is_some() {
+        let read = if looks_mach_o || is_plist || is_ad_manifest || is_notices || program.is_some() {
             let mut body = head;
             limited.read_to_end(&mut body).map_err(|e| format!("archive refused: reading {name:?}: {e}"))?;
             let read = u64::try_from(body.len()).unwrap_or(u64::MAX);
@@ -745,11 +768,27 @@ pub fn check_mac_archive(reader: impl Read, check: &MacArchiveCheck) -> Result<M
                     return refuse(&format!("{name:?} is over {MAX_INFO_PLIST_BYTES} bytes"));
                 }
                 info_plist = Some(body);
+            } else if is_ad_manifest {
+                let cap = crate::desktop::agent_desktop::MAX_HELPER_MANIFEST_BYTES;
+                if read > cap {
+                    return refuse(&format!("{name:?} is over {cap} bytes"));
+                }
+                agent_desktop_manifest = Some(body);
+            } else if is_notices {
+                if read > MAX_THIRD_PARTY_NOTICES_BYTES {
+                    return refuse(&format!("{name:?} is over {MAX_THIRD_PARTY_NOTICES_BYTES} bytes"));
+                }
+                third_party_notices = Some(body);
             } else {
                 match inspect_mach_o(&body, check.arch, &max_minos)
                     .map_err(|e| format!("archive refused: {name:?}: {e}"))?
                 {
-                    Some(found) => mach_os.push((path.clone(), found.universal, format_os_version(&found.minos))),
+                    Some(found) => {
+                        if program == Some(AGENT_DESKTOP_PROGRAM_INDEX) {
+                            agent_desktop_sha256 = Some(to_hex(&Sha256::digest(&body)));
+                        }
+                        mach_os.push((path.clone(), found.universal, format_os_version(&found.minos)));
+                    }
                     None if program.is_some() => return refuse(&format!("{name:?} is not a Mach-O program")),
                     None => {}
                 }
@@ -776,6 +815,22 @@ pub fn check_mac_archive(reader: impl Read, check: &MacArchiveCheck) -> Result<M
         if !seen {
             return refuse(&format!("{path:?} is missing"));
         }
+    }
+    let Some(ad_sha256) = agent_desktop_sha256 else {
+        return refuse(&format!("{:?} is missing", program_paths[AGENT_DESKTOP_PROGRAM_INDEX]));
+    };
+    let Some(ad_manifest) = agent_desktop_manifest else {
+        return refuse(&format!("{agent_desktop_manifest_path:?} is missing"));
+    };
+    crate::desktop::agent_desktop::validate_agent_desktop_manifest_bytes(&ad_manifest, &ad_sha256)
+        .map_err(|e| format!("archive refused: {agent_desktop_manifest_path:?}: {e}"))?;
+    let Some(notices) = third_party_notices else {
+        return refuse(&format!("{notices_path:?} is missing"));
+    };
+    let notices_text =
+        std::str::from_utf8(&notices).map_err(|_| format!("archive refused: {notices_path:?} is not UTF-8"))?;
+    if !notices_text.contains("Apache License") || !notices_text.contains("agent-desktop") {
+        return refuse(&format!("{notices_path:?} is missing required Apache-2.0 / agent-desktop notice text"));
     }
     let Some(plist) = info_plist else {
         return refuse(&format!("{info_plist_path:?} is missing"));
@@ -1434,7 +1489,17 @@ mod tests {
         )
     }
 
+    fn ad_manifest_json(binary_bytes: &[u8]) -> Vec<u8> {
+        let sha = to_hex(&Sha256::digest(binary_bytes));
+        format!(
+            "{{\n  \"schemaVersion\": 1,\n  \"cf4Reviewed\": true,\n  \"macLegacySweepRemoved\": true,\n  \"sha256\": \"{sha}\"\n}}\n"
+        )
+        .into_bytes()
+    }
+
     fn bundle_with(binary: impl Fn() -> Vec<u8>) -> Vec<Ent> {
+        let ad = binary();
+        let ad_manifest = ad_manifest_json(&ad);
         vec![
             dir(""),
             dir("Contents"),
@@ -1445,6 +1510,13 @@ mod tests {
             file("Contents/MacOS/cf-host", 0o755, binary()),
             file("Contents/MacOS/cf4", 0o755, binary()),
             file("Contents/Resources/ConsensFlow4.icns", 0o644, b"icns\0\0\0\x08".to_vec()),
+            file("Contents/MacOS/agent-desktop", 0o755, ad),
+            file("Contents/Resources/agent-desktop.manifest.json", 0o644, ad_manifest),
+            file(
+                "Contents/Resources/THIRD_PARTY_NOTICES.md",
+                0o644,
+                b"vercel-labs/agent-desktop\nApache License, Version 2.0\n".to_vec(),
+            ),
         ]
     }
 
@@ -1518,8 +1590,8 @@ mod tests {
     #[test]
     fn thin_arm64_bundle_passes() {
         let report = audit(&good_bundle()).unwrap();
-        assert_eq!(report.entries, 9);
-        assert_eq!(report.mach_os.len(), 3);
+        assert_eq!(report.entries, 12);
+        assert_eq!(report.mach_os.len(), 4);
         assert!(report.mach_os.iter().all(|(_, universal, minos)| !universal && minos == "11.0.0"));
         assert_eq!(report.ls_minimum_system_version, "11.0");
         assert_eq!(report.release_version.as_deref(), Some("4.0.0-alpha.7"));
@@ -1580,7 +1652,7 @@ mod tests {
         let mut entries = good_bundle();
         entries.push(file("Contents/Resources/Main.class", 0o644, class.clone()));
         let report = audit(&entries).unwrap();
-        assert_eq!(report.mach_os.len(), 3);
+        assert_eq!(report.mach_os.len(), 4);
         assert_eq!(inspect_mach_o(&class, MacArch::Arm64, &[11, 0, 0]).unwrap(), None);
         // ...but a program that is one is refused.
         let java_program = bundle_with(|| class.clone());
@@ -1702,6 +1774,47 @@ mod tests {
             .replace("</dict>", "<key>LSMinimumSystemVersion</key><string>10.0</string></dict>");
         twice[4] = file("Contents/Info.plist", 0o644, doubled);
         refused(&twice, "more than once");
+
+        let mut no_ad = good_bundle();
+        no_ad.remove(9);
+        refused(&no_ad, "Contents/MacOS/agent-desktop\" is missing");
+
+        let mut no_ad_manifest = good_bundle();
+        no_ad_manifest.remove(10);
+        refused(&no_ad_manifest, "Contents/Resources/agent-desktop.manifest.json\" is missing");
+
+        let mut bad_ad_sha = good_bundle();
+        bad_ad_sha[10] = file(
+            "Contents/Resources/agent-desktop.manifest.json",
+            0o644,
+            br#"{"schemaVersion":1,"cf4Reviewed":true,"macLegacySweepRemoved":true,"sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#
+                .to_vec(),
+        );
+        refused(&bad_ad_sha, "does not match Contents/MacOS/agent-desktop");
+
+        let mut unreviewed_ad = good_bundle();
+        let sha = to_hex(&Sha256::digest(&unreviewed_ad[9].data));
+        unreviewed_ad[10] = file(
+            "Contents/Resources/agent-desktop.manifest.json",
+            0o644,
+            format!(
+                "{{\"schemaVersion\":1,\"cf4Reviewed\":true,\"macLegacySweepRemoved\":false,\"sha256\":\"{sha}\"}}"
+            )
+            .into_bytes(),
+        );
+        refused(&unreviewed_ad, "macLegacySweepRemoved must be true");
+
+        let mut stray_macos_manifest = good_bundle();
+        stray_macos_manifest.push(file(
+            "Contents/MacOS/agent-desktop.manifest.json",
+            0o644,
+            stray_macos_manifest[10].data.clone(),
+        ));
+        refused(&stray_macos_manifest, "must live in Contents/Resources, not Contents/MacOS");
+
+        let mut no_notices = good_bundle();
+        no_notices.remove(11);
+        refused(&no_notices, "Contents/Resources/THIRD_PARTY_NOTICES.md\" is missing");
     }
 
     #[test]
