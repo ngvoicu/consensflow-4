@@ -848,6 +848,27 @@ mod tests {
     }
 
     #[test]
+    fn format_runtime_slot_name_matches_windows_updater_e2e_slot_sha12_vector() {
+        let entry = |name: &str, bytes: &[u8]| RuntimePayloadEntry {
+            name: name.to_owned(),
+            len: bytes.len() as u64,
+            sha256: cf_host::release::sha256_hex(bytes),
+        };
+        let base = vec![
+            entry("cf-host.exe", b"host-bin"),
+            entry("cf4.exe", b"cf4-bin"),
+            entry("conpty.dll", b"dll"),
+            entry("OpenConsole.exe", b"oc"),
+            entry("OpenConsole-LICENSE.txt", b"lic"),
+        ];
+        assert_eq!(format_runtime_slot_name("4.0.0", &base).unwrap(), "4.0.0-529160efcca5");
+
+        let mut overlaid = base;
+        overlaid[0] = entry("cf-host.exe", b"host-binoverlay\n");
+        assert_eq!(format_runtime_slot_name("4.0.0", &overlaid).unwrap(), "4.0.0-adfa2d0cd1db");
+    }
+
+    #[test]
     fn stage_versioned_runtime_copy_fails_closed_when_required_secondary_file_is_missing() {
         let tmp = TempRoot::new();
         let host = fake_install(tmp.path(), b"host-bin");

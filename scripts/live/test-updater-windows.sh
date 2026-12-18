@@ -351,7 +351,31 @@ json.dump({"product": "ConsensFlow 4", "bundleId": bundle_id, "version": version
           open(os.path.join(d, "RELEASE-INFO.json"), "w"), indent=2)
 EOF
 }
-sha12() { shasum -a 256 "$1" | cut -c1-12; }
+# Matches apps/desktop/src/machines.rs (runtime_file_names + format_runtime_slot_name):
+# first 12 hex chars of SHA-256 over "<name>\0<len>\0<sha256>\n" for all 5 staged runtime files.
+slot_sha12() {
+  python3 - "$1" <<'PY'
+import hashlib, os, sys
+stage_dir = sys.argv[1]
+names = ("cf-host.exe", "cf4.exe", "conpty.dll", "OpenConsole.exe", "OpenConsole-LICENSE.txt")
+lines = []
+for name in names:
+    path = os.path.join(stage_dir, name)
+    if not os.path.isfile(path):
+        sys.exit(f"missing required runtime payload file: {path}")
+    h = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(32 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+            size += len(chunk)
+    lines.append(f"{name}\0{size}\0{h.hexdigest()}\n")
+print(hashlib.sha256("".join(lines).encode("utf-8")).hexdigest()[:12])
+PY
+}
 # The setup of the real installer, with one section after it that puts the marker in place.
 cat > "$T/stage/e2e-installer.nsi" <<EOF
 ; scripts/live/test-updater-windows.sh: scripts/windows-installer.nsi as it is, and the run's marker.
@@ -373,10 +397,10 @@ t0=$(date +%s)
 make_stage "$VERSION"
 make_stage "$V_A"
 make_stage "$V_B" "CF4-UPDATER-E2E-OVERLAY $V_B $RAND"
-HEX_OLD=$(sha12 "$T/stage/$VERSION/cf-host.exe")
-HEX_NEW=$(sha12 "$T/stage/$V_B/cf-host.exe")
-[ "$HEX_OLD" != "$HEX_NEW" ] || fail "the overlaid cf-host.exe has the same SHA-256 prefix"
-[ "$(sha12 "$T/stage/$V_A/cf-host.exe")" = "$HEX_OLD" ] || fail "$V_A's cf-host.exe differs from $VERSION's"
+HEX_OLD=$(slot_sha12 "$T/stage/$VERSION")
+HEX_NEW=$(slot_sha12 "$T/stage/$V_B")
+[ "$HEX_OLD" != "$HEX_NEW" ] || fail "the overlaid runtime payload has the same slot SHA-256 prefix"
+[ "$(slot_sha12 "$T/stage/$V_A")" = "$HEX_OLD" ] || fail "$V_A's runtime payload differs from $VERSION's"
 SETUP_BASE=$(make_setup "$VERSION")
 SETUP_A=$(make_setup "$V_A")
 SETUP_B=$(make_setup "$V_B")
