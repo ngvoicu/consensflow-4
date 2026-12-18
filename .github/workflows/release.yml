@@ -965,7 +965,7 @@ jobs:
                       if req not in names:
                           sys.exit(f"::error::manifest for {target} missing required file {req}: {sorted(names)}")
               else:
-                  for forbidden in ("agent-desktop", "agent-desktop.manifest.json"):
+                  for forbidden in ("agent-desktop", "agent-desktop.exe", "agent-desktop.manifest.json"):
                       if forbidden in names:
                           sys.exit(f"::error::manifest for {target} unexpectedly contains {forbidden}: {sorted(names)}")
               print(f"manifest ok: {target}")
