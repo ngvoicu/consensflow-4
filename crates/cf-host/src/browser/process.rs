@@ -1010,14 +1010,16 @@ pub fn remove_owned_temp_dir(browser_root: &Path, target: &Path) -> Result<(), S
     let allowed_roots = [browser_root.join("tmp"), browser_root.join("viewers"), browser_root.join("diag")];
     let under_browser_ephemeral =
         allowed_roots.iter().any(|root| root.exists() && verify_path_under_root(root, target).is_ok());
-    let is_short_viewer_tmp =
-        target.parent().is_some_and(|p| {
-            let cp = std::fs::canonicalize(p).ok();
-            cp == std::fs::canonicalize(std::env::temp_dir()).ok()
-                || (cfg!(unix) && cp == std::fs::canonicalize("/tmp").ok())
-        }) && target.file_name().and_then(std::ffi::OsStr::to_str).is_some_and(|name| name.starts_with("cf4v-"));
+    let is_short_ephemeral_tmp = target.parent().is_some_and(|p| {
+        let cp = std::fs::canonicalize(p).ok();
+        cp == std::fs::canonicalize(std::env::temp_dir()).ok()
+            || (cfg!(unix) && cp == std::fs::canonicalize("/tmp").ok())
+    }) && target
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|name| name.starts_with("cf4v-") || name.starts_with("cf4b-"));
 
-    if !under_browser_ephemeral && !is_short_viewer_tmp {
+    if !under_browser_ephemeral && !is_short_ephemeral_tmp {
         return Err("refusing to delete directory outside owned ephemeral browser roots".to_owned());
     }
 

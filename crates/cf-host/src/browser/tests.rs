@@ -11863,4 +11863,61 @@ mod login_handover_tests {
             assert!(notes_w2[0].contains("https://app-b.example.test"));
         }
     }
+
+    #[test]
+    fn session_temp_dir_stays_short_for_unix_singleton_socket_and_cleans_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let long_root = tmp
+            .path()
+            .join("very-long-home-directory-name-exceeding-unix-singleton-socket-budget")
+            .join(".consensflow4")
+            .join("browser");
+        std::fs::create_dir_all(&long_root).unwrap();
+
+        let dir = super::playwright::create_session_temp_dir(&long_root).unwrap();
+        assert!(dir.is_dir(), "session temp dir must be created: {}", dir.display());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            // Chromium appends `/org.chromium.Chromium.XXXXXX/SingletonSocket` (45 bytes);
+            // keep the full socket path safely under macOS's 104-byte and Linux's 108-byte sun_path.
+            assert!(
+                dir.as_os_str().len() <= 56,
+                "Unix session temp dir must stay <= 56 bytes for Chromium SingletonSocket, got {} ({})",
+                dir.as_os_str().len(),
+                dir.display()
+            );
+            let mode = std::fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "session temp dir must be 0700 private");
+            let name = dir.file_name().and_then(std::ffi::OsStr::to_str).unwrap();
+            assert!(name.starts_with("cf4b-"), "expected cf4b- short fallback prefix, got {name}");
+        }
+
+        // Cleanup via remove_owned_temp_dir must accept and remove the created directory cleanly.
+        super::process::remove_owned_temp_dir(&long_root, &dir).unwrap();
+        assert!(!dir.exists(), "owned session temp dir must be removed cleanly");
+
+        // Arbitrary non-cf4b/non-cf4v directories under /tmp must still be refused!
+        let foreign = tempfile::Builder::new().prefix("not-cf4-owned-").tempdir().unwrap();
+        let err = super::process::remove_owned_temp_dir(&long_root, foreign.path()).unwrap_err();
+        assert!(err.contains("outside owned ephemeral browser roots"), "unexpected error: {err}");
+        assert!(foreign.path().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_temp_dir_keeps_short_browser_root_under_tmp_subdir() {
+        let short_root = PathBuf::from(format!("/tmp/c4-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]));
+        std::fs::create_dir_all(&short_root).unwrap();
+        let dir = super::playwright::create_session_temp_dir(&short_root).unwrap();
+        assert!(
+            dir.starts_with(short_root.join("tmp")),
+            "short browser_root should keep session dir inside <browser_root>/tmp, got {}",
+            dir.display()
+        );
+        super::process::remove_owned_temp_dir(&short_root, &dir).unwrap();
+        assert!(!dir.exists());
+        let _ = std::fs::remove_dir_all(&short_root);
+    }
 }

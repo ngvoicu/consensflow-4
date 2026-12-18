@@ -44,8 +44,9 @@ pub use super::discovery::{
     MIN_NODE_MAJOR_VERSION,
 };
 use super::process::{
-    check_tracked_child_clean_exit, ensure_private_dir, resolve_browser_root, spawn_tracked, stop_tracked_child,
-    stop_tracked_child_until, write_private_file_atomic, OwnedProcessKind, SpawnStdio, TrackedChild, TrackedSpawn,
+    check_tracked_child_clean_exit, ensure_private_dir, remove_owned_temp_dir, resolve_browser_root, spawn_tracked,
+    stop_tracked_child, stop_tracked_child_until, write_private_file_atomic, OwnedProcessKind, SpawnStdio,
+    TrackedChild, TrackedSpawn,
 };
 use super::provision::provision_runtime_and_browser;
 pub use super::provision::PINNED_PLAYWRIGHT_VERSION;
@@ -1025,6 +1026,85 @@ pub struct PipeBrowserSession {
     stderr_tail: Arc<Mutex<String>>,
 }
 
+/// Maximum Unix `TMPDIR` length for a Chromium adapter session directory.
+/// Chromium appends `/org.chromium.Chromium.XXXXXX/SingletonSocket` (45 bytes), and Unix
+/// `sockaddr_un.sun_path` is capped at 104 bytes on macOS and 108 bytes on Linux (`56 + 45 = 101`).
+#[cfg(unix)]
+const MAX_UNIX_SESSION_TMP_LEN: usize = 56;
+
+/// Creates a brand-new `0700` directory atomically (`recursive(false)`), failing with
+/// `AlreadyExists` rather than reusing any pre-existing directory or symlink.
+fn create_new_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(false);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Creates a private per-session `TMPDIR` for a Playwright/Chromium adapter child.
+/// Keeps it inside `<browser_root>/tmp/s-<12hex>` when short enough for Chromium's Unix
+/// `SingletonSocket`, falling back on Unix to a short `0700` `cf4b-<12hex>` directory under
+/// `std::env::temp_dir()` or `/tmp` when `<browser_root>/tmp/s-<12hex>` would exceed `sun_path`.
+pub(super) fn create_session_temp_dir(browser_root: &Path) -> std::io::Result<PathBuf> {
+    let preferred_parent = browser_root.join("tmp");
+    let use_short_fallback = {
+        #[cfg(unix)]
+        {
+            preferred_parent.join("s-000000000000").as_os_str().len() > MAX_UNIX_SESSION_TMP_LEN
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    };
+
+    if !use_short_fallback {
+        ensure_private_dir(&preferred_parent)?;
+    }
+
+    #[cfg(unix)]
+    let fallback_parent = if use_short_fallback {
+        let sys_tmp = std::env::temp_dir();
+        if sys_tmp.join("cf4b-000000000000").as_os_str().len() <= MAX_UNIX_SESSION_TMP_LEN {
+            sys_tmp
+        } else {
+            PathBuf::from("/tmp")
+        }
+    } else {
+        PathBuf::new()
+    };
+
+    for _ in 0..8 {
+        let short = &uuid::Uuid::new_v4().simple().to_string()[..12];
+        #[cfg(unix)]
+        let candidate = if use_short_fallback {
+            fallback_parent.join(format!("cf4b-{short}"))
+        } else {
+            preferred_parent.join(format!("s-{short}"))
+        };
+        #[cfg(not(unix))]
+        let candidate = preferred_parent.join(format!("s-{short}"));
+
+        match create_new_private_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "exhausted retries creating unique private browser session temp directory",
+    ))
+}
+
 impl PipeBrowserSession {
     #[allow(clippy::too_many_arguments)]
     fn spawn_with_timeout(
@@ -1038,8 +1118,7 @@ impl PipeBrowserSession {
         allow_no_sandbox: bool,
         init_timeout: Duration,
     ) -> Result<Self, BrowserEngineError> {
-        let temp_dir = browser_root.join("tmp").join(format!("sess-{}", uuid::Uuid::new_v4().simple()));
-        ensure_private_dir(&temp_dir)
+        let temp_dir = create_session_temp_dir(browser_root)
             .map_err(|e| BrowserEngineError::Internal(format!("failed to create session temp directory: {e}")))?;
 
         let kind = if launch.session_key.starts_with("diag-") {
@@ -1063,7 +1142,7 @@ impl PipeBrowserSession {
         ));
         child_env.push((OsString::from("CF4_SESSION_KEY"), OsString::from(&launch.session_key)));
 
-        let mut tracked = spawn_tracked(TrackedSpawn {
+        let mut tracked = match spawn_tracked(TrackedSpawn {
             kind,
             program: node_bin.to_path_buf(),
             args: vec![script_path.as_os_str().to_os_string()],
@@ -1073,9 +1152,14 @@ impl PipeBrowserSession {
             stdio: SpawnStdio::PipedAll,
             hide_window: true,
             browser_root: browser_root.to_path_buf(),
-            owned_temp_root: Some(temp_dir),
-        })
-        .map_err(|e| BrowserEngineError::Unavailable(format!("failed to start browser adapter: {e}")))?;
+            owned_temp_root: Some(temp_dir.clone()),
+        }) {
+            Ok(tracked) => tracked,
+            Err(e) => {
+                let _ = remove_owned_temp_dir(browser_root, &temp_dir);
+                return Err(BrowserEngineError::Unavailable(format!("failed to start browser adapter: {e}")));
+            }
+        };
 
         let stdin = tracked.child.stdin.take();
         let stdout = tracked.child.stdout.take();
