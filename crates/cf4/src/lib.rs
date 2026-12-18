@@ -938,6 +938,16 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
             return print_answer(out, cf_harness::session_role::pre_tool_use_answer(&event).as_deref());
         }
         SessionRoleMode::Stop => return print_answer(out, cf_harness::agy::stop_answer(&event)),
+        SessionRoleMode::PermissionTimeout => {
+            let secs = cf_harness::session_role::permission_timeout_secs(
+                env.text(cf_harness::session_role::PERMISSION_TIMEOUT_ENV),
+            );
+            let Some(answer) = cf_harness::session_role::permission_timeout_answer(&event, secs) else {
+                return;
+            };
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            return print_answer(out, Some(&answer));
+        }
         _ => {}
     }
     // agy's later model calls of a turn name the session its first did, and were handed the
@@ -964,7 +974,8 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
             }
             return;
         }
-        SessionRoleMode::Role | SessionRoleMode::Guard | SessionRoleMode::Stop => {}
+        SessionRoleMode::Role | SessionRoleMode::Guard | SessionRoleMode::Stop | SessionRoleMode::PermissionTimeout => {
+        }
     }
     let live = live_role_brief(env, invocation, cwd, session, false);
     let text = match live {
@@ -3448,6 +3459,70 @@ mod tests {
         }
         for event in ["", "not json"] {
             assert_eq!(guard(event), (0, String::new(), String::new()), "{event:?}");
+        }
+    }
+
+    /// `m-5570`: `cf4 session-role --permission-timeout` handles both main-session and
+    /// background-subagent (`agent_id`) Claude `PermissionRequest` tool prompts without asking
+    /// the host, immediately passes through for `AskUserQuestion`, `ExitPlanMode`, `EnterPlanMode`,
+    /// and non-`PermissionRequest` events (0ms wait), and returns a non-interrupting `deny` after
+    /// the configured timeout (`CF4_CLAUDE_PERMISSION_TIMEOUT_SECS`).
+    #[test]
+    fn the_permission_timeout_hook_denies_main_and_subagent_tools_and_skips_non_tool_prompts() {
+        let folder = tempfile::tempdir().unwrap();
+        let none = folder.path().join("none.sock");
+        let run_hook = |timeout: &str, event: &str| {
+            cf4_with(
+                &none,
+                &[
+                    ("CF4_MEMBER", "rg-r1"),
+                    ("CF4_ROLE", "reviewer"),
+                    (cf_harness::session_role::PERMISSION_TIMEOUT_ENV, timeout),
+                ],
+                &["session-role", "--permission-timeout"],
+                event,
+            )
+        };
+
+        // Non-tool prompts and invalid events must exit immediately (no sleep!) even under default 120s.
+        let t0 = std::time::Instant::now();
+        for skipped in [
+            r#"{"hook_event_name":"PermissionRequest","tool_name":"AskUserQuestion","session_id":"s-1"}"#,
+            r#"{"hook_event_name":"PermissionRequest","tool_name":"ExitPlanMode","permission_mode":"plan"}"#,
+            r#"{"hook_event_name":"PermissionRequest","tool_name":"EnterPlanMode"}"#,
+            r#"{"hook_event_name":"PreToolUse","tool_name":"Bash"}"#,
+            "not json",
+            "",
+        ] {
+            assert_eq!(run_hook("120", skipped), (0, String::new(), String::new()), "{skipped}");
+        }
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2), "skipped events must not sleep: {:?}", t0.elapsed());
+
+        // Both main session and background subagent (with `agent_id`) receive a non-interrupting deny
+        // after the configured 1s test timeout, with zero host connection required.
+        for (label, event) in [
+            (
+                "main",
+                r#"{"hook_event_name":"PermissionRequest","session_id":"s-1","permission_mode":"bypassPermissions","tool_name":"Bash","tool_input":{"command":"rm -rf ."}}"#,
+            ),
+            (
+                "subagent",
+                r#"{"hook_event_name":"PermissionRequest","session_id":"s-1","agent_id":"ab16ab572b37bcbfb","agent_type":"general-purpose","permission_mode":"bypassPermissions","tool_name":"Bash","tool_input":{"command":"rm -rf ."}}"#,
+            ),
+        ] {
+            let start = std::time::Instant::now();
+            let (code, out, err) = run_hook("1", event);
+            let elapsed = start.elapsed();
+            assert_eq!((code, err.as_str()), (0, ""), "{label}");
+            assert!(elapsed >= std::time::Duration::from_millis(900), "{label} did not wait: {elapsed:?}");
+            let said: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(said["hookSpecificOutput"]["hookEventName"], "PermissionRequest", "{label}");
+            assert_eq!(said["hookSpecificOutput"]["decision"]["behavior"], "deny", "{label}");
+            assert_eq!(said["hookSpecificOutput"]["decision"]["interrupt"], false, "{label}");
+            assert!(
+                said["hookSpecificOutput"]["decision"]["message"].as_str().unwrap().contains("timed out after 1s"),
+                "{label}: {said}"
+            );
         }
     }
 

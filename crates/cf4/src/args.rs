@@ -367,6 +367,10 @@ pub enum SessionRoleMode {
     /// `--stop`: as an agy turn ends, print that it goes on where the model service's 404 ended
     /// it, and nothing otherwise (`ITR-04`). Asks no host.
     Stop,
+    /// `--permission-timeout`: Claude Code `PermissionRequest` hook (`m-5570`); skips non-tool
+    /// interactive prompts immediately, otherwise waits up to 120s (or test override in `1..=120s`)
+    /// and prints a non-interrupting `deny` decision if still unattended. Asks no host.
+    PermissionTimeout,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -663,9 +667,10 @@ fn shape_of(verb: &[&str]) -> Shape {
     match verb {
         [] => Shape { switches: &["--version"], ..Shape::default() },
         ["board" | "status", ..] => Shape { switches: &["--watch", "--active", "--waiting"], ..Shape::default() },
-        ["session-role", ..] => {
-            Shape { switches: &["--quiet", "--notify", "--turn", "--guard", "--stop"], ..Shape::default() }
-        }
+        ["session-role", ..] => Shape {
+            switches: &["--quiet", "--notify", "--turn", "--guard", "--stop", "--permission-timeout"],
+            ..Shape::default()
+        },
         ["messages", ..] => Shape {
             values: &["--task", "--before", "--limit", "--find", "--message"],
             switches: &["--all", "--full", "--compact"],
@@ -1259,6 +1264,8 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 SessionRoleMode::Guard
             } else if line.switch("--stop") {
                 SessionRoleMode::Stop
+            } else if line.switch("--permission-timeout") {
+                SessionRoleMode::PermissionTimeout
             } else {
                 SessionRoleMode::Role
             };
@@ -2447,6 +2454,7 @@ mod tests {
         assert_eq!(hook(&["session-role", "--turn"]), (None, SessionRoleMode::Turn, None));
         assert_eq!(hook(&["session-role", "--guard"]), (None, SessionRoleMode::Guard, None));
         assert_eq!(hook(&["session-role", "--stop"]), (None, SessionRoleMode::Stop, None));
+        assert_eq!(hook(&["session-role", "--permission-timeout"]), (None, SessionRoleMode::PermissionTimeout, None));
         assert_eq!(hook(&["session-role", "--notify", "{}"]), (None, SessionRoleMode::Notify, Some("{}".to_owned())));
     }
 

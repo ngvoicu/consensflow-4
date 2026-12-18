@@ -39,8 +39,27 @@ pub const EVENT_MOST: u64 = 1 << 20;
 /// counts a byte more.
 pub const ANSWER_MOST: usize = 16_000;
 
-/// The seconds a harness gives the hook.
+/// The seconds a harness gives quick hooks (`SessionStart`, `UserPromptSubmit`, `PreToolUse`).
 const HOOK_SECONDS: u64 = 5;
+
+/// Default unattended tool-permission timeout in seconds (`m-5570`), matching Claude Code's
+/// documented 120s countdown for interactive `auto`/`bypassPermissions` prompts while closing the
+/// missing countdown on background subagents / async forks and in-process teammates.
+pub const PERMISSION_TIMEOUT_SECS: u64 = 120;
+
+/// Environment variable overriding [`PERMISSION_TIMEOUT_SECS`] in `1..=120` seconds (used only for
+/// fast deterministic testing; unset, invalid, or out-of-range values fall back to `120`).
+pub const PERMISSION_TIMEOUT_ENV: &str = "CF4_CLAUDE_PERMISSION_TIMEOUT_SECS";
+
+/// The hook `timeout` written in Claude Code's `settings.json` for the `PermissionRequest`
+/// unattended timeout hook: strictly larger than [`PERMISSION_TIMEOUT_SECS`] so Claude Code never
+/// times out (and fails open) before the hook returns its structured `deny` JSON.
+pub const PERMISSION_HOOK_TIMEOUT_SECS: u64 = PERMISSION_TIMEOUT_SECS + 15;
+
+/// Tools whose `PermissionRequest` events belong to interactive user questions or plan approval
+/// rather than unattended tool permission prompts (`m-5570`, verified empirically on Claude Code
+/// `2.1.352`). The timeout hook passes through immediately for these so they remain untouched.
+const NON_TOOL_PERMISSION_TOOLS: &[&str] = &["AskUserQuestion", "ExitPlanMode", "EnterPlanMode"];
 
 /// What a sub-agent that calls the board is told.
 pub const SUB_AGENT_REFUSED: &str =
@@ -181,6 +200,57 @@ pub fn pre_tool_use_answer(event: &[u8]) -> Option<String> {
     })
 }
 
+/// Resolves the Claude Code unattended tool-permission wait duration from an optional override
+/// (`CF4_CLAUDE_PERMISSION_TIMEOUT_SECS`), clamped cleanly to `1..=120` seconds (default `120`).
+pub fn permission_timeout_secs(raw: Option<&str>) -> u64 {
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|&secs| (1..=PERMISSION_TIMEOUT_SECS).contains(&secs))
+        .unwrap_or(PERMISSION_TIMEOUT_SECS)
+}
+
+/// What `cf4 session-role --permission-timeout` prints if a Claude Code `PermissionRequest` tool
+/// prompt is still pending unattended after `timeout_secs` (`m-5570`): a non-interrupting `deny`
+/// (`interrupt: false`) instructing the agent/subagent to try a safe alternative or report the
+/// blocked check honestly.
+///
+/// Returns `None` (causing the hook to exit immediately with empty stdout and zero sleep) for
+/// non-`PermissionRequest` events, malformed/oversized input, and non-tool interactive prompts
+/// (`AskUserQuestion`, `ExitPlanMode`, `EnterPlanMode`). Works identically for main sessions and
+/// background subagents / async forks (`agent_id` present).
+pub fn permission_timeout_answer(event: &[u8], timeout_secs: u64) -> Option<String> {
+    if event.len() as u64 > EVENT_MOST {
+        return None;
+    }
+    let parsed: Value = serde_json::from_slice(event).ok()?;
+    if parsed.get("hook_event_name").and_then(Value::as_str) != Some("PermissionRequest") {
+        return None;
+    }
+    let tool = parsed.get("tool_name").and_then(Value::as_str)?.trim();
+    if tool.is_empty() || NON_TOOL_PERMISSION_TOOLS.contains(&tool) {
+        return None;
+    }
+    let secs = timeout_secs.clamp(1, PERMISSION_TIMEOUT_SECS);
+    let label = if tool.len() <= 64 && tool.bytes().all(|b| b.is_ascii_graphic()) { tool } else { "this tool" };
+    let message = format!(
+        "Unattended tool permission request for {label} timed out after {secs}s with no human response. \
+         Do not claim this action or check succeeded; try a safe alternative that does not require approval, \
+         or report the specific blocked check to your coordinator."
+    );
+    Some(
+        serde_json::json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PermissionRequest",
+                "decision": {
+                    "behavior": "deny",
+                    "message": message,
+                    "interrupt": false,
+                },
+            }
+        })
+        .to_string(),
+    )
+}
+
 /// Extracts the terminal's own root session/conversation/thread ID from a harness hook JSON
 /// payload (`SessionStart`, Codex `notify`, etc.), ignoring malformed payloads, oversized input,
 /// invalid IDs, and helper/sub-agent events.
@@ -293,11 +363,22 @@ pub fn guard_group(cf4: &Path, windows: bool, board_tools: &str) -> Option<Value
     hook_command(cf4, windows, "--guard").map(|command| shell_group(board_tools, command))
 }
 
+/// The hook group (`PermissionRequest`) that bounds unattended Claude Code tool permission prompts
+/// (`m-5570`) in shell form (POSIX) with [`PERMISSION_HOOK_TIMEOUT_SECS`].
+pub fn permission_timeout_group(cf4: &Path, windows: bool) -> Option<Value> {
+    hook_command(cf4, windows, "--permission-timeout")
+        .map(|command| shell_group_with_timeout("", command, PERMISSION_HOOK_TIMEOUT_SECS))
+}
+
 /// A hook group that runs `command` through the harness's shell, for what `matcher` matches.
 fn shell_group(matcher: &str, command: String) -> Value {
+    shell_group_with_timeout(matcher, command, HOOK_SECONDS)
+}
+
+fn shell_group_with_timeout(matcher: &str, command: String, timeout_secs: u64) -> Value {
     serde_json::json!({
         "matcher": matcher,
-        "hooks": [{ "type": "command", "command": command, "timeout": HOOK_SECONDS }],
+        "hooks": [{ "type": "command", "command": command, "timeout": timeout_secs }],
     })
 }
 
@@ -318,14 +399,24 @@ pub fn exec_guard_group(cf4: &Path, board_tools: &str) -> Value {
     exec_group(board_tools, cf4, "--guard")
 }
 
+/// The unattended tool-permission timeout hook ([`permission_timeout_group`]) in Claude Code's exec
+/// form on Windows (`m-5570`), with [`PERMISSION_HOOK_TIMEOUT_SECS`].
+pub fn exec_permission_timeout_group(cf4: &Path) -> Value {
+    exec_group_with_timeout("", cf4, "--permission-timeout", PERMISSION_HOOK_TIMEOUT_SECS)
+}
+
 fn exec_group(matcher: &str, cf4: &Path, switch: &str) -> Value {
+    exec_group_with_timeout(matcher, cf4, switch, HOOK_SECONDS)
+}
+
+fn exec_group_with_timeout(matcher: &str, cf4: &Path, switch: &str, timeout_secs: u64) -> Value {
     serde_json::json!({
         "matcher": matcher,
         "hooks": [{
             "type": "command",
             "command": cf4.to_string_lossy(),
             "args": ["session-role", switch],
-            "timeout": HOOK_SECONDS,
+            "timeout": timeout_secs,
         }],
     })
 }
@@ -814,5 +905,107 @@ mod tests {
                 "{raw}"
             );
         }
+    }
+
+    /// `m-5570`: unattended tool-permission timeout answers tool prompts (main session and
+    /// background subagents with `agent_id` alike) with a non-interrupting `deny`, skips
+    /// interactive questions and plan approvals immediately, and bounds overrides to `1..=120s`.
+    #[test]
+    fn permission_timeout_denies_tool_prompts_and_skips_questions_and_plan_approvals() {
+        assert_eq!(permission_timeout_secs(None), 120);
+        assert_eq!(permission_timeout_secs(Some("")), 120);
+        assert_eq!(permission_timeout_secs(Some("0")), 120);
+        assert_eq!(permission_timeout_secs(Some("-5")), 120);
+        assert_eq!(permission_timeout_secs(Some("121")), 120);
+        assert_eq!(permission_timeout_secs(Some("abc")), 120);
+        assert_eq!(permission_timeout_secs(Some("1")), 1);
+        assert_eq!(permission_timeout_secs(Some(" 8 ")), 8);
+        assert_eq!(permission_timeout_secs(Some("120")), 120);
+
+        for (label, event) in [
+            (
+                "main-bash",
+                json!({
+                    "hook_event_name": "PermissionRequest",
+                    "session_id": "s-1",
+                    "permission_mode": "bypassPermissions",
+                    "tool_name": "Bash",
+                    "tool_input": { "command": "rm -rf ." },
+                }),
+            ),
+            (
+                "subagent-bash",
+                json!({
+                    "hook_event_name": "PermissionRequest",
+                    "session_id": "s-1",
+                    "agent_id": "ab16ab572b37bcbfb",
+                    "agent_type": "general-purpose",
+                    "permission_mode": "bypassPermissions",
+                    "tool_name": "Bash",
+                    "tool_input": { "command": "rm -rf ." },
+                }),
+            ),
+            (
+                "subagent-mcp",
+                json!({
+                    "hook_event_name": "PermissionRequest",
+                    "session_id": "s-1",
+                    "agent_id": "a-2",
+                    "tool_name": "mcp__demo__run",
+                }),
+            ),
+        ] {
+            let raw = permission_timeout_answer(event.to_string().as_bytes(), 120).expect(label);
+            let said: Value = serde_json::from_str(&raw).unwrap();
+            let out = &said["hookSpecificOutput"];
+            assert_eq!(out["hookEventName"], "PermissionRequest", "{label}");
+            assert_eq!(out["decision"]["behavior"], "deny", "{label}");
+            assert_eq!(out["decision"]["interrupt"], false, "{label}");
+            let msg = out["decision"]["message"].as_str().unwrap();
+            assert!(msg.contains("timed out after 120s"), "{label}: {msg}");
+            assert!(msg.contains("Do not claim this action or check succeeded"), "{label}: {msg}");
+        }
+
+        // Control chars / weird tool names fall back to neutral "this tool".
+        let odd_tool = json!({
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "Bad\nTool\x1b[31m",
+        });
+        let odd_out: Value =
+            serde_json::from_str(&permission_timeout_answer(odd_tool.to_string().as_bytes(), 10).unwrap()).unwrap();
+        let odd_msg = odd_out["hookSpecificOutput"]["decision"]["message"].as_str().unwrap();
+        assert!(odd_msg.contains("for this tool timed out after 10s"), "{odd_msg}");
+        assert!(!odd_msg.contains('\x1b'), "{odd_msg}");
+
+        // Interactive user questions, plan approvals, other hook events, and bad input are skipped!
+        for skipped in [
+            json!({ "hook_event_name": "PermissionRequest", "tool_name": "AskUserQuestion" }).to_string(),
+            json!({ "hook_event_name": "PermissionRequest", "tool_name": "ExitPlanMode", "permission_mode": "plan" })
+                .to_string(),
+            json!({ "hook_event_name": "PermissionRequest", "tool_name": "EnterPlanMode" }).to_string(),
+            json!({ "hook_event_name": "PermissionRequest", "tool_name": "" }).to_string(),
+            json!({ "hook_event_name": "PermissionRequest" }).to_string(),
+            json!({ "hook_event_name": "PreToolUse", "tool_name": "Bash" }).to_string(),
+            "not json".to_owned(),
+            String::new(),
+        ] {
+            assert_eq!(permission_timeout_answer(skipped.as_bytes(), 120), None, "{skipped}");
+        }
+
+        // Group builders carry the 135s hook timeout (> 120s wait).
+        let posix = permission_timeout_group(Path::new("/a b/cf4"), false).unwrap();
+        assert_eq!(posix["matcher"], "");
+        assert_eq!(posix["hooks"][0]["command"], "'/a b/cf4' session-role --permission-timeout");
+        assert_eq!(posix["hooks"][0]["timeout"], PERMISSION_HOOK_TIMEOUT_SECS);
+        let win = exec_permission_timeout_group(Path::new(r"C:\Program Files\CF4\cf4.exe"));
+        assert_eq!(
+            win,
+            json!({ "matcher": "", "hooks": [{
+                "type": "command",
+                "command": r"C:\Program Files\CF4\cf4.exe",
+                "args": ["session-role", "--permission-timeout"],
+                "timeout": PERMISSION_HOOK_TIMEOUT_SECS,
+            }] })
+        );
     }
 }

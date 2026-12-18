@@ -53,7 +53,13 @@ const FLAGS: &[Flag] = &[
               the person's own user and project settings: bypassPermissions without its one-time \
               acceptance dialog; a PreToolUse hook on the board's \
               own tools alone (`cf4 session-role --guard`), which denies them to Claude Code's \
-              sub-agents: they would otherwise read and write the board as the team member; where the conversation is kept, \
+              sub-agents: they would otherwise read and write the board as the team member; a \
+              PermissionRequest hook (`cf4 session-role --permission-timeout`, 120s default with \
+              135s hook timeout) that runs concurrently with the TUI so timely human decisions win \
+              immediately, skips AskUserQuestion/ExitPlanMode/EnterPlanMode, and denies only a \
+              still-pending unattended tool call without interrupting the agent (closing the missing \
+              countdown on background subagents / async forks in bypassPermissions); where the \
+              conversation is kept, \
               a quiet SessionStart hook (`cf4 session-role --quiet`; each hook in Claude Code's exec form on Windows, \
               read by no shell) beside the person's own hooks, so that the board hears \
               the session a `/clear` begins in the terminal; for a Chief, a lead or a Counsel, a \
@@ -270,6 +276,12 @@ fn settings_json(
         crate::session_role::guard_group(cf4, false, BOARD_MCP_MATCHER)
     };
     groups.extend(guard.map(|group| ("PreToolUse", group)));
+    let permission_timeout = if windows {
+        Some(crate::session_role::exec_permission_timeout_group(cf4))
+    } else {
+        crate::session_role::permission_timeout_group(cf4, false)
+    };
+    groups.extend(permission_timeout.map(|group| ("PermissionRequest", group)));
     if member.conversation.is_some() {
         let group = if windows {
             Some(crate::session_role::exec_quiet_group(cf4))
@@ -663,20 +675,31 @@ mod tests {
     }
 
     /// The settings added for one launch with no conversation kept: Claude Code's
-    /// bypassPermissions mode with its one-time acceptance dialog skipped, and the hook that keeps
-    /// the board's tools from sub-agents (no Stop hooks injected so user hooks stay intact).
+    /// bypassPermissions mode with its one-time acceptance dialog skipped, the hook that keeps
+    /// the board's tools from sub-agents, and the unattended tool-permission timeout hook (no Stop
+    /// hooks injected so user hooks stay intact).
     fn bypass_settings(windows: bool) -> serde_json::Value {
-        let mut hook = serde_json::json!({ "type": "command", "timeout": 5 });
+        let mut guard = serde_json::json!({ "type": "command", "timeout": 5 });
+        let mut perm = serde_json::json!({
+            "type": "command",
+            "timeout": crate::session_role::PERMISSION_HOOK_TIMEOUT_SECS,
+        });
         if windows {
-            hook["command"] = "/bin/cf4".into();
-            hook["args"] = serde_json::json!(["session-role", "--guard"]);
+            guard["command"] = "/bin/cf4".into();
+            guard["args"] = serde_json::json!(["session-role", "--guard"]);
+            perm["command"] = "/bin/cf4".into();
+            perm["args"] = serde_json::json!(["session-role", "--permission-timeout"]);
         } else {
-            hook["command"] = "'/bin/cf4' session-role --guard".into();
+            guard["command"] = "'/bin/cf4' session-role --guard".into();
+            perm["command"] = "'/bin/cf4' session-role --permission-timeout".into();
         }
         serde_json::json!({
             "permissions": { "defaultMode": "bypassPermissions" },
             "skipDangerousModePermissionPrompt": true,
-            "hooks": { "PreToolUse": [{ "matcher": "^mcp__cf-board__", "hooks": [hook] }] },
+            "hooks": {
+                "PreToolUse": [{ "matcher": "^mcp__cf-board__", "hooks": [guard] }],
+                "PermissionRequest": [{ "matcher": "", "hooks": [perm] }],
+            },
         })
     }
 
@@ -740,12 +763,15 @@ mod tests {
         let his_prompt = serde_json::json!({ "hooks": [{ "type": "command", "command": "his prompt" }] });
         let his_guard =
             serde_json::json!({ "matcher": "Bash", "hooks": [{ "type": "command", "command": "his guard" }] });
+        let his_perm =
+            serde_json::json!({ "matcher": "Bash", "hooks": [{ "type": "command", "command": "his perm" }] });
         let his_stop = serde_json::json!([{ "hooks": [{ "type": "command", "command": "his stop" }] }]);
         let theirs = serde_json::json!({
             "model": "opus",
             "permissions": { "allow": ["Bash(ls)"], "defaultMode": "plan" },
             "hooks": {
                 "PreToolUse": [his_guard.clone()],
+                "PermissionRequest": [his_perm.clone()],
                 "SessionStart": [his.clone()],
                 "UserPromptSubmit": [his_prompt.clone()],
                 "Stop": his_stop.clone(),
@@ -789,6 +815,7 @@ mod tests {
                 // On Windows the hook is exec form: the `cf4` path in `command`, its words in `args`.
                 for (event, words) in [
                     ("PreToolUse", ["session-role", "--guard"]),
+                    ("PermissionRequest", ["session-role", "--permission-timeout"]),
                     ("SessionStart", ["session-role", "--quiet"]),
                     ("UserPromptSubmit", ["session-role", "--turn"]),
                 ] {
@@ -800,6 +827,7 @@ mod tests {
                     }
                 }
                 assert_eq!(hooks["PreToolUse"][1], his_guard);
+                assert_eq!(hooks["PermissionRequest"][1], his_perm);
                 assert_eq!(hooks["SessionStart"][1], his);
                 assert_eq!(hooks["UserPromptSubmit"][1], his_prompt);
                 assert_eq!(hooks["Stop"], his_stop);
@@ -815,7 +843,7 @@ mod tests {
             let (settings, args) = launched(&own, file, None);
             assert_eq!(args.last().map(String::as_str), Some("--keep"));
             assert_eq!(settings["permissions"], serde_json::json!({ "defaultMode": "bypassPermissions" }), "{own:?}");
-            for event in ["PreToolUse", "UserPromptSubmit"] {
+            for event in ["PermissionRequest", "PreToolUse", "UserPromptSubmit"] {
                 assert_eq!(settings["hooks"][event].as_array().map(Vec::len), Some(1), "{event}: {own:?}");
             }
         }
@@ -971,12 +999,12 @@ mod tests {
             let starts = settings["hooks"]["SessionStart"].as_array().expect("SessionStart hooks");
             assert_eq!(starts.len(), 1, "{settings}");
             assert!(settings.get("autoContinueAtUsageLimit").is_none());
-            // The guard and the SessionStart hook only: no Stop hook (`ARCH-14`).
-            assert_eq!(hook_events(&settings), ["PreToolUse", "SessionStart"]);
+            // The guard, permission timeout, and SessionStart hook only: no Stop hook (`ARCH-14`).
+            assert_eq!(hook_events(&settings), ["PermissionRequest", "PreToolUse", "SessionStart"]);
         }
         let none = launched(None);
         assert_eq!(none.conversation, Named::NotKept);
-        assert_eq!(hook_events(&settings_of(&none)), ["PreToolUse"]);
+        assert_eq!(hook_events(&settings_of(&none)), ["PermissionRequest", "PreToolUse"]);
     }
 
     /// The hook is a shell's command off Windows, and Claude Code's exec form on Windows, where
@@ -1058,9 +1086,9 @@ mod tests {
                 "timeout": 5,
             }] }])
         );
-        assert_eq!(hook_events(&unkept), ["PreToolUse", "UserPromptSubmit"]);
+        assert_eq!(hook_events(&unkept), ["PermissionRequest", "PreToolUse", "UserPromptSubmit"]);
         let kept = settings(Some(Conversation::TakeUp { name: "kept" }), false);
-        assert_eq!(hook_events(&kept), ["PreToolUse", "SessionStart", "UserPromptSubmit"]);
+        assert_eq!(hook_events(&kept), ["PermissionRequest", "PreToolUse", "SessionStart", "UserPromptSubmit"]);
         assert_eq!(turn(&kept), turn(&unkept));
         let windows = settings(None, true);
         assert_eq!(turn(&windows)[0]["hooks"][0]["command"], cf4.to_string_lossy().as_ref());
