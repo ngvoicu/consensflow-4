@@ -6002,7 +6002,7 @@ mod tests {
             NOW,
         );
         assert!(
-            !shown_moved.contains("You can still assign new work"),
+            !shown_moved.contains("you can still assign new work"),
             "task show must not emit task_assign confirmation: {shown_moved}"
         );
 
