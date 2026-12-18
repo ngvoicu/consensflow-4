@@ -391,7 +391,10 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(matches!(wrong_owner, HostResponse::Error { ref code, .. } if code == "not-allowed"), "{wrong_owner:?}");
+        assert!(
+            matches!(wrong_owner, HostResponse::Error { ref code, .. } if code == "not-allowed"),
+            "{wrong_owner:?}"
+        );
 
         match client_a
             .request(HostRequest::DesktopSuperviseRenew {

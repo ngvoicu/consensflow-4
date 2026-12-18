@@ -621,9 +621,7 @@ pub enum SpecImportSource {
         folder: Option<String>,
     },
     /// Imports a portable Markdown export bundle uploaded as UTF-8 relative files.
-    PortableBundle {
-        files: Vec<SpecExportFile>,
-    },
+    PortableBundle { files: Vec<SpecExportFile> },
 }
 
 /// How Native Specs import handles a spec slug that already exists in the target project (`[NS-05]`).

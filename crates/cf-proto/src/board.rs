@@ -4009,7 +4009,8 @@ mod tests {
 
         let config = ts_rs::Config::new();
         let call_ts = BoardCall::decl(&config);
-        for variant in ["desktopRun", "desktopStatus", "desktopDone", "nativeSpecImportPreview", "nativeSpecImportApply"]
+        for variant in
+            ["desktopRun", "desktopStatus", "desktopDone", "nativeSpecImportPreview", "nativeSpecImportApply"]
         {
             assert!(call_ts.contains(&format!("\"call\": \"{variant}\"")), "missing {variant} in {call_ts}");
         }

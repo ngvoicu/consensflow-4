@@ -263,11 +263,7 @@ mod tests {
             (DesktopOp::ListWindows { app: Some("Calculator".into()) }, "listWindows"),
             (DesktopOp::ListWindows { app: None }, "listWindows"),
             (
-                DesktopOp::InspectWindow {
-                    window_handle: "win-1".into(),
-                    max_depth: Some(4),
-                    max_nodes: Some(128),
-                },
+                DesktopOp::InspectWindow { window_handle: "win-1".into(), max_depth: Some(4), max_nodes: Some(128) },
                 "inspectWindow",
             ),
             (DesktopOp::InvokeControl { element_handle: "el-1".into() }, "invokeControl"),
