@@ -315,13 +315,15 @@ describe("Project specs and Project memory on the top bar", () => {
     expect(page.querySelector("dialog")).toBeNull();
   });
 
-  it("keep the bar to one row in a narrow window: the wordmark goes, then a connected machine's words, and the project's name is cut short before anything is drawn over", async () => {
+  it("keep the bar to one row in a narrow window: the wordmark goes, then a connected machine's words, then its buttons draw closer, and the project's name is cut short before anything is drawn over", async () => {
     const page = await mount(<App link={makeHost().link} />);
     expect(bar(page).querySelector(".brand .brand-name")?.textContent).toBe("ConsensFlow");
     const sheet = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../styles/shell.css"), "utf8").replace(/\s+/g, " ");
-    expect(sheet).toContain("@media (min-width: 761px) and (max-width: 1280px) { .command-bar { gap: 8px; } .brand-name { display: none; } }");
-    expect(sheet).toContain('@media (min-width: 761px) and (max-width: 1100px) { .machine-os, .machine-status[data-tone="ok"] { display: none; } }');
-    expect(sheet).toMatch(/\.session-id h1 \{[^}]*min-width: 0;[^}]*overflow: hidden; text-overflow: ellipsis; \}/);
+    expect(sheet).toContain("@media (min-width: 761px) and (max-width: 1500px) { .command-bar { gap: 8px; } .brand-name { display: none; } }");
+    expect(sheet).toContain('@media (min-width: 761px) and (max-width: 1320px) { .machine-os, .machine-status[data-tone="ok"] { display: none; } }');
+    expect(sheet).toContain("@media (min-width: 761px) and (max-width: 1180px) { .command-bar { gap: 6px; padding-inline: 12px; } .command-bar > :is(.quiet-button, .primary-button) { padding-inline: 9px; } }");
+    // Cut short, and never to nothing.
+    expect(sheet).toMatch(/\.session-id h1 \{[^}]*min-width: 4ch;[^}]*overflow: hidden; text-overflow: ellipsis; \}/);
   });
 
   it("are not to be pressed while no project is shown", async () => {

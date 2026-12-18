@@ -4,9 +4,8 @@ import type { HostCapabilitiesView } from "../../bindings/HostCapabilitiesView";
 import type { Bridge } from "../../host/bridge";
 import type { HostIdentityInfo } from "../../host/link";
 import { Dialog } from "../parts";
-import { CapabilitiesSection } from "./CapabilitiesSection";
+import { CapabilitiesSection, type SaveState } from "./CapabilitiesSection";
 import { GlobalRulesSection, useGlobalRules } from "./GlobalRulesSection";
-import type { SaveState } from "./SpecsDefaultsSection";
 
 /** A section of the app's settings. */
 export type SettingsSection = "rules" | "capabilities";
@@ -75,7 +74,7 @@ export function AppSettingsDialog({
   initialSection?: SettingsSection | undefined;
   onOpenMachineSettings?: (() => void) | undefined;
   onSaid?: ((words: string) => void) | undefined;
-  /** Told of the host's capabilities each time it answers with them in Capabilities: read, saved, verified or installed. */
+  /** Told of the host's capabilities each time it answers with them in Capabilities: read, saved, checked or installed. */
   onCapabilitiesView?: ((view: HostCapabilitiesView) => void) | undefined;
   onClose: () => void;
 }) {

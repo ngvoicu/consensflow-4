@@ -1,82 +1,123 @@
-/* The host's desktop control (`DesktopControlBar`): lines in `.shell-banners`, there on every
-   project of a host, at the density of `.update-banner`. Its own line is first in the stack and
-   its buttons stand at the line's end, so Stop keeps its place whatever else is said under the
-   command bar. Every colour is one of tokens.css's, or a tint mixed from one. The state's pill
-   is capabilities.css's, in the bar's own tones. Brought in by the bar, which may be before the
-   window's other sheets: its buttons are named by the bar too, so they win by naming more. */
-.desktop-bar { display: flex; flex-direction: column; min-width: 0; }
-.desktop-bar-line, .desktop-bar-note {
+/* Computer Use on the host the window is on: its one control in the command bar
+   (`ComputerUseControl`), beside the machine selector and at the bar's density, and under the bar
+   only what is out of the ordinary (`ComputerUseWarnings`), lines in `.shell-banners` at the
+   density of `.update-banner`. Every colour is one of tokens.css's, or a tint mixed from one.
+   Brought in by the components, which may be before the window's other sheets: what is drawn
+   here is named by its place too, so it wins by naming more. */
+
+/* Where the bar runs out of room, who holds the desktop is cut short before the project's name
+   is (after the project's folder, see shell.css), and never to less than a few letters: the
+   button is a grid, whose last column is never narrower than the least those words may take. */
+.computer-use { position: relative; flex: 0 1e12 auto; display: flex; }
+.computer-use .computer-use-button {
+  flex: 1 1 auto;
+  display: grid;
+  grid-auto-flow: column;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 5px 10px 5px 8px;
+  color: var(--text);
+  font-weight: 500;
+  transition: opacity .15s ease;
+}
+.computer-use .computer-use-button:has(> .computer-use-holder) { padding-right: 5px; }
+.computer-use .computer-use-button > .icon { width: 14px; height: 14px; color: var(--muted); }
+/* Not taken now: still in reach of the keyboard, so what it explains can be read. */
+.computer-use .computer-use-button[aria-disabled="true"] { opacity: .5; cursor: default; }
+.computer-use .computer-use-button[aria-disabled="true"]:hover { border-color: var(--line); background: transparent; }
+
+/* On: lit in the colour of what is ready and waits. */
+.computer-use[data-look="on"] .computer-use-button {
+  border-color: color-mix(in srgb, var(--sky) 55%, transparent);
+  background: color-mix(in srgb, var(--sky) 10%, transparent);
+  color: var(--sky);
+}
+.computer-use[data-look="on"] .computer-use-button > .icon { color: var(--sky); }
+.computer-use[data-look="on"] .computer-use-button:hover:not([aria-disabled="true"]) { border-color: var(--sky); background: color-mix(in srgb, var(--sky) 16%, transparent); }
+/* In use: Stop is the one filled button in the bar that is not the bar's own act, found at a glance. */
+.computer-use[data-look="active"] .computer-use-button { border-color: var(--danger); background: var(--danger); color: var(--ink); font-weight: 600; }
+.computer-use[data-look="active"] .computer-use-button > .icon { color: var(--ink); fill: currentColor; }
+.computer-use[data-look="active"] .computer-use-button:hover:not([aria-disabled="true"]) {
+  border-color: color-mix(in srgb, var(--danger) 80%, var(--text));
+  background: color-mix(in srgb, var(--danger) 80%, var(--text));
+}
+/* Something is wrong with it, said under the bar: the control is edged in the warning's colour. */
+.computer-use[data-look="off"][data-tone="warn"] .computer-use-button { border-color: color-mix(in srgb, var(--amber) 55%, transparent); }
+.computer-use[data-look="off"][data-tone="danger"] .computer-use-button { border-color: color-mix(in srgb, var(--danger) 55%, transparent); }
+
+/* Who has the desktop: cut short where the bar has no room, and said in full in the explanation. */
+.computer-use-holder {
+  box-sizing: content-box;
+  min-width: 5ch;
+  max-width: 24ch;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--ink) 16%, transparent);
+  font: 600 11px/1.45 var(--mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* What the control means, on hover and on keyboard focus: under it, over what is below the bar.
+   The pointer can move onto it; Escape and a press put it away. */
+.computer-use-tip {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  z-index: 40;
+  display: grid;
+  gap: 4px;
+  width: max-content;
+  max-width: min(340px, calc(100vw - 32px));
+  padding: 9px 12px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-raised);
+  box-shadow: 0 12px 32px var(--shadow);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  visibility: hidden;
+  opacity: 0;
+  transition: opacity .12s ease, visibility 0s linear .12s;
+}
+/* The room between the control and its explanation is the explanation's too: the pointer does not lose it on the way. */
+.computer-use-tip::before { content: ""; position: absolute; inset: -9px 0 auto; height: 9px; }
+.computer-use-tip > strong { font-weight: 600; color: var(--text); }
+.computer-use-tip-facts { font-family: var(--mono); font-size: 11px; }
+.computer-use-tip-why { color: var(--amber); }
+.computer-use:not([data-tip="hushed"]):hover > .computer-use-tip { visibility: visible; opacity: 1; transition-delay: .4s; }
+.computer-use:not([data-tip="hushed"]):has(.computer-use-button:focus-visible) > .computer-use-tip { visibility: visible; opacity: 1; transition-delay: 0s; }
+
+/* Out of the ordinary, and only then: a cleanup that failed, a host lost or held by another, a
+   press that did not go through, a machine left. Amber, or red where control may still be going on. */
+.computer-use-warnings { display: flex; flex-direction: column; min-width: 0; }
+.computer-use-warning {
+  --tone: var(--amber);
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 14px;
   min-width: 0;
   margin: 0;
-  padding: 6px 16px;
+  padding: 7px 16px;
   border-bottom: 1px solid color-mix(in srgb, var(--tone) 32%, var(--line-soft));
   border-left: 4px solid var(--tone);
   background: color-mix(in srgb, var(--tone) 7%, transparent);
   font-size: 13px;
-}
-/* Quiet while nothing may control the desktop; the state's colour once something may, or went wrong.
-   What is said takes the room and wraps in it, so the buttons never move down or along. */
-.desktop-bar-line { --tone: var(--line); flex-wrap: nowrap; min-height: 41px; }
-.desktop-bar-said { flex: 1 1 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; min-width: 0; }
-.desktop-bar-line[data-tone="armed"] { --tone: var(--sky); }
-.desktop-bar-line[data-tone="live"] { --tone: var(--violet); }
-.desktop-bar-line[data-tone="warn"], .desktop-bar-note { --tone: var(--amber); }
-.desktop-bar-line[data-tone="danger"], .desktop-bar-note[data-tone="danger"] { --tone: var(--danger); }
-
-/* Which desktop is acted on: said in full, and first. */
-.desktop-bar-target {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-  font: 600 12px/1.5 var(--mono);
-  color: var(--text);
+  line-height: 1.45;
   overflow-wrap: anywhere;
 }
-.desktop-bar-target > .icon { color: var(--muted); }
-.desktop-bar-line[data-tone] .desktop-bar-target > .icon { color: var(--tone); }
+.computer-use-warning[data-tone="danger"] { --tone: var(--danger); }
+.computer-use-warning > span { flex: 1 1 320px; min-width: 0; }
+.computer-use-warning strong { font-weight: 600; color: var(--tone); }
+.computer-use-warning > button { flex: none; padding: 3px 10px; }
 
-.desktop-state[data-tone="armed"] { --state: var(--sky); }
-.desktop-state[data-tone="live"] { --state: var(--violet); }
-.desktop-state[data-tone="warn"] { --state: var(--amber); }
-.desktop-state[data-tone="danger"] { --state: var(--danger); }
-/* At work now: the mark breathes, and is still where less motion is asked for. */
-.desktop-state[data-state="running"] > .capability-glyph { animation: desktop-running 1.6s ease-in-out infinite; }
-@keyframes desktop-running { 50% { opacity: .35; } }
-
-/* Who holds the desktop: each fact under its own small name, as Details in Settings names what the host found. */
-.desktop-bar-facts { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px; min-width: 0; margin: 0; }
-.desktop-bar-facts > div { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; }
-.desktop-bar-facts dt { font: 700 10px/1.5 var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); white-space: nowrap; }
-.desktop-bar-facts dd { min-width: 0; margin: 0; font: 500 12px/1.5 var(--mono); color: var(--text); overflow-wrap: anywhere; }
-/* Counts down in place: its digits keep their width. */
-.desktop-bar-expiry { font-variant-numeric: tabular-nums; }
-.desktop-bar-queue {
-  padding: 0 8px;
-  border: 1px solid color-mix(in srgb, var(--amber) 45%, transparent);
-  border-radius: 999px;
-  font: 600 11px/1.7 var(--mono);
-  color: var(--amber);
-  white-space: nowrap;
+/* A narrow window: the control is named by what a press does alone. All of its name is still
+   read out, and said in its explanation. */
+@media (min-width: 761px) and (max-width: 1320px) {
+  .computer-use-what { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 }
-.desktop-bar-means { min-width: 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
-/* The host's own words for why the lease is as it is. */
-.desktop-bar-detail { font-family: var(--mono); font-size: 11px; }
-
-.desktop-bar-actions { flex: none; display: inline-flex; align-items: center; gap: 6px; }
-.desktop-bar-actions > button { padding: 4px 12px; font-weight: 600; }
-.desktop-bar .desktop-bar-arm { border-color: color-mix(in srgb, var(--sky) 55%, transparent); color: var(--sky); }
-.desktop-bar .desktop-bar-arm:hover:not(:disabled) { border-color: var(--sky); background: color-mix(in srgb, var(--sky) 12%, transparent); }
-/* Stop is the one filled button in the bar: found at a glance, in the same place every time. */
-.desktop-bar .desktop-bar-stop { border-color: var(--danger); background: var(--danger); color: var(--ink); }
-.desktop-bar .desktop-bar-stop:hover:not(:disabled) { border-color: color-mix(in srgb, var(--danger) 80%, var(--text)); background: color-mix(in srgb, var(--danger) 80%, var(--text)); }
-
-/* What is said under the line: a Stop that was not confirmed, cleanup that failed, a machine left. */
-.desktop-bar-note { padding-block: 7px; line-height: 1.45; overflow-wrap: anywhere; }
-.desktop-bar-prior > span { flex: 1 1 320px; min-width: 0; }
-.desktop-bar-prior strong { font-weight: 600; color: var(--tone); }
-.desktop-bar-prior > button { flex: none; padding: 3px 10px; }

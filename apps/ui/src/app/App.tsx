@@ -24,14 +24,14 @@ import { newerBrowserAuth } from "./browser";
 import { ChiefColumn } from "./ChiefColumn";
 import { BoardRailReports } from "./Cooldowns";
 import {
+  ComputerUseControl,
+  ComputerUseWarnings,
   departDesktop,
-  DesktopControlBar,
   type DesktopLeaseTold,
   desktopLeaseTold,
   desktopReached,
-  desktopTargetLabel,
   type PriorTargetWarning,
-  showsDesktopControlBar,
+  useComputerUse,
 } from "./desktop";
 import { InboxDialog, StackDialog } from "./Dialogs";
 import { AddMachineDialog } from "./dialogs/AddMachineDialog";
@@ -256,11 +256,11 @@ export function App({
       off();
     };
   }, [link, sessionScope, desktopReach, canComputerUse, tellDesktopLease]);
-  // What Computer Use is set to on this host: ConsensFlow puts the desktop bar there to arm from.
+  // What Computer Use is set to on this host: ConsensFlow puts its control in the command bar, to enable it from.
   // Read once the host is reached. Settings tells of each answer the host gives it there after.
-  const [computerUse, setComputerUse] = useState<CapabilityMode | null>(null);
+  const [computerUseMode, setComputerUseMode] = useState<CapabilityMode | null>(null);
   useEffect(() => {
-    setComputerUse(null);
+    setComputerUseMode(null);
   }, [sessionScope]);
   useEffect(() => {
     if (since === null || !canComputerUse || !canHostCapabilities) {
@@ -271,7 +271,7 @@ export function App({
       .request({ op: "hostCapabilitiesGet" })
       .then((answer) => {
         if (live && answer.kind === "hostCapabilities") {
-          setComputerUse(answer.view.settings.computerUse);
+          setComputerUseMode(answer.view.settings.computerUse);
         }
       })
       .catch(() => undefined);
@@ -334,17 +334,12 @@ export function App({
       return error instanceof Error ? error.message : String(error);
     }
   };
-  // Machines left with desktop control live on them. Kept on the machine come to, until dismissed.
+  // Machines left with Computer Use live on them. Kept on the machine come to, until dismissed.
   const [priorTargets, setPriorTargets] = useState<PriorTargetWarning[]>([]);
   const priorTargetIds = useRef(0);
   // The desktop this window is on, as it is at a press: a machine may be left from a dialog drawn earlier.
-  const desktopHere = useRef({ connection: desktopConnection, snapshot: desktopLease?.snapshot ?? null, target: "", tell: tellDesktopLease });
-  desktopHere.current = {
-    connection: desktopConnection,
-    snapshot: desktopLease?.snapshot ?? null,
-    target: desktopTargetLabel(isRemote, activeMachineLabel, desktopLease?.snapshot.sessionLabel),
-    tell: tellDesktopLease,
-  };
+  const desktopHere = useRef({ connection: desktopConnection, snapshot: desktopLease?.snapshot ?? null, host: activeMachineLabel, tell: tellDesktopLease });
+  desktopHere.current = { connection: desktopConnection, snapshot: desktopLease?.snapshot ?? null, host: activeMachineLabel, tell: tellDesktopLease };
   const { projects, problem: projectsProblem } = useProjects(link, since, sessionScope);
   const [project, setProject] = useState<string | null>(null);
   const { board: loadedBoard, problem: boardProblem, refresh } = useBoard(link, project, since, sessionScope);
@@ -371,6 +366,24 @@ export function App({
     const timer = window.setTimeout(() => setSaid(null), 6000);
     return () => window.clearTimeout(timer);
   }, [said]);
+  // The host's Computer Use: its control in the command bar, and under the bar only what is out of the ordinary.
+  const computerUse = useComputerUse({
+    bridge: link,
+    hostId: connectedHost?.hostId ?? latched.hostId,
+    bootId: connectedHost?.bootId ?? latched.bootId,
+    ...desktopConnection,
+    hostLabel: activeMachineLabel,
+    connected: desktopReach !== null,
+    supported: canComputerUse,
+    leaving: leavingMachine,
+    computerUseConsensFlow: computerUseMode === "consensflow",
+    snapshot: desktopLease?.snapshot ?? null,
+    confirmed: desktopLease !== null && desktopLease.reach === desktopReach,
+    priorTargets,
+    onDismissPriorTarget: (id) => setPriorTargets((list) => list.filter((one) => one.id !== id)),
+    onSnapshot: tellDesktopLease,
+    onSaid: setSaid,
+  });
   const [updateSnapshot, setUpdateSnapshot] = useState<UpdateSnapshot | null>(null);
   // The version whose banner was dismissed here, for when session storage cannot keep it.
   const [dismissedUpdate, setDismissedUpdate] = useState<string | null>(null);
@@ -450,12 +463,6 @@ export function App({
   const updateDot = updates ? updateBadge(updateSnapshot) : null;
   const showBanners = Boolean(updates && updateSnapshot && showsUpdatesBanners(updateSnapshot, dismissedUpdate));
   const hostLine = state.kind === "noHost" || state.kind === "connecting" || Boolean(state.health && state.health.status !== "connected");
-  const desktopBar = showsDesktopControlBar({
-    supported: canComputerUse,
-    computerUseConsensFlow: computerUse === "consensflow",
-    snapshot: desktopLease?.snapshot ?? null,
-    priorTargets,
-  });
   const inboxItems = activeInboxItems(projects, board, state.kind === "connected");
   // Archived projects stay folded under their count until asked for, anew on each host.
   const [archivedOpen, setArchivedOpen] = useState(false);
@@ -546,10 +553,10 @@ export function App({
    * sent after it.
    */
   const leaveMachine = async (leave: () => Promise<MachinesState>) => {
-    // Drawn before anything is sent, wherever this is called from: the desktop bar's renewing ends with it.
+    // Drawn before anything is sent, wherever this is called from: the renewing of Computer Use ends with it.
     flushSync(() => setLeavingMachine(true));
     try {
-      const { connection, snapshot, target, tell } = desktopHere.current;
+      const { connection, snapshot, host, tell } = desktopHere.current;
       const departure = await departDesktop(link, snapshot, desktopReached(link.state()), connection);
       if (departure?.first.snapshot) {
         tell(departure.first.snapshot);
@@ -557,7 +564,7 @@ export function App({
       const next = await leave();
       if (departure) {
         const id = ++priorTargetIds.current;
-        setPriorTargets((list) => [...list, { id, target, result: departure.first }]);
+        setPriorTargets((list) => [...list, { id, host, result: departure.first }]);
         // An answer that comes after the machine is left only changes what is said of it.
         void departure.late?.then((result) => setPriorTargets((list) => list.map((one) => (one.id === id ? { ...one, result } : one))));
       }
@@ -848,8 +855,10 @@ export function App({
             {...(updates ? { onOpenUpdates: () => setDialog({ kind: "updates" }), updateBadge: updateDot } : {})}
           />
         ) : null}
+        <ComputerUseControl use={computerUse} isRemote={isRemote} />
         <div className="session-id">
-          <h1>{current ? current.name : "No project"}</h1>
+          {/* In full on hover: the name is cut short where the bar has no room for it. */}
+          <h1 title={current?.name}>{current ? current.name : "No project"}</h1>
           {current?.archived ? <span className="project-state">archived</span> : null}
           {current && currentPeers.length > 0 ? (
             <span className="project-shared" title={`Shares this folder with ${projectsNamed(currentPeers)}: files and Git are shared, each board is its own`}>
@@ -891,27 +900,10 @@ export function App({
         </button>
       </header>
 
-      {desktopBar || hostLine || showBanners || inboxItems.length > 0 ? (
+      {computerUse.warnings.length > 0 || hostLine || showBanners || inboxItems.length > 0 ? (
         <div className="shell-banners">
-          {/* First in the stack: its Stop keeps its place whatever else is said here. */}
-          <DesktopControlBar
-            bridge={link}
-            hostId={connectedHost?.hostId ?? latched.hostId}
-            bootId={connectedHost?.bootId ?? latched.bootId}
-            {...desktopConnection}
-            hostLabel={activeMachineLabel}
-            isRemote={isRemote}
-            connected={desktopReach !== null}
-            supported={canComputerUse}
-            leaving={leavingMachine}
-            computerUseConsensFlow={computerUse === "consensflow"}
-            snapshot={desktopLease?.snapshot ?? null}
-            confirmed={desktopLease !== null && desktopLease.reach === desktopReach}
-            priorTargets={priorTargets}
-            onDismissPriorTarget={(id) => setPriorTargets((list) => list.filter((one) => one.id !== id))}
-            onSnapshot={tellDesktopLease}
-            onSaid={setSaid}
-          />
+          {/* First in the stack: a warning of Computer Use is not pushed down by what else is said here. */}
+          <ComputerUseWarnings warnings={computerUse.warnings} />
           {state.kind === "noHost" ? (
             <p className="host-down" role="alert">
               <strong>
@@ -1367,8 +1359,8 @@ export function App({
           initialSection={dialog.section}
           onOpenMachineSettings={machines ? () => setDialog({ kind: "machineSettings" }) : undefined}
           onSaid={setSaid}
-          // A save here may be of Computer Use: the desktop bar goes by what the host answered, at once.
-          onCapabilitiesView={(view) => setComputerUse(view.settings.computerUse)}
+          // A save here may be of Computer Use: its control in the command bar goes by what the host answered, at once.
+          onCapabilitiesView={(view) => setComputerUseMode(view.settings.computerUse)}
           onClose={() => {
             setDialog(null);
             refresh();

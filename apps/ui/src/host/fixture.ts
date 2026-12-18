@@ -7,6 +7,7 @@ import type { BrowserAuthSessionView } from "../bindings/BrowserAuthSessionView"
 import type { BrowserLoginRequestView } from "../bindings/BrowserLoginRequestView";
 import type { BrowserRuntimeStatusView } from "../bindings/BrowserRuntimeStatusView";
 import type { CapabilityKind } from "../bindings/CapabilityKind";
+import type { DesktopLeaseHolder } from "../bindings/DesktopLeaseHolder";
 import type { DesktopLeaseSnapshot } from "../bindings/DesktopLeaseSnapshot";
 import type { DesktopReadinessView } from "../bindings/DesktopReadinessView";
 import type { GlobalRulesView } from "../bindings/GlobalRulesView";
@@ -234,7 +235,7 @@ const NO_DESKTOP_ENGINE: DesktopReadinessView = {
   evidenceLevel: "probe-only",
   relaunchRequired: false,
   reason: "Reviewed ConsensFlow Computer Use engine (agent-desktop) is not installed or failed manifest verification.",
-  remediation: "Install the CF4-reviewed agent-desktop runtime and matching manifest, then Verify.",
+  remediation: "Install the CF4-reviewed agent-desktop runtime and matching manifest, then Run checks.",
 };
 
 /**
@@ -280,13 +281,28 @@ export interface FixtureSeed {
   desktopLease?: Partial<DesktopLeaseSnapshot>;
   /** Its two choices, where they are not both Native. */
   capabilities?: Partial<Pick<HostCapabilitiesView["settings"], "browserUse" | "computerUse">>;
-  /** ConsensFlow's browser runtime is on it from the start, and a Verify has passed. */
+  /** ConsensFlow's browser runtime is on it from the start, and its checks have passed. */
   ready?: boolean;
   /** No desktop engine is on it. */
   noDesktopEngine?: boolean;
   /** Agents waiting for the owner to sign in. */
   loginRequests?: BrowserLoginRequestView[];
 }
+
+/** An agent of the made-up project on the host's desktop, a task in hand. */
+const DESKTOP_HOLDER: DesktopLeaseHolder = {
+  hostId: HOST_ID,
+  hostLabel: "demo",
+  projectId: 1,
+  projectSlug: "pantry",
+  member: "w1",
+  taskId: "T-4",
+  actionMode: "semantic",
+  acquiredAtMs: Date.now(),
+  expiresAtMs: Date.now() + 60_000,
+};
+/** Computer Use set to ConsensFlow: its control is in the command bar. */
+const COMPUTER_USE = { capabilities: { computerUse: "consensflow" } } as const;
 
 /**
  * The made-up hosts a preview can be opened on, by `?preview=<name>`: the states worth looking
@@ -297,6 +313,22 @@ const PREVIEWS: Record<string, FixtureSeed> = {
   "capabilities-codex-missing": { capabilities: { browserUse: "consensflow", computerUse: "consensflow" }, ready: true, noDesktopEngine: true },
   "capabilities-codex-mixed": { capabilities: { browserUse: "consensflow" }, ready: true },
   "login-request": { loginRequests: [LOGIN_REQUEST] },
+  // The one Computer Use control in each thing it does, and the two states only a warning under the bar tells.
+  "computer-use": COMPUTER_USE,
+  "computer-use-on": { ...COMPUTER_USE, desktopLease: { armed: true } },
+  "computer-use-active": {
+    ...COMPUTER_USE,
+    desktopLease: { armed: true, state: "running", holder: DESKTOP_HOLDER, queue: [{ projectId: 2, projectSlug: "ledger", member: "w2", taskId: "T-9", queuedAtMs: Date.now() }] },
+  },
+  "computer-use-external": {
+    ...COMPUTER_USE,
+    desktopLease: {
+      state: "externalBusy",
+      holder: { ...DESKTOP_HOLDER, hostId: "another", hostLabel: "Build Mac", projectSlug: "ledger", member: "w3", actionMode: "external", expiresAtMs: 0 },
+      detail: "held by another host (Build Mac, pid 4411)",
+    },
+  },
+  "computer-use-cleanup-failed": { ...COMPUTER_USE, desktopLease: { state: "cleanupFailed", cleanupPending: true, stopLatched: true, detail: "input was not released" } },
 };
 
 /** The preview the page was opened on. None where there is no page, as in a test. */
@@ -698,7 +730,7 @@ class FixtureLink implements Link {
           computerUse: request.computer_use ?? this.capabilities.computerUse,
           revision: this.capabilities.revision + 1,
         };
-        // What a Verify found is of the choices it was run for.
+        // What the checks found is of the choices they were run for.
         this.verifiedAtMs = undefined;
         return { kind: "hostCapabilities", view: this.capabilitiesView() };
       case "hostCapabilitiesVerify":

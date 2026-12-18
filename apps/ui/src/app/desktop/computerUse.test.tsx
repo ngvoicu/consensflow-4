@@ -1,11 +1,16 @@
 // @vitest-environment jsdom
-// The host's desktop control under the command bar (BCU-09): which desktop is acted on, said in
-// full; the lease's state and who holds it; Arm, the supervision renewed every second while
-// armed, and Stop, each pinned to the host and boot it is for and to the shell's connection it was
-// pressed on, and none sent before the shell has told that connection; a desktop another host
-// holds, which is never this host's to stop; what is shown of a host that dropped away or stopped
-// answering; and the Stop a machine is sent before the window leaves it.
+// The host's Computer Use in the window (BCU-09): one control in the command bar, beside the
+// machine selector, named for what a press does (Enable, Disable, Stop) and never for the host's
+// own words for it; what it explains on hover and keyboard focus; the supervision renewed every
+// second while it is enabled; each control pinned to the host and boot it is for and to the
+// shell's connection it was pressed on, and none sent before the shell has told that connection;
+// a desktop another host holds, which is never this host's to stop; what is said under the bar,
+// and only of what is out of the ordinary; and the Stop a machine is sent before the window
+// leaves it.
 
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -20,18 +25,20 @@ import { fixtureLink } from "../../host/fixture";
 import type { HostIdentityInfo, Link, LinkState } from "../../host/link";
 import type { MachineProfile, MachinesApi, MachinesState } from "../../host/machines";
 import { App } from "../App";
-import { DesktopControlBar, type DesktopControlBarProps } from "./DesktopControlBar";
+import { ComputerUseControl } from "./ComputerUseControl";
+import { ComputerUseWarnings } from "./ComputerUseWarnings";
 import {
+  computerUseAct,
+  computerUseState,
   departDesktop,
-  desktopBarState,
   desktopControlLive,
   desktopLeaseTold,
   desktopReached,
-  desktopTargetLabel,
   type PriorTargetWarning,
-  showsDesktopControlBar,
+  showsComputerUse,
   stopDesktop,
 } from "./desktopLease";
+import { type ComputerUseProps, SETTLE_MS, useComputerUse } from "./useComputerUse";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
@@ -99,6 +106,9 @@ async function press(target: HTMLElement | null | undefined): Promise<void> {
   await tick();
 }
 
+/** Lets the control be left alone for as long as Enable and Disable wait after it was pressed, or changed what it does. */
+const settled = () => tick(SETTLE_MS);
+
 const HOST = "h1";
 const BOOT = "b1";
 const IDLE: DesktopLeaseSnapshot = {
@@ -114,6 +124,7 @@ const IDLE: DesktopLeaseSnapshot = {
   queue: [],
 };
 const snap = (over: Partial<DesktopLeaseSnapshot> = {}): DesktopLeaseSnapshot => ({ ...IDLE, ...over });
+/** Enabled, in the host's word for it. */
 const ARMED = snap({ armed: true });
 const STOPPED = snap({ controllerEpoch: 2, stateRevision: 2, state: "stoppedLatched", stopLatched: true, detail: "stopped by person" });
 const holderOf = (over: Partial<DesktopLeaseHolder> = {}): DesktopLeaseHolder => ({
@@ -126,12 +137,15 @@ const holderOf = (over: Partial<DesktopLeaseHolder> = {}): DesktopLeaseHolder =>
   expiresAtMs: Date.now() + 42_000,
   ...over,
 });
+const QUEUED = { projectId: 2, projectSlug: "ledger", member: "w2", queuedAtMs: 1 };
 
 /** Another host on the desktop, as the host tells it: that host's holder, with no time left that is this host's to count. */
 const OWNER = holderOf({ hostId: "h9", hostLabel: "Build Mac", projectSlug: "ledger", member: "w3", actionMode: "external", expiresAtMs: 0 });
 const EXTERNAL = snap({ controllerEpoch: 2, stateRevision: 2, state: "externalBusy", holder: OWNER, detail: "held by another host (Build Mac, pid 4411)" });
-const EXTERNAL_NOTE = "This host cannot take the desktop: held by another host (Build Mac, pid 4411). Nothing can be armed or stopped from here until it is free.";
+const EXTERNAL_NOTE =
+  "Another host holds the desktop of Local. Owner: Build Mac · ledger / @w3. The host says: held by another host (Build Mac, pid 4411). Computer Use cannot be enabled or stopped from here until it is free.";
 const EXTERNAL_STOP = "the desktop is not this host's to stop — held by another host (Build Mac, pid 4411)";
+const CLEANUP_FAILED = "Computer Use cleanup failed on Local. It stays blocked there until the host has reconciled it.";
 
 const ARM: HostRequest = { op: "desktopSuperviseArm", expected_host_id: HOST, expected_boot_id: BOOT, ttl_ms: 3000 };
 const RENEW: HostRequest = { op: "desktopSuperviseRenew", expected_host_id: HOST, expected_boot_id: BOOT, ttl_ms: 3000 };
@@ -153,7 +167,7 @@ function hostThat(answers: (request: HostRequest) => HostResponse | Promise<Host
   return { bridge, sent, pins };
 }
 
-/** Said on a button nothing can be sent from, while a shell is there that has not told its connection. */
+/** Said of a control nothing can be sent from, while a shell is there that has not told its connection. */
 const NOT_TOLD = "This window has not been told which connection it is on";
 
 /** An answer the test gives when it chooses to. */
@@ -167,16 +181,25 @@ function later<T>() {
   return { promise, give, fail };
 }
 
-type BarProps = Partial<DesktopControlBarProps> & { bridge: Bridge };
-/** The bar on the local machine, Computer Use set to ConsensFlow, connected to the host the lease is of. */
-const bar = (props: BarProps) => (
-  <DesktopControlBar hostId={HOST} bootId={BOOT} hostLabel="Local" isRemote={false} connected supported computerUseConsensFlow snapshot={IDLE} onSnapshot={() => undefined} {...props} />
-);
+/** The control and what is said under the bar, as the window draws the two from one supervision. */
+function Shown({ isRemote = false, ...props }: ComputerUseProps & { isRemote?: boolean }) {
+  const use = useComputerUse(props);
+  return (
+    <>
+      <ComputerUseControl use={use} isRemote={isRemote} />
+      <ComputerUseWarnings warnings={use.warnings} />
+    </>
+  );
+}
 
-/** The bar with its snapshot kept as `App` keeps it: the newest the host answered with. */
-function Kept({ first, told, ...props }: BarProps & { first: DesktopLeaseSnapshot; told?: (next: DesktopLeaseSnapshot) => void }) {
+type ShownProps = Partial<ComputerUseProps> & { bridge: Bridge; isRemote?: boolean };
+/** Computer Use on the local machine, set to ConsensFlow, connected to the host the lease is of. */
+const shown = (props: ShownProps) => <Shown hostId={HOST} bootId={BOOT} hostLabel="Local" connected supported computerUseConsensFlow snapshot={IDLE} onSnapshot={() => undefined} {...props} />;
+
+/** The same with its snapshot kept as `App` keeps it: the newest the host answered with. */
+function Kept({ first, told, ...props }: ShownProps & { first: DesktopLeaseSnapshot; told?: (next: DesktopLeaseSnapshot) => void }) {
   const [snapshot, setSnapshot] = useState(first);
-  return bar({
+  return shown({
     ...props,
     snapshot,
     onSnapshot: (next) => {
@@ -186,59 +209,225 @@ function Kept({ first, told, ...props }: BarProps & { first: DesktopLeaseSnapsho
   });
 }
 
-const target = (page: ParentNode) => page.querySelector(".desktop-bar-target")?.textContent ?? null;
-const pill = (page: ParentNode) => page.querySelector(".desktop-state")?.textContent ?? null;
-const button = (page: ParentNode, words: string) => [...page.querySelectorAll<HTMLButtonElement>("button")].find((one) => one.textContent?.trim() === words);
+const ENABLE = "Enable Computer Use";
+const DISABLE = "Disable Computer Use";
+const STOP_IT = "Stop Computer Use";
+
+const control = (page: ParentNode) => page.querySelector<HTMLElement>(".computer-use");
+/** The control's own button, whatever it says. */
+const theButton = (page: ParentNode) => page.querySelector<HTMLButtonElement>(".computer-use-button");
+/** What the control says a press does: the words on its button, without who holds the desktop. */
+const label = (page: ParentNode) => page.querySelector(".computer-use-label")?.textContent ?? null;
+/** The state the control is drawn in. */
+const stateOf = (page: ParentNode) => control(page)?.dataset.state ?? null;
+/** The state as it is read out when it changes. */
+const status = (page: ParentNode) => page.querySelector('.computer-use > [role="status"]')?.textContent ?? null;
+/** A button by its words: the control's by what it says a press does. */
+const button = (page: ParentNode, words: string) =>
+  [...page.querySelectorAll<HTMLButtonElement>("button")].find((one) => (one.querySelector(".computer-use-label") ?? one).textContent?.trim() === words);
+/** Whether a press on the control is not taken now. It stays in reach of the keyboard all the same. */
+const off = (one: HTMLButtonElement | null | undefined) => one?.getAttribute("aria-disabled") === "true";
+const holder = (page: ParentNode) => page.querySelector(".computer-use-holder")?.textContent ?? null;
+/** What the control explains on hover and keyboard focus, a line at a time. */
+const tip = (page: ParentNode) => [...(page.querySelector('[role="tooltip"]')?.children ?? [])].map((one) => one.textContent ?? "");
+const tipLine = (page: ParentNode, of: "facts" | "why" | "said") => page.querySelector(`.computer-use-tip-${of}`)?.textContent ?? null;
 const alerts = (page: ParentNode) => [...page.querySelectorAll('[role="alert"]')].map((one) => one.textContent ?? "");
-const fact = (page: ParentNode, heading: string) =>
-  [...page.querySelectorAll(".desktop-bar-facts > div")].find((one) => one.querySelector("dt")?.textContent === heading)?.querySelector("dd")?.textContent ?? null;
+const tones = (page: ParentNode) => [...page.querySelectorAll(".computer-use-warning")].map((one) => one.getAttribute("data-tone"));
 const ops = (sent: readonly HostRequest[]) => sent.map((one) => one.op);
 
-describe("the desktop bar's target", () => {
-  it("names the local machine as this laptop, and its session where the host tells one", async () => {
+describe("the one Computer Use control", () => {
+  it.each([
+    ["nothing may control the desktop", snap(), ENABLE, "off", "Computer Use is off"],
+    ["agents may", ARMED, DISABLE, "enabled", "Computer Use is on"],
+    ["an agent holds the desktop", snap({ armed: true, state: "held", holder: holderOf() }), STOP_IT, "held", "Computer Use is in use by pantry / @w1"],
+    ["an agent acts on it", snap({ armed: true, state: "running", holder: holderOf() }), STOP_IT, "running", "Computer Use is in use by pantry / @w1"],
+    ["an agent waits for it", snap({ armed: true, queue: [QUEUED] }), STOP_IT, "enabled", "Computer Use is on"],
+    ["the host is stopping it", snap({ state: "stopping", holder: holderOf() }), "Stopping…", "stopping", "Computer Use is stopping"],
+    ["it was stopped", STOPPED, ENABLE, "stopped", "Computer Use is off"],
+    ["its cleanup failed", snap({ state: "cleanupFailed", cleanupPending: true }), ENABLE, "cleanupFailed", "Computer Use is blocked"],
+    ["its cleanup is pending while it stops", snap({ state: "stopping", cleanupPending: true }), "Stopping…", "cleanupFailed", "Computer Use is blocked"],
+    ["another host holds the desktop", snap({ state: "externalBusy" }), ENABLE, "externalBusy", "Another host holds this desktop"],
+  ])("where %s, says what a press does and reads out the state", async (_when, snapshot, words, state, said) => {
     const { bridge } = hostThat();
-    const page = await mount(bar({ bridge }));
-    expect(target(page)).toBe("This laptop · Local");
-    await show(bar({ bridge, snapshot: snap({ sessionLabel: "Console" }) }));
-    expect(target(page)).toBe("This laptop · Local · Console");
-    expect(page.querySelector('[aria-label="Desktop control"]')).not.toBeNull();
+    const page = await mount(shown({ bridge, snapshot }));
+    // One control, and one button on it.
+    expect(page.querySelectorAll(".computer-use")).toHaveLength(1);
+    expect(page.querySelectorAll("button")).toHaveLength(1);
+    expect(label(page)).toBe(words);
+    expect(stateOf(page)).toBe(state);
+    // Announced when it changes, and the first thing the control explains.
+    expect(status(page)).toBe(said);
+    expect(tip(page)[0]).toBe(said);
   });
 
-  it("names a remote machine as a desktop, by host and session", async () => {
-    const { bridge } = hostThat();
-    const page = await mount(bar({ bridge, isRemote: true, hostLabel: "Windows Box", snapshot: snap({ sessionLabel: "RDP-Tcp#3" }) }));
-    expect(target(page)).toBe("Desktop · Windows Box · RDP-Tcp#3");
-    await show(bar({ bridge, isRemote: true, hostLabel: "Windows Box" }));
-    expect(target(page)).toBe("Desktop · Windows Box");
+  it("says what is under way in a word, and takes no press meanwhile", async () => {
+    const answer = later<HostResponse>();
+    const { bridge, sent } = hostThat(() => answer.promise);
+    const page = await mount(<Kept bridge={bridge} first={IDLE} />);
+    await press(theButton(page));
+    expect(label(page)).toBe("Enabling…");
+    expect(theButton(page)?.getAttribute("aria-busy")).toBe("true");
+    expect(off(theButton(page))).toBe(true);
+    await press(theButton(page));
+    expect(sent).toEqual([ARM]);
+    answer.give({ kind: "desktopLeaseStatus", snapshot: snap({ armed: true, controllerEpoch: 2, stateRevision: 2 }) });
+    await tick();
+    expect(label(page)).toBe(DISABLE);
+    expect(theButton(page)?.hasAttribute("aria-busy")).toBe(false);
   });
 
-  it("is said in full by the one function every place uses", () => {
-    expect(desktopTargetLabel(false, "Local")).toBe("This laptop · Local");
-    expect(desktopTargetLabel(true, "Build Mac", "Aqua")).toBe("Desktop · Build Mac · Aqua");
-    expect(desktopTargetLabel(true, "Build Mac", "")).toBe("Desktop · Build Mac");
+  it("is checking before the host has told its lease, with nothing to press", async () => {
+    const { bridge, sent } = hostThat();
+    const page = await mount(shown({ bridge, snapshot: null }));
+    expect(label(page)).toBe("Checking…");
+    expect(stateOf(page)).toBe("checking");
+    expect(off(theButton(page))).toBe(true);
+    expect(tipLine(page, "why")).toBe("Checking Computer Use on Local.");
+    await press(theButton(page));
+    expect(sent).toEqual([]);
+  });
+
+  it("is told apart by shape and not by colour alone: a screen, a screen with a pointer on it, and a square for Stop", async () => {
+    const marks = new Set<string>();
+    const { bridge } = hostThat();
+    const page = await mount(shown({ bridge }));
+    for (const [snapshot, look] of [
+      [IDLE, "off"],
+      [ARMED, "on"],
+      [snap({ armed: true, state: "running", holder: holderOf() }), "active"],
+    ] as const) {
+      await show(shown({ bridge, snapshot }));
+      expect(control(page)?.dataset.look).toBe(look);
+      marks.add([...page.querySelectorAll(".computer-use-button svg path")].map((one) => one.getAttribute("d")).join(" "));
+    }
+    expect(marks.size).toBe(3);
+  });
+
+  it("never says the host, its session or a laptop on the control, nor the host's words for enabling: the machine selector says which host", async () => {
+    const { bridge } = hostThat();
+    const page = await mount(shown({ bridge, snapshot: snap({ sessionLabel: "Aqua" }) }));
+    const jargon = /\b(un)?arm(ed|ing)?\b|re-arm|laptop|aqua|console|latch/i;
+    for (const [snapshot, props] of [
+      [snap({ sessionLabel: "Aqua" }), {}],
+      [snap({ armed: true, sessionLabel: "Aqua" }), {}],
+      [snap({ armed: true, state: "running", sessionLabel: "Console", holder: holderOf({ sessionLabel: "Console" }) }), {}],
+      [STOPPED, {}],
+      [snap({ state: "cleanupFailed", cleanupPending: true, stopLatched: true }), {}],
+      [snap({ state: "externalBusy", sessionLabel: "Aqua" }), {}],
+      [snap({ armed: true, sessionLabel: "Aqua" }), { connected: false }],
+      [snap({ sessionLabel: "RDP-Tcp#3" }), { isRemote: true, hostLabel: "Windows Box" }],
+      [null, {}],
+    ] as const) {
+      await show(shown({ bridge, snapshot, ...props, priorTargets: [{ id: 1, host: "Build Mac", result: { stop: "cleanupFailed" } }] }));
+      // What is drawn, what is read out, and what a hover or a screen reader is told.
+      const told = [page.textContent ?? "", ...[...page.querySelectorAll("*")].flatMap((one) => [one.getAttribute("title"), one.getAttribute("aria-label")])].join(" ");
+      expect(told).not.toMatch(jargon);
+      expect(told).not.toContain("RDP-Tcp#3");
+      // On the button itself: what a press does, and who holds the desktop. Never the host.
+      expect(theButton(page)?.textContent).not.toMatch(/Local|Windows Box/);
+    }
   });
 });
 
-describe("when the desktop bar shows", () => {
-  const shows = (of: Partial<Parameters<typeof showsDesktopControlBar>[0]>) =>
-    showsDesktopControlBar({ supported: true, computerUseConsensFlow: false, snapshot: IDLE, priorTargets: [], ...of });
-  const LEFT: PriorTargetWarning = { id: 1, target: "Desktop · Windows Box", result: { stop: "confirmed" } };
+describe("what the control explains", () => {
+  it("says on hover and keyboard focus that enabling lets agents of every project control the machine's apps, mouse and keyboard", async () => {
+    const { bridge } = hostThat();
+    const page = await mount(shown({ bridge }));
+    const explained = page.querySelector('[role="tooltip"]');
+    // The button is described by it, for who cannot hover.
+    expect(theButton(page)?.getAttribute("aria-describedby")).toBe(explained?.id);
+    expect(explained?.id).toBeTruthy();
+    expect(tip(page)).toEqual([
+      "Computer Use is off",
+      "Enabling lets agents in every project on this computer control its apps, mouse and keyboard. It turns off by itself when this window closes or loses the host.",
+    ]);
+    // One explanation, and no second one from the browser over it.
+    expect(theButton(page)?.hasAttribute("title")).toBe(false);
+  });
+
+  it("names a remote machine, which this computer is not", async () => {
+    const { bridge } = hostThat();
+    const page = await mount(shown({ bridge, isRemote: true, hostLabel: "Windows Box" }));
+    expect(tip(page)[1]).toContain("agents in every project on Windows Box control its apps, mouse and keyboard");
+    expect(tip(page).join(" ")).not.toContain("this computer");
+  });
+
+  it("says what is on, what a press ends, and who has the desktop", async () => {
+    const { bridge } = hostThat();
+    const page = await mount(shown({ bridge, snapshot: ARMED }));
+    expect(tip(page)).toEqual(["Computer Use is on", "Agents in every project on this computer can control its apps, mouse and keyboard. Disable turns that off."]);
+    await show(shown({ bridge, snapshot: snap({ armed: true, state: "running", holder: holderOf() }) }));
+    expect(tip(page)).toEqual([
+      "Computer Use is in use by pantry / @w1",
+      "pantry / @w1 can control the apps, mouse and keyboard of this computer. Stop ends that at once, and turns Computer Use off for every project.",
+    ]);
+  });
+
+  it("stays in reach of the keyboard while no press is taken, and says why none is", async () => {
+    const { bridge, sent } = hostThat();
+    const page = await mount(shown({ bridge, connected: false }));
+    const it = theButton(page);
+    // Not the browser's own way of switching a button off, which would take it out of the Tab order and hide what it explains.
+    expect(it?.disabled).toBe(false);
+    expect(off(it)).toBe(true);
+    expect(tipLine(page, "why")).toBe("Not connected to Local.");
+    await press(it);
+    expect(sent).toEqual([]);
+  });
+
+  it("is put away by Escape (focused or only hovered) and by a press, until the pointer or the keyboard comes back", async () => {
+    const { bridge } = hostThat(() => ({ kind: "desktopLeaseStatus", snapshot: ARMED }));
+    const page = await mount(<Kept bridge={bridge} first={IDLE} />);
+    const box = control(page) as HTMLElement;
+    const key = (name: string, target: EventTarget = theButton(page) as EventTarget) =>
+      act(() => void target.dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true })));
+    expect(box.dataset.tip).toBeUndefined();
+    key("a");
+    expect(box.dataset.tip).toBeUndefined();
+    key("Escape");
+    expect(box.dataset.tip).toBe("hushed");
+    // jsdom has no pointer events of its own: React listens for what a pointer's leaving is made of.
+    act(() => void box.dispatchEvent(new MouseEvent("pointerout", { bubbles: true, relatedTarget: document.body })));
+    expect(box.dataset.tip).toBeUndefined();
+    // Hovered without focus: Escape on the page puts the explanation away too (WCAG 1.4.13).
+    act(() => void box.dispatchEvent(new MouseEvent("pointerover", { bubbles: true, relatedTarget: document.body })));
+    key("Escape", document);
+    expect(box.dataset.tip).toBe("hushed");
+    act(() => void box.dispatchEvent(new MouseEvent("pointerout", { bubbles: true, relatedTarget: document.body })));
+    expect(box.dataset.tip).toBeUndefined();
+    await press(theButton(page));
+    expect(label(page)).toBe(DISABLE);
+    expect(box.dataset.tip).toBe("hushed");
+    act(() => void theButton(page)?.dispatchEvent(new FocusEvent("focusout", { bubbles: true })));
+    expect(box.dataset.tip).toBeUndefined();
+  });
+
+  it("is shown by the sheet on hover and on keyboard focus only, under the control, and not while put away", () => {
+    const sheet = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../../styles/desktop.css"), "utf8").replace(/\s+/g, " ");
+    expect(sheet).toMatch(/\.computer-use-tip \{[^}]*visibility: hidden;/);
+    expect(sheet).toContain('.computer-use:not([data-tip="hushed"]):hover > .computer-use-tip { visibility: visible;');
+    expect(sheet).toContain('.computer-use:not([data-tip="hushed"]):has(.computer-use-button:focus-visible) > .computer-use-tip { visibility: visible;');
+  });
+});
+
+describe("when the Computer Use control shows", () => {
+  const shows = (of: Partial<Parameters<typeof showsComputerUse>[0]>) => showsComputerUse({ supported: true, computerUseConsensFlow: false, snapshot: IDLE, ...of });
+  const LEFT: PriorTargetWarning = { id: 1, host: "Windows Box", result: { stop: "confirmed" } };
 
   it("draws nothing while Computer Use is Native and nothing of the lease is under way", async () => {
     const { bridge } = hostThat();
-    const page = await mount(bar({ bridge, computerUseConsensFlow: false }));
+    const page = await mount(shown({ bridge, computerUseConsensFlow: false }));
     expect(page.innerHTML).toBe("");
-    await show(bar({ bridge, computerUseConsensFlow: false, snapshot: null }));
+    await show(shown({ bridge, computerUseConsensFlow: false, snapshot: null }));
     expect(page.innerHTML).toBe("");
   });
 
-  it("is there to arm from once Computer Use is ConsensFlow, even with nothing under way", async () => {
+  it("is there to enable from once Computer Use is ConsensFlow, even with nothing under way, and says nothing under the bar", async () => {
     const { bridge } = hostThat();
-    const page = await mount(bar({ bridge }));
-    expect(pill(page)).toBe("Unarmed");
-    expect(page.textContent).toContain("Agents cannot control this desktop until you arm it.");
-    expect(button(page, "Arm desktop")).toBeTruthy();
-    expect(button(page, "Stop desktop")).toBeUndefined();
+    const page = await mount(shown({ bridge }));
+    expect(label(page)).toBe(ENABLE);
+    expect(off(theButton(page))).toBe(false);
+    expect(page.querySelector(".computer-use-warnings")).toBeNull();
   });
 
   it("is there on Native too for as long as anything of the lease is under way or left over", () => {
@@ -248,7 +437,7 @@ describe("when the desktop bar shows", () => {
     for (const active of [
       snap({ armed: true }),
       snap({ holder: holderOf() }),
-      snap({ queue: [{ projectId: 2, projectSlug: "ledger", member: "w2", queuedAtMs: 1 }] }),
+      snap({ queue: [QUEUED] }),
       snap({ stopLatched: true }),
       snap({ cleanupPending: true }),
       snap({ state: "held" }),
@@ -259,165 +448,152 @@ describe("when the desktop bar shows", () => {
     }
   });
 
-  it("never shows this host's own line where the host does not know Computer Use", async () => {
+  it("is never there where the host does not know Computer Use", async () => {
     expect(shows({ supported: false, computerUseConsensFlow: true, snapshot: ARMED })).toBe(false);
     const { bridge } = hostThat();
-    const page = await mount(bar({ bridge, supported: false, snapshot: ARMED }));
+    const page = await mount(shown({ bridge, supported: false, snapshot: ARMED }));
     expect(page.innerHTML).toBe("");
   });
 
-  it("shows a warning of a machine left whatever the machine now selected can do", async () => {
-    expect(shows({ supported: false, priorTargets: [LEFT] })).toBe(true);
+  it("leaves a warning of a machine left whatever the machine now selected can do", async () => {
     const { bridge } = hostThat();
-    const page = await mount(bar({ bridge, supported: false, computerUseConsensFlow: false, connected: false, snapshot: null, priorTargets: [LEFT] }));
-    expect(alerts(page)).toHaveLength(1);
-    expect(alerts(page)[0]).toContain("You left Desktop · Windows Box.");
-    // Nothing of the machine now selected: it has no line, no state, no button but Dismiss.
-    expect(target(page)).toBeNull();
-    expect(pill(page)).toBeNull();
+    const page = await mount(shown({ bridge, supported: false, computerUseConsensFlow: false, connected: false, snapshot: null, priorTargets: [LEFT] }));
+    expect(alerts(page)).toEqual(["You left Windows Box. Computer Use was on there, and was stopped before you left.Dismiss"]);
+    // Nothing of the machine now selected: it has no control, and no button but Dismiss.
+    expect(control(page)).toBeNull();
     expect([...page.querySelectorAll("button")].map((one) => one.textContent)).toEqual(["Dismiss"]);
   });
 });
 
-describe("the desktop bar's state", () => {
+describe("what is said under the bar", () => {
   it.each([
-    ["Unarmed", snap()],
-    ["Armed", ARMED],
-    ["Held", snap({ armed: true, state: "held", holder: holderOf() })],
-    ["Running", snap({ armed: true, state: "running", holder: holderOf() })],
-    ["Stopping…", snap({ state: "stopping", holder: holderOf() })],
-    ["Stopped", STOPPED],
-    ["Cleanup failed", snap({ state: "cleanupFailed", cleanupPending: true })],
-    ["Cleanup failed", snap({ state: "stopping", cleanupPending: true })],
-    ["Busy on another host", snap({ state: "externalBusy" })],
-  ])("says %s, by word and by its own mark", async (word, snapshot) => {
+    ["off", snap()],
+    ["on", ARMED],
+    ["held by an agent", snap({ armed: true, state: "held", holder: holderOf() })],
+    ["in use by an agent", snap({ armed: true, state: "running", holder: holderOf(), queue: [QUEUED] })],
+    ["stopped by the person", STOPPED],
+    ["being stopped", snap({ state: "stopping", holder: holderOf() })],
+    ["not told yet", null],
+  ])("is nothing while Computer Use is %s: only the control in the bar", async (_state, snapshot) => {
     const { bridge } = hostThat();
-    const page = await mount(bar({ bridge, snapshot }));
-    expect(pill(page)).toBe(word);
-    // Announced when it changes, and told from the others by shape, not by colour alone.
-    expect(page.querySelector('[role="status"]')?.textContent).toBe(word);
-    expect(page.querySelectorAll(".desktop-state svg path").length).toBeGreaterThan(0);
+    const page = await mount(shown({ bridge, snapshot }));
+    expect(page.querySelector(".computer-use-warnings")).toBeNull();
+    expect(alerts(page)).toEqual([]);
+    expect([...page.children].map((one) => one.className)).toEqual(["computer-use"]);
   });
 
-  it("draws each state's mark differently from every other's", () => {
-    const states = ["checking", "disconnected", "unconfirmed", "cleanupFailed", "externalBusy", "running", "held", "stopped", "armed", "unarmed"] as const;
-    const marks = new Set<string>();
-    for (const state of states) {
-      const page = document.createElement("div");
-      const at = createRoot(page);
-      const lease = {
-        checking: null,
-        disconnected: IDLE,
-        unconfirmed: ARMED,
-        cleanupFailed: snap({ cleanupPending: true }),
-        externalBusy: snap({ state: "externalBusy" }),
-        running: snap({ state: "running" }),
-        held: snap({ state: "held" }),
-        stopped: STOPPED,
-        armed: ARMED,
-        unarmed: IDLE,
-      }[state];
-      act(() => at.render(bar({ bridge: hostThat().bridge, snapshot: lease, connected: state !== "disconnected" && state !== "unconfirmed" })));
-      expect(page.querySelector(".desktop-state")?.getAttribute("data-state")).toBe(state);
-      marks.add([...page.querySelectorAll(".desktop-state svg path")].map((one) => one.getAttribute("d")).join(" "));
-      act(() => at.unmount());
-    }
-    expect(marks.size).toBe(states.length);
-  });
-
-  it("says that control is blocked until reconciled where cleanup failed, and offers no arming", async () => {
-    const { bridge } = hostThat();
-    const page = await mount(bar({ bridge, snapshot: snap({ state: "cleanupFailed", cleanupPending: true, stopLatched: true }) }));
-    expect(alerts(page)).toEqual(["Cleanup failed — desktop control blocked until reconciled on Local."]);
-    expect(page.querySelector(".desktop-bar-line")?.getAttribute("data-tone")).toBe("danger");
-    expect(button(page, "Arm desktop")).toBeUndefined();
-    expect(button(page, "Re-arm desktop")).toBeUndefined();
-  });
-
-  it("says who holds the desktop where another host does, in that host's words, and never as this host's holder", async () => {
+  it("says that Computer Use is blocked on the machine where its cleanup failed, and takes no Enable", async () => {
     const { bridge, sent } = hostThat();
-    const page = await mount(bar({ bridge, snapshot: EXTERNAL }));
-    expect(pill(page)).toBe("Busy on another host");
+    const page = await mount(shown({ bridge, snapshot: snap({ state: "cleanupFailed", cleanupPending: true, stopLatched: true }) }));
+    expect(alerts(page)).toEqual([CLEANUP_FAILED]);
+    expect(tones(page)).toEqual(["danger"]);
+    expect(control(page)?.dataset.tone).toBe("danger");
+    // How things stand on the host: not the person's to put away.
+    expect(button(page, "Dismiss")).toBeUndefined();
+    expect(label(page)).toBe(ENABLE);
+    expect(off(theButton(page))).toBe(true);
+    expect(tipLine(page, "why")).toBe("It cannot be enabled until the host has reconciled its cleanup.");
+    await press(theButton(page));
+    expect(sent).toEqual([]);
+  });
+
+  it("says who holds the desktop where another host does, as that host's and never as this host's holder", async () => {
+    const { bridge, sent } = hostThat();
+    const page = await mount(shown({ bridge, snapshot: EXTERNAL }));
+    expect(stateOf(page)).toBe("externalBusy");
     expect(alerts(page)).toEqual([EXTERNAL_NOTE]);
-    expect(page.querySelector(".desktop-bar-line")?.getAttribute("data-tone")).toBe("warn");
-    // The holder the host names is the other host's: its owner, with no task, mode or time left of this host's.
-    expect(page.querySelector(".desktop-bar-facts")?.getAttribute("aria-label")).toBe("Owner on another host");
-    expect(fact(page, "Owner")).toBe("Build Mac · ledger / @w3");
-    expect(fact(page, "Holder")).toBeNull();
-    expect(fact(page, "Mode")).toBeNull();
-    expect(fact(page, "Expires in")).toBeNull();
-    // Nothing to arm while it is someone else's, and nothing here could stop it.
-    expect(button(page, "Arm desktop")).toBeUndefined();
-    expect(button(page, "Stop desktop")).toBeUndefined();
+    expect(tones(page)).toEqual(["warn"]);
+    expect(control(page)?.dataset.tone).toBe("warn");
+    // The holder the host names is the other host's: not on this host's control, with no task or mode of its own.
+    expect(holder(page)).toBeNull();
+    expect(tipLine(page, "facts")).toBeNull();
+    expect(status(page)).toBe("Another host holds this desktop");
+    // Nothing to enable while it is someone else's, and nothing here could stop it.
+    expect(label(page)).toBe(ENABLE);
+    expect(off(theButton(page))).toBe(true);
+    expect(tipLine(page, "why")).toBe("It cannot be enabled or stopped from here until the desktop is free.");
+    await press(theButton(page));
     await tick(5000);
     expect(sent).toEqual([]);
   });
 
   it("says that the owner is unknown where the host could not tell who the other host is", async () => {
     const { bridge } = hostThat();
-    const page = await mount(bar({ bridge, snapshot: snap({ state: "externalBusy" }) }));
-    expect(pill(page)).toBe("Busy on another host");
-    expect(alerts(page)).toEqual(["This host cannot take the desktop: another ConsensFlow host holds it, owner unknown. Nothing can be armed or stopped from here until it is free."]);
-    expect(page.querySelector(".desktop-bar-facts")).toBeNull();
-    expect(button(page, "Stop desktop")).toBeUndefined();
+    const page = await mount(shown({ bridge, snapshot: snap({ state: "externalBusy" }) }));
+    expect(alerts(page)).toEqual(["Another host holds the desktop of Local. Its owner is unknown. Computer Use cannot be enabled or stopped from here until it is free."]);
     // In the host's own words where it has some: that it read no owner, or could not look.
     for (const detail of ["held by another host (owner metadata unreadable)", "physical desktop session lock unavailable: permission denied"]) {
-      await show(bar({ bridge, snapshot: snap({ state: "externalBusy", detail }) }));
-      expect(alerts(page)).toEqual([`This host cannot take the desktop: ${detail}. Nothing can be armed or stopped from here until it is free.`]);
-      expect(button(page, "Stop desktop")).toBeUndefined();
-      expect(button(page, "Arm desktop")).toBeUndefined();
+      await show(shown({ bridge, snapshot: snap({ state: "externalBusy", detail }) }));
+      expect(alerts(page)).toEqual([`Another host holds the desktop of Local. The host says: ${detail}. Computer Use cannot be enabled or stopped from here until it is free.`]);
+      expect(off(theButton(page))).toBe(true);
     }
   });
 
-  it("offers arming again, and says no more of another host, once the host tells the desktop is free", async () => {
+  it("offers enabling again, and says no more of another host, once the host tells the desktop is free", async () => {
     const { bridge } = hostThat();
-    const page = await mount(bar({ bridge, snapshot: EXTERNAL }));
-    expect(button(page, "Arm desktop")).toBeUndefined();
+    const page = await mount(shown({ bridge, snapshot: EXTERNAL }));
+    expect(off(theButton(page))).toBe(true);
     // The other host let go: a new revision of the same lease.
-    await show(bar({ bridge, snapshot: snap({ controllerEpoch: 2, stateRevision: 3 }) }));
-    expect(pill(page)).toBe("Unarmed");
+    await show(shown({ bridge, snapshot: snap({ controllerEpoch: 2, stateRevision: 3 }) }));
+    expect(stateOf(page)).toBe("off");
     expect(alerts(page)).toEqual([]);
-    expect(page.querySelector(".desktop-bar-facts")).toBeNull();
-    expect(button(page, "Arm desktop")?.disabled).toBe(false);
-    expect(button(page, "Stop desktop")).toBeUndefined();
+    expect(off(button(page, ENABLE))).toBe(false);
   });
 
-  it("says why the host disarmed, in the host's words", async () => {
+  it("says why the host turned it off, in the host's words, in what the control explains", async () => {
     const { bridge } = hostThat();
-    const page = await mount(bar({ bridge, snapshot: snap({ detail: "supervision renewal deadline expired" }) }));
-    expect(pill(page)).toBe("Unarmed");
-    expect(page.querySelector(".desktop-bar-detail")?.textContent).toBe(" (supervision renewal deadline expired)");
+    const page = await mount(shown({ bridge, snapshot: snap({ detail: "supervision renewal deadline expired" }) }));
+    expect(label(page)).toBe(ENABLE);
+    expect(tipLine(page, "said")).toBe("The host says: supervision renewal deadline expired");
+    expect(alerts(page)).toEqual([]);
   });
 
   it("says the host's reason where it adds something, and not while an agent has the desktop", async () => {
     const { bridge } = hostThat();
-    // As the host writes it while an action runs: the line says the same already.
-    const page = await mount(bar({ bridge, snapshot: snap({ armed: true, state: "running", holder: holderOf({ actionMode: "semantic" }), detail: "running semantic" }) }));
-    expect(fact(page, "Mode")).toBe("semantic");
-    expect(page.querySelector(".desktop-bar-detail")).toBeNull();
-    await show(bar({ bridge, snapshot: snap({ armed: true, state: "held", holder: holderOf(), detail: "running semantic" }) }));
-    expect(page.querySelector(".desktop-bar-detail")).toBeNull();
+    // As the host writes it while an action runs: the control says the same already.
+    const page = await mount(shown({ bridge, snapshot: snap({ armed: true, state: "running", holder: holderOf({ actionMode: "semantic" }), detail: "running semantic" }) }));
+    expect(tipLine(page, "facts")).toBe("semantic");
+    expect(tipLine(page, "said")).toBeNull();
+    await show(shown({ bridge, snapshot: snap({ armed: true, state: "held", holder: holderOf(), detail: "running semantic" }) }));
+    expect(tipLine(page, "said")).toBeNull();
     // Why it is stopping, and why its cleanup failed, are the host's to say.
-    await show(bar({ bridge, snapshot: snap({ state: "stopping", holder: holderOf(), detail: "stopping desktop action: supervision renewal deadline expired" }) }));
-    expect(page.querySelector(".desktop-bar-detail")?.textContent).toBe(" (stopping desktop action: supervision renewal deadline expired)");
-    await show(bar({ bridge, snapshot: snap({ state: "cleanupFailed", cleanupPending: true, detail: "input was not released" }) }));
-    expect(page.querySelector(".desktop-bar-detail")?.textContent).toBe(" (input was not released)");
+    await show(shown({ bridge, snapshot: snap({ state: "stopping", holder: holderOf(), detail: "stopping desktop action: supervision renewal deadline expired" }) }));
+    expect(tipLine(page, "said")).toBe("The host says: stopping desktop action: supervision renewal deadline expired");
+    await show(shown({ bridge, snapshot: snap({ state: "cleanupFailed", cleanupPending: true, detail: "input was not released" }) }));
+    expect(alerts(page)).toEqual([`${CLEANUP_FAILED} The host says: input was not released.`]);
   });
 
   it("is one function of the lease, the connection, and whether the lease was told on it", () => {
-    expect(desktopBarState(null, true, true)).toBe("checking");
-    expect(desktopBarState(ARMED, true, false)).toBe("checking");
-    expect(desktopBarState(null, false, false)).toBe("disconnected");
-    expect(desktopBarState(IDLE, false, true)).toBe("disconnected");
-    expect(desktopBarState(ARMED, false, true)).toBe("unconfirmed");
-    expect(desktopBarState(snap({ state: "running", cleanupPending: true }), true, true)).toBe("cleanupFailed");
-    expect(desktopBarState(snap({ state: "idle", stopLatched: true }), true, true)).toBe("stopped");
-    expect(desktopBarState(ARMED, true, true)).toBe("armed");
+    expect(computerUseState(null, true, true)).toBe("checking");
+    expect(computerUseState(ARMED, true, false)).toBe("checking");
+    expect(computerUseState(null, false, false)).toBe("disconnected");
+    expect(computerUseState(IDLE, false, true)).toBe("disconnected");
+    expect(computerUseState(ARMED, false, true)).toBe("unconfirmed");
+    expect(computerUseState(snap({ state: "running", cleanupPending: true }), true, true)).toBe("cleanupFailed");
+    expect(computerUseState(snap({ state: "idle", stopLatched: true }), true, true)).toBe("stopped");
+    expect(computerUseState(ARMED, true, true)).toBe("enabled");
+    expect(computerUseState(IDLE, true, true)).toBe("off");
+  });
+
+  it("leaves one thing to do about a lease, ending what is live before anything else", () => {
+    expect(computerUseAct(null)).toBeNull();
+    expect(computerUseAct(IDLE)).toBe("enable");
+    expect(computerUseAct(STOPPED)).toBe("enable");
+    expect(computerUseAct(ARMED)).toBe("disable");
+    for (const inUse of [snap({ armed: true, holder: holderOf() }), snap({ state: "held" }), snap({ state: "running" }), snap({ state: "stopping" }), snap({ armed: true, queue: [QUEUED] }), snap({ queue: [QUEUED] })]) {
+      expect(computerUseAct(inUse)).toBe("stop");
+    }
+    // Live while its cleanup is pending: ending it comes first.
+    expect(computerUseAct(snap({ armed: true, cleanupPending: true }))).toBe("disable");
+    // Not this window's to change: another host's desktop, or a cleanup that failed with nothing live.
+    for (const blocked of [EXTERNAL, snap({ ...EXTERNAL, armed: true }), snap({ cleanupPending: true }), snap({ state: "cleanupFailed" })]) {
+      expect(computerUseAct(blocked)).toBeNull();
+    }
   });
 });
 
-describe("the desktop bar's holder", () => {
-  it("says the project, the member, the task, the action mode and how many wait behind", async () => {
+describe("who has the desktop", () => {
+  it("is said beside Stop as project and agent, with the task, the action mode and who waits behind in what the control explains", async () => {
     const held = snap({
       armed: true,
       state: "held",
@@ -429,133 +605,201 @@ describe("the desktop bar's holder", () => {
       ],
     });
     const { bridge } = hostThat();
-    const page = await mount(bar({ bridge, isRemote: true, hostLabel: "Windows Box", snapshot: held }));
-    expect(target(page)).toBe("Desktop · Windows Box · Console");
-    expect(fact(page, "Holder")).toBe("pantry / @w1");
-    expect(fact(page, "Task")).toBe("T-4");
-    expect(fact(page, "Mode")).toBe("semantic");
-    expect(fact(page, "Expires in")).toBe("42s");
-    const queue = page.querySelector(".desktop-bar-queue");
-    expect(queue?.textContent).toBe("+2 queued");
-    expect(queue?.getAttribute("title")).toBe("ledger / @w2 (T-9)\npantry / @w3");
+    const page = await mount(shown({ bridge, isRemote: true, hostLabel: "Windows Box", snapshot: held }));
+    expect(label(page)).toBe(STOP_IT);
+    expect(holder(page)).toBe("pantry / @w1");
+    // Inside the one button: a press anywhere on it stops.
+    expect(page.querySelector(".computer-use-holder")?.closest("button")).toBe(theButton(page));
+    expect(tip(page)).toEqual([
+      "Computer Use is in use by pantry / @w1",
+      "pantry / @w1 can control the apps, mouse and keyboard of Windows Box. Stop ends that at once, and turns Computer Use off for every project.",
+      "Task T-4 · semantic · 2 waiting: ledger / @w2, pantry / @w3",
+    ]);
   });
 
   it("leaves out a task and a mode the holder has none of, and a queue that is empty", async () => {
     const { bridge } = hostThat();
-    const page = await mount(bar({ bridge, snapshot: snap({ armed: true, state: "running", holder: holderOf() }) }));
-    expect(fact(page, "Holder")).toBe("pantry / @w1");
-    expect(fact(page, "Task")).toBeNull();
-    expect(fact(page, "Mode")).toBeNull();
-    expect(page.querySelector(".desktop-bar-queue")).toBeNull();
+    const page = await mount(shown({ bridge, snapshot: snap({ armed: true, state: "running", holder: holderOf() }) }));
+    expect(holder(page)).toBe("pantry / @w1");
+    expect(tipLine(page, "facts")).toBeNull();
   });
 
-  it("counts the lease down a second at a time, in minutes past sixty seconds, and never under zero", async () => {
+  it("is not said while no agent has it: Enable and Disable stand alone", async () => {
     const { bridge } = hostThat();
-    const page = await mount(bar({ bridge, snapshot: snap({ armed: true, state: "running", holder: holderOf({ expiresAtMs: Date.now() + 125_000 }) }) }));
-    expect(fact(page, "Expires in")).toBe("2m 05s");
-    await tick(1000);
-    expect(fact(page, "Expires in")).toBe("2m 04s");
-    await tick(64_000);
-    expect(fact(page, "Expires in")).toBe("1m 00s");
-    await tick(1000);
-    expect(fact(page, "Expires in")).toBe("59s");
-    // The host's clock is not this window's: a lease it still tells of is never shown as past.
-    await tick(120_000);
-    expect(fact(page, "Expires in")).toBe("0s");
-    // Counted in place, and not read out each second.
-    expect(page.querySelector(".desktop-bar-expiry")?.closest("[aria-live]")?.getAttribute("aria-live")).toBe("off");
-    expect(page.querySelector('[role="status"] .desktop-bar-expiry')).toBeNull();
+    const page = await mount(shown({ bridge, snapshot: ARMED }));
+    expect(holder(page)).toBeNull();
+    await show(shown({ bridge, snapshot: IDLE }));
+    expect(holder(page)).toBeNull();
+  });
+
+  it("is cut short by the sheet where the bar has no room, never by the page: a long project and agent are whole in what the control explains", async () => {
+    const long = holderOf({ projectSlug: "household-pantry-planner-and-shopping", member: "frontend-designer-2" });
+    const { bridge } = hostThat();
+    const page = await mount(shown({ bridge, snapshot: snap({ armed: true, state: "running", holder: long }) }));
+    const whole = "household-pantry-planner-and-shopping / @frontend-designer-2";
+    expect(holder(page)).toBe(whole);
+    expect(tip(page)[0]).toBe(`Computer Use is in use by ${whole}`);
+    expect(status(page)).toBe(`Computer Use is in use by ${whole}`);
+    const sheet = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../../styles/desktop.css"), "utf8").replace(/\s+/g, " ");
+    // An ellipsis, a least width it is never cut under, and what a press does never cut at all.
+    expect(sheet).toMatch(/\.computer-use-holder \{[^}]*min-width: 5ch;[^}]*overflow: hidden; text-overflow: ellipsis; white-space: nowrap; \}/);
+    // In a narrow window the control is named by what a press does alone, and all of its name is still read out.
+    expect(sheet).toContain("@media (min-width: 761px) and (max-width: 1320px) { .computer-use-what { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; } }");
+    expect(page.querySelector(".computer-use-what")?.textContent).toBe(" Computer Use");
+    expect(theButton(page)?.textContent).toBe(`Stop Computer Use${whole}`);
   });
 });
 
-describe("arming the desktop", () => {
+describe("enabling Computer Use", () => {
   it("sends one Arm pinned to the host and boot, with a three second supervision, and takes the host's answer", async () => {
     const told: DesktopLeaseSnapshot[] = [];
     const { bridge, sent } = hostThat(() => ({ kind: "desktopLeaseStatus", snapshot: snap({ armed: true, controllerEpoch: 2, stateRevision: 2 }) }));
     const page = await mount(<Kept bridge={bridge} first={IDLE} told={(next) => told.push(next)} />);
-    await press(button(page, "Arm desktop"));
+    await press(button(page, ENABLE));
     expect(sent).toEqual([ARM]);
     expect(told).toEqual([snap({ armed: true, controllerEpoch: 2, stateRevision: 2 })]);
-    expect(pill(page)).toBe("Armed");
-    expect(page.textContent).toContain("Agents may take control while this stays armed.");
-    expect(button(page, "Arm desktop")).toBeUndefined();
-    expect(button(page, "Stop desktop")).toBeTruthy();
+    expect(stateOf(page)).toBe("enabled");
+    // The one control now disables what it enabled.
+    expect(button(page, ENABLE)).toBeUndefined();
+    expect(button(page, DISABLE)).toBeTruthy();
   });
 
-  it("is offered as Re-arm after a Stop, and sends the same pinned Arm", async () => {
+  it("is offered again after a Stop, under the same name, and sends the same pinned Arm", async () => {
     const { bridge, sent } = hostThat(() => ({ kind: "desktopLeaseStatus", snapshot: snap({ armed: true, controllerEpoch: 3, stateRevision: 3 }) }));
     const page = await mount(<Kept bridge={bridge} first={STOPPED} />);
-    expect(pill(page)).toBe("Stopped");
-    expect(page.textContent).toContain("Nothing controls this desktop until you re-arm it.");
-    expect(button(page, "Arm desktop")).toBeUndefined();
-    await press(button(page, "Re-arm desktop"));
+    expect(stateOf(page)).toBe("stopped");
+    expect(tipLine(page, "said")).toBe("The host says: stopped by person");
+    await press(button(page, ENABLE));
     expect(sent).toEqual([ARM]);
-    expect(pill(page)).toBe("Armed");
+    expect(stateOf(page)).toBe("enabled");
   });
 
   it.each([
-    ["the host is not reached", { connected: false }],
-    ["the host did not say which host it is", { hostId: undefined }],
-    ["the host did not say which boot it is", { bootId: undefined }],
-    ["the shell has not told which connection the window is on", { requireConnectionGen: true }],
-    ["the lease was told before the connection dropped", { confirmed: false }],
-  ])("sends nothing while %s", async (_why, props) => {
+    ["the host is not reached", { connected: false }, "Not connected to Local."],
+    ["the host did not say which host it is", { hostId: undefined }, "This host did not say which host and boot it is, so it cannot be enabled from here."],
+    ["the host did not say which boot it is", { bootId: undefined }, "This host did not say which host and boot it is, so it cannot be enabled from here."],
+    ["the shell has not told which connection the window is on", { requireConnectionGen: true }, `${NOT_TOLD}, so it cannot be enabled from here.`],
+    ["the lease was told before the connection dropped", { confirmed: false }, "Checking Computer Use on Local."],
+  ])("sends nothing while %s, and says why", async (_why, props, why) => {
     const { bridge, sent } = hostThat();
-    const page = await mount(bar({ bridge, ...props }));
-    const arm = button(page, "Arm desktop");
-    expect(arm?.disabled).toBe(true);
-    await press(arm);
+    const page = await mount(shown({ bridge, ...props }));
+    expect(off(theButton(page))).toBe(true);
+    expect(tipLine(page, "why")).toBe(why);
+    await press(theButton(page));
     expect(sent).toEqual([]);
   });
 
   it.each([
-    ["armed already", ARMED],
+    ["enabled already", ARMED],
     ["cleanup is pending", snap({ cleanupPending: true })],
     ["it is stopping", snap({ state: "stopping" })],
     ["another host holds the desktop", snap({ state: "externalBusy" })],
-  ])("is not offered while %s", async (_why, snapshot) => {
-    const { bridge } = hostThat();
-    const page = await mount(bar({ bridge, snapshot }));
-    expect(button(page, "Arm desktop")).toBeUndefined();
-    expect(button(page, "Re-arm desktop")).toBeUndefined();
+  ])("is never sent while %s", async (_why, snapshot) => {
+    const { bridge, sent } = hostThat();
+    const page = await mount(shown({ bridge, snapshot }));
+    await press(theButton(page));
+    await tick(SETTLE_MS);
+    await press(theButton(page));
+    expect(ops(sent)).not.toContain("desktopSuperviseArm");
   });
 
-  it("says why the host refused, and shows nothing as armed", async () => {
+  it("says why the host refused, and shows nothing as enabled", async () => {
     const onSnapshot = vi.fn();
     const { bridge } = hostThat(() => ({ kind: "error", code: "lease-failed", message: "desktop cleanup is still pending; control is blocked until reconciled" }));
-    const page = await mount(bar({ bridge, onSnapshot }));
-    await press(button(page, "Arm desktop"));
-    expect(alerts(page)).toEqual(["Not armed: desktop cleanup is still pending; control is blocked until reconciled"]);
-    expect(pill(page)).toBe("Unarmed");
+    const page = await mount(shown({ bridge, onSnapshot }));
+    await press(button(page, ENABLE));
+    expect(alerts(page)).toEqual(["Computer Use was not enabled on Local: desktop cleanup is still pending; control is blocked until reconciled" + "Dismiss"]);
+    expect(tones(page)).toEqual(["warn"]);
+    expect(stateOf(page)).toBe("off");
     expect(onSnapshot).not.toHaveBeenCalled();
     // Said of the lease as it was: a newer one takes it away.
-    await show(bar({ bridge, onSnapshot, snapshot: snap({ stateRevision: 2 }) }));
+    await show(shown({ bridge, onSnapshot, snapshot: snap({ stateRevision: 2 }) }));
     expect(alerts(page)).toEqual([]);
+  });
+
+  it("lets what it said of a press that did not go through be dismissed", async () => {
+    const { bridge } = hostThat(() => REFUSED);
+    const page = await mount(shown({ bridge }));
+    await press(button(page, ENABLE));
+    expect(alerts(page)).toHaveLength(1);
+    await press(button(page, "Dismiss"));
+    expect(page.querySelector(".computer-use-warnings")).toBeNull();
   });
 
   it("drops an answer that comes after the window has gone to another host", async () => {
     const onSnapshot = vi.fn();
     const answer = later<HostResponse>();
     const { bridge } = hostThat(() => answer.promise);
-    const page = await mount(bar({ bridge, onSnapshot }));
-    await press(button(page, "Arm desktop"));
-    await show(bar({ bridge, onSnapshot, hostId: "h2", bootId: "b2", hostLabel: "Windows Box", isRemote: true, snapshot: snap({ hostId: "h2", bootId: "b2" }) }));
+    const page = await mount(shown({ bridge, onSnapshot }));
+    await press(button(page, ENABLE));
+    await show(shown({ bridge, onSnapshot, hostId: "h2", bootId: "b2", hostLabel: "Windows Box", isRemote: true, snapshot: snap({ hostId: "h2", bootId: "b2" }) }));
     answer.give({ kind: "desktopLeaseStatus", snapshot: ARMED });
     await tick();
     expect(onSnapshot).not.toHaveBeenCalled();
-    expect(pill(page)).toBe("Unarmed");
-    expect(target(page)).toBe("Desktop · Windows Box");
+    expect(stateOf(page)).toBe("off");
+    expect(tip(page)[1]).toContain("on Windows Box");
   });
 });
 
-describe("renewing supervision while armed", () => {
+describe("a control pressed in a hurry", () => {
+  const stops = (): HostResponse => ({ kind: "desktopStopAck", received: true, completed: true, snapshot: STOPPED });
+
+  it("never turns a Stop pressed again and again into an Enable", async () => {
+    const { bridge, sent } = hostThat((request) => (request.op === "desktopLeaseForceStop" ? stops() : { kind: "desktopLeaseStatus", snapshot: snap({ armed: true, controllerEpoch: 3, stateRevision: 3 }) }));
+    const page = await mount(<Kept bridge={bridge} first={snap({ armed: true, state: "running", holder: holderOf() })} />);
+    await press(button(page, STOP_IT));
+    expect(sent).toEqual([STOP]);
+    // The same button now says Enable: pressed on at once, it sends nothing.
+    expect(label(page)).toBe(ENABLE);
+    expect(off(theButton(page))).toBe(true);
+    await press(theButton(page));
+    // Each press in that time starts the wait again.
+    await tick(SETTLE_MS - 100);
+    await press(theButton(page));
+    await tick(SETTLE_MS - 100);
+    await press(theButton(page));
+    expect(sent).toEqual([STOP]);
+    // Left alone for the time, it is the person's to enable again.
+    await settled();
+    expect(off(theButton(page))).toBe(false);
+    await press(theButton(page));
+    expect(sent).toEqual([STOP, ARM]);
+  });
+
+  it("never turns a double press on Enable into a Disable, nor one on Disable into an Enable", async () => {
+    const { bridge, sent } = hostThat((request) => (request.op === "desktopLeaseForceStop" ? stops() : { kind: "desktopLeaseStatus", snapshot: snap({ armed: true, controllerEpoch: 2, stateRevision: 2 }) }));
+    const page = await mount(<Kept bridge={bridge} first={IDLE} />);
+    await press(button(page, ENABLE));
+    await press(theButton(page));
+    expect(label(page)).toBe(DISABLE);
+    expect(sent).toEqual([ARM]);
+    await settled();
+    await press(button(page, DISABLE));
+    await press(theButton(page));
+    expect(label(page)).toBe(ENABLE);
+    expect(sent).toEqual([ARM, STOP]);
+  });
+
+  it("takes a Stop at once, whatever was pressed just before: an agent that took the desktop is stopped by the next press", async () => {
+    const { bridge, sent } = hostThat((request) => (request.op === "desktopLeaseForceStop" ? stops() : { kind: "desktopLeaseStatus", snapshot: ARMED }));
+    const page = await mount(shown({ bridge, snapshot: IDLE }));
+    await show(shown({ bridge, snapshot: ARMED }));
+    // Enabled a moment ago, and an agent has the desktop already.
+    await show(shown({ bridge, snapshot: snap({ armed: true, stateRevision: 2, state: "running", holder: holderOf() }) }));
+    expect(off(button(page, STOP_IT))).toBe(false);
+    await press(button(page, STOP_IT));
+    expect(sent).toEqual([STOP]);
+  });
+});
+
+describe("renewing supervision while enabled", () => {
   const renews = (sent: readonly HostRequest[]) => sent.filter((one) => one.op === "desktopSuperviseRenew");
   const renewed = (): HostResponse => ({ kind: "desktopLeaseStatus", snapshot: ARMED });
 
   it("sends one pinned Renew every second, each for three seconds more, and none before the first second", async () => {
     const onSnapshot = vi.fn();
     const { bridge, sent } = hostThat(renewed);
-    await mount(bar({ bridge, snapshot: ARMED, onSnapshot }));
+    await mount(shown({ bridge, snapshot: ARMED, onSnapshot }));
     await tick(999);
     expect(sent).toEqual([]);
     await tick(1);
@@ -573,18 +817,18 @@ describe("renewing supervision while armed", () => {
     const page = await mount(<Kept bridge={bridge} first={IDLE} />);
     await tick(3000);
     expect(sent).toEqual([]);
-    await press(button(page, "Arm desktop"));
+    await press(button(page, ENABLE));
     await tick(2000);
     expect(ops(sent)).toEqual(["desktopSuperviseArm", "desktopSuperviseRenew", "desktopSuperviseRenew"]);
   });
 
   it("keeps its beat while the host's events change the lease many times a second", async () => {
     const { bridge, sent } = hostThat(renewed);
-    await mount(bar({ bridge, snapshot: ARMED }));
+    await mount(shown({ bridge, snapshot: ARMED }));
     for (let revision = 2; revision <= 4; revision += 1) {
       await tick(300);
-      // Held, running, held again: each a new snapshot, under the same arming.
-      await show(bar({ bridge, snapshot: snap({ armed: true, stateRevision: revision, state: revision % 2 === 0 ? "running" : "held", holder: holderOf() }) }));
+      // Held, running, held again: each a new snapshot, under the same enabling.
+      await show(shown({ bridge, snapshot: snap({ armed: true, stateRevision: revision, state: revision % 2 === 0 ? "running" : "held", holder: holderOf() }) }));
     }
     expect(sent).toEqual([]);
     await tick(100);
@@ -595,63 +839,64 @@ describe("renewing supervision while armed", () => {
 
   it.each([
     ["the connection drops", { connected: false }],
-    ["the host disarms", { snapshot: IDLE }],
-    ["a Stop latches", { snapshot: STOPPED }],
+    ["the host turns it off", { snapshot: IDLE }],
+    ["a Stop holds", { snapshot: STOPPED }],
     ["the window is on another host", { hostId: "h2" }],
     ["the host has restarted", { bootId: "b2" }],
     ["the lease is from before a dropped connection", { confirmed: false }],
     ["the window is leaving the machine", { leaving: true }],
   ])("stops at once when %s", async (_why, change) => {
     const { bridge, sent } = hostThat(renewed);
-    await mount(bar({ bridge, snapshot: ARMED }));
+    await mount(shown({ bridge, snapshot: ARMED }));
     await tick(1000);
     expect(sent).toEqual([RENEW]);
-    await show(bar({ bridge, snapshot: ARMED, ...change }));
+    await show(shown({ bridge, snapshot: ARMED, ...change }));
     await tick(5000);
     expect(sent).toEqual([RENEW]);
   });
 
-  it("renews no more where the window did not leave the machine after all: a Stop was sent for that arming, and only arming anew is renewed", async () => {
+  it("renews no more where the window did not leave the machine after all: a Stop was sent for what was enabled, and only enabling anew is renewed", async () => {
     const { bridge, sent } = hostThat(renewed);
-    await mount(bar({ bridge, snapshot: ARMED }));
+    await mount(shown({ bridge, snapshot: ARMED }));
     await tick(1000);
     expect(sent).toEqual([RENEW]);
-    await show(bar({ bridge, snapshot: ARMED, leaving: true }));
+    await show(shown({ bridge, snapshot: ARMED, leaving: true }));
     await tick(5000);
-    // Still on the machine, and the lease still armed as far as the host has said.
-    await show(bar({ bridge, snapshot: ARMED }));
+    // Still on the machine, and the lease still enabled as far as the host has said.
+    await show(shown({ bridge, snapshot: ARMED }));
     await tick(5000);
     expect(sent).toEqual([RENEW]);
-    // Armed anew by the person: a new controller epoch.
-    await show(bar({ bridge, snapshot: snap({ armed: true, controllerEpoch: 2, stateRevision: 2 }) }));
+    // Enabled anew by the person: a new controller epoch.
+    await show(shown({ bridge, snapshot: snap({ armed: true, controllerEpoch: 2, stateRevision: 2 }) }));
     await tick(1000);
     expect(sent).toEqual([RENEW, RENEW]);
   });
 
-  it("sends none while its own Stop is not answered, and none after it where the host refused the Stop: only arming anew is renewed", async () => {
+  it("sends none while its own Stop is not answered, and none after it where the host refused the Stop: only enabling anew is renewed", async () => {
     const answer = later<HostResponse>();
     const { bridge, sent } = hostThat((request) => (request.op === "desktopLeaseForceStop" ? answer.promise : renewed()));
-    const page = await mount(bar({ bridge, snapshot: ARMED }));
+    const page = await mount(shown({ bridge, snapshot: ARMED }));
     await tick(1000);
     expect(sent).toEqual([RENEW]);
-    await press(button(page, "Stop desktop"));
-    // However long the Stop takes: a Renew after it would keep armed what it is to end.
+    await press(button(page, DISABLE));
+    expect(label(page)).toBe("Disabling…");
+    // However long the Stop takes: a Renew after it would keep enabled what it is to end.
     await tick(5000);
     expect(sent).toEqual([RENEW, STOP]);
-    // Refused: the host holds the lease as it did, armed, and says so.
+    // Refused: the host holds the lease as it did, enabled, and says so.
     answer.give({ kind: "error", code: "lease-failed", message: "the desktop is busy" });
     await tick();
-    expect(alerts(page)).toEqual(["Stop was not confirmed by Local: the desktop is busy. Desktop control may still be going on there."]);
-    expect(pill(page)).toBe("Armed");
-    // Never renewed again for that arming, however long the host says it is armed: it disarms by itself.
+    expect(alerts(page)).toEqual(["Disable was not confirmed by Local: the desktop is busy. Computer Use may still be going on there.Dismiss"]);
+    expect(stateOf(page)).toBe("enabled");
+    // Never renewed again for what was enabled, however long the host says it is: the host turns it off by itself.
     await tick(5000);
     expect(sent).toEqual([RENEW, STOP]);
-    // The host disarmed, which arms nothing and renews nothing.
-    await show(bar({ bridge, snapshot: snap({ controllerEpoch: 2, stateRevision: 2, detail: "supervision renewal deadline expired" }) }));
+    // The host turned it off, which enables nothing and renews nothing.
+    await show(shown({ bridge, snapshot: snap({ controllerEpoch: 2, stateRevision: 2, detail: "supervision renewal deadline expired" }) }));
     await tick(5000);
     expect(sent).toEqual([RENEW, STOP]);
-    // Armed anew by the person, under a new controller epoch: renewed again.
-    await show(bar({ bridge, snapshot: snap({ armed: true, controllerEpoch: 3, stateRevision: 3 }) }));
+    // Enabled anew by the person, under a new controller epoch: renewed again.
+    await show(shown({ bridge, snapshot: snap({ armed: true, controllerEpoch: 3, stateRevision: 3 }) }));
     await tick(1000);
     expect(sent).toEqual([RENEW, STOP, RENEW]);
   });
@@ -660,38 +905,40 @@ describe("renewing supervision while armed", () => {
     ["never reached the host", () => Promise.reject(new Error("the connection was lost"))],
     ["was refused by the shell, which sent nothing", () => Promise.reject(new Error("desktop control was meant for host 'h1' (boot 'b1'); it was not sent"))],
     ["was answered with something else", (): HostResponse => ({ kind: "ok" })],
-  ])("renews no more for an arming whose Stop %s", async (_why, stopped) => {
+  ])("renews no more for what was enabled where its Stop %s", async (_why, stopped) => {
     const { bridge, sent } = hostThat((request) => (request.op === "desktopLeaseForceStop" ? stopped() : renewed()));
-    const page = await mount(bar({ bridge, snapshot: ARMED }));
+    const page = await mount(shown({ bridge, snapshot: ARMED }));
     await tick(1000);
-    await press(button(page, "Stop desktop"));
-    expect(pill(page)).toBe("Armed");
+    await press(button(page, DISABLE));
+    expect(stateOf(page)).toBe("enabled");
     await tick(5000);
     expect(sent).toEqual([RENEW, STOP]);
   });
 
-  it("renews nothing while another host holds the desktop: an arming made here lapses at the host, and is offered again once the desktop is free", async () => {
+  it("renews nothing while another host holds the desktop: what was enabled here lapses at the host, and is offered again once the desktop is free", async () => {
     const { bridge, sent } = hostThat(renewed);
-    const page = await mount(bar({ bridge, snapshot: ARMED }));
+    const page = await mount(shown({ bridge, snapshot: ARMED }));
     await tick(1000);
     expect(sent).toEqual([RENEW]);
-    // Armed here first; then the other host took the desktop. No Stop here could end what a Renew would keep armed.
-    await show(bar({ bridge, snapshot: snap({ ...EXTERNAL, controllerEpoch: 1, armed: true }) }));
-    expect(pill(page)).toBe("Busy on another host");
-    expect(button(page, "Stop desktop")).toBeUndefined();
+    // Enabled here first; then the other host took the desktop. No Stop here could end what a Renew would keep enabled.
+    await show(shown({ bridge, snapshot: snap({ ...EXTERNAL, controllerEpoch: 1, armed: true }) }));
+    expect(stateOf(page)).toBe("externalBusy");
+    expect(button(page, DISABLE)).toBeUndefined();
+    expect(button(page, STOP_IT)).toBeUndefined();
+    expect(off(theButton(page))).toBe(true);
     await tick(5000);
     expect(sent).toEqual([RENEW]);
-    // The host disarmed when it heard no more, and the other host let go.
-    await show(bar({ bridge, snapshot: snap({ controllerEpoch: 2, stateRevision: 4, detail: "supervision renewal deadline expired" }) }));
-    expect(pill(page)).toBe("Unarmed");
-    expect(button(page, "Arm desktop")?.disabled).toBe(false);
+    // The host turned it off when it heard no more, and the other host let go.
+    await show(shown({ bridge, snapshot: snap({ controllerEpoch: 2, stateRevision: 4, detail: "supervision renewal deadline expired" }) }));
+    expect(stateOf(page)).toBe("off");
+    expect(off(button(page, ENABLE))).toBe(false);
     await tick(5000);
     expect(sent).toEqual([RENEW]);
   });
 
-  it("stops when the bar is taken away", async () => {
+  it("stops when the window is taken away", async () => {
     const { bridge, sent } = hostThat(renewed);
-    await mount(bar({ bridge, snapshot: ARMED }));
+    await mount(shown({ bridge, snapshot: ARMED }));
     await tick(1000);
     act(() => root?.unmount());
     root = null;
@@ -699,22 +946,30 @@ describe("renewing supervision while armed", () => {
     expect(sent).toEqual([RENEW]);
   });
 
+  it("goes on whether or not its control is drawn: on a host left at Native, what is enabled is renewed all the same", async () => {
+    const { bridge, sent } = hostThat(renewed);
+    const page = await mount(shown({ bridge, snapshot: ARMED, computerUseConsensFlow: false }));
+    expect(label(page)).toBe(DISABLE);
+    await tick(2000);
+    expect(sent).toEqual([RENEW, RENEW]);
+  });
+
   it("renews nothing for a lease that is another host's, or another boot's", async () => {
     const { bridge, sent } = hostThat(renewed);
-    await mount(bar({ bridge, snapshot: snap({ armed: true, hostId: "h2" }) }));
+    await mount(shown({ bridge, snapshot: snap({ armed: true, hostId: "h2" }) }));
     await tick(3000);
-    await show(bar({ bridge, snapshot: snap({ armed: true, bootId: "b0" }) }));
+    await show(shown({ bridge, snapshot: snap({ armed: true, bootId: "b0" }) }));
     await tick(3000);
     expect(sent).toEqual([]);
   });
 
   it("renews nothing it cannot pin", async () => {
     const { bridge, sent } = hostThat(renewed);
-    await mount(bar({ bridge, snapshot: ARMED, hostId: undefined }));
+    await mount(shown({ bridge, snapshot: ARMED, hostId: undefined }));
     await tick(3000);
-    await show(bar({ bridge, snapshot: ARMED, bootId: undefined }));
+    await show(shown({ bridge, snapshot: ARMED, bootId: undefined }));
     await tick(3000);
-    await show(bar({ bridge, snapshot: ARMED, requireConnectionGen: true }));
+    await show(shown({ bridge, snapshot: ARMED, requireConnectionGen: true }));
     await tick(3000);
     expect(sent).toEqual([]);
   });
@@ -723,10 +978,10 @@ describe("renewing supervision while armed", () => {
     const onSnapshot = vi.fn();
     const answer = later<HostResponse>();
     const { bridge, sent } = hostThat(() => answer.promise);
-    await mount(bar({ bridge, snapshot: ARMED, onSnapshot }));
+    await mount(shown({ bridge, snapshot: ARMED, onSnapshot }));
     await tick(1000);
     expect(sent).toEqual([RENEW]);
-    await show(bar({ bridge, onSnapshot, hostId: "h2", bootId: "b2", snapshot: snap({ hostId: "h2", bootId: "b2" }) }));
+    await show(shown({ bridge, onSnapshot, hostId: "h2", bootId: "b2", snapshot: snap({ hostId: "h2", bootId: "b2" }) }));
     answer.give(renewed());
     await tick(3000);
     expect(onSnapshot).not.toHaveBeenCalled();
@@ -734,10 +989,10 @@ describe("renewing supervision while armed", () => {
     expect(sent).toEqual([RENEW]);
   });
 
-  it("asks a host that refused once no more for that arming, and says nothing of it", async () => {
+  it("asks a host that refused once no more for what was enabled, and says nothing of it", async () => {
     const onSaid = vi.fn();
     const { bridge, sent } = hostThat(() => REFUSED);
-    const page = await mount(bar({ bridge, snapshot: ARMED, onSaid }));
+    const page = await mount(shown({ bridge, snapshot: ARMED, onSaid }));
     for (let second = 0; second < 5; second += 1) {
       await tick(1000);
     }
@@ -745,8 +1000,8 @@ describe("renewing supervision while armed", () => {
     // The host says in its events what the lease came to: no note per refusal.
     expect(alerts(page)).toEqual([]);
     expect(onSaid).not.toHaveBeenCalled();
-    // Armed anew (a new controller epoch): renewed again.
-    await show(bar({ bridge, onSaid, snapshot: snap({ armed: true, controllerEpoch: 2, stateRevision: 2 }) }));
+    // Enabled anew (a new controller epoch): renewed again.
+    await show(shown({ bridge, onSaid, snapshot: snap({ armed: true, controllerEpoch: 2, stateRevision: 2 }) }));
     await tick(1000);
     expect(renews(sent)).toHaveLength(2);
   });
@@ -760,48 +1015,47 @@ describe("renewing supervision while armed", () => {
       }
       return renewed();
     });
-    const page = await mount(bar({ bridge, snapshot: ARMED }));
+    const page = await mount(shown({ bridge, snapshot: ARMED }));
     await tick(2000);
     expect(sent).toEqual([RENEW, RENEW]);
     expect(alerts(page)).toEqual([]);
   });
 });
 
-describe("stopping the desktop", () => {
+describe("disabling and stopping Computer Use", () => {
   it.each([
-    ["armed", ARMED],
-    ["held", snap({ state: "held", holder: holderOf() })],
-    ["running", snap({ state: "running" })],
-    ["stopping", snap({ state: "stopping" })],
-    ["queued for", snap({ queue: [{ projectId: 2, projectSlug: "ledger", member: "w2", queuedAtMs: 1 }] })],
-  ])("is offered while the desktop is %s", async (_state, snapshot) => {
-    const { bridge } = hostThat();
-    const page = await mount(bar({ bridge, snapshot }));
-    expect(button(page, "Stop desktop")?.disabled).toBe(false);
+    ["enabled", ARMED, DISABLE],
+    ["held", snap({ state: "held", holder: holderOf() }), STOP_IT],
+    ["running", snap({ state: "running" }), STOP_IT],
+    ["stopping", snap({ state: "stopping" }), "Stopping…"],
+    ["queued for", snap({ queue: [QUEUED] }), STOP_IT],
+  ])("sends the one pinned Stop while the desktop is %s", async (_state, snapshot, words) => {
+    const { bridge, sent } = hostThat();
+    const page = await mount(shown({ bridge, snapshot }));
+    expect(off(button(page, words))).toBe(false);
+    await press(button(page, words));
+    expect(sent).toEqual([STOP]);
   });
 
   it("is not offered while nothing could control the desktop", async () => {
     const { bridge } = hostThat();
-    const page = await mount(bar({ bridge, snapshot: IDLE }));
-    expect(button(page, "Stop desktop")).toBeUndefined();
-    await show(bar({ bridge, snapshot: STOPPED }));
-    expect(button(page, "Stop desktop")).toBeUndefined();
+    const page = await mount(shown({ bridge, snapshot: IDLE }));
+    expect(label(page)).toBe(ENABLE);
+    await show(shown({ bridge, snapshot: STOPPED }));
+    expect(label(page)).toBe(ENABLE);
   });
 
   it("is never offered for a desktop another host holds, whatever else the lease says", async () => {
-    const { bridge } = hostThat();
-    const page = await mount(bar({ bridge, snapshot: EXTERNAL }));
-    for (const external of [
-      EXTERNAL,
-      snap({ state: "externalBusy" }),
-      snap({ ...EXTERNAL, armed: true }),
-      snap({ ...EXTERNAL, queue: [{ projectId: 2, projectSlug: "ledger", member: "w2", queuedAtMs: 1 }] }),
-    ]) {
+    const { bridge, sent } = hostThat();
+    const page = await mount(shown({ bridge, snapshot: EXTERNAL }));
+    for (const external of [EXTERNAL, snap({ state: "externalBusy" }), snap({ ...EXTERNAL, armed: true }), snap({ ...EXTERNAL, queue: [QUEUED] })]) {
       expect(desktopControlLive(external)).toBe(false);
-      await show(bar({ bridge, snapshot: external }));
-      expect(button(page, "Stop desktop")).toBeUndefined();
-      expect(button(page, "Stopping…")).toBeUndefined();
+      await show(shown({ bridge, snapshot: external }));
+      expect(label(page)).toBe(ENABLE);
+      expect(off(theButton(page))).toBe(true);
+      await press(theButton(page));
     }
+    expect(sent).toEqual([]);
   });
 
   it.each([
@@ -816,59 +1070,77 @@ describe("stopping the desktop", () => {
       why: EXTERNAL_STOP,
       snapshot: taken,
     });
-    // Pressed while the lease was still told as armed here: the other host took the desktop meanwhile.
+    // Pressed while the lease was still told as enabled here: the other host took the desktop meanwhile.
     const page = await mount(<Kept bridge={bridge} first={ARMED} onSaid={onSaid} />);
-    await press(button(page, "Stop desktop"));
+    await press(button(page, DISABLE));
     expect(onSaid).not.toHaveBeenCalled();
     // Shown as the other host's, as the host answered it: not stopped, not blocked by a cleanup, and not this host's to stop.
-    expect(pill(page)).toBe("Busy on another host");
-    expect(alerts(page)).toEqual([
-      `Stop was not confirmed by Local: ${EXTERNAL_STOP}. Desktop control may still be going on there.`,
-      EXTERNAL_NOTE,
-    ]);
-    expect(button(page, "Stop desktop")).toBeUndefined();
-    expect(button(page, "Arm desktop")).toBeUndefined();
-    expect(button(page, "Re-arm desktop")).toBeUndefined();
+    expect(stateOf(page)).toBe("externalBusy");
+    expect(alerts(page)).toEqual([`Disable was not confirmed by Local: ${EXTERNAL_STOP}. Computer Use may still be going on there.Dismiss`, EXTERNAL_NOTE]);
+    expect(label(page)).toBe(ENABLE);
+    expect(off(theButton(page))).toBe(true);
     await tick(5000);
     expect(sent).toEqual([STOP, STOP]);
   });
 
-  it("sends one Stop pinned to the host and boot, says Stopping at once, then Stopped", async () => {
+  it("sends one Stop pinned to the host and boot, says Stopping at once, then that it stopped", async () => {
     const answer = later<HostResponse>();
     const onSaid = vi.fn();
     const { bridge, sent } = hostThat((request) => (request.op === "desktopLeaseForceStop" ? answer.promise : { kind: "desktopLeaseStatus", snapshot: ARMED }));
     const page = await mount(<Kept bridge={bridge} first={snap({ armed: true, state: "running", holder: holderOf() })} onSaid={onSaid} />);
-    await press(button(page, "Stop desktop"));
+    expect(control(page)?.dataset.look).toBe("active");
+    await press(button(page, STOP_IT));
     expect(sent).toEqual([STOP]);
     // Before the host has answered.
-    expect(pill(page)).toBe("Stopping…");
+    expect(stateOf(page)).toBe("stopping");
+    expect(status(page)).toBe("Computer Use is stopping");
     const stopping = button(page, "Stopping…");
-    expect(stopping?.disabled).toBe(true);
+    expect(off(stopping)).toBe(true);
+    expect(stopping?.getAttribute("aria-busy")).toBe("true");
     expect(onSaid).not.toHaveBeenCalled();
 
     answer.give({ kind: "desktopStopAck", received: true, completed: true, snapshot: STOPPED });
     await tick();
-    expect(pill(page)).toBe("Stopped");
-    expect(onSaid).toHaveBeenCalledWith("Desktop control stopped on Local.");
+    expect(stateOf(page)).toBe("stopped");
+    expect(onSaid).toHaveBeenCalledWith("Computer Use stopped on Local.");
     expect(alerts(page)).toEqual([]);
-    expect(button(page, "Stop desktop")).toBeUndefined();
-    expect(button(page, "Re-arm desktop")?.disabled).toBe(false);
+    expect(button(page, STOP_IT)).toBeUndefined();
+    await settled();
+    expect(off(button(page, ENABLE))).toBe(false);
     // Stopped is not renewed.
     await tick(5000);
     expect(sent).toEqual([STOP]);
   });
 
-  it("says cleanup failed, and blocks arming, where the host received the Stop and did not complete it", async () => {
+  it("says that it disabled what was only enabled, by the same Stop", async () => {
+    const onSaid = vi.fn();
+    const { bridge, sent } = hostThat(() => ({ kind: "desktopStopAck", received: true, completed: true, snapshot: STOPPED }));
+    const page = await mount(<Kept bridge={bridge} first={ARMED} onSaid={onSaid} />);
+    expect(control(page)?.dataset.look).toBe("on");
+    await press(button(page, DISABLE));
+    expect(sent).toEqual([STOP]);
+    expect(onSaid).toHaveBeenCalledWith("Computer Use disabled on Local.");
+    expect(label(page)).toBe(ENABLE);
+    expect(control(page)?.dataset.look).toBe("off");
+    expect(alerts(page)).toEqual([]);
+  });
+
+  it("says cleanup failed, and takes no Enable, where the host received the Stop and did not complete it", async () => {
     const onSaid = vi.fn();
     const unfinished = snap({ controllerEpoch: 2, stateRevision: 2, state: "stoppedLatched", stopLatched: true });
-    const { bridge } = hostThat(() => ({ kind: "desktopStopAck", received: true, completed: false, snapshot: unfinished }));
+    const { bridge, sent } = hostThat(() => ({ kind: "desktopStopAck", received: true, completed: false, snapshot: unfinished }));
     const page = await mount(<Kept bridge={bridge} first={ARMED} onSaid={onSaid} />);
-    await press(button(page, "Stop desktop"));
-    expect(alerts(page)).toEqual(["Cleanup failed — desktop control blocked until reconciled on Local."]);
-    expect(page.querySelector('[role="alert"]')?.getAttribute("data-tone")).toBe("danger");
-    // Never said to be stopped, and not to be armed again until the host says it is reconciled.
+    await press(button(page, DISABLE));
+    expect(alerts(page)).toEqual([CLEANUP_FAILED]);
+    expect(tones(page)).toEqual(["danger"]);
+    // Never said to be stopped, and not to be enabled again until the host says it is reconciled.
     expect(onSaid).not.toHaveBeenCalled();
-    expect(button(page, "Re-arm desktop")?.disabled).toBe(true);
+    expect(button(page, "Dismiss")).toBeUndefined();
+    await settled();
+    expect(off(button(page, ENABLE))).toBe(true);
+    expect(tipLine(page, "why")).toBe("It cannot be enabled until the host has reconciled its cleanup.");
+    await press(button(page, ENABLE));
+    expect(sent).toEqual([STOP]);
   });
 
   it("says cleanup failed, once, where the host's answer says cleanup is pending", async () => {
@@ -876,12 +1148,11 @@ describe("stopping the desktop", () => {
     const pending = snap({ controllerEpoch: 2, stateRevision: 2, state: "cleanupFailed", stopLatched: true, cleanupPending: true });
     const { bridge } = hostThat(() => ({ kind: "desktopStopAck", received: true, completed: true, snapshot: pending }));
     const page = await mount(<Kept bridge={bridge} first={snap({ armed: true, state: "running", holder: holderOf() })} onSaid={onSaid} />);
-    await press(button(page, "Stop desktop"));
-    expect(pill(page)).toBe("Cleanup failed");
-    expect(alerts(page)).toEqual(["Cleanup failed — desktop control blocked until reconciled on Local."]);
+    await press(button(page, STOP_IT));
+    expect(stateOf(page)).toBe("cleanupFailed");
+    expect(alerts(page)).toEqual([CLEANUP_FAILED]);
     expect(onSaid).not.toHaveBeenCalled();
-    expect(button(page, "Re-arm desktop")).toBeUndefined();
-    expect(button(page, "Arm desktop")).toBeUndefined();
+    expect(off(button(page, ENABLE))).toBe(true);
   });
 
   it.each([
@@ -890,28 +1161,31 @@ describe("stopping the desktop", () => {
   ])("never says stopped where %s", async (_why, answers, words) => {
     const onSaid = vi.fn();
     const onSnapshot = vi.fn();
-    const { bridge } = hostThat(answers);
-    const page = await mount(bar({ bridge, snapshot: ARMED, onSaid, onSnapshot }));
-    await press(button(page, "Stop desktop"));
-    expect(alerts(page)).toEqual([`Stop was not confirmed by Local: ${words}. Desktop control may still be going on there.`]);
-    expect(page.querySelector('[role="alert"]')?.getAttribute("data-tone")).toBe("danger");
+    const { bridge, sent } = hostThat(answers);
+    const page = await mount(shown({ bridge, snapshot: snap({ armed: true, state: "running", holder: holderOf() }), onSaid, onSnapshot }));
+    await press(button(page, STOP_IT));
+    expect(alerts(page)).toEqual([`Stop was not confirmed by Local: ${words}. Computer Use may still be going on there.Dismiss`]);
+    expect(tones(page)).toEqual(["danger"]);
     expect(onSaid).not.toHaveBeenCalled();
     expect(onSnapshot).not.toHaveBeenCalled();
-    expect(pill(page)).toBe("Armed");
-    // Still there to press again.
-    expect(button(page, "Stop desktop")?.disabled).toBe(false);
+    expect(stateOf(page)).toBe("running");
+    // Still there to press again, at once.
+    expect(off(button(page, STOP_IT))).toBe(false);
+    await press(button(page, STOP_IT));
+    expect(sent).toEqual([STOP, STOP]);
   });
 
   it.each([
-    ["the host is not reached", { connected: false }],
-    ["the host did not say which host it is", { hostId: undefined }],
-    ["the shell has not told which connection the window is on", { requireConnectionGen: true }],
-  ])("sends no Stop that could not reach or be pinned: %s", async (_why, props) => {
+    ["the host is not reached", { connected: false }, "Not connected to Local."],
+    ["the host did not say which host it is", { hostId: undefined }, "This host did not say which host and boot it is, so it cannot be stopped from here."],
+    ["the shell has not told which connection the window is on", { requireConnectionGen: true }, `${NOT_TOLD}, so it cannot be stopped from here.`],
+  ])("sends no Stop that could not reach or be pinned: %s", async (_why, props, why) => {
     const { bridge, sent } = hostThat();
-    const page = await mount(bar({ bridge, snapshot: ARMED, ...props }));
-    const stop = button(page, "Stop desktop");
-    expect(stop?.disabled).toBe(true);
-    await press(stop);
+    const page = await mount(shown({ bridge, snapshot: ARMED, ...props }));
+    const disable = button(page, DISABLE);
+    expect(off(disable)).toBe(true);
+    expect(tipLine(page, "why")).toBe(why);
+    await press(disable);
     expect(sent.filter((one) => one.op === "desktopLeaseForceStop")).toEqual([]);
   });
 
@@ -920,16 +1194,16 @@ describe("stopping the desktop", () => {
     const onSnapshot = vi.fn();
     const answer = later<HostResponse>();
     const { bridge } = hostThat((request) => (request.op === "desktopLeaseForceStop" ? answer.promise : REFUSED));
-    const page = await mount(bar({ bridge, snapshot: ARMED, onSaid, onSnapshot }));
-    await press(button(page, "Stop desktop"));
+    const page = await mount(shown({ bridge, snapshot: ARMED, onSaid, onSnapshot }));
+    await press(button(page, DISABLE));
     const there = { hostId: "h2", bootId: "b2", hostLabel: "Windows Box", isRemote: true, snapshot: snap({ hostId: "h2", bootId: "b2", armed: true }) };
-    await show(bar({ bridge, onSaid, onSnapshot, ...there }));
+    await show(shown({ bridge, onSaid, onSnapshot, ...there }));
     answer.give({ kind: "desktopStopAck", received: true, completed: true, snapshot: STOPPED });
     await tick();
     // The other host's lease is not said to be stopped by this one's answer.
     expect(onSnapshot).not.toHaveBeenCalled();
     expect(onSaid).not.toHaveBeenCalled();
-    expect(pill(page)).toBe("Armed");
+    expect(stateOf(page)).toBe("enabled");
     expect(alerts(page)).toEqual([]);
   });
 });
@@ -942,9 +1216,9 @@ describe("the shell's connection a desktop control goes out on", () => {
         : { kind: "desktopLeaseStatus", snapshot: ARMED },
     );
     const page = await mount(<Kept bridge={bridge} first={IDLE} connectionGen={7} requireConnectionGen />);
-    await press(button(page, "Arm desktop"));
+    await press(button(page, ENABLE));
     await tick(1000);
-    await press(button(page, "Stop desktop"));
+    await press(button(page, DISABLE));
     expect(sent).toEqual([ARM, RENEW, STOP]);
     expect(pins).toEqual([7, 7, 7]);
   });
@@ -952,26 +1226,26 @@ describe("the shell's connection a desktop control goes out on", () => {
   it("is not waited for where there is no shell to tell one: each control goes out, and names none", async () => {
     const { bridge, sent, pins } = hostThat(() => ({ kind: "desktopLeaseStatus", snapshot: ARMED }));
     const page = await mount(<Kept bridge={bridge} first={IDLE} />);
-    await press(button(page, "Arm desktop"));
+    await press(button(page, ENABLE));
     await tick(1000);
     expect(sent).toEqual([ARM, RENEW]);
     expect(pins).toEqual([undefined, undefined]);
   });
 
-  it("holds back every control while a shell is there that has not told it, says why on each button, and lets them go the moment it has", async () => {
+  it("holds back every control while a shell is there that has not told it, says why on the control, and lets them go the moment it has", async () => {
     const { bridge, sent, pins } = hostThat(() => ({ kind: "desktopLeaseStatus", snapshot: ARMED }));
-    const page = await mount(bar({ bridge, requireConnectionGen: true }));
-    expect(button(page, "Arm desktop")?.disabled).toBe(true);
-    expect(button(page, "Arm desktop")?.title).toBe(`${NOT_TOLD}, so it cannot be armed from here.`);
-    await show(bar({ bridge, snapshot: ARMED, requireConnectionGen: true }));
-    expect(button(page, "Stop desktop")?.disabled).toBe(true);
-    expect(button(page, "Stop desktop")?.title).toBe(`${NOT_TOLD}, so it cannot be stopped from here.`);
+    const page = await mount(shown({ bridge, requireConnectionGen: true }));
+    expect(off(button(page, ENABLE))).toBe(true);
+    expect(tipLine(page, "why")).toBe(`${NOT_TOLD}, so it cannot be enabled from here.`);
+    await show(shown({ bridge, snapshot: ARMED, requireConnectionGen: true }));
+    expect(off(button(page, DISABLE))).toBe(true);
+    expect(tipLine(page, "why")).toBe(`${NOT_TOLD}, so it cannot be stopped from here.`);
     await tick(3000);
     expect(sent).toEqual([]);
 
-    await show(bar({ bridge, snapshot: ARMED, requireConnectionGen: true, connectionGen: 7 }));
-    expect(button(page, "Stop desktop")?.disabled).toBe(false);
-    expect(button(page, "Stop desktop")?.title).toBe("");
+    await show(shown({ bridge, snapshot: ARMED, requireConnectionGen: true, connectionGen: 7 }));
+    expect(off(button(page, DISABLE))).toBe(false);
+    expect(tipLine(page, "why")).toBeNull();
     await tick(1000);
     expect(sent).toEqual([RENEW]);
     expect(pins).toEqual([7]);
@@ -979,91 +1253,109 @@ describe("the shell's connection a desktop control goes out on", () => {
 
   it("is said apart from a host that did not say which host and boot it is", async () => {
     const { bridge } = hostThat();
-    const page = await mount(bar({ bridge, bootId: undefined, connectionGen: 7, requireConnectionGen: true }));
-    expect(button(page, "Arm desktop")?.title).toBe("This host did not say which host and boot it is, so it cannot be armed from here.");
+    const page = await mount(shown({ bridge, bootId: undefined, connectionGen: 7, requireConnectionGen: true }));
+    expect(tipLine(page, "why")).toBe("This host did not say which host and boot it is, so it cannot be enabled from here.");
   });
 });
 
 describe("a host that dropped away", () => {
-  it("is shown as disconnected and unconfirmed while control was live, with nothing renewed and nothing to press", async () => {
+  it("is said under the bar as unconfirmed while Computer Use was on, with nothing renewed and nothing to press", async () => {
     const { bridge, sent } = hostThat(() => ({ kind: "desktopLeaseStatus", snapshot: ARMED }));
     const running = snap({ armed: true, state: "running", holder: holderOf({ taskId: "T-4" }) });
-    const page = await mount(bar({ bridge, isRemote: true, hostLabel: "Windows Box", snapshot: running }));
-    expect(pill(page)).toBe("Running");
-    await show(bar({ bridge, isRemote: true, hostLabel: "Windows Box", snapshot: running, connected: false }));
-    expect(pill(page)).toBe("Disconnected (unconfirmed)");
+    const page = await mount(shown({ bridge, isRemote: true, hostLabel: "Windows Box", snapshot: running }));
+    expect(stateOf(page)).toBe("running");
+    expect(holder(page)).toBe("pantry / @w1");
+    await show(shown({ bridge, isRemote: true, hostLabel: "Windows Box", snapshot: running, connected: false }));
+    expect(stateOf(page)).toBe("unconfirmed");
     expect(alerts(page)).toEqual([
-      "Connection to Windows Box was lost while desktop control was live. Its state is unconfirmed until Windows Box is reached again; nothing is armed again by itself.",
+      "Connection to Windows Box was lost while Computer Use was on. Its state is unconfirmed until Windows Box is reached again; nothing is enabled again by itself.",
     ]);
-    // Who held it is the last that was known, and no time is counted down on its word.
-    expect(fact(page, "Last known")).toBe("pantry / @w1");
-    expect(fact(page, "Holder")).toBeNull();
-    expect(fact(page, "Expires in")).toBeNull();
-    expect(button(page, "Stop desktop")?.disabled).toBe(true);
+    expect(tones(page)).toEqual(["warn"]);
+    expect(control(page)?.dataset.tone).toBe("warn");
+    // Who held it is the last that was known: not said beside Stop as holding it now, nor is the control lit as in use.
+    expect(status(page)).toBe("Computer Use is unconfirmed, last in use by pantry / @w1");
+    expect(holder(page)).toBeNull();
+    expect(control(page)?.dataset.look).toBe("off");
+    expect(tip(page)[1]).toBe("Computer Use lets agents in every project on Windows Box control its apps, mouse and keyboard.");
+    expect(off(button(page, STOP_IT))).toBe(true);
+    expect(tipLine(page, "why")).toBe("Not connected to Windows Box.");
+    await press(theButton(page));
     await tick(5000);
     expect(sent).toEqual([]);
   });
 
-  it("is not shown as armed again on reconnecting: it is checked, and only a fresh status says what it is", async () => {
+  it("is not shown as enabled again on reconnecting: it is checked, and only a fresh status says what it is", async () => {
     const { bridge, sent } = hostThat(() => ({ kind: "desktopLeaseStatus", snapshot: ARMED }));
-    const page = await mount(bar({ bridge, snapshot: ARMED, connected: false }));
+    const page = await mount(shown({ bridge, snapshot: ARMED, connected: false }));
     // Reached again, and not yet told anything on the new connection.
-    await show(bar({ bridge, snapshot: ARMED, confirmed: false }));
-    expect(pill(page)).toBe("Checking…");
+    await show(shown({ bridge, snapshot: ARMED, confirmed: false }));
+    expect(stateOf(page)).toBe("checking");
+    expect(status(page)).toBe("Checking Computer Use");
+    expect(control(page)?.dataset.look).toBe("off");
     await tick(5000);
     expect(sent).toEqual([]);
-    // The host disarmed when the connection closed: it stays so until the person arms it.
-    await show(bar({ bridge, snapshot: snap({ controllerEpoch: 2, stateRevision: 2, detail: "supervising connection closed" }) }));
-    expect(pill(page)).toBe("Unarmed");
-    expect(button(page, "Arm desktop")?.disabled).toBe(false);
+    // The host turned it off when the connection closed: it stays so until the person enables it.
+    await show(shown({ bridge, snapshot: snap({ controllerEpoch: 2, stateRevision: 2, detail: "supervising connection closed" }) }));
+    expect(stateOf(page)).toBe("off");
+    await settled();
+    expect(off(button(page, ENABLE))).toBe(false);
     await tick(5000);
     expect(sent).toEqual([]);
   });
 
-  it("is shown plainly as disconnected where nothing was under way", async () => {
+  it("can still be sent a Stop once it is reached again, before it has told its lease anew", async () => {
+    const { bridge, sent } = hostThat(() => ({ kind: "desktopStopAck", received: true, completed: true, snapshot: STOPPED }));
+    const page = await mount(shown({ bridge, snapshot: snap({ armed: true, state: "running", holder: holderOf() }), confirmed: false }));
+    expect(stateOf(page)).toBe("checking");
+    // What ends control waits for less than what enables it.
+    expect(off(button(page, STOP_IT))).toBe(false);
+    await press(button(page, STOP_IT));
+    expect(sent).toEqual([STOP]);
+  });
+
+  it("is shown plainly as not reached where nothing was under way, with nothing said under the bar", async () => {
     const { bridge } = hostThat();
-    const page = await mount(bar({ bridge, connected: false }));
-    expect(pill(page)).toBe("Disconnected");
+    const page = await mount(shown({ bridge, connected: false }));
+    expect(stateOf(page)).toBe("disconnected");
+    expect(status(page)).toBe("Computer Use is not reached");
     expect(alerts(page)).toEqual([]);
-    expect(button(page, "Arm desktop")?.disabled).toBe(true);
-  });
-
-  it("is being checked before the host has told its lease", async () => {
-    const { bridge } = hostThat();
-    const page = await mount(bar({ bridge, snapshot: null }));
-    expect(target(page)).toBe("This laptop · Local");
-    expect(pill(page)).toBe("Checking…");
-    expect(page.querySelectorAll("button")).toHaveLength(0);
+    expect(off(button(page, ENABLE))).toBe(true);
   });
 });
 
-describe("a machine left with desktop control live on it", () => {
-  const CONFIRMED: PriorTargetWarning = { id: 1, target: "Desktop · Windows Box · Console", result: { stop: "confirmed" } };
-  const UNCONFIRMED: PriorTargetWarning = { id: 2, target: "Desktop · Build Mac", result: { stop: "unconfirmed", why: "the host had not answered after 2 s" } };
-  const BLOCKED: PriorTargetWarning = { id: 3, target: "This laptop · Local", result: { stop: "cleanupFailed" } };
+describe("a machine left with Computer Use on", () => {
+  const CONFIRMED: PriorTargetWarning = { id: 1, host: "Windows Box", result: { stop: "confirmed" } };
+  const UNCONFIRMED: PriorTargetWarning = { id: 2, host: "Build Mac", result: { stop: "unconfirmed", why: "the host had not answered after 2 s" } };
+  const BLOCKED: PriorTargetWarning = { id: 3, host: "Local", result: { stop: "cleanupFailed" } };
 
   it("is named on the machine now selected, with what its Stop came to, until dismissed", async () => {
     const dismissed: number[] = [];
     const { bridge } = hostThat();
-    const page = await mount(bar({ bridge, priorTargets: [CONFIRMED, UNCONFIRMED, BLOCKED], onDismissPriorTarget: (id) => dismissed.push(id) }));
+    const page = await mount(shown({ bridge, priorTargets: [CONFIRMED, UNCONFIRMED, BLOCKED], onDismissPriorTarget: (id) => dismissed.push(id) }));
     expect(alerts(page)).toEqual([
-      "You left Desktop · Windows Box · Console. Desktop control was live there, and was stopped before you left.Dismiss",
-      "You left Desktop · Build Mac. Its Stop was not confirmed (the host had not answered after 2 s). Desktop control may still be going on there: check on that machine.Dismiss",
-      "You left This laptop · Local. Stop reached it, but cleanup failed — desktop control stays blocked there until reconciled.Dismiss",
+      "You left Windows Box. Computer Use was on there, and was stopped before you left.Dismiss",
+      "You left Build Mac. Its Stop was not confirmed (the host had not answered after 2 s). Computer Use may still be going on there: check on that machine.Dismiss",
+      "You left Local. Stop reached it, but cleanup failed: Computer Use stays blocked there until the host has reconciled it.Dismiss",
     ]);
-    const tones = [...page.querySelectorAll(".desktop-bar-prior")].map((one) => one.getAttribute("data-tone"));
-    expect(tones).toEqual(["warn", "danger", "danger"]);
-    // Under this machine's own line, which says of this machine only.
-    expect(target(page)).toBe("This laptop · Local");
-    expect(pill(page)).toBe("Unarmed");
+    expect(tones(page)).toEqual(["warn", "danger", "danger"]);
+    // The control says of this machine only, and is not coloured by a machine that was left.
+    expect(stateOf(page)).toBe("off");
+    expect(control(page)?.dataset.tone).toBeUndefined();
 
-    const dismiss = [...page.querySelectorAll<HTMLButtonElement>(".desktop-bar-prior button")];
+    const dismiss = [...page.querySelectorAll<HTMLButtonElement>(".computer-use-warning button")];
     expect(dismiss.map((one) => one.textContent)).toEqual(["Dismiss", "Dismiss", "Dismiss"]);
     await press(dismiss[1]);
     expect(dismissed).toEqual([2]);
-    await show(bar({ bridge, priorTargets: [CONFIRMED, BLOCKED] }));
+    await show(shown({ bridge, priorTargets: [CONFIRMED, BLOCKED] }));
     expect(alerts(page)).toHaveLength(2);
     expect(page.textContent).not.toContain("Build Mac");
+  });
+
+  it("is said after what is out of the ordinary on the machine now selected", async () => {
+    const { bridge } = hostThat();
+    const page = await mount(shown({ bridge, snapshot: EXTERNAL, priorTargets: [CONFIRMED] }));
+    expect(alerts(page)).toEqual([EXTERNAL_NOTE, "You left Windows Box. Computer Use was on there, and was stopped before you left.Dismiss"]);
+    expect(page.querySelector(".computer-use-warnings")?.getAttribute("aria-label")).toBe("Computer Use warnings");
   });
 });
 
@@ -1390,28 +1682,53 @@ async function removeMachine(page: HTMLElement): Promise<void> {
   await press(button(page, "Yes, remove machine"));
 }
 
-describe("the desktop bar in the window", () => {
-  it("stands first in the one stack under the command bar, and is not there for Native with nothing under way", async () => {
+describe("Computer Use in the window", () => {
+  const LEFT_LOCAL = "You left Local. Computer Use was on there, and was stopped before you left.Dismiss";
+  const LEFT_WIN = "You left Windows Box. Computer Use was on there, and was stopped before you left.Dismiss";
+  const notConfirmed = (host: string, why: string) => `You left ${host}. Its Stop was not confirmed (${why}). Computer Use may still be going on there: check on that machine.Dismiss`;
+
+  it("is one control in the command bar, right after the machine selector, with no banner under the bar; and is not there for Native with nothing under way", async () => {
     const world = twoMachines();
     const page = await mount(<App link={world.link} machines={world.machines} />);
-    const stacks = page.querySelectorAll(".shell-banners");
-    expect(stacks).toHaveLength(1);
-    expect(stacks[0]?.firstElementChild?.matches("section.desktop-bar")).toBe(true);
-    expect(target(page)).toBe("This laptop · Local");
-    expect(pill(page)).toBe("Unarmed");
+    expect(page.querySelectorAll(".computer-use")).toHaveLength(1);
+    expect(page.querySelector(".command-bar > .machine-switcher + .computer-use")).not.toBeNull();
+    expect(label(page)).toBe(ENABLE);
+    expect(stateOf(page)).toBe("off");
+    // Nothing of Computer Use under the bar, off or on.
+    expect(page.querySelector(".shell-banners")).toBeNull();
+    await press(button(page, ENABLE));
+    expect(label(page)).toBe(DISABLE);
+    expect(page.querySelector(".shell-banners")).toBeNull();
+    await settled();
+    await press(button(page, DISABLE));
+    expect(page.querySelector(".status-text")?.textContent).toBe("Computer Use disabled on Local.");
+    expect(page.querySelector(".shell-banners")).toBeNull();
 
     // The other machine keeps Computer Use Native, and nothing is under way on it.
     await switchTo(page, "Windows Box");
-    expect(page.querySelector(".desktop-bar")).toBeNull();
+    expect(control(page)).toBeNull();
     expect(page.querySelector(".shell-banners")).toBeNull();
-    expect(world.controls).toEqual([]);
+    expect(world.controls.filter((one) => one.to === "win")).toEqual([]);
   });
 
-  it("stops the desktop on the machine being left before it switches, pinned to that machine, and says so on the next", async () => {
+  it("has no banner under the bar while an agent uses the desktop either: Stop is in the bar, with who has it", async () => {
+    const world = running({ winComputerUse: "consensflow" });
+    const page = await mount(<App link={world.link} machines={world.machines} />);
+    expect(label(page)).toBe(STOP_IT);
+    expect(holder(page)).toBe("pantry / @w1");
+    expect(tip(page)[1]).toContain("of Windows Box");
+    expect(page.querySelector(".shell-banners")).toBeNull();
+    await press(button(page, STOP_IT));
+    expect(world.happened).toEqual(["desktopLeaseForceStop → win"]);
+    expect(page.querySelector(".status-text")?.textContent).toBe("Computer Use stopped on Windows Box.");
+    expect(page.querySelector(".shell-banners")).toBeNull();
+  });
+
+  it("stops Computer Use on the machine being left before it switches, pinned to that machine, and says so on the next", async () => {
     const world = twoMachines();
     const page = await mount(<App link={world.link} machines={world.machines} />);
-    await press(button(page, "Arm desktop"));
-    expect(pill(page)).toBe("Armed");
+    await press(button(page, ENABLE));
+    expect(stateOf(page)).toBe("enabled");
     await tick(1000);
     expect(world.happened).toEqual(["desktopSuperviseArm → local", "desktopSuperviseRenew → local"]);
 
@@ -1421,51 +1738,53 @@ describe("the desktop bar in the window", () => {
     expect(world.controls.at(-1)).toEqual({ to: "local", request: { op: "desktopLeaseForceStop", expected_host_id: "host-local", expected_boot_id: "b-loc" } });
     expect(world.hosts.local.lease).toMatchObject({ armed: false, stopLatched: true, state: "stoppedLatched" });
 
-    // On the machine now selected: the warning, and nothing of its own (Native, nothing under way).
-    expect(alerts(page)).toEqual(["You left This laptop · Local. Desktop control was live there, and was stopped before you left.Dismiss"]);
-    expect(target(page)).toBeNull();
+    // On the machine now selected: the warning, first under the bar, and nothing of its own (Native, nothing under way).
+    expect(alerts(page)).toEqual([LEFT_LOCAL]);
+    expect(page.querySelectorAll(".shell-banners")).toHaveLength(1);
+    expect(page.querySelector(".shell-banners")?.firstElementChild?.matches("section.computer-use-warnings")).toBe(true);
+    expect(control(page)).toBeNull();
     // No Arm, Renew or Stop was ever sent to it, then or after.
     await tick(5000);
     expect(world.controls.filter((one) => one.to === "win")).toEqual([]);
     expect(world.hosts.win.lease).toMatchObject({ armed: false, stopLatched: false, state: "idle" });
 
     await press(button(page, "Dismiss"));
-    expect(page.querySelector(".desktop-bar")).toBeNull();
+    expect(page.querySelector(".computer-use-warnings")).toBeNull();
+    expect(page.querySelector(".shell-banners")).toBeNull();
   });
 
   it("keeps the warning where the machine now selected does not know Computer Use at all", async () => {
     const world = twoMachines({ winCapabilities: [] });
     const page = await mount(<App link={world.link} machines={world.machines} />);
-    await press(button(page, "Arm desktop"));
+    await press(button(page, ENABLE));
     await switchTo(page, "Windows Box");
-    expect(alerts(page)).toHaveLength(1);
-    expect(alerts(page)[0]).toContain("You left This laptop · Local.");
+    expect(alerts(page)).toEqual([LEFT_LOCAL]);
+    expect(control(page)).toBeNull();
     // Kept on the way back too, until it is dismissed.
     await switchTo(page, "Local");
     expect(alerts(page)).toHaveLength(1);
-    expect(pill(page)).toBe("Stopped");
+    expect(stateOf(page)).toBe("stopped");
+    expect(label(page)).toBe(ENABLE);
   });
 
   it("switches after two seconds without an answer, says the Stop is unconfirmed, and never sends it again", async () => {
     const answer = later<HostResponse>();
     const world = twoMachines({ stop: { local: () => answer.promise } });
     const page = await mount(<App link={world.link} machines={world.machines} />);
-    await press(button(page, "Arm desktop"));
+    await press(button(page, ENABLE));
     await switchTo(page, "Windows Box");
-    // Waited for, on the machine being left, and not renewed there meanwhile: a Renew would keep armed what the Stop is to end.
+    // Waited for, on the machine being left, and not renewed there meanwhile: a Renew would keep enabled what the Stop is to end.
     expect(world.happened).toEqual(["desktopSuperviseArm → local", "desktopLeaseForceStop → local"]);
     await tick(2000);
     expect(world.happened).toEqual(["desktopSuperviseArm → local", "desktopLeaseForceStop → local", "select win"]);
-    expect(alerts(page)).toEqual([
-      "You left This laptop · Local. Its Stop was not confirmed (the host had not answered after 2 s). Desktop control may still be going on there: check on that machine.Dismiss",
-    ]);
-    expect(page.querySelector(".desktop-bar-prior")?.getAttribute("data-tone")).toBe("danger");
+    expect(alerts(page)).toEqual([notConfirmed("Local", "the host had not answered after 2 s")]);
+    expect(tones(page)).toEqual(["danger"]);
 
     // Its answer, when it comes, only changes what is said of the machine left.
     answer.give({ kind: "desktopStopAck", received: true, completed: true, snapshot: snap({ hostId: "host-local", bootId: "b-loc", controllerEpoch: 3, stateRevision: 3, state: "stoppedLatched", stopLatched: true }) });
     await tick(5000);
-    expect(alerts(page)).toEqual(["You left This laptop · Local. Desktop control was live there, and was stopped before you left.Dismiss"]);
-    expect(target(page)).toBeNull();
+    expect(alerts(page)).toEqual([LEFT_LOCAL]);
+    expect(control(page)).toBeNull();
     expect(world.controls.filter((one) => one.request.op === "desktopLeaseForceStop")).toHaveLength(1);
     expect(world.controls.filter((one) => one.to === "win")).toEqual([]);
   });
@@ -1473,31 +1792,31 @@ describe("the desktop bar in the window", () => {
   it("sends no Stop, and says none was confirmed, for a machine that is not reached when it is left", async () => {
     const world = twoMachines();
     const page = await mount(<App link={world.link} machines={world.machines} />);
-    await press(button(page, "Arm desktop"));
+    await press(button(page, ENABLE));
     world.drop();
     await tick();
-    expect(pill(page)).toBe("Disconnected (unconfirmed)");
+    expect(stateOf(page)).toBe("unconfirmed");
     await switchTo(page, "Windows Box");
     expect(world.happened).toEqual(["desktopSuperviseArm → local", "select win"]);
     expect(alerts(page).at(-1)).toContain("Its Stop was not confirmed (the host was not reached when you left it).");
   });
 
-  it("stops the desktop on a machine before it removes it, pinned to that machine, and says so on Local", async () => {
+  it("stops Computer Use on a machine before it removes it, pinned to that machine, and says so on Local", async () => {
     const world = running();
     const page = await mount(<App link={world.link} machines={world.machines} />);
-    expect(target(page)).toBe("Desktop · Windows Box · Console");
-    expect(pill(page)).toBe("Running");
+    expect(stateOf(page)).toBe("running");
+    expect(holder(page)).toBe("pantry / @w1");
     await removeMachine(page);
     // The Stop went first, while the shell still led to the machine, with that machine's own host and boot.
     expect(world.happened).toEqual(["desktopLeaseForceStop → win", "remove win"]);
     expect(world.controls).toEqual([{ to: "win", request: { op: "desktopLeaseForceStop", expected_host_id: "host-win", expected_boot_id: "b-win" } }]);
     expect(world.hosts.win.lease).toMatchObject({ armed: false, stopLatched: true, state: "stoppedLatched", holder: null });
 
-    // On Local, where the window now is: the warning of the machine left, and Local's own desktop, untouched.
-    expect(alerts(page)).toEqual(["You left Desktop · Windows Box · Console. Desktop control was live there, and was stopped before you left.Dismiss"]);
-    expect(page.querySelector(".desktop-bar-prior")?.getAttribute("data-tone")).toBe("warn");
-    expect(target(page)).toBe("This laptop · Local");
-    expect(pill(page)).toBe("Unarmed");
+    // On Local, where the window now is: the warning of the machine left, by the name the selector gave it, and Local's own Computer Use, untouched.
+    expect(alerts(page)).toEqual([LEFT_WIN]);
+    expect(tones(page)).toEqual(["warn"]);
+    expect(stateOf(page)).toBe("off");
+    expect(label(page)).toBe(ENABLE);
     // Nothing that was the removed machine's is ever sent to Local: no Stop, no Arm, no Renew.
     await tick(5000);
     expect(world.happened).toEqual(["desktopLeaseForceStop → win", "remove win"]);
@@ -1514,23 +1833,21 @@ describe("the desktop bar in the window", () => {
     expect(world.happened).toEqual(["desktopLeaseForceStop → win"]);
     expect(button(page, "Removing…")?.disabled).toBe(true);
     await tick(2000);
-    // Not renewed through the wait, though the lease still says armed: a Renew would keep armed what the Stop is to end.
+    // Not renewed through the wait, though the lease still says enabled: a Renew would keep enabled what the Stop is to end.
     const untilRemoved = ["desktopLeaseForceStop → win", "remove win"];
     expect(world.happened).toEqual(untilRemoved);
-    expect(alerts(page)).toEqual([
-      "You left Desktop · Windows Box · Console. Its Stop was not confirmed (the host had not answered after 2 s). Desktop control may still be going on there: check on that machine.Dismiss",
-    ]);
-    expect(page.querySelector(".desktop-bar-prior")?.getAttribute("data-tone")).toBe("danger");
+    expect(alerts(page)).toEqual([notConfirmed("Windows Box", "the host had not answered after 2 s")]);
+    expect(tones(page)).toEqual(["danger"]);
     // The lease last told as running was the removed machine's: nothing is renewed or stopped on its word on Local.
     await tick(5000);
     expect(world.happened).toEqual(untilRemoved);
-    expect(pill(page)).toBe("Unarmed");
+    expect(stateOf(page)).toBe("off");
 
     // Its answer, when it comes, only changes what is said of the machine left.
     answer.give({ kind: "desktopStopAck", received: true, completed: true, snapshot: snap({ hostId: "host-win", bootId: "b-win", controllerEpoch: 3, stateRevision: 3, state: "stoppedLatched", stopLatched: true }) });
     await tick(5000);
-    expect(alerts(page)).toEqual(["You left Desktop · Windows Box · Console. Desktop control was live there, and was stopped before you left.Dismiss"]);
-    expect(pill(page)).toBe("Unarmed");
+    expect(alerts(page)).toEqual([LEFT_WIN]);
+    expect(stateOf(page)).toBe("off");
     // One Stop, never sent again, and nothing at all to Local.
     expect(world.happened).toEqual(untilRemoved);
     expect(world.hosts.local.lease).toMatchObject({ armed: false, stopLatched: false, state: "idle" });
@@ -1541,17 +1858,15 @@ describe("the desktop bar in the window", () => {
     const page = await mount(<App link={world.link} machines={world.machines} />);
     world.drop();
     await tick();
-    expect(pill(page)).toBe("Disconnected (unconfirmed)");
+    expect(stateOf(page)).toBe("unconfirmed");
     await removeMachine(page);
     expect(world.happened).toEqual(["remove win"]);
-    expect(alerts(page).at(-1)).toBe(
-      "You left Desktop · Windows Box · Console. Its Stop was not confirmed (the host was not reached when you left it). Desktop control may still be going on there: check on that machine.Dismiss",
-    );
+    expect(alerts(page).at(-1)).toBe(notConfirmed("Windows Box", "the host was not reached when you left it"));
     await tick(5000);
     expect(world.controls).toEqual([]);
   });
 
-  it("says nothing of a machine left where its removal was refused: the window is still on it, with its desktop stopped", async () => {
+  it("says nothing of a machine left where its removal was refused: the window is still on it, with its Computer Use stopped", async () => {
     const world = running({ removeRefused: "could not save machines.json: read-only file system" });
     const page = await mount(<App link={world.link} machines={world.machines} />);
     await removeMachine(page);
@@ -1559,18 +1874,18 @@ describe("the desktop bar in the window", () => {
     // Not left: no warning of a machine left, and the dialog says why, still open on that machine.
     expect(alerts(page)).toEqual(["could not save machines.json: read-only file system"]);
     expect(page.querySelector("#machine-settings-title")?.textContent).toBe("Machine settings · Windows Box");
-    expect(target(page)).toBe("Desktop · Windows Box · Console");
-    expect(pill(page)).toBe("Stopped");
-    // The leaving is over: armed again there by the person, it is supervised again.
+    expect(stateOf(page)).toBe("stopped");
+    // The leaving is over: enabled again there by the person, it is supervised again.
     await press(button(page, "Close"));
-    await press(button(page, "Re-arm desktop"));
-    expect(pill(page)).toBe("Armed");
+    await settled();
+    await press(button(page, ENABLE));
+    expect(stateOf(page)).toBe("enabled");
     await tick(1000);
     expect(world.happened).toEqual(["desktopLeaseForceStop → win", "remove win", "desktopSuperviseArm → win", "desktopSuperviseRenew → win"]);
     expect(alerts(page)).toEqual([]);
   });
 
-  it("never supervises a machine again on the arming its departing Stop was sent for, where its removal was refused with the Stop not answered", async () => {
+  it("never supervises a machine again on what its departing Stop was sent for, where its removal was refused with the Stop not answered", async () => {
     const answer = later<HostResponse>();
     const world = running({ winComputerUse: "consensflow", stop: { win: () => answer.promise }, removeRefused: "could not save machines.json: read-only file system" });
     const page = await mount(<App link={world.link} machines={world.machines} />);
@@ -1581,48 +1896,49 @@ describe("the desktop bar in the window", () => {
     expect(world.happened).toEqual(untilRefused);
     // Not left, and not stopped as far as the host has said: shown as it is, with Stop there to press.
     expect(alerts(page)).toEqual(["could not save machines.json: read-only file system"]);
-    expect(pill(page)).toBe("Running");
-    expect(button(page, "Stop desktop")?.disabled).toBe(false);
+    expect(stateOf(page)).toBe("running");
+    expect(off(button(page, STOP_IT))).toBe(false);
     // The Stop is still out: no Renew outlasts it, however long the window stays on the machine.
     await tick(5000);
     expect(world.happened).toEqual(untilRefused);
 
-    // The host disarmed by itself when it heard no more, which arms nothing and renews nothing.
+    // The host turned it off by itself when it heard no more, which enables nothing and renews nothing.
     world.leaseBecomes({ armed: false, state: "idle", holder: null, controllerEpoch: world.hosts.win.lease.controllerEpoch + 1, detail: "supervision renewal deadline expired" });
     await press(button(page, "Close"));
     await tick(5000);
-    expect(pill(page)).toBe("Unarmed");
+    expect(stateOf(page)).toBe("off");
     expect(world.happened).toEqual(untilRefused);
-    // Only the person arming it anew, under a new controller epoch, is renewed.
-    await press(button(page, "Arm desktop"));
+    // Only the person enabling it anew, under a new controller epoch, is renewed.
+    await press(button(page, ENABLE));
     await tick(1000);
     expect(world.happened).toEqual([...untilRefused, "desktopSuperviseArm → win", "desktopSuperviseRenew → win"]);
   });
 
-  it("never renews again an arming whose Stop, pressed in the bar, failed: the host disarms by itself, and only arming anew is renewed", async () => {
+  it("never renews again what was enabled where its Stop, pressed in the bar, failed: the host turns it off by itself, and only enabling anew is renewed", async () => {
     const world = twoMachines({ stop: { local: () => Promise.reject(new Error("the connection was lost")) } });
     const page = await mount(<App link={world.link} machines={world.machines} />);
-    await press(button(page, "Arm desktop"));
+    await press(button(page, ENABLE));
     await tick(1000);
-    await press(button(page, "Stop desktop"));
+    await press(button(page, DISABLE));
     const untilStop = ["desktopSuperviseArm → local", "desktopSuperviseRenew → local", "desktopLeaseForceStop → local"];
     expect(world.happened).toEqual(untilStop);
-    expect(alerts(page)).toEqual(["Stop was not confirmed by Local: the connection was lost. Desktop control may still be going on there."]);
-    expect(pill(page)).toBe("Armed");
+    expect(alerts(page)).toEqual(["Disable was not confirmed by Local: the connection was lost. Computer Use may still be going on there.Dismiss"]);
+    expect(stateOf(page)).toBe("enabled");
     await tick(5000);
     expect(world.happened).toEqual(untilStop);
 
     world.leaseBecomes({ armed: false, controllerEpoch: world.hosts.local.lease.controllerEpoch + 1, detail: "supervision renewal deadline expired" });
+    await tick();
     await tick(5000);
-    expect(pill(page)).toBe("Unarmed");
+    expect(stateOf(page)).toBe("off");
     expect(alerts(page)).toEqual([]);
     expect(world.happened).toEqual(untilStop);
-    await press(button(page, "Arm desktop"));
+    await press(button(page, ENABLE));
     await tick(1000);
     expect(world.happened).toEqual([...untilStop, "desktopSuperviseArm → local", "desktopSuperviseRenew → local"]);
   });
 
-  it("supervises the machine come to once it is armed there, with nothing renewed between the Stop and the arming", async () => {
+  it("supervises the machine come to once it is enabled there, with nothing renewed between the Stop and the enabling", async () => {
     const world = running();
     const page = await mount(<App link={world.link} machines={world.machines} />);
     await tick(1000);
@@ -1630,7 +1946,7 @@ describe("the desktop bar in the window", () => {
     await switchTo(page, "Local");
     await tick(5000);
     expect(world.happened).toEqual(["desktopSuperviseRenew → win", "desktopLeaseForceStop → win", "select local"]);
-    await press(button(page, "Arm desktop"));
+    await press(button(page, ENABLE));
     await tick(1000);
     expect(world.happened.slice(3)).toEqual(["desktopSuperviseArm → local", "desktopSuperviseRenew → local"]);
   });
@@ -1641,7 +1957,7 @@ describe("the desktop bar in the window", () => {
     await removeMachine(page);
     expect(world.happened).toEqual(["remove win"]);
     expect(alerts(page)).toEqual([]);
-    expect(target(page)).toBe("This laptop · Local");
+    expect(label(page)).toBe(ENABLE);
   });
 
   it("leaves nothing to say of a machine left with nothing under way", async () => {
@@ -1649,81 +1965,83 @@ describe("the desktop bar in the window", () => {
     const page = await mount(<App link={world.link} machines={world.machines} />);
     await switchTo(page, "Windows Box");
     expect(world.happened).toEqual(["select win"]);
-    expect(page.querySelector(".desktop-bar")).toBeNull();
+    expect(control(page)).toBeNull();
+    expect(page.querySelector(".computer-use-warnings")).toBeNull();
   });
 
-  it("shows a dropped host as unconfirmed, and after it is back shows what it then says, arming nothing", async () => {
+  it("shows a dropped host as unconfirmed, and after it is back shows what it then says, enabling nothing", async () => {
     const world = twoMachines();
     const page = await mount(<App link={world.link} machines={world.machines} />);
-    await press(button(page, "Arm desktop"));
+    await press(button(page, ENABLE));
     world.drop();
     await tick(5000);
-    expect(pill(page)).toBe("Disconnected (unconfirmed)");
-    // The host disarmed when its supervising connection closed.
+    expect(stateOf(page)).toBe("unconfirmed");
+    expect(alerts(page)).toContain("Connection to Local was lost while Computer Use was on. Its state is unconfirmed until Local is reached again; nothing is enabled again by itself.");
+    // The host turned it off when its supervising connection closed.
     world.hosts.local.lease = { ...world.hosts.local.lease, armed: false, controllerEpoch: 9, stateRevision: 9, detail: "supervising connection closed" };
     world.reconnect();
     await tick(5000);
-    expect(pill(page)).toBe("Unarmed");
-    expect(page.querySelector(".desktop-bar-detail")?.textContent).toBe(" (supervising connection closed)");
-    // One Arm, the person's: nothing was armed again, and nothing renewed on the old lease's word.
+    expect(stateOf(page)).toBe("off");
+    expect(label(page)).toBe(ENABLE);
+    expect(tipLine(page, "said")).toBe("The host says: supervising connection closed");
+    expect(page.querySelector(".computer-use-warnings")).toBeNull();
+    // One Arm, the person's: nothing was enabled again, and nothing renewed on the old lease's word.
     expect(world.happened).toEqual(["desktopSuperviseArm → local"]);
   });
 
   it.each([
     [
-      "is still armed and supervised by this window, which is renewed again from then",
+      "is still enabled and supervised by this window, which is renewed again from then",
       (lease: DesktopLeaseSnapshot) => lease,
-      "Running",
+      "running",
       ["desktopSuperviseRenew → win", "desktopSuperviseRenew → win"],
     ],
     [
-      "disarmed when it heard no more, which stays so",
+      "turned it off when it heard no more, which stays so",
       (lease: DesktopLeaseSnapshot) => ({ ...lease, armed: false, state: "idle" as const, holder: null, controllerEpoch: 9, stateRevision: 9, detail: "supervision renewal deadline expired" }),
-      "Unarmed",
+      "off",
       ["desktopSuperviseRenew → win"],
     ],
-  ])("counts a host whose heartbeat is lost as not reached, though its link is open, and after it is back shows only what a fresh status says: it %s", async (_what, told, shown, sentInAll) => {
+  ])("counts a host whose heartbeat is lost as not reached, though its link is open, and after it is back shows only what a fresh status says: it %s", async (_what, told, shownAs, sentInAll) => {
     const world = running({ winComputerUse: "consensflow" });
     const page = await mount(<App link={world.link} machines={world.machines} />);
     await tick(1000);
-    expect(pill(page)).toBe("Running");
+    expect(stateOf(page)).toBe("running");
     expect(world.happened).toEqual(["desktopSuperviseRenew → win"]);
     const asksBefore = world.statusAsks.length;
 
     // Heartbeats missed, and not yet lost: still reached.
     world.health("degraded");
     await tick();
-    expect(pill(page)).toBe("Running");
+    expect(stateOf(page)).toBe("running");
 
     // Lost. The link is still "connected": nothing has closed it.
     world.health("unreachable");
     await tick();
     expect(world.link.state().kind).toBe("connected");
-    expect(pill(page)).toBe("Disconnected (unconfirmed)");
-    expect(alerts(page)).toEqual([
-      "Connection to Windows Box was lost while desktop control was live. Its state is unconfirmed until Windows Box is reached again; nothing is armed again by itself.",
-    ]);
-    expect(fact(page, "Last known")).toBe("pantry / @w1");
-    expect(button(page, "Stop desktop")?.disabled).toBe(true);
+    expect(stateOf(page)).toBe("unconfirmed");
+    expect(alerts(page)).toContain("Connection to Windows Box was lost while Computer Use was on. Its state is unconfirmed until Windows Box is reached again; nothing is enabled again by itself.");
+    expect(status(page)).toBe("Computer Use is unconfirmed, last in use by pantry / @w1");
+    expect(off(button(page, STOP_IT))).toBe(true);
     // Nothing is renewed, and nothing asked, over a link that does not answer.
     await tick(5000);
     expect(world.happened).toEqual(["desktopSuperviseRenew → win"]);
     expect(world.statusAsks).toHaveLength(asksBefore);
 
     // Back. What was told before the loss is not shown as sure, and not renewed, until the host has told its lease anew.
-    const status = later<HostResponse>();
-    world.answerStatusWith(() => status.promise);
+    const answered = later<HostResponse>();
+    world.answerStatusWith(() => answered.promise);
     world.health("connected");
     await tick(5000);
-    expect(pill(page)).toBe("Checking…");
+    expect(stateOf(page)).toBe("checking");
     expect(world.happened).toEqual(["desktopSuperviseRenew → win"]);
     expect(world.statusAsks).toHaveLength(asksBefore + 1);
 
-    status.give({ kind: "desktopLeaseStatus", snapshot: told(world.hosts.win.lease) });
+    answered.give({ kind: "desktopLeaseStatus", snapshot: told(world.hosts.win.lease) });
     await tick();
-    expect(pill(page)).toBe(shown);
+    expect(stateOf(page)).toBe(shownAs);
     await tick(1000);
-    // No Arm, ever: the window arms nothing by itself.
+    // No Arm, ever: the window enables nothing by itself.
     expect(world.happened).toEqual(sentInAll);
   });
 
@@ -1732,39 +2050,42 @@ describe("the desktop bar in the window", () => {
     const page = await mount(<App link={world.link} machines={world.machines} />);
     world.health("unreachable");
     await tick();
-    expect(pill(page)).toBe("Disconnected (unconfirmed)");
+    expect(stateOf(page)).toBe("unconfirmed");
     await switchTo(page, "Local");
     expect(world.happened).toEqual(["select local"]);
-    expect(alerts(page).at(-1)).toBe(
-      "You left Desktop · Windows Box · Console. Its Stop was not confirmed (the host was not reached when you left it). Desktop control may still be going on there: check on that machine.Dismiss",
-    );
+    expect(alerts(page).at(-1)).toBe(notConfirmed("Windows Box", "the host was not reached when you left it"));
   });
 
   it("takes no answer on a later reach than the one it was asked on: what the host tells on the reach as it now is, is what is shown", async () => {
     const answer = later<HostResponse>();
     const world = twoMachines({ arm: { local: () => answer.promise } });
     const page = await mount(<App link={world.link} machines={world.machines} />);
-    await press(button(page, "Arm desktop"));
+    await press(button(page, ENABLE));
+    expect(label(page)).toBe("Enabling…");
     // The host is reached anew before the Arm is answered, and tells its lease on the new reach.
     world.health("unreachable");
     await tick();
     world.health("connected");
     await tick();
-    expect(pill(page)).toBe("Unarmed");
+    expect(stateOf(page)).toBe("off");
     answer.give({ kind: "desktopLeaseStatus", snapshot: { ...world.hosts.local.lease, armed: true, controllerEpoch: 5, stateRevision: 5 } });
     await tick(5000);
-    // Not shown as armed on the word of an earlier reach, and nothing renewed on it.
-    expect(pill(page)).toBe("Unarmed");
+    // Not shown as enabled on the word of an earlier reach, and nothing renewed on it.
+    expect(stateOf(page)).toBe("off");
+    expect(label(page)).toBe(ENABLE);
     expect(world.happened).toEqual(["desktopSuperviseArm → local"]);
   });
 
   it("pins every desktop control to the shell's connection too: the one it was pressed on, and for the departing Stop the one being left", async () => {
     const world = twoMachines({ winComputerUse: "consensflow" });
     const page = await mount(<App link={world.link} machines={world.machines} />);
-    await press(button(page, "Arm desktop"));
+    await press(button(page, ENABLE));
     await tick(1000);
     await switchTo(page, "Windows Box");
-    await press(button(page, "Arm desktop"));
+    // The control is Windows Box's now, and explains itself as that machine's.
+    expect(tip(page)[1]).toContain("agents in every project on Windows Box");
+    await settled();
+    await press(button(page, ENABLE));
     await tick(1000);
     expect(world.happened).toEqual([
       "desktopSuperviseArm → local",
@@ -1782,7 +2103,9 @@ describe("the desktop bar in the window", () => {
     const world = twoMachines();
     // No shell: a browser's preview.
     const page = await mount(<App link={world.link} />);
-    await press(button(page, "Arm desktop"));
+    // In the bar all the same, where the machine selector would be.
+    expect(page.querySelector(".command-bar > .computer-use")).not.toBeNull();
+    await press(button(page, ENABLE));
     expect(world.happened).toEqual(["desktopSuperviseArm → local"]);
     expect(world.pins).toEqual([undefined]);
   });
@@ -1791,26 +2114,27 @@ describe("the desktop bar in the window", () => {
     ["has not told its machines yet", () => new Promise(() => undefined)],
     ["could not tell its machines", () => Promise.reject(new Error("the machines could not be read"))],
   ])("sends no Arm, Renew or Stop while the shell %s: none is pinned to a connection it has not told", async (_why, list) => {
-    // Armed, with an agent on the desktop: there is something to renew, and to stop.
+    // Enabled, with an agent on the desktop: there is something to renew, and to stop.
     const world = twoMachines({ list });
     world.hosts.local.lease = { ...world.hosts.local.lease, armed: true, state: "running", holder: holderOf() };
     const page = await mount(<App link={world.link} machines={world.machines} />);
-    expect(pill(page)).toBe("Running");
-    const stop = button(page, "Stop desktop");
-    expect(stop?.disabled).toBe(true);
-    expect(stop?.title).toBe(`${NOT_TOLD}, so it cannot be stopped from here.`);
+    expect(stateOf(page)).toBe("running");
+    const stop = button(page, STOP_IT);
+    expect(off(stop)).toBe(true);
+    expect(tipLine(page, "why")).toBe(`${NOT_TOLD}, so it cannot be stopped from here.`);
     await press(stop);
     await tick(5000);
     expect(world.controls).toEqual([]);
 
-    // Nor is anything armed once the desktop is free.
+    // Nor is anything enabled once the desktop is free.
     world.leaseBecomes({ armed: false, state: "idle", holder: null });
     await tick();
-    expect(pill(page)).toBe("Unarmed");
-    const arm = button(page, "Arm desktop");
-    expect(arm?.disabled).toBe(true);
-    expect(arm?.title).toBe(`${NOT_TOLD}, so it cannot be armed from here.`);
-    await press(arm);
+    await settled();
+    expect(stateOf(page)).toBe("off");
+    const enable = button(page, ENABLE);
+    expect(off(enable)).toBe(true);
+    expect(tipLine(page, "why")).toBe(`${NOT_TOLD}, so it cannot be enabled from here.`);
+    await press(enable);
     await tick(5000);
     expect(world.controls).toEqual([]);
   });
@@ -1821,32 +2145,32 @@ describe("the desktop bar in the window", () => {
     world.hosts.local.lease = { ...world.hosts.local.lease, armed: true, state: "running", holder: holderOf() };
     const page = await mount(<App link={world.link} machines={world.machines} />);
     await tick(5000);
-    expect(button(page, "Stop desktop")?.disabled).toBe(true);
+    expect(off(button(page, STOP_IT))).toBe(true);
     expect(world.controls).toEqual([]);
 
     asked.give();
     await tick();
-    expect(pill(page)).toBe("Running");
-    expect(button(page, "Stop desktop")?.disabled).toBe(false);
+    expect(stateOf(page)).toBe("running");
+    expect(off(button(page, STOP_IT))).toBe(false);
     await tick(1000);
-    await press(button(page, "Stop desktop"));
+    await press(button(page, STOP_IT));
     expect(world.happened).toEqual(["desktopSuperviseRenew → local", "desktopLeaseForceStop → local"]);
     expect(world.pins).toEqual([7, 7]);
   });
 
-  it("arms the moment the shell tells its connection, and supervises on that connection", async () => {
+  it("enables the moment the shell tells its connection, and supervises on that connection", async () => {
     const asked = later<void>();
     const world = twoMachines({ list: (told) => asked.promise.then(() => ({ ...told, connectionGen: 7 })) });
     const page = await mount(<App link={world.link} machines={world.machines} />);
-    expect(button(page, "Arm desktop")?.disabled).toBe(true);
+    expect(off(button(page, ENABLE))).toBe(true);
 
     asked.give();
     await tick();
-    const arm = button(page, "Arm desktop");
-    expect(arm?.disabled).toBe(false);
-    expect(arm?.title).toBe("");
-    await press(arm);
-    expect(pill(page)).toBe("Armed");
+    const enable = button(page, ENABLE);
+    expect(off(enable)).toBe(false);
+    expect(tipLine(page, "why")).toBeNull();
+    await press(enable);
+    expect(stateOf(page)).toBe("enabled");
     await tick(1000);
     expect(world.happened).toEqual(["desktopSuperviseArm → local", "desktopSuperviseRenew → local"]);
     expect(world.pins).toEqual([7, 7]);
@@ -1856,30 +2180,32 @@ describe("the desktop bar in the window", () => {
     const world = twoMachines();
     world.hosts.local.lease = { ...world.hosts.local.lease, hostId: "", armed: true };
     const page = await mount(<App link={world.link} machines={world.machines} />);
-    expect(pill(page)).toBe("Checking…");
+    expect(stateOf(page)).toBe("checking");
+    expect(label(page)).toBe("Checking…");
     world.leaseBecomes({ hostId: "host-win", bootId: "b-win" });
     await tick(5000);
-    expect(pill(page)).toBe("Checking…");
+    expect(stateOf(page)).toBe("checking");
     expect(world.controls).toEqual([]);
   });
 
-  it("shows a desktop another host holds as that host's, sends it no Stop, and offers arming again once the host says it is free", async () => {
+  it("shows a desktop another host holds as that host's, sends it no Stop, and offers enabling again once the host says it is free", async () => {
     const world = twoMachines();
     world.hosts.local.lease = { ...world.hosts.local.lease, state: "externalBusy", holder: OWNER, detail: "held by another host (Build Mac, pid 4411)" };
     const page = await mount(<App link={world.link} machines={world.machines} />);
-    expect(pill(page)).toBe("Busy on another host");
-    expect(fact(page, "Owner")).toBe("Build Mac · ledger / @w3");
+    expect(stateOf(page)).toBe("externalBusy");
     expect(alerts(page)).toEqual([EXTERNAL_NOTE]);
-    expect(button(page, "Stop desktop")).toBeUndefined();
-    expect(button(page, "Arm desktop")).toBeUndefined();
+    expect(holder(page)).toBeNull();
+    expect(label(page)).toBe(ENABLE);
+    expect(off(theButton(page))).toBe(true);
+    await press(theButton(page));
 
     // The other host let go, and the host says so.
     world.leaseBecomes({ state: "idle", holder: null });
     await tick();
-    expect(pill(page)).toBe("Unarmed");
+    expect(stateOf(page)).toBe("off");
     expect(alerts(page)).toEqual([]);
-    await press(button(page, "Arm desktop"));
-    expect(pill(page)).toBe("Armed");
+    await press(button(page, ENABLE));
+    expect(stateOf(page)).toBe("enabled");
     expect(world.happened).toEqual(["desktopSuperviseArm → local"]);
   });
 
@@ -1889,13 +2215,14 @@ describe("the desktop bar in the window", () => {
     const page = await mount(<App link={world.link} machines={world.machines} />);
     await switchTo(page, "Windows Box");
     expect(world.happened).toEqual(["select win"]);
-    expect(page.querySelector(".desktop-bar")).toBeNull();
+    expect(control(page)).toBeNull();
+    expect(page.querySelector(".computer-use-warnings")).toBeNull();
   });
 
-  it("never says stopped, and says whose the desktop is, where a Stop is answered that another host holds it; then offers arming once it is free", async () => {
+  it("never says stopped, and says whose the desktop is, where a Stop is answered that another host holds it; then offers enabling once it is free", async () => {
     const world = twoMachines({
       stop: {
-        // As the host answers it: disarmed here, not latched, and nothing of the other host's completed.
+        // As the host answers it: turned off here, not held stopped, and nothing of the other host's completed.
         local: () => {
           const lease = world.hosts.local.lease;
           world.hosts.local.lease = { ...lease, armed: false, state: "externalBusy", holder: OWNER, detail: "held by another host (Build Mac, pid 4411)", controllerEpoch: lease.controllerEpoch + 1, stateRevision: lease.stateRevision + 1 };
@@ -1904,22 +2231,21 @@ describe("the desktop bar in the window", () => {
       },
     });
     const page = await mount(<App link={world.link} machines={world.machines} />);
-    await press(button(page, "Arm desktop"));
-    await press(button(page, "Stop desktop"));
-    expect(pill(page)).toBe("Busy on another host");
-    expect(page.querySelector(".said")?.textContent ?? "").not.toContain("stopped");
-    expect(alerts(page)).toEqual([
-      `Stop was not confirmed by Local: ${EXTERNAL_STOP}. Desktop control may still be going on there.`,
-      EXTERNAL_NOTE,
-    ]);
-    expect(button(page, "Stop desktop")).toBeUndefined();
-    expect(button(page, "Arm desktop")).toBeUndefined();
+    await press(button(page, ENABLE));
+    await settled();
+    await press(button(page, DISABLE));
+    expect(stateOf(page)).toBe("externalBusy");
+    expect(page.querySelector(".status-text")?.textContent ?? "").not.toMatch(/stopped|disabled/);
+    expect(alerts(page)).toEqual([`Disable was not confirmed by Local: ${EXTERNAL_STOP}. Computer Use may still be going on there.Dismiss`, EXTERNAL_NOTE]);
+    expect(label(page)).toBe(ENABLE);
+    expect(off(theButton(page))).toBe(true);
 
     world.leaseBecomes({ state: "idle", holder: null });
     await tick();
-    expect(pill(page)).toBe("Unarmed");
+    expect(stateOf(page)).toBe("off");
     expect(alerts(page)).toEqual([]);
-    expect(button(page, "Arm desktop")?.disabled).toBe(false);
+    await settled();
+    expect(off(button(page, ENABLE))).toBe(false);
     await tick(5000);
     expect(world.happened).toEqual(["desktopSuperviseArm → local", "desktopLeaseForceStop → local"]);
   });
@@ -1929,7 +2255,7 @@ describe("the desktop bar in the window", () => {
     const asked = vi.spyOn(link, "request");
     const capabilityOps = () => asked.mock.calls.map(([request]) => request.op).filter((op) => op.startsWith("hostCapabilities"));
     const page = await mount(<App link={link} />);
-    expect(page.querySelector(".desktop-bar")).toBeNull();
+    expect(control(page)).toBeNull();
     // Read once, when the host was reached.
     expect(capabilityOps()).toEqual(["hostCapabilitiesGet"]);
     await press(page.querySelector<HTMLButtonElement>('button[aria-label="Settings"]'));
@@ -1937,11 +2263,12 @@ describe("the desktop bar in the window", () => {
     await press(page.querySelector<HTMLInputElement>('.capability-choice[data-capability="computerUse"] input[value="consensflow"]'));
     // Settings is still open over it.
     expect(page.querySelector("#settings-panel-capabilities")).not.toBeNull();
-    expect(target(page)).toBe("This laptop · Local");
-    expect(pill(page)).toBe("Unarmed");
+    expect(page.querySelector(".command-bar > .computer-use")).not.toBeNull();
+    expect(label(page)).toBe(ENABLE);
+    expect(stateOf(page)).toBe("off");
     // And gone again with Native, while nothing is under way.
     await press(page.querySelector<HTMLInputElement>('.capability-choice[data-capability="computerUse"] input[value="native"]'));
-    expect(page.querySelector(".desktop-bar")).toBeNull();
+    expect(control(page)).toBeNull();
     // Settings read the capabilities when it was shown, and each save was answered with them: the window asked for none again.
     expect(capabilityOps()).toEqual(["hostCapabilitiesGet", "hostCapabilitiesGet", "hostCapabilitiesSet", "hostCapabilitiesSet"]);
   });
@@ -2002,8 +2329,31 @@ describe("the preview's made-up host, asked to control its desktop", () => {
     // And the window on it never says it stopped, nor offers a Stop for it.
     expect((await stopDesktop(link, "made-up", "made-up")).stop).toBe("unconfirmed");
     const page = await mount(<App link={link} />);
-    expect(pill(page)).toBe("Busy on another host");
-    expect(button(page, "Stop desktop")).toBeUndefined();
-    expect(button(page, "Arm desktop")).toBeUndefined();
+    expect(stateOf(page)).toBe("externalBusy");
+    expect(label(page)).toBe(ENABLE);
+    expect(off(theButton(page))).toBe(true);
+    expect(button(page, STOP_IT)).toBeUndefined();
+    expect(button(page, DISABLE)).toBeUndefined();
+  });
+
+  it.each([
+    ["computer-use", ENABLE, "off", null, 0],
+    ["computer-use-on", DISABLE, "enabled", null, 0],
+    ["computer-use-active", STOP_IT, "running", "pantry / @w1", 0],
+    ["computer-use-external", ENABLE, "externalBusy", null, 1],
+    ["computer-use-cleanup-failed", ENABLE, "cleanupFailed", null, 1],
+  ])("opens at ?preview=%s on the control as it then is, with a line under the bar only where something is out of the ordinary", async (name, words, state, who, warned) => {
+    window.history.replaceState(null, "", `?preview=${name}`);
+    let link: Link;
+    try {
+      link = fixtureLink();
+    } finally {
+      window.history.replaceState(null, "", window.location.pathname);
+    }
+    const page = await mount(<App link={link} />);
+    expect(label(page)).toBe(words);
+    expect(stateOf(page)).toBe(state);
+    expect(holder(page)).toBe(who);
+    expect(page.querySelectorAll(".computer-use-warning")).toHaveLength(warned);
   });
 });
