@@ -25,7 +25,6 @@ pub mod pick;
 pub mod record;
 pub mod scan;
 pub mod session_role;
-pub mod specmint;
 
 pub use agy::Agy;
 pub use claude::Claude;

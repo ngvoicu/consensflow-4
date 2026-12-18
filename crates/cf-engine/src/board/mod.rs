@@ -757,7 +757,7 @@ impl Board {
             }
             return Ok(waiting);
         }
-        let open: Vec<i64> = self.ledger.open_tasks_of(member.id)?.iter().map(|task| task.id).collect();
+        let open = self.ledger.open_task_ids_of(member.id)?;
         let Some(&oldest) = open.first() else {
             // Exclude stale messages tied to already finished/checked/cancelled tasks (`A1`).
             let mut active = Vec::with_capacity(all.len());

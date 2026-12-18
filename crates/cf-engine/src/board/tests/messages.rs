@@ -1541,3 +1541,196 @@ fn sw03_role_isolation_counsel_lead_chief_and_withheld_exclusion() {
         assert!(!ho_chief.contains(forbidden), "Chief handover leaked {forbidden}: {ho_chief}");
     }
 }
+
+#[test]
+fn unread_queue_summary_covers_empty_standing_priority_partition_and_stale_withheld() {
+    let demo = demo();
+    let you = Caller::Person;
+    let chief_id = member_of(&demo.chief).id;
+    let worker_id = member_of(&demo.worker).id;
+    let lead =
+        demo.board.member_add(&you, &demo.project, "lead1", MemberRole::Lead, "pi", None, &[], "pass-l1").unwrap();
+    let counsel =
+        demo.board.member_add(&you, &demo.project, "counsel", MemberRole::Counsel, "pi", None, &[], "pass-co").unwrap();
+    let ledger = demo.board.ledger();
+
+    let assert_summary_matches = |member_id: i64, task: Option<i64>| -> (usize, Option<i64>) {
+        let summary = demo.board.unread_queue_summary(member_id, task).unwrap();
+        let count = demo.board.waiting_for(member_id, task).unwrap();
+        let next = demo.board.next_unread(member_id, task).unwrap();
+        assert_eq!(summary, (count, next), "member={member_id} task={task:?}");
+        summary
+    };
+
+    // 1. Empty standing seats (Chief, Lead, Counsel) & unknown member.
+    assert_eq!(assert_summary_matches(chief_id, None), (0, None));
+    assert_eq!(assert_summary_matches(lead.id, None), (0, None));
+    assert_eq!(assert_summary_matches(counsel.id, None), (0, None));
+    assert_eq!(assert_summary_matches(999_999, None), (0, None));
+
+    // 2. Priority order on a standing seat: Handover(0) < Task(1) < Person(2) < Answer(3) < Note(4) < Nudge(5),
+    //    while excluding withheld messages and already-answered questions.
+    let add_msg = |to: i64, from: Party, task_id: Option<i64>, kind: MessageKind, body: &str, ts: u64| {
+        ledger
+            .message_add(
+                &NewMessage {
+                    project_id: demo.project.id,
+                    to: Party::Member(to),
+                    from,
+                    task_id,
+                    kind,
+                    body,
+                    reply_to: None,
+                    subject_member_id: None,
+                },
+                ts,
+            )
+            .unwrap()
+    };
+    let nudge = add_msg(chief_id, Party::Board, None, MessageKind::Nudge, "nudge", 10);
+    assert_eq!(assert_summary_matches(chief_id, None), (1, Some(nudge.id)));
+    let note = add_msg(chief_id, Party::Member(lead.id), None, MessageKind::Note, "team note", 11);
+    assert_eq!(assert_summary_matches(chief_id, None), (2, Some(note.id)));
+    let answer = add_msg(chief_id, Party::Member(lead.id), None, MessageKind::Answer, "answer", 12);
+    assert_eq!(assert_summary_matches(chief_id, None), (3, Some(answer.id)));
+    let from_person = add_msg(chief_id, Party::Person, None, MessageKind::Note, "from person", 13);
+    assert_eq!(assert_summary_matches(chief_id, None), (4, Some(from_person.id)));
+    let task_msg = add_msg(chief_id, Party::Board, None, MessageKind::Task, "task msg", 14);
+    assert_eq!(assert_summary_matches(chief_id, None), (5, Some(task_msg.id)));
+    let handover = add_msg(chief_id, Party::Board, None, MessageKind::Handover, "handover", 15);
+    assert_eq!(assert_summary_matches(chief_id, None), (6, Some(handover.id)));
+
+    // Withheld drafts (Pending / Declined / Replaced) and answered questions must be excluded.
+    let pending = add_msg(chief_id, Party::Member(counsel.id), None, MessageKind::Note, "pending", 16);
+    ledger.message_set_withheld(pending.id, Some(cf_proto::Withheld::Pending)).unwrap();
+    let declined = add_msg(chief_id, Party::Member(counsel.id), None, MessageKind::Note, "declined", 17);
+    ledger.message_set_withheld(declined.id, Some(cf_proto::Withheld::Declined)).unwrap();
+    let answered_q = add_msg(chief_id, Party::Member(lead.id), None, MessageKind::Question, "old q?", 18);
+    ledger
+        .message_add(
+            &NewMessage {
+                project_id: demo.project.id,
+                to: Party::Member(lead.id),
+                from: Party::Member(chief_id),
+                task_id: None,
+                kind: MessageKind::Answer,
+                body: "already answered",
+                reply_to: Some(answered_q.id),
+                subject_member_id: None,
+            },
+            19,
+        )
+        .unwrap();
+    assert_eq!(assert_summary_matches(chief_id, None), (6, Some(handover.id)));
+
+    // 3. Task partition on a multi-task worker + stale closed-task exclusion.
+    let t_closed = demo.board.task_new(&demo.chief, &demo.project, "Closed", "Done").unwrap();
+    demo.board.assigned(&demo.chief, &t_closed, member_of(&demo.worker)).unwrap();
+    read(&demo, &demo.worker);
+    demo.board.task_finish(&demo.worker, Some(t_closed.id), "finished").unwrap();
+    demo.board.accepted(t_closed.id).unwrap();
+    // Stale unread message left on an already-closed task.
+    let _stale_closed = add_msg(worker_id, Party::Member(chief_id), Some(t_closed.id), MessageKind::Note, "stale", 20);
+    // With 0 open tasks, stale closed-task message is excluded while an unscoped note counts.
+    assert_eq!(assert_summary_matches(worker_id, None), (0, None));
+    let unscoped_person = add_msg(worker_id, Party::Person, None, MessageKind::Note, "hi worker", 21);
+    assert_eq!(assert_summary_matches(worker_id, None), (1, Some(unscoped_person.id)));
+
+    // Give two concurrent open tasks t1 (oldest) and t2 (second).
+    let t1 = demo.board.task_new(&demo.chief, &demo.project, "First", "Do first").unwrap();
+    demo.board.assigned(&demo.chief, &t1, member_of(&demo.worker)).unwrap();
+    let t2 = demo.board.task_new(&demo.chief, &demo.project, "Second", "Do second").unwrap();
+    ledger.task_set_assignee(t2.id, Some(worker_id), 21).unwrap();
+    ledger.task_set_state(t2.id, TaskState::Queued, 21).unwrap();
+    let t2_task_msg = add_msg(worker_id, Party::Board, Some(t2.id), MessageKind::Task, "Do second", 22);
+    let t2_note = add_msg(worker_id, Party::Member(chief_id), Some(t2.id), MessageKind::Note, "for t2", 23);
+    let t2_withheld = add_msg(worker_id, Party::Member(chief_id), Some(t2.id), MessageKind::Note, "held", 24);
+    ledger.message_set_withheld(t2_withheld.id, Some(cf_proto::Withheld::Replaced)).unwrap();
+
+    // t1 (oldest open task) gets t1's Task message + unscoped_person; Task beats Party::Person.
+    let (t1_count, t1_head) = assert_summary_matches(worker_id, Some(t1.id));
+    assert_eq!(t1_count, 2);
+    assert_ne!(t1_head, Some(unscoped_person.id), "Task message must precede Party::Person in t1");
+    assert_eq!(ledger.message(t1_head.unwrap()).unwrap().unwrap().kind, MessageKind::Task);
+
+    // t2 gets ONLY t2's Task message + t2_note (not unscoped_person, not stale_closed, not withheld).
+    let (t2_count, t2_head) = assert_summary_matches(worker_id, Some(t2.id));
+    assert_eq!(t2_count, 2);
+    assert_eq!(t2_head, Some(t2_task_msg.id), "Task message must precede team note in t2");
+    assert_ne!(t2_head, Some(t2_note.id));
+
+    // Unknown/closed task scope on a worker with open tasks returns (0, None).
+    assert_eq!(assert_summary_matches(worker_id, Some(t_closed.id)), (0, None));
+}
+
+#[test]
+fn handover_summary_bounds_long_multiline_and_unicode_titles_while_preserving_full_task_detail() {
+    let demo = demo();
+    let you = Caller::Person;
+    let chief_id = member_of(&demo.chief).id;
+    let lead =
+        demo.board.member_add(&you, &demo.project, "lead1", MemberRole::Lead, "pi", None, &[], "pass-l1").unwrap();
+    let lead_caller = Caller::Member(lead.clone());
+
+    // (a) Done task awaiting Chief's decision: long multiline ASCII title (> 200 chars).
+    let done_title = format!("Line one\n\tLine two   with spaces {}", "a".repeat(260));
+    let done_task = demo.board.task_new(&demo.chief, &demo.project, &done_title, "Full done brief").unwrap();
+    demo.board.assigned(&demo.chief, &done_task, member_of(&demo.worker)).unwrap();
+    read(&demo, &demo.worker);
+    demo.board.task_finish(&demo.worker, Some(done_task.id), "done result").unwrap();
+
+    // (b) Open task assigned to Lead: long multi-byte Unicode title (> 200 chars, CJK + emoji + accented).
+    let own_title = format!("日本語タイトル\n🚀 café {}", "漢".repeat(240));
+    let own_task =
+        demo.board.task_new_given(&demo.chief, &demo.project, &own_title, "Full lead brief", "lead1").unwrap();
+    read(&demo, &lead_caller);
+
+    // (c) Open task delegated by Chief to worker: multiline + Unicode title (> 200 chars).
+    let delegated_title = format!("Delegated\n  über\t{}", "é".repeat(240));
+    let delegated_task = demo.board.task_new(&demo.chief, &demo.project, &delegated_title, "Full del brief").unwrap();
+    demo.board.assigned(&demo.chief, &delegated_task, member_of(&demo.worker)).unwrap();
+
+    let extract_quoted_title = |handover: &str, tid: i64| -> String {
+        let prefix = format!("{} \"", task_label(tid));
+        let line = handover
+            .lines()
+            .find(|line| line.contains(&prefix))
+            .unwrap_or_else(|| panic!("missing summary line for {} in:\n{handover}", task_label(tid)));
+        let rest = line.split_once(&prefix).unwrap().1;
+        let quoted = rest.split_once('"').unwrap().0;
+        quoted.to_owned()
+    };
+
+    // Chief handover covers (2) Done awaiting decision and (4) delegated open tasks (plus own_task delegated to lead1).
+    let ho_chief = switch_with_options(&demo.board, chief_id, None, true);
+    for (tid, original) in
+        [(done_task.id, &done_title), (own_task.id, &own_title), (delegated_task.id, &delegated_title)]
+    {
+        let shown = extract_quoted_title(&ho_chief, tid);
+        assert!(!shown.contains('\n') && !shown.contains('\t'), "must be single-line: {shown:?}");
+        assert!(shown.ends_with('…'), "long title must end with ellipsis: {shown:?}");
+        assert!(shown.chars().count() <= 200, "title exceeded 200 chars ({}): {shown:?}", shown.chars().count());
+        assert_ne!(&shown, original);
+    }
+
+    // Lead handover covers (3) open task assigned to member (`is yours`).
+    let ho_lead = switch_with_options(&demo.board, lead.id, None, true);
+    let shown_lead = extract_quoted_title(&ho_lead, own_task.id);
+    assert!(!shown_lead.contains('\n'), "{shown_lead:?}");
+    assert!(shown_lead.starts_with("日本語タイトル 🚀 café "), "{shown_lead:?}");
+    assert!(shown_lead.ends_with('…'), "{shown_lead:?}");
+    assert!(shown_lead.chars().count() <= 200, "lead title exceeded 200 chars: {}", shown_lead.chars().count());
+
+    // Full task detail MUST remain 100% untruncated in ledger, TaskView, and standing_task.
+    let ledger = demo.board.ledger();
+    for (tid, original) in
+        [(done_task.id, &done_title), (own_task.id, &own_title), (delegated_task.id, &delegated_title)]
+    {
+        let stored = ledger.task(tid).unwrap().unwrap();
+        assert_eq!(&stored.title, original, "ledger task title altered for T-{tid}");
+        let view = demo.board.task_view(&stored).unwrap();
+        assert_eq!(&view.title, original, "task_view title altered for T-{tid}");
+    }
+    let standing = demo.board.standing_task(&lead, &[], text::Channel::Cli).unwrap().unwrap();
+    assert!(standing.contains(&own_title), "standing_task must preserve full untruncated title: {standing}");
+}

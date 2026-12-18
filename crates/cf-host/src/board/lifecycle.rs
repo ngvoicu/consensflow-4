@@ -1266,15 +1266,17 @@ impl BoardRuntime {
             .filter(|(key, slot)| key.task.is_some() && !slot.only_awaits_its_end())
             .map(|(key, _)| *key)
             .collect();
+        if of_tasks.is_empty() {
+            return;
+        }
+        let mut open_by_member: HashMap<i64, Result<Vec<i64>, cf_ledger::LedgerError>> = HashMap::new();
         let held_no_more: Vec<PaneKey> = of_tasks
             .into_iter()
             .filter(|key| {
-                let held = self
-                    .board
-                    .ledger()
-                    .open_tasks_of(key.member)
-                    .map(|open| open.iter().any(|task| Some(task.id) == key.task));
-                matches!(held, Ok(false))
+                let open = open_by_member
+                    .entry(key.member)
+                    .or_insert_with(|| self.board.ledger().open_task_ids_of(key.member));
+                matches!(open, Ok(ids) if !key.task.is_some_and(|id| ids.contains(&id)))
             })
             .collect();
         if held_no_more.is_empty() {
@@ -1285,8 +1287,8 @@ impl BoardRuntime {
             let still = self
                 .board
                 .ledger()
-                .open_tasks_of(key.member)
-                .map(|open| open.iter().any(|task| Some(task.id) == key.task));
+                .open_task_ids_of(key.member)
+                .map(|ids| key.task.is_some_and(|id| ids.contains(&id)));
             if matches!(still, Ok(false)) {
                 self.end_pane(key);
                 self.forget_slot(key);

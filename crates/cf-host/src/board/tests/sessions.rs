@@ -3424,3 +3424,201 @@ async fn sw03_handover_specs_fall_back_to_the_legacy_registry_only_without_nativ
     assert_eq!(rt.active_specs_for_handover(w1.id), None, "a member on a blind task is named no spec");
     assert_eq!(rt.active_specs_for_handover(chief.id).as_deref(), native);
 }
+
+/// `T-1907` / `T-1903`: clearing `NEW_CONVERSATION` on the second healthy turn emits a single
+/// board change increment (not two) while still clearing the note and preserving the fallback
+/// delivery wake when no project exists for the member.
+#[tokio::test]
+async fn second_healthy_turn_clears_fresh_note_with_single_change_and_keeps_fallback_wake() {
+    use std::sync::atomic::Ordering;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let key = PaneKey::own(chief.id);
+    let mut telling = Telling::new(Way::Typed { enter_after_ms: 300 }, 0, 0);
+    telling.status(0, Some(ProgramState::Idle));
+    let mut live = dummy_live_pane("p-fresh", "rg-fresh", telling);
+    live.has_read = true;
+    rt.slots()
+        .insert(key, TerminalSlot { live: Some(live), note: Some(NEW_CONVERSATION.to_owned()), ..Default::default() });
+
+    // First healthy turn leaves NEW_CONVERSATION intact.
+    rt.record_report(key, "p-fresh", Some((ProgramState::Working, None)));
+    rt.record_report(key, "p-fresh", Some((ProgramState::Idle, None)));
+    assert_eq!(rt.slots()[&key].note.as_deref(), Some(NEW_CONVERSATION));
+
+    // Second healthy turn begins, then ends -> clears note with EXACTLY ONE change & broadcast!
+    rt.record_report(key, "p-fresh", Some((ProgramState::Working, None)));
+    let mut rx = rt.subscribe();
+    let before = rt.changes.load(Ordering::SeqCst);
+    rt.record_report(key, "p-fresh", Some((ProgramState::Idle, None)));
+    let after = rt.changes.load(Ordering::SeqCst);
+    assert_eq!(rt.slots()[&key].note, None, "second healthy turn must clear NEW_CONVERSATION");
+    assert_eq!(after - before, 1, "clearing NEW_CONVERSATION must emit exactly one board change");
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert_eq!(events.len(), 1, "expected exactly one broadcast event, got {events:?}");
+    assert_eq!(events[0].0, "p");
+
+    // Fallback wake preserved even when `project_of_member` returns None (no project row).
+    let orphan_key = PaneKey::own(999_999);
+    let mut telling2 = Telling::new(Way::Typed { enter_after_ms: 300 }, 0, 0);
+    telling2.status(0, Some(ProgramState::Idle));
+    let mut live2 = dummy_live_pane("p-orphan", "rg-orphan", telling2);
+    live2.has_read = true;
+    live2.healthy_turns = 1;
+    rt.slots().insert(
+        orphan_key,
+        TerminalSlot { live: Some(live2), note: Some(NEW_CONVERSATION.to_owned()), ..Default::default() },
+    );
+    rt.record_report(orphan_key, "p-orphan", Some((ProgramState::Working, None)));
+    let wake = rt.wake.notified();
+    tokio::pin!(wake);
+    wake.as_mut().enable();
+    rt.record_report(orphan_key, "p-orphan", Some((ProgramState::Idle, None)));
+    assert_eq!(rt.slots()[&orphan_key].note, None);
+    tokio::time::timeout(Duration::from_millis(200), wake)
+        .await
+        .expect("fallback wake must fire even without a project row");
+}
+
+/// `T-1907` / `T-1903`: `turn_ended_unless_refused` delegates non-refused turns to
+/// `turn_ended_from_record` (preserving late-flush single retry and cursor update) while keeping
+/// the refusal bypass intact so refused turns never read or record a normal reply.
+#[tokio::test]
+async fn turn_ended_unless_refused_delegates_late_flush_and_bypasses_record_on_refusal() {
+    use cf_harness::record::{Entry, RecordAt, RecordPlace, Refusal, Refused, Who};
+
+    struct RecordMockHarness {
+        record_file: PathBuf,
+    }
+
+    impl Harness for RecordMockHarness {
+        fn id(&self) -> &'static str {
+            "rec-mock"
+        }
+
+        fn flags(&self) -> &'static [Flag] {
+            &[]
+        }
+
+        fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+            MockHarness("rec-mock").launch(member)
+        }
+
+        fn record_at(&self, _place: &RecordPlace<'_>, _name: &str) -> Result<RecordAt, String> {
+            Ok(RecordAt::File(self.record_file.clone()))
+        }
+
+        fn record_entries(&self, text: &str) -> Vec<Entry> {
+            text.lines()
+                .filter_map(|line| {
+                    let mut parts = line.splitn(3, '\t');
+                    let who = match parts.next()? {
+                        "person" => Who::Person,
+                        "agent" => Who::Agent,
+                        _ => return None,
+                    };
+                    let at_ms = parts.next()?.parse::<u64>().ok();
+                    let body = parts.next()?.to_owned();
+                    Some(Entry { who, text: body, at_ms })
+                })
+                .collect()
+        }
+
+        fn record_refusal(&self, text: &str) -> Option<Refusal> {
+            text.contains("REFUSAL_RATE").then_some(Refusal {
+                refused: Refused::Rate,
+                said: "429 Too Many Requests".into(),
+                at_ms: Some(10_500),
+                resets_at_ms: None,
+            })
+        }
+    }
+
+    // Case 1: Non-refused turn whose agent reply flushes late (during RECORD_FLUSH_WAIT).
+    let tmp1 = tempfile::tempdir().unwrap();
+    let rec1 = tmp1.path().join("late.log");
+    std::fs::write(&rec1, "person\t10000\tDo the task\n").unwrap();
+    let rt1 = make_runtime_with(
+        tmp1.path(),
+        Arc::new(ManualClock::at(10_000)),
+        vec![Arc::new(RecordMockHarness { record_file: rec1.clone() })],
+    );
+    let p1 = project_with_chief(&rt1, tmp1.path(), "p");
+    let w1 = member_on(&rt1, &p1, "w1", MemberRole::Worker, "rec-mock", None, None);
+    let k1 = routed_task_on(&rt1, &p1, &w1);
+    let t1 = k1.task.unwrap();
+    // Mark task Working with zero unread so `turn_end_counts` returns true (triggering single flush retry).
+    rt1.board.inbox(&Caller::Member(w1.clone()), &p1).unwrap();
+    assert_eq!(rt1.board.ledger().task(t1).unwrap().unwrap().state, cf_proto::TaskState::Working);
+    rt1.board.ledger().conversation_set(w1.id, k1.task, "rec-mock", "s1", 10_000).unwrap();
+    let mut telling1 = Telling::new(Way::Typed { enter_after_ms: 300 }, 0, 0);
+    telling1.status(0, Some(ProgramState::Idle));
+    let live1 = dummy_live_pane("p-late", "rg-late", telling1);
+    rt1.slots().insert(k1, TerminalSlot { live: Some(live1), ..Default::default() });
+    rt1.record_report(k1, "p-late", Some((ProgramState::Working, None)));
+    let end1 = rt1.record_report(k1, "p-late", Some((ProgramState::Done, None))).expect("turn ended");
+    assert!(end1.refusal_first, "Working task turn-end must take refusal_first path");
+    let rec1_writer = rec1.clone();
+    let writer = tokio::spawn(async move {
+        // Flush AFTER REFUSAL_LOOK (initial read sees no reply) and BEFORE RECORD_FLUSH_WAIT completes.
+        tokio::time::sleep(REFUSAL_LOOK + Duration::from_millis(80)).await;
+        std::fs::write(&rec1_writer, "person\t10000\tDo the task\nagent\t10500\tLate flushed answer\n").unwrap();
+    });
+    Arc::clone(&rt1).turn_ended_unless_refused(end1).await;
+    writer.await.unwrap();
+    assert_eq!(
+        rt1.board.ledger().task(t1).unwrap().unwrap().said.as_deref(),
+        Some("Late flushed answer"),
+        "delegated late-flush retry must capture the reply"
+    );
+    {
+        let slots = rt1.slots();
+        let live = slots[&k1].live.as_ref().unwrap();
+        assert!(live.last_seen_reply.is_some(), "reply cursor must advance after late flush");
+        assert!(!live.refusal_check, "refusal_check must clear on settlement");
+    }
+
+    // Case 2: Refused turn bypasses transcript reply reader and preserves previous cursor.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let rec2 = tmp2.path().join("refused.log");
+    std::fs::write(&rec2, "person\t10000\tDo the task\nagent\t10600\tShould be bypassed\nREFUSAL_RATE\n").unwrap();
+    let rt2 = make_runtime_with(
+        tmp2.path(),
+        Arc::new(ManualClock::at(10_500)),
+        vec![Arc::new(RecordMockHarness { record_file: rec2 })],
+    );
+    let p2 = project_with_chief(&rt2, tmp2.path(), "p");
+    let w2 = member_on(&rt2, &p2, "w2", MemberRole::Worker, "rec-mock", None, None);
+    let k2 = routed_task_on(&rt2, &p2, &w2);
+    let t2 = k2.task.unwrap();
+    rt2.board.inbox(&Caller::Member(w2.clone()), &p2).unwrap();
+    rt2.board.ledger().conversation_set(w2.id, k2.task, "rec-mock", "s2", 10_000).unwrap();
+    let mut telling2 = Telling::new(Way::Typed { enter_after_ms: 300 }, 0, 0);
+    telling2.status(0, Some(ProgramState::Idle));
+    let prev_cursor = Some((0usize, Some(EpochMs::from_raw(9_000)), 42u64));
+    let mut live2 = dummy_live_pane("p-ref", "rg-ref", telling2);
+    live2.last_seen_reply = prev_cursor;
+    rt2.slots().insert(k2, TerminalSlot { live: Some(live2), ..Default::default() });
+    rt2.record_report(k2, "p-ref", Some((ProgramState::Working, None)));
+    let end2 = rt2.record_report(k2, "p-ref", Some((ProgramState::Done, None))).expect("turn ended");
+    assert!(end2.refusal_first, "Working task turn-end must take refusal_first path");
+    Arc::clone(&rt2).turn_ended_unless_refused(end2).await;
+    assert_eq!(
+        rt2.board.ledger().task(t2).unwrap().unwrap().said,
+        None,
+        "refusal path must bypass turn_ended_from_record and normal turn_ended_saying"
+    );
+    assert_eq!(rt2.board.waiting_for(w2.id, k2.task).unwrap(), 0, "refusal must not nudge worker");
+    {
+        let slots = rt2.slots();
+        let slot = &slots[&k2];
+        assert!(slot.rate_limited, "settled rate refusal must mark slot rate_limited");
+        assert!(slot.dismissed.is_some(), "settled refusal must mark the refused run dismissed");
+        let live = slot.live.as_ref().unwrap();
+        assert_eq!(live.last_seen_reply, prev_cursor, "refusal must leave reply cursor unchanged");
+        assert!(!live.refusal_check, "refusal_check must clear on settlement");
+    }
+}

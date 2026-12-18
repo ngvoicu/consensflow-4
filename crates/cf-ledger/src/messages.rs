@@ -285,6 +285,19 @@ impl Ledger {
         )
     }
 
+    /// Count of unread messages addressed to the person in a project, without loading bodies.
+    /// Uses the exact same predicate as [`Ledger::unread_for_person`].
+    pub fn unread_for_person_count(&self, project_id: i64) -> Result<usize, LedgerError> {
+        let count: i64 = self
+            .conn()
+            .prepare_cached(
+                "SELECT COUNT(*) FROM messages
+                 WHERE project_id = ?1 AND to_member IS NULL AND read_at_ms IS NULL",
+            )?
+            .query_row([project_id], |row| row.get(0))?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
     /// IDs of questions in a project that already have an answer (`ARCH-24`),
     /// avoiding a full project message scan on every person inbox read.
     pub fn answered_question_ids_for_person(&self, project_id: i64) -> Result<Vec<i64>, LedgerError> {
@@ -402,6 +415,19 @@ impl Ledger {
             [project_id],
             message_row,
         )
+    }
+
+    /// Count of draft messages awaiting the person's approval in `project_id`, without loading
+    /// bodies. Uses the exact same predicate as [`Ledger::pending_approvals`].
+    pub fn pending_approvals_count(&self, project_id: i64) -> Result<usize, LedgerError> {
+        let count: i64 = self
+            .conn()
+            .prepare_cached(
+                "SELECT COUNT(*) FROM messages
+                 WHERE project_id = ?1 AND withheld = 3",
+            )?
+            .query_row([project_id], |row| row.get(0))?;
+        Ok(usize::try_from(count).unwrap_or(0))
     }
 
     pub fn mark_read(&self, ids: &[i64], now_ms: u64) -> Result<(), LedgerError> {

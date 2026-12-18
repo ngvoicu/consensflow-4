@@ -3357,3 +3357,164 @@ async fn a_start_that_finds_a_start_under_way_begins_a_new_round() {
     assert_eq!(e.rt.board.waiting_for(e.seat, key.task).unwrap(), waiting);
     pane.assert_runs();
 }
+
+/// `T-1907` / `T-1903`: `end_what_is_held_no_more` fetches open task IDs once per member for the
+/// first pass, keeps 8 concurrent slots intact unless closed or reassigned, honors the under-turn
+/// lock/recheck, and leaves every pane untouched on SQL error.
+#[tokio::test]
+async fn end_what_is_held_no_more_handles_eight_slots_reassignment_recheck_and_sql_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (rt, db) = file_runtime(tmp.path());
+    let p = project_with_chief(&rt, tmp.path(), "p");
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let w2 = member_on(&rt, &p, "w2", MemberRole::Worker, "mock", None, None);
+    let ledger = rt.board.ledger();
+
+    let insert_live = |key: PaneKey, tag: &str| {
+        let mut telling = Telling::new(Way::Typed { enter_after_ms: 300 }, 0, 0);
+        telling.status(0, Some(ProgramState::Idle));
+        rt.slots().insert(
+            key,
+            TerminalSlot {
+                live: Some(dummy_live_pane(&format!("p-{tag}"), &format!("rg-{tag}"), telling)),
+                ..Default::default()
+            },
+        );
+    };
+
+    // 1. 8 concurrent open task slots on w1.
+    let mut keys = Vec::new();
+    for i in 0..8 {
+        let key = routed_task_on(&rt, &p, &w1);
+        insert_live(key, &format!("w1-{i}"));
+        keys.push(key);
+    }
+    // All 8 still open -> nothing ended.
+    rt.end_what_is_held_no_more();
+    assert_eq!(keys.iter().filter(|k| rt.slots().contains_key(k)).count(), 8);
+
+    // Finish slot 3 only -> only slot 3 is ended & forgotten; 7 remain.
+    ledger.task_set_state(keys[3].task.unwrap(), cf_proto::TaskState::Finished, 20_000).unwrap();
+    rt.end_what_is_held_no_more();
+    assert!(!rt.slots().contains_key(&keys[3]));
+    for (i, key) in keys.iter().enumerate() {
+        if i != 3 {
+            assert!(rt.slots().contains_key(key), "slot {i} must remain open");
+        }
+    }
+
+    // 2. Reassignment: move slot 1's task from w1 to w2 (both have panes).
+    let moved_task = keys[1].task.unwrap();
+    let w2_key = PaneKey { member: w2.id, task: Some(moved_task) };
+    insert_live(w2_key, "w2-moved");
+    ledger.task_set_assignee(moved_task, Some(w2.id), 21_000).unwrap();
+    // While `rt.turn` is held, `turn_if_free` returns early and leaves panes untouched.
+    {
+        let _held = rt.turn.lock().unwrap();
+        rt.end_what_is_held_no_more();
+        assert!(rt.slots().contains_key(&keys[1]), "must not end while board turn is held");
+        assert!(rt.slots().contains_key(&w2_key));
+    }
+    // Once turn is free, w1's stale slot ends while w2's active slot stays alive.
+    rt.end_what_is_held_no_more();
+    assert!(!rt.slots().contains_key(&keys[1]), "reassigned task must end on old assignee");
+    assert!(rt.slots().contains_key(&w2_key), "reassigned task must remain on new assignee");
+
+    // 3. SQL error leaves every live pane completely untouched.
+    let sql = rusqlite::Connection::open(&db).unwrap();
+    sql.execute_batch("ALTER TABLE tasks RENAME TO tasks_hidden;").unwrap();
+    rt.end_what_is_held_no_more();
+    for (i, key) in keys.iter().enumerate() {
+        if i != 1 && i != 3 {
+            assert!(rt.slots().contains_key(key), "SQL error must leave w1 slot {i} untouched");
+        }
+    }
+    assert!(rt.slots().contains_key(&w2_key), "SQL error must leave w2 slot untouched");
+    sql.execute_batch("ALTER TABLE tasks_hidden RENAME TO tasks;").unwrap();
+    drop(sql);
+
+    // After DB recovers, cancelling slot 5 ends only slot 5.
+    ledger.task_set_state(keys[5].task.unwrap(), cf_proto::TaskState::Cancelled, 22_000).unwrap();
+    rt.end_what_is_held_no_more();
+    assert!(!rt.slots().contains_key(&keys[5]));
+    assert!(rt.slots().contains_key(&keys[0]));
+    assert!(rt.slots().contains_key(&w2_key));
+}
+
+/// `T-1907` / `T-1903`: `member_view` builds each terminal queue once and reuses both count and
+/// next-unread head across empty standing seats, Lead backups, withheld/stale exclusions, and
+/// multi-task worker partitions.
+#[tokio::test]
+async fn member_view_reuses_queue_across_empty_standing_lead_backup_and_partitioned_worker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let lead = member_on(&rt, &p, "lead1", MemberRole::Lead, "mock", None, None);
+    let lead_backup = rt
+        .board
+        .ledger()
+        .member_add(
+            &cf_ledger::NewMember {
+                project_id: p.id,
+                name: "lead1-backup",
+                role: MemberRole::Lead,
+                tier: None,
+                harness: "mock",
+                model: None,
+                effort: None,
+                model_name: None,
+                args: &[],
+                pass: "pass-l1b",
+                roles: &[MemberRole::Lead],
+                backup_of: Some(lead.id),
+            },
+            10_000,
+        )
+        .unwrap();
+    let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None, None);
+    let ledger = rt.board.ledger();
+
+    // Empty standing seats and Lead backup (empty `keys_of`) report unread == 0.
+    assert_eq!(rt.member_view(&chief, Viewer::Person).unwrap().unread, 0);
+    assert_eq!(rt.member_view(&lead, Viewer::Person).unwrap().unread, 0);
+    assert_eq!(rt.member_view(&lead_backup, Viewer::Person).unwrap().unread, 0);
+
+    // Closed task with stale unread message + 2 open tasks with partitioned messages + withheld draft.
+    let closed = routed_task_on(&rt, &p, &w1);
+    ledger.task_set_state(closed.task.unwrap(), cf_proto::TaskState::Finished, 11_000).unwrap();
+    let k1 = routed_task_on(&rt, &p, &w1);
+    let k2 = routed_task_on(&rt, &p, &w1);
+    let add = |task_id: Option<i64>, from: Party, kind: cf_proto::MessageKind, body: &str, ts: u64| {
+        ledger
+            .message_add(
+                &cf_ledger::NewMessage {
+                    project_id: p.id,
+                    to: Party::Member(w1.id),
+                    from,
+                    task_id,
+                    kind,
+                    body,
+                    reply_to: None,
+                    subject_member_id: None,
+                },
+                ts,
+            )
+            .unwrap()
+    };
+    let _stale_closed = add(closed.task, Party::Member(chief.id), cf_proto::MessageKind::Note, "stale closed", 12_000);
+    let _unscoped = add(None, Party::Person, cf_proto::MessageKind::Note, "unscoped for oldest", 12_001);
+    let k1_task_msg = add(k1.task, Party::Board, cf_proto::MessageKind::Task, "task k1", 12_002);
+    let k2_note = add(k2.task, Party::Member(chief.id), cf_proto::MessageKind::Note, "for k2", 12_003);
+    let k2_task_msg = add(k2.task, Party::Board, cf_proto::MessageKind::Task, "task k2", 12_004);
+    let withheld = add(k2.task, Party::Member(chief.id), cf_proto::MessageKind::Note, "withheld", 12_005);
+    ledger.message_set_withheld(withheld.id, Some(cf_proto::Withheld::Pending)).unwrap();
+
+    // k1 has its Task message + unscoped (2, Task precedes Person);
+    // k2 has its Task message + k2_note (2, Task precedes Note); total == 4.
+    let view = rt.member_view(&w1, Viewer::Person).unwrap();
+    assert_eq!(view.unread, 4);
+    assert_eq!(rt.board.unread_queue_summary(w1.id, k1.task).unwrap(), (2, Some(k1_task_msg.id)));
+    assert_eq!(rt.board.unread_queue_summary(w1.id, k2.task).unwrap(), (2, Some(k2_task_msg.id)));
+    assert_ne!(rt.next_unread(k2), Some(k2_note.id));
+}

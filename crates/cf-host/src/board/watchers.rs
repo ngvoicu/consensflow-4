@@ -786,7 +786,6 @@ impl BoardRuntime {
         let mut turn_began_ms = None;
         let mut turn_ended_row = false;
         let mut submitted_after = None;
-        let mut fresh_proven = false;
         // A turn that ended well once it had read: its member got over any errors in a row.
         let mut went_well = false;
         // A report and its durable transition are one change relative to
@@ -918,20 +917,21 @@ impl BoardRuntime {
             }
             // A turn that ended well (idle or done), once it had read: two such, and a fresh
             // conversation of a Chief's, a lead's or a Counsel's is shown to be well.
+            let mut clear_fresh_note = false;
             if was_in_turn
                 && !live.telling.in_turn()
                 && live.has_read
                 && matches!(state, Some(ProgramState::Idle | ProgramState::Done))
             {
                 live.healthy_turns = live.healthy_turns.saturating_add(1);
-                fresh_proven = key.task.is_none() && live.healthy_turns >= FRESH_PROVEN_AFTER_TURNS;
+                clear_fresh_note = key.task.is_none() && live.healthy_turns >= FRESH_PROVEN_AFTER_TURNS;
                 went_well = true;
             }
             if !live.error_check && !live.refusal_check {
                 slot.reported_run = None;
             }
-            if fresh_proven {
-                fresh_proven = slots.get_mut(&key).is_some_and(|slot| slot.fresh_proven());
+            if clear_fresh_note {
+                slot.fresh_proven();
             }
         }
         if errored.is_some() || completed.is_some() {
@@ -991,9 +991,6 @@ impl BoardRuntime {
         drop(turn);
         if let Some(rev) = desktop_rev {
             let _ = rev.wait_sync(Some(&self.rt));
-        }
-        if fresh_proven {
-            self.announce(member_id);
         }
         if went_well {
             self.error_streaks.clear(member_id);
@@ -1307,7 +1304,7 @@ impl BoardRuntime {
     /// Read a completed turn once for both standing seats and managed work.
     /// A refusal takes precedence over ordinary turn-end reminders. The
     /// observation still has to belong to this pane and this turn.
-    async fn turn_ended_unless_refused(self: Arc<Self>, end: TurnEnd) {
+    pub(super) async fn turn_ended_unless_refused(self: Arc<Self>, end: TurnEnd) {
         let (key, began, prev_reply) = (end.key, end.began, end.prev_reply);
         // Its harness writes the refusal into its record as the turn ends.
         tokio::time::sleep(REFUSAL_LOOK).await;
@@ -1324,44 +1321,14 @@ impl BoardRuntime {
             let me = Arc::clone(&self);
             refusal = tokio::task::spawn_blocking(move || me.settled_refusal_of(key, began)).await.ok().flatten();
         }
-        // When not refused, read the agent's last reply directly from its transcript
-        // (`ARCH-14`), with at most one brief retry if the harness flushes slightly after
-        // reporting turn-end.
-        let mut from_record: Option<String> = None;
-        let mut cursor = prev_reply;
-        if refusal.is_none() {
-            let me = Arc::clone(&self);
-            let (said, next_cursor) =
-                tokio::task::spawn_blocking(move || me.last_reply_from_record(key, began, prev_reply))
-                    .await
-                    .ok()
-                    .unwrap_or((None, prev_reply));
-            from_record = said;
-            cursor = next_cursor;
-            if from_record.is_none() {
-                let me = Arc::clone(&self);
-                let counts = tokio::task::spawn_blocking(move || {
-                    me.board.turn_end_counts(key.member, key.task).unwrap_or(false)
-                })
-                .await
-                .unwrap_or(false);
-                if counts {
-                    tokio::time::sleep(RECORD_FLUSH_WAIT).await;
-                    let me = Arc::clone(&self);
-                    let (said, next_cursor) =
-                        tokio::task::spawn_blocking(move || me.last_reply_from_record(key, began, prev_reply))
-                            .await
-                            .ok()
-                            .unwrap_or((None, prev_reply));
-                    from_record = said;
-                    cursor = next_cursor;
-                }
-            }
+        if let Some(refusal) = refusal {
+            let _ = tokio::task::spawn_blocking(move || {
+                self.turn_ended_as_known(end, Some(refusal), None, prev_reply);
+            })
+            .await;
+            return;
         }
-        let _ = tokio::task::spawn_blocking(move || {
-            self.turn_ended_as_known(end, refusal, from_record.as_deref(), cursor);
-        })
-        .await;
+        self.turn_ended_from_record(end).await;
     }
 
     /// Both record readers land here. The turn orders the final check and engine
@@ -1549,7 +1516,9 @@ impl BoardRuntime {
         (Some(trimmed.to_owned()), cursor)
     }
 
-    /// Off-lock turn-end reply reader for non-refusal-checked turns (`ARCH-14`).
+    /// Off-lock turn-end reply reader for non-refusal-checked turns and non-refused turns
+    /// delegated from [`Self::turn_ended_unless_refused`] (`ARCH-14`), with at most one brief
+    /// retry if the harness flushes slightly after reporting turn-end.
     async fn turn_ended_from_record(self: Arc<Self>, end: TurnEnd) {
         let (key, began, prev_reply) = (end.key, end.began, end.prev_reply);
         let me = Arc::clone(&self);

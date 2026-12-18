@@ -14,6 +14,8 @@ use crate::text;
 
 /// Maximum itemized open board items listed directly in a Switch handover (`SW-03`).
 const OPEN_WORK_MAX: usize = 12;
+/// Maximum characters for a question or task title in Switch handover summary lines.
+const HANDOVER_ITEM_MAX: usize = 200;
 /// Maximum characters for a quoted principal message or terminal excerpt in a Switch handover.
 const HANDOVER_EXCERPT_MAX: usize = 300;
 /// Maximum characters for a quoted follow-up acknowledgment.
@@ -607,7 +609,7 @@ impl Board {
                 }
                 let on = question.task_id.map(|task| format!(" on {}", task_label(task))).unwrap_or_default();
                 let who = self.party_name(question.from)?;
-                let first = compact_excerpt(&question.body, 200);
+                let first = compact_excerpt(&question.body, HANDOVER_ITEM_MAX);
                 items
                     .push(format!("@{who} asks{on}: \"{first}\" (question {}, to answer)", message_label(question.id)));
             }
@@ -620,7 +622,8 @@ impl Board {
                     Some(id) => format!("@{}'s", self.party_name(Party::Member(id))?),
                     None => "nobody yet's".to_owned(),
                 };
-                items.push(format!("{label} \"{}\": {with} result waits for your decision", task.title));
+                let title = compact_excerpt(&task.title, HANDOVER_ITEM_MAX);
+                items.push(format!("{label} \"{title}\": {with} result waits for your decision"));
             }
             // (3) Open tasks assigned to `member` (including self-assigned tasks, listed once here).
             for task in tasks.iter().filter(|task| {
@@ -631,7 +634,8 @@ impl Board {
                     )
             }) {
                 let label = task_label(task.id);
-                items.push(format!("{label} \"{}\" is yours, {}", task.title, state_word(task.state)));
+                let title = compact_excerpt(&task.title, HANDOVER_ITEM_MAX);
+                items.push(format!("{label} \"{title}\" is yours, {}", state_word(task.state)));
             }
             // (4) Open tasks delegated by `member` to someone else (deduplicates self-assigned tasks).
             for task in tasks.iter().filter(|task| {
@@ -652,7 +656,8 @@ impl Board {
                     None => "nobody yet".to_owned(),
                 };
                 let label = task_label(task.id);
-                items.push(format!("{label} \"{}\" is with {with}, {}", task.title, state_word(task.state)));
+                let title = compact_excerpt(&task.title, HANDOVER_ITEM_MAX);
+                items.push(format!("{label} \"{title}\" is with {with}, {}", state_word(task.state)));
             }
         }
         if items.len() > OPEN_WORK_MAX {

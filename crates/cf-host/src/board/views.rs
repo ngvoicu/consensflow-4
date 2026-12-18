@@ -112,14 +112,18 @@ impl BoardRuntime {
         let ledger = self.board.ledger();
         let keys = self.keys_of(member);
         // Count only active/deliverable unread messages so stale closed-task rows in pre-upgrade
-        // stores never pin a ghost `unread: 1` onto subsequent tasks (`A1`).
+        // stores never pin a ghost `unread: 1` onto subsequent tasks (`A1`). Build each terminal's
+        // ordered queue once and reuse both its count and next-unread head for every terminal view.
+        let mut key_unread = Vec::with_capacity(keys.len());
+        for key in &keys {
+            key_unread.push((*key, self.board.unread_queue_summary(key.member, key.task)?));
+        }
         let unread_count: usize = if member.role.takes_tasks() {
-            let mut total = 0usize;
-            for key in &keys {
-                total = total.saturating_add(self.board.waiting_for(key.member, key.task)?);
-            }
-            total
+            key_unread.iter().fold(0usize, |total, (_, (count, _))| total.saturating_add(*count))
+        } else if let Some((_, (count, _))) = key_unread.first() {
+            *count
         } else {
+            // Non-taking backup (e.g. a Lead's backup) has no pane keys.
             self.board.waiting_for(member.id, None)?
         };
         let runs = self.runs_on(member);
@@ -129,9 +133,9 @@ impl BoardRuntime {
         // One that ran is over, not ready for its first start, also once its pane was closed. Read
         // before the terminals are: one that starts meanwhile is then seen to run.
         let ran = self.slots().get(&first).is_some_and(|slot| slot.live.is_some() || slot.ended_pane.is_some());
-        let mut shown = Vec::with_capacity(keys.len());
-        for key in &keys {
-            shown.push((*key, self.terminal_shown(member, *key, viewer, start_waits)?));
+        let mut shown = Vec::with_capacity(key_unread.len());
+        for (key, (unread, newest)) in key_unread {
+            shown.push((key, self.terminal_shown(member, key, viewer, start_waits, unread, newest)?));
         }
         // What a terminal says in `held`: its board link's reason first, which names its screen
         // only where it has one, then its own.
@@ -345,11 +349,10 @@ impl BoardRuntime {
         key: PaneKey,
         viewer: Viewer,
         start_waits: bool,
+        unread: usize,
+        newest: Option<i64>,
     ) -> Result<Shown, BoardError> {
         let for_the_person = viewer.for_the_person();
-        let unread = self.board.waiting_for(key.member, key.task)?;
-        // What it is to be brought next: the telling is of that one.
-        let newest = self.next_unread(key);
         let has_place = self.has_place_for(member, key);
         let (named, started_on, start_error, ended_unread, stopping, spent, held_on_close) = {
             let slots = self.slots();
@@ -585,7 +588,7 @@ impl BoardRuntime {
             tasks,
             // The person's unread count is the person's alone: a member is never shown it.
             unread_for_you: match caller {
-                Caller::Person => u32::try_from(ledger.unread_for_person(project.id)?.len()).unwrap_or(u32::MAX),
+                Caller::Person => u32::try_from(ledger.unread_for_person_count(project.id)?).unwrap_or(u32::MAX),
                 Caller::Member(_) => 0,
             },
             change,

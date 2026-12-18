@@ -2745,8 +2745,8 @@ impl BoardRuntime {
     /// made up.
     fn inbox_for_you_count(&self, project_id: i64) -> Option<u32> {
         let ledger = self.board.ledger();
-        let unread = ledger.unread_for_person(project_id).ok()?.len();
-        let pending = ledger.pending_approvals(project_id).ok()?.len();
+        let unread = ledger.unread_for_person_count(project_id).ok()?;
+        let pending = ledger.pending_approvals_count(project_id).ok()?;
         Some(u32::try_from(unread.saturating_add(pending)).unwrap_or(u32::MAX))
     }
 
@@ -2988,7 +2988,11 @@ impl BoardRuntime {
 
     pub(super) fn specs_settings_view(&self, app: cf_proto::AppSpecs) -> cf_proto::SpecsSettingsView {
         let applied = app.effective();
-        cf_proto::SpecsSettingsView { app, applied, specmint: cf_harness::specmint::bundled_specmint() }
+        cf_proto::SpecsSettingsView {
+            app,
+            applied,
+            specmint: cf_proto::BundledSpecmint { version: None, variants: Vec::new() },
+        }
     }
 
     /// What a Switch handover to `member_id` names of its project's specs (`SW-03`): the active
@@ -3688,11 +3692,11 @@ impl BoardRuntime {
         if member.role.outlives_tasks() {
             return Vec::new();
         }
-        let open = self.board.ledger().open_tasks_of(member.id).unwrap_or_default();
+        let open = self.board.ledger().open_task_ids_of(member.id).unwrap_or_default();
         if open.is_empty() {
             return vec![PaneKey::own(member.id)];
         }
-        open.iter().map(|task| PaneKey { member: member.id, task: Some(task.id) }).collect()
+        open.into_iter().map(|task| PaneKey { member: member.id, task: Some(task) }).collect()
     }
 
     fn announce(&self, member_id: i64) {

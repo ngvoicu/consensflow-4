@@ -5580,3 +5580,264 @@ fn layout_45_upgrade_to_46_preserves_project_memory_sqlite_sequence_high_water_m
     assert_eq!(next2.id, 3, "next internal id must be 3 even when all prior rows were deleted");
     assert_eq!(next2.seq, 1);
 }
+
+#[test]
+fn open_task_ids_of_matches_open_tasks_of_across_states_and_members() {
+    let store = Ledger::in_memory().unwrap();
+    let p = store.project_add("p", "P", "/tmp/p", 1).unwrap();
+    let w1 = store
+        .member_add(
+            &NewMember {
+                project_id: p.id,
+                name: "w1",
+                role: MemberRole::Worker,
+                tier: Some(Tier::Standard),
+                harness: "codex",
+                model: None,
+                effort: None,
+                model_name: None,
+                args: &[],
+                pass: "pass-w1",
+                roles: &[MemberRole::Worker],
+                backup_of: None,
+            },
+            1,
+        )
+        .unwrap();
+    let w2 = store
+        .member_add(
+            &NewMember {
+                project_id: p.id,
+                name: "w2",
+                role: MemberRole::Worker,
+                tier: Some(Tier::Standard),
+                harness: "codex",
+                model: None,
+                effort: None,
+                model_name: None,
+                args: &[],
+                pass: "pass-w2",
+                roles: &[MemberRole::Worker],
+                backup_of: None,
+            },
+            2,
+        )
+        .unwrap();
+    let w3 = store
+        .member_add(
+            &NewMember {
+                project_id: p.id,
+                name: "w3",
+                role: MemberRole::Worker,
+                tier: Some(Tier::Standard),
+                harness: "codex",
+                model: None,
+                effort: None,
+                model_name: None,
+                args: &[],
+                pass: "pass-w3",
+                roles: &[MemberRole::Worker],
+                backup_of: None,
+            },
+            3,
+        )
+        .unwrap();
+
+    let all_states = [
+        TaskState::Backlog,
+        TaskState::Lined,
+        TaskState::Queued,
+        TaskState::Working,
+        TaskState::Waiting,
+        TaskState::Done,
+        TaskState::Finished,
+        TaskState::Checked,
+        TaskState::Reopened,
+        TaskState::Cancelled,
+    ];
+    let mut expected_w1 = Vec::new();
+    for (i, state) in all_states.into_iter().enumerate() {
+        let brief = format!("Brief {i}: {}", "x".repeat(512));
+        let task = store.task_add(p.id, &format!("Task {i}"), &brief, 10 + i as u64).unwrap();
+        store.task_set_assignee(task.id, Some(w1.id), 20 + i as u64).unwrap();
+        store.task_set_state(task.id, state, 30 + i as u64).unwrap();
+        if matches!(state, TaskState::Queued | TaskState::Working | TaskState::Waiting | TaskState::Done) {
+            expected_w1.push(task.id);
+        }
+    }
+    let w2_task = store.task_add(p.id, "Other member", "brief", 100).unwrap();
+    store.task_set_assignee(w2_task.id, Some(w2.id), 101).unwrap();
+    store.task_set_state(w2_task.id, TaskState::Working, 102).unwrap();
+
+    for (member_id, expected) in [(w1.id, expected_w1), (w2.id, vec![w2_task.id]), (w3.id, vec![])] {
+        let full_ids: Vec<i64> = store.open_tasks_of(member_id).unwrap().into_iter().map(|t| t.id).collect();
+        let fast_ids = store.open_task_ids_of(member_id).unwrap();
+        assert_eq!(fast_ids, expected, "member {member_id}");
+        assert_eq!(fast_ids, full_ids, "member {member_id}");
+    }
+}
+
+#[test]
+fn count_only_badge_queries_match_full_reads_across_states_and_projects() {
+    let store = Ledger::in_memory().unwrap();
+    let p1 = store.project_add("p1", "P1", "/tmp/p1", 1).unwrap();
+    let p2 = store.project_add("p2", "P2", "/tmp/p2", 2).unwrap();
+    let chief1 = store
+        .member_add(
+            &NewMember {
+                project_id: p1.id,
+                name: "chief",
+                role: MemberRole::Chief,
+                tier: None,
+                harness: "codex",
+                model: None,
+                effort: None,
+                model_name: None,
+                args: &[],
+                pass: "pass-c1",
+                roles: &[MemberRole::Chief],
+                backup_of: None,
+            },
+            3,
+        )
+        .unwrap();
+    let counsel1 = store
+        .member_add(
+            &NewMember {
+                project_id: p1.id,
+                name: "counsel1",
+                role: MemberRole::Counsel,
+                tier: None,
+                harness: "codex",
+                model: None,
+                effort: None,
+                model_name: None,
+                args: &[],
+                pass: "pass-co1",
+                roles: &[MemberRole::Counsel],
+                backup_of: None,
+            },
+            4,
+        )
+        .unwrap();
+
+    let assert_parity = |pid: i64| {
+        assert_eq!(store.unread_for_person_count(pid).unwrap(), store.unread_for_person(pid).unwrap().len());
+        assert_eq!(store.pending_approvals_count(pid).unwrap(), store.pending_approvals(pid).unwrap().len());
+    };
+    assert_parity(p1.id);
+    assert_parity(p2.id);
+
+    // Unread person message + read person message + member-addressed message.
+    let m1 = store
+        .message_add(
+            &NewMessage {
+                project_id: p1.id,
+                to: Party::Person,
+                from: Party::Member(chief1.id),
+                task_id: None,
+                kind: MessageKind::Note,
+                body: "Unread note 1",
+                reply_to: None,
+                subject_member_id: None,
+            },
+            10,
+        )
+        .unwrap();
+    let m2 = store
+        .message_add(
+            &NewMessage {
+                project_id: p1.id,
+                to: Party::Person,
+                from: Party::Member(chief1.id),
+                task_id: None,
+                kind: MessageKind::Question,
+                body: "Unread question",
+                reply_to: None,
+                subject_member_id: None,
+            },
+            11,
+        )
+        .unwrap();
+    let _to_member = store
+        .message_add(
+            &NewMessage {
+                project_id: p1.id,
+                to: Party::Member(chief1.id),
+                from: Party::Person,
+                task_id: None,
+                kind: MessageKind::Note,
+                body: "Not for person",
+                reply_to: None,
+                subject_member_id: None,
+            },
+            12,
+        )
+        .unwrap();
+    // Drafts: pending, declined, replaced, and approved.
+    let d_pending = store
+        .message_add(
+            &NewMessage {
+                project_id: p1.id,
+                to: Party::Member(chief1.id),
+                from: Party::Member(counsel1.id),
+                task_id: None,
+                kind: MessageKind::Note,
+                body: "Pending draft",
+                reply_to: None,
+                subject_member_id: None,
+            },
+            13,
+        )
+        .unwrap();
+    store.message_set_withheld(d_pending.id, Some(cf_proto::Withheld::Pending)).unwrap();
+    let d_declined = store
+        .message_add(
+            &NewMessage {
+                project_id: p1.id,
+                to: Party::Member(chief1.id),
+                from: Party::Member(counsel1.id),
+                task_id: None,
+                kind: MessageKind::Note,
+                body: "Declined draft",
+                reply_to: None,
+                subject_member_id: None,
+            },
+            14,
+        )
+        .unwrap();
+    store.message_set_withheld(d_declined.id, Some(cf_proto::Withheld::Declined)).unwrap();
+    let d_replaced = store
+        .message_add(
+            &NewMessage {
+                project_id: p1.id,
+                to: Party::Member(chief1.id),
+                from: Party::Member(counsel1.id),
+                task_id: None,
+                kind: MessageKind::Note,
+                body: "Replaced draft",
+                reply_to: None,
+                subject_member_id: None,
+            },
+            15,
+        )
+        .unwrap();
+    store.message_set_withheld(d_replaced.id, Some(cf_proto::Withheld::Replaced)).unwrap();
+
+    assert_eq!(store.unread_for_person_count(p1.id).unwrap(), 2);
+    assert_eq!(store.pending_approvals_count(p1.id).unwrap(), 1);
+    assert_parity(p1.id);
+    assert_parity(p2.id);
+
+    // Mark m1 read and approve d_pending (initial revision is 0).
+    store.mark_read(&[m1.id], 20).unwrap();
+    assert!(store.message_approve(d_pending.id, None, 0).unwrap());
+    assert_eq!(store.unread_for_person_count(p1.id).unwrap(), 1);
+    assert_eq!(store.pending_approvals_count(p1.id).unwrap(), 0);
+    assert_parity(p1.id);
+
+    // Mark m2 read -> zero everywhere.
+    store.mark_read(&[m2.id], 21).unwrap();
+    assert_eq!(store.unread_for_person_count(p1.id).unwrap(), 0);
+    assert_parity(p1.id);
+}

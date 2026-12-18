@@ -465,13 +465,20 @@ impl Board {
         Ok(waiting)
     }
 
+    /// How many messages wait in the terminal of `task` and the ID of the one brought next
+    /// (the head of the ordered queue), computed from a single queue pass.
+    pub fn unread_queue_summary(&self, member_id: i64, task: Option<i64>) -> Result<(usize, Option<i64>), BoardError> {
+        let Some(member) = self.in_terminal(member_id, task)? else {
+            return Ok((0, None));
+        };
+        let queue = self.queue_of(&member)?;
+        Ok((queue.len(), queue.first().map(|message| message.id)))
+    }
+
     /// The message a member is brought next in the terminal of `task` (the Chief's or a lead's
     /// one terminal, whatever `task` says): the head of what waits there.
     pub fn next_unread(&self, member_id: i64, task: Option<i64>) -> Result<Option<i64>, BoardError> {
-        let Some(member) = self.in_terminal(member_id, task)? else {
-            return Ok(None);
-        };
-        Ok(self.queue_of(&member)?.first().map(|message| message.id))
+        Ok(self.unread_queue_summary(member_id, task)?.1)
     }
 
     /// The newest message that waits in the terminal of `task`.

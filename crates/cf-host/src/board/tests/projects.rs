@@ -1781,3 +1781,136 @@ async fn a_start_owed_by_an_exit_before_idle_is_let_go_by_an_archive_made_as_it_
     assert!(matches!(&resumed, BoardReply::ProjectResumed { started, .. } if started == &["chief".to_owned()]));
     assert_eq!(grants(), started + 1);
 }
+
+/// `T-1907` / `T-1903`: count-only SQL badge paths preserve exact badge transitions, actual
+/// approval message display in `BoardView`, and subsequent delivery after reading/closing inbox.
+#[tokio::test]
+async fn count_only_badges_track_transitions_approval_display_and_delivery_after_read_close() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None, None);
+    let counsel = member_on(&rt, &p, "counsel1", MemberRole::Counsel, "mock", None, None);
+    let ledger = rt.board.ledger();
+    ledger.run_grant_issue("rg-chief", chief.id, None, 1, NOW + 60_000).unwrap();
+    ledger.run_grant_issue("rg-counsel", counsel.id, None, 1, NOW + 60_000).unwrap();
+    for (member_id, pane, grant) in [(chief.id, "p-chief", "rg-chief"), (counsel.id, "p-counsel", "rg-counsel")] {
+        let mut telling = Telling::new(Way::Typed { enter_after_ms: 300 }, 0, 0);
+        telling.status(0, Some(ProgramState::Idle));
+        rt.slots().insert(
+            PaneKey::own(member_id),
+            TerminalSlot { live: Some(dummy_live_pane(pane, grant, telling)), ..Default::default() },
+        );
+    }
+
+    // 0 -> empty badges, no pending approvals.
+    let initial = rt.view(&p, &Caller::Person).unwrap();
+    assert_eq!((initial.unread_for_you, initial.project.inbox_for_you, initial.pending_approvals), (0, None, None));
+    let mut rx = rt.subscribe();
+
+    // 1. Chief writes a note to person -> badge transitions 0 -> 1 (`listed: true`).
+    rt.handle(
+        Some("rg-chief"),
+        Some("p"),
+        None,
+        None,
+        BoardCall::Say { to: "you".into(), body: "First status update.".into(), task_id: None },
+    )
+    .unwrap();
+    assert_eq!(listed_of(&mut rx, "p"), [true]);
+    let after_note = rt.view(&p, &Caller::Person).unwrap();
+    assert_eq!((after_note.unread_for_you, after_note.project.inbox_for_you), (1, Some(1)));
+    assert_eq!(after_note.pending_approvals, None);
+
+    // 2. Counsel drafts a message to Chief -> badge transitions 1 -> 2 (`listed: true`),
+    //    and `BoardView.pending_approvals` displays the full approval body & metadata!
+    let draft_body = "Review the SQL badge COUNT(*) transition carefully.";
+    let BoardReply::Message { message: draft, .. } = rt
+        .handle(
+            Some("rg-counsel"),
+            Some("p"),
+            None,
+            None,
+            BoardCall::Say { to: "chief".into(), body: draft_body.into(), task_id: None },
+        )
+        .unwrap()
+    else {
+        panic!("expected pending Message reply");
+    };
+    assert_eq!(listed_of(&mut rx, "p"), [true]);
+    let with_draft = rt.view(&p, &Caller::Person).unwrap();
+    assert_eq!((with_draft.unread_for_you, with_draft.project.inbox_for_you), (1, Some(2)));
+    let pending = with_draft.pending_approvals.expect("pending approval must be displayed");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, draft.id);
+    assert_eq!(pending[0].from, "counsel1");
+    assert_eq!(pending[0].to, "chief");
+    assert_eq!(pending[0].body, draft_body);
+
+    // 3. Person approves Counsel's draft -> badge transitions 2 -> 1 (`listed: true`),
+    //    `pending_approvals` clears, and Chief receives the approved message!
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::MessageApprove { message_id: draft.id.clone(), body: None, reviewed: Some(0) },
+    )
+    .unwrap();
+    assert_eq!(listed_of(&mut rx, "p"), [true]);
+    let after_approve = rt.view(&p, &Caller::Person).unwrap();
+    assert_eq!((after_approve.unread_for_you, after_approve.project.inbox_for_you), (1, Some(1)));
+    assert_eq!(after_approve.pending_approvals, None);
+    let BoardReply::Inbox { messages: chief_inbox, .. } =
+        rt.handle(Some("rg-chief"), Some("p"), None, None, BoardCall::Inbox).unwrap()
+    else {
+        panic!("expected Chief Inbox");
+    };
+    assert_eq!(chief_inbox.len(), 1);
+    assert_eq!(chief_inbox[0].body, draft_body);
+    assert_eq!(listed_of(&mut rx, "p"), [false]);
+    // End Chief's turn so a subsequent inbox read starts a fresh turn.
+    rt.record_report(PaneKey::own(chief.id), "p-chief", Some((ProgramState::Working, None)));
+    rt.record_report(PaneKey::own(chief.id), "p-chief", Some((ProgramState::Idle, None)));
+    let _ = listed_of(&mut rx, "p");
+
+    // 4. Person reads/closes inbox -> badge transitions 1 -> None (`listed: true`).
+    let BoardReply::Inbox { messages: person_inbox, .. } =
+        rt.handle(None, Some("p"), None, None, BoardCall::Inbox).unwrap()
+    else {
+        panic!("expected Person Inbox");
+    };
+    assert_eq!(person_inbox.len(), 1);
+    assert_eq!(listed_of(&mut rx, "p"), [true]);
+    let after_read = rt.view(&p, &Caller::Person).unwrap();
+    assert_eq!((after_read.unread_for_you, after_read.project.inbox_for_you), (0, None));
+
+    // 5. Delivery after read/close: another message to person transitions None -> Some(1)
+    //    (`listed: true`), and a follow-up message to Chief is delivered cleanly.
+    rt.handle(
+        Some("rg-chief"),
+        Some("p"),
+        None,
+        None,
+        BoardCall::Say { to: "you".into(), body: "Follow-up after inbox read.".into(), task_id: None },
+    )
+    .unwrap();
+    assert_eq!(listed_of(&mut rx, "p"), [true]);
+    let after_followup = rt.view(&p, &Caller::Person).unwrap();
+    assert_eq!((after_followup.unread_for_you, after_followup.project.inbox_for_you), (1, Some(1)));
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::Say { to: "chief".into(), body: "Proceed after read.".into(), task_id: None },
+    )
+    .unwrap();
+    let BoardReply::Inbox { messages: chief_next, .. } =
+        rt.handle(Some("rg-chief"), Some("p"), None, None, BoardCall::Inbox).unwrap()
+    else {
+        panic!("expected Chief Inbox after read/close");
+    };
+    assert_eq!(chief_next.len(), 1);
+    assert_eq!(chief_next[0].body, "Proceed after read.");
+}
