@@ -6,6 +6,8 @@ use ts_rs::TS;
 use crate::capabilities::{
     BrowserAction, BrowserActionResult, BrowserDiagnosticKind, BrowserDiagnosticResult, BrowserTarget,
 };
+use crate::desktop::{DesktopOp, DesktopReply};
+use crate::lease::DesktopLeaseSnapshot;
 pub use crate::memory::{
     memory_label, parse_memory_label, MemoryAttempt, MemoryBasis, MemoryContribution, MemoryFreshness, MemoryKind,
     MemoryLimitation, MemoryOrigin, MemoryRecordView, MemorySavedAck, MemoryScope, MemorySearchHit, MemoryTopic,
@@ -15,7 +17,8 @@ use crate::osc7501::Osc7501Record;
 use crate::rules::{GlobalRulesView, RoleRules};
 use crate::specs::{
     EffectiveSpecs, NativeSpecPriority, NativeSpecStatus, NativeSpecSummary, NativeSpecView, SpecCriterionInput,
-    SpecExportBundle, SpecMilestoneView, SpecVariant, SpecsFileView, SpecsOverride, SpecsSettingsView, SpecsTreeView,
+    SpecExportBundle, SpecImportCollisionPolicy, SpecImportPreview, SpecImportResult, SpecImportSource,
+    SpecMilestoneView, SpecVariant, SpecsFileView, SpecsOverride, SpecsSettingsView, SpecsTreeView,
 };
 
 /// The name a message carries when it comes from, or goes to, the person.
@@ -1765,6 +1768,17 @@ pub enum BoardCall {
         #[ts(optional)]
         url: Option<String>,
     },
+    /// Runs one semantic desktop operation through the single host-managed CF4 Desktop interface
+    /// (`BCU-09`). Ephemeral live host action (`is_read_only == false`, `is_durable_mutation == false`).
+    DesktopRun {
+        op: DesktopOp,
+    },
+    /// Reads the host's live Desktop Lease status snapshot for an authorized agent (`BCU-09`).
+    /// Read-only.
+    DesktopStatus,
+    /// Releases this agent's active Desktop Lease cleanly (`BCU-09`).
+    /// Ephemeral controller call (`is_read_only == false`, `is_durable_mutation == false`).
+    DesktopDone,
     /// Lists host-stored Native Specs for this project (`[NS-01]`). Read-only.
     NativeSpecList {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1782,6 +1796,25 @@ pub enum BoardCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         slug: Option<String>,
+    },
+    /// Previews and validates importing Native Specs from an untouched legacy `.specs/` folder or
+    /// a portable Markdown export bundle (`[NS-05]`). Read-only.
+    NativeSpecImportPreview {
+        source: SpecImportSource,
+        #[serde(default)]
+        collision: SpecImportCollisionPolicy,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<String>>", optional)]
+        slugs: Vec<String>,
+    },
+    /// Applies a validated Native Specs import into this project (`[NS-05]`). Durable mutation.
+    NativeSpecImportApply {
+        source: SpecImportSource,
+        #[serde(default)]
+        collision: SpecImportCollisionPolicy,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<String>>", optional)]
+        slugs: Vec<String>,
     },
     /// Creates one host-stored Native Spec (`[NS-01]`). Durable mutation.
     NativeSpecCreate {
@@ -1914,19 +1947,22 @@ impl BoardCall {
             | Self::NativeSpecLinkTask { .. }
             | Self::NativeSpecUnlinkTask { .. }
             | Self::NativeSpecLinkMemory { .. }
-            | Self::NativeSpecUnlinkMemory { .. } => true,
+            | Self::NativeSpecUnlinkMemory { .. }
+            | Self::NativeSpecImportApply { .. } => true,
             // Change the board, yet keep no receipt: each leaves the board as it finds it when
             // sent again (a stopped member stays stopped, a started one started, a flushed team
             // notice has nothing left to send, and an already-executed pending switch is gone),
             // and their replies say how the member's terminals stand now, which a replayed receipt
-            // would say stale. Browser tool calls are live ephemeral host actions, never board
-            // receipts.
+            // would say stale. Browser and desktop tool calls are live ephemeral host actions,
+            // never board receipts.
             Self::MemberSwitchNow { .. }
             | Self::MemberStop { .. }
             | Self::MemberStart { .. }
             | Self::TeamNotify
             | Self::BrowserRun { .. }
-            | Self::BrowserDiagnose { .. } => false,
+            | Self::BrowserDiagnose { .. }
+            | Self::DesktopRun { .. }
+            | Self::DesktopDone => false,
             // Only look.
             Self::ProjectLookup { .. }
             | Self::ProjectList
@@ -1946,9 +1982,11 @@ impl BoardCall {
             | Self::GlobalRulesGet
             | Self::Screen { .. }
             | Self::MemorySearch { .. }
+            | Self::DesktopStatus
             | Self::NativeSpecList { .. }
             | Self::NativeSpecGet { .. }
-            | Self::NativeSpecExport { .. } => false,
+            | Self::NativeSpecExport { .. }
+            | Self::NativeSpecImportPreview { .. } => false,
         }
     }
 
@@ -1976,9 +2014,11 @@ impl BoardCall {
             | Self::GlobalRulesGet
             | Self::Screen { .. }
             | Self::MemorySearch { .. }
+            | Self::DesktopStatus
             | Self::NativeSpecList { .. }
             | Self::NativeSpecGet { .. }
-            | Self::NativeSpecExport { .. } => true,
+            | Self::NativeSpecExport { .. }
+            | Self::NativeSpecImportPreview { .. } => true,
             Self::ProjectStart { .. }
             | Self::ProjectClose
             | Self::ProjectResume
@@ -2024,6 +2064,9 @@ impl BoardCall {
             | Self::MemoryWithdraw { .. }
             | Self::BrowserRun { .. }
             | Self::BrowserDiagnose { .. }
+            | Self::DesktopRun { .. }
+            | Self::DesktopDone
+            | Self::NativeSpecImportApply { .. }
             | Self::NativeSpecCreate { .. }
             | Self::NativeSpecUpdate { .. }
             | Self::NativeSpecSetStatus { .. }
@@ -2342,6 +2385,18 @@ pub enum BoardReply {
     BrowserDiagnostic {
         result: BrowserDiagnosticResult,
     },
+    /// Reply from `BoardCall::DesktopRun` (`BCU-09`).
+    DesktopRun {
+        result: DesktopReply,
+    },
+    /// Reply from `BoardCall::DesktopStatus` (`BCU-09`).
+    DesktopStatus {
+        snapshot: DesktopLeaseSnapshot,
+    },
+    /// Reply from `BoardCall::DesktopDone` (`BCU-09`).
+    DesktopDone {
+        snapshot: DesktopLeaseSnapshot,
+    },
     /// Reply from `BoardCall::NativeSpecList` (`[NS-01]`).
     NativeSpecs {
         specs: Vec<NativeSpecSummary>,
@@ -2353,6 +2408,14 @@ pub enum BoardReply {
     /// Reply from `BoardCall::NativeSpecExport` (`[NS-04]`).
     NativeSpecExport {
         bundle: SpecExportBundle,
+    },
+    /// Reply from `BoardCall::NativeSpecImportPreview` (`[NS-05]`).
+    NativeSpecImportPreview {
+        preview: SpecImportPreview,
+    },
+    /// Reply from `BoardCall::NativeSpecImportApply` (`[NS-05]`).
+    NativeSpecImportApply {
+        result: SpecImportResult,
     },
 }
 
@@ -2607,9 +2670,22 @@ mod tests {
                 kind: BrowserDiagnosticKind::LighthousePerformanceSeo,
                 url: None,
             },
+            BoardCall::DesktopRun { op: DesktopOp::ListApps },
+            BoardCall::DesktopStatus,
+            BoardCall::DesktopDone,
             BoardCall::NativeSpecList { status: None },
             BoardCall::NativeSpecGet { slug: s() },
             BoardCall::NativeSpecExport { slug: None },
+            BoardCall::NativeSpecImportPreview {
+                source: SpecImportSource::LegacyFolder { folder: None },
+                collision: SpecImportCollisionPolicy::SkipExisting,
+                slugs: Vec::new(),
+            },
+            BoardCall::NativeSpecImportApply {
+                source: SpecImportSource::LegacyFolder { folder: None },
+                collision: SpecImportCollisionPolicy::SkipExisting,
+                slugs: Vec::new(),
+            },
             BoardCall::NativeSpecCreate {
                 slug: s(),
                 title: s(),
@@ -2768,9 +2844,18 @@ mod tests {
             calls.iter().filter(|call| !call.is_read_only() && !call.is_durable_mutation()).map(wire_tag).collect();
         assert_eq!(
             neither,
-            ["memberSwitchNow", "memberStop", "memberStart", "teamNotify", "browserRun", "browserDiagnose"]
+            [
+                "memberSwitchNow",
+                "memberStop",
+                "memberStart",
+                "teamNotify",
+                "browserRun",
+                "browserDiagnose",
+                "desktopRun",
+                "desktopDone",
+            ]
         );
-        assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 21);
+        assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 23);
     }
 
     #[test]
@@ -3830,5 +3915,103 @@ mod tests {
         let task_ts = TaskView::decl(&config);
         assert!(task_ts.contains("checks?: Array<string>"), "{task_ts}");
         assert!(task_ts.contains("blind?: boolean"), "{task_ts}");
+    }
+
+    #[test]
+    fn alpha36_desktop_and_spec_import_board_calls_round_trip() {
+        use serde_json::{from_value, to_value};
+        use ts_rs::TS;
+
+        use crate::desktop::{DesktopActionDisposition, DesktopOp, DesktopReply, DesktopTextMode};
+        use crate::lease::DesktopLeaseSnapshot;
+        use crate::specs::{
+            SpecExportFile, SpecImportCollisionPolicy, SpecImportPreview, SpecImportResult, SpecImportSource,
+        };
+
+        let run = BoardCall::DesktopRun {
+            op: DesktopOp::SetText {
+                element_handle: "el-7".into(),
+                text: "hello".into(),
+                mode: DesktopTextMode::Replace,
+            },
+        };
+        assert!(!run.is_read_only() && !run.is_durable_mutation());
+        assert_eq!(from_value::<BoardCall>(to_value(&run).unwrap()).unwrap(), run);
+
+        let status = BoardCall::DesktopStatus;
+        assert!(status.is_read_only() && !status.is_durable_mutation());
+        assert_eq!(from_value::<BoardCall>(to_value(&status).unwrap()).unwrap(), status);
+
+        let done = BoardCall::DesktopDone;
+        assert!(!done.is_read_only() && !done.is_durable_mutation());
+        assert_eq!(from_value::<BoardCall>(to_value(&done).unwrap()).unwrap(), done);
+
+        let preview_call = BoardCall::NativeSpecImportPreview {
+            source: SpecImportSource::LegacyFolder { folder: None },
+            collision: SpecImportCollisionPolicy::SkipExisting,
+            slugs: vec!["auth".into()],
+        };
+        assert!(preview_call.is_read_only() && !preview_call.is_durable_mutation());
+        assert_eq!(from_value::<BoardCall>(to_value(&preview_call).unwrap()).unwrap(), preview_call);
+
+        let apply_call = BoardCall::NativeSpecImportApply {
+            source: SpecImportSource::PortableBundle {
+                files: vec![SpecExportFile { path: "auth/SPEC.md".into(), content: "# Auth".into() }],
+            },
+            collision: SpecImportCollisionPolicy::OverwriteExisting,
+            slugs: Vec::new(),
+        };
+        assert!(!apply_call.is_read_only() && apply_call.is_durable_mutation());
+        assert_eq!(from_value::<BoardCall>(to_value(&apply_call).unwrap()).unwrap(), apply_call);
+
+        let replies = [
+            BoardReply::DesktopRun {
+                result: DesktopReply {
+                    ok: true,
+                    target_label: "Desktop · mac".into(),
+                    disposition: DesktopActionDisposition::DeliveredVerified,
+                    apps: Vec::new(),
+                    windows: Vec::new(),
+                    root: None,
+                    truncated: false,
+                    incomplete_reason: None,
+                    message: "ok".into(),
+                    error_code: None,
+                },
+            },
+            BoardReply::DesktopStatus { snapshot: DesktopLeaseSnapshot::default() },
+            BoardReply::DesktopDone { snapshot: DesktopLeaseSnapshot::default() },
+            BoardReply::NativeSpecImportPreview {
+                preview: SpecImportPreview {
+                    source_label: ".specs".into(),
+                    specs: Vec::new(),
+                    unsupported_files: Vec::new(),
+                    warnings: Vec::new(),
+                    skipped_private_history: true,
+                    total_files_scanned: 0,
+                    valid: true,
+                },
+            },
+            BoardReply::NativeSpecImportApply {
+                result: SpecImportResult {
+                    imported_slugs: vec!["auth".into()],
+                    skipped_slugs: Vec::new(),
+                    overwritten_slugs: Vec::new(),
+                    warnings: Vec::new(),
+                    unsupported_files: Vec::new(),
+                },
+            },
+        ];
+        for reply in replies {
+            let val = to_value(&reply).unwrap();
+            assert_eq!(from_value::<BoardReply>(val).unwrap(), reply);
+        }
+
+        let config = ts_rs::Config::new();
+        let call_ts = BoardCall::decl(&config);
+        for variant in ["desktopRun", "desktopStatus", "desktopDone", "nativeSpecImportPreview", "nativeSpecImportApply"]
+        {
+            assert!(call_ts.contains(&format!("\"call\": \"{variant}\"")), "missing {variant} in {call_ts}");
+        }
     }
 }

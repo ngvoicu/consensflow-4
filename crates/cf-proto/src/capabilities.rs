@@ -200,6 +200,9 @@ pub struct HostCapabilitiesView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub browser_runtime: Option<BrowserRuntimeStatusView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub computer_runtime: Option<crate::desktop::DesktopReadinessView>,
 }
 
 /// Lifecycle state of the host's CF4-managed persistent authenticated browser session.

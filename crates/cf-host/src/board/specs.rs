@@ -33,6 +33,18 @@ impl BoardRuntime {
                     board.ledger().read_snapshot(|| board.native_spec_export(caller, project, slug.as_deref()))?;
                 Ok(BoardReply::NativeSpecExport { bundle })
             }
+            BoardCall::NativeSpecImportPreview { .. } | BoardCall::NativeSpecImportApply { .. } => {
+                match caller {
+                    Caller::Person => {}
+                    Caller::Member(member) if member.role.coordinates() => {}
+                    Caller::Member(_) => {
+                        return Err(BoardError::NotAllowed(
+                            "only the owner, Chief, or a Lead may preview or apply native spec imports".to_owned(),
+                        ));
+                    }
+                }
+                Err(BoardError::Refused("native spec import not implemented yet".to_owned()))
+            }
             BoardCall::NativeSpecCreate { slug, title, priority, objective, body_md, milestones, criteria } => {
                 let spec = board.native_spec_create(
                     caller,

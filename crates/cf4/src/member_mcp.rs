@@ -436,7 +436,15 @@ pub(crate) fn serve_within(env: &Env, input: &mut dyn BufRead, out: &mut dyn Wri
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().ok();
     let mut member =
         Member { env, context, bounds, runtime, line: None, bound: Rc::new(Cell::new(None)), stage: Stage::Waiting };
-    mcp::serve_board_with(input, out, role, mcp::SessionKeys::of(env), crate::browser_use_from_env(env), &mut member)
+    mcp::serve_board_with_capabilities(
+        input,
+        out,
+        role,
+        mcp::SessionKeys::of(env),
+        crate::browser_use_from_env(env),
+        crate::computer_use_from_env(env),
+        &mut member,
+    )
 }
 
 // Unix sockets: a made-up host on one, as a terminal's launch names its host.
@@ -505,11 +513,14 @@ mod tests {
         serving: Option<JoinHandle<Vec<(usize, HostRequest)>>>,
     }
 
-    /// A folder of a test's own, under the workspace's `target/test-scratch/`.
-    fn scratch() -> tempfile::TempDir {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch");
-        std::fs::create_dir_all(&root).unwrap();
-        tempfile::tempdir_in(cf_base::paths::canonical(root).unwrap()).unwrap()
+    /// A folder of a test's own, under the workspace's `target/test-scratch/`, paired with its
+    /// short relative path so Unix sockets stay well under `SUN_LEN` even inside deep worktrees.
+    fn scratch() -> (tempfile::TempDir, PathBuf) {
+        let root = Path::new("../../target/test-scratch");
+        std::fs::create_dir_all(root).unwrap();
+        let dir = tempfile::tempdir_in(root).unwrap();
+        let rel = root.join(dir.path().file_name().unwrap());
+        (dir, rel)
     }
 
     fn answer(answer: Answer) -> Option<HostResponse> {
@@ -525,8 +536,8 @@ mod tests {
 
     impl FakeHost {
         fn new(conns: Vec<Conn>) -> Self {
-            let folder = scratch();
-            let socket = folder.path().join("host.sock");
+            let (folder, rel) = scratch();
+            let socket = rel.join("host.sock");
             let listener = UnixListener::bind(&socket).unwrap();
             let serving = std::thread::spawn(move || {
                 let mut heard = Vec::new();
@@ -1162,8 +1173,8 @@ mod tests {
         assert_eq!(after_hello(&host.heard()), (1, vec![]));
 
         // No host on the socket.
-        let gone = scratch();
-        let socket = Some(gone.path().join("none.sock").into_os_string());
+        let (_gone, gone_rel) = scratch();
+        let socket = Some(gone_rel.join("none.sock").into_os_string());
         let host = FakeHost::new(vec![]);
         let (_, answers, _) = member_mcp(&launch(&host, &[("CF4_SOCKET", socket)]), &lines);
         assert_eq!(failed(&answers, 2).0, CatalogError::HOST_UNAVAILABLE);

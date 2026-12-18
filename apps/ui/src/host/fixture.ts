@@ -4,6 +4,7 @@
 
 import type { BoardView } from "../bindings/BoardView";
 import type { BrowserRuntimeStatusView } from "../bindings/BrowserRuntimeStatusView";
+import type { DesktopLeaseSnapshot } from "../bindings/DesktopLeaseSnapshot";
 import type { GlobalRulesView } from "../bindings/GlobalRulesView";
 import type { HostCapabilitiesView } from "../bindings/HostCapabilitiesView";
 import type { HostEvent } from "../bindings/HostEvent";
@@ -170,7 +171,15 @@ class FixtureLink implements Link {
       hostname: "demo",
       homeDir: "/Users/demo",
       pathSep: "/",
-      capabilities: ["project-archive", "global-rules", "host-capabilities", "browser-use", "native-specs"],
+      capabilities: [
+        "project-archive",
+        "global-rules",
+        "host-capabilities",
+        "browser-use",
+        "computer-use",
+        "native-specs",
+        "native-specs-import",
+      ],
     },
   };
   private nextMessageSeq = LOG.length;
@@ -181,6 +190,18 @@ class FixtureLink implements Link {
   /** ConsensFlow's browser runtime is not on the made-up host until it is asked for. */
   private runtimeInstalled = false;
   private verifiedAtMs: number | undefined;
+  private desktopLease: DesktopLeaseSnapshot = {
+    hostId: "made-up",
+    bootId: "made-up",
+    controllerEpoch: 0,
+    stateRevision: 0,
+    state: "idle",
+    armed: false,
+    stopLatched: false,
+    cleanupPending: false,
+    holder: null,
+    queue: [],
+  };
 
   /** The made-up host's capabilities as they now are: its choices, and whether its browser runtime is installed. */
   private capabilitiesView(): HostCapabilitiesView {
@@ -347,6 +368,24 @@ class FixtureLink implements Link {
                 bundle: { projectSlug: request.project ?? "pantry", exportedAtMs: Date.now(), specCount: 0, files: [] },
               },
             };
+          case "nativeSpecImportPreview":
+            return {
+              kind: "board",
+              reply: {
+                reply: "nativeSpecImportPreview",
+                preview: {
+                  sourceLabel: request.call.source.kind === "legacyFolder" ? (request.call.source.folder ?? ".specs") : "bundle",
+                  specs: [],
+                  unsupportedFiles: [],
+                  warnings: [],
+                  skippedPrivateHistory: true,
+                  totalFilesScanned: 0,
+                  valid: true,
+                },
+              },
+            };
+          case "nativeSpecImportApply":
+            return { kind: "error", code: "made-up", message: "this is a preview with made-up data: nothing is changed" };
           default:
             return { kind: "error", code: "made-up", message: "this is a preview with made-up data: nothing is changed" };
         }
@@ -387,6 +426,32 @@ class FixtureLink implements Link {
         return { kind: "error", code: "browser-unavailable", message: "preview mode has no live browser viewer" };
       case "browserViewerInput":
         return { kind: "browserViewerAck" };
+      case "desktopLeaseStatus":
+        return { kind: "desktopLeaseStatus", snapshot: this.desktopLease };
+      case "desktopSuperviseArm":
+        this.desktopLease = {
+          ...this.desktopLease,
+          controllerEpoch: this.desktopLease.controllerEpoch + 1,
+          stateRevision: this.desktopLease.stateRevision + 1,
+          state: "idle",
+          armed: true,
+          stopLatched: false,
+        };
+        return { kind: "desktopLeaseStatus", snapshot: this.desktopLease };
+      case "desktopSuperviseRenew":
+        return { kind: "desktopLeaseStatus", snapshot: this.desktopLease };
+      case "desktopLeaseForceStop":
+        this.desktopLease = {
+          ...this.desktopLease,
+          controllerEpoch: this.desktopLease.controllerEpoch + 1,
+          stateRevision: this.desktopLease.stateRevision + 1,
+          state: "stoppedLatched",
+          armed: false,
+          stopLatched: true,
+          holder: null,
+          queue: [],
+        };
+        return { kind: "desktopStopAck", received: true, completed: true, snapshot: this.desktopLease };
       case "browserViewerStop":
         return { kind: "browserViewerStopped" };
       default:

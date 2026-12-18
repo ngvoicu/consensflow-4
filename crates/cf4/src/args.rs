@@ -3,11 +3,12 @@
 use std::path::{Path, PathBuf};
 
 use cf_proto::{
-    BoardCall, BoardTaskFilter, BrowserAction, BrowserTarget, MemberRole, MemoryAttempt, MemoryBasis,
-    MemoryContribution, MemoryKind, MemoryLimitation, MemoryTopic, MemoryVerdict, NativeSpecStatus, TaskOutcome, Tier,
+    BoardCall, BoardTaskFilter, BrowserAction, BrowserTarget, DesktopOp, MemberRole, MemoryAttempt, MemoryBasis,
+    MemoryContribution, MemoryKind, MemoryLimitation, MemoryTopic, MemoryVerdict, NativeSpecStatus,
+    SpecImportCollisionPolicy, SpecImportSource, TaskOutcome, Tier,
 };
 
-use crate::{browser_cmd, specs_cmd};
+use crate::{browser_cmd, desktop_cmd, specs_cmd};
 
 pub const USAGE: &str = "\
 cf4: the ConsensFlow board from the command line
@@ -79,6 +80,16 @@ For an agent on the team
                                       control the host-managed ConsensFlow browser or run allowlisted
                                       diagnostics (when Browser Use is set to ConsensFlow; not Counsel;
                                       default target is isolated)
+  cf4 desktop list-apps
+  cf4 desktop list-windows [--app <name>]
+  cf4 desktop inspect-window <window-handle> [--max-depth <n>] [--max-nodes <n>]
+  cf4 desktop invoke-control <element-handle>
+  cf4 desktop set-text <element-handle> (<text>|--text <text>|-) [--mode replace|insert]
+  cf4 desktop scroll <element-handle> <up|down|left|right> [--amount <n>]
+  cf4 desktop status | done
+                                      control this host's interactive desktop session under the host
+                                      desktop lease (when Computer Use is set to ConsensFlow; not Counsel
+                                      or blind; never accepts --machine, CF4_MACHINE, or --socket)
 
 For a lead
   cf4 task finish [T-n] [--outcome success|partial|blocked]
@@ -189,6 +200,11 @@ For the Chief, a lead, and for you
                                       written under <dir> once every path in it is checked;
                                       never over a file or through a link already there, so
                                       export again into a fresh folder
+  cf4 spec import --preview [--from <dir|zip> | --folder <path>] [--collision skip|overwrite] [--slug <slug> ...]
+  cf4 spec import --apply   [--from <dir|zip> | --folder <path>] [--collision skip|overwrite] [--slug <slug> ...]
+                                      preview and validate, or apply, importing specs from an untouched
+                                      legacy .specs folder or a portable Markdown export (skips existing
+                                      by default; never imports private Board or Memory history)
 
 For the Chief, and for you
   cf4 task check <T-n> [--outcome success|partial|blocked]
@@ -418,6 +434,15 @@ pub enum Command {
         slug: Option<String>,
         dir: PathBuf,
     },
+    /// `cf4 spec import (--preview|--apply) --from <dir|zip>`: reads the portable bundle from disk
+    /// (relative to `cwd`) without modifying source files, then sends `NativeSpecImportPreview` or
+    /// `NativeSpecImportApply`.
+    SpecImport {
+        apply: bool,
+        from: PathBuf,
+        collision: SpecImportCollisionPolicy,
+        slugs: Vec<String>,
+    },
     Call(BoardCall),
 }
 
@@ -554,6 +579,7 @@ const SPEC_COMMANDS: &[&str] = &[
     "spec link-memory",
     "spec unlink-memory",
     "spec export",
+    "spec import",
 ];
 
 /// What `cf4 spec <command>` takes. Named back as written only when it is one of
@@ -584,6 +610,28 @@ fn spec_shape(verb: &[&str]) -> Shape {
         },
         "spec accept" => Shape { switches: &["--undo", "--unaccept"], ..Shape::default() },
         "spec export" => Shape { values: &["--out"], ..Shape::default() },
+        "spec import" => Shape {
+            values: &["--from", "--folder", "--collision", "--slug"],
+            repeatable: &["--slug"],
+            switches: &["--preview", "--apply"],
+            ..Shape::default()
+        },
+        _ => Shape::default(),
+    };
+    Shape { said_as: Some(said_as), ..shape }
+}
+
+/// What `cf4 desktop <command>` takes. Named back as written only when it is one of
+/// [`desktop_cmd::DESKTOP_COMMANDS`]; as `desktop` otherwise, so no input word is echoed.
+fn desktop_shape(verb: &[&str]) -> Shape {
+    let written = verb.join(" ");
+    let said_as =
+        desktop_cmd::DESKTOP_COMMANDS.iter().copied().find(|command| *command == written).unwrap_or("desktop");
+    let shape = match said_as {
+        "desktop list-windows" => Shape { values: &["--app"], ..Shape::default() },
+        "desktop inspect-window" => Shape { values: &["--max-depth", "--max-nodes"], ..Shape::default() },
+        "desktop set-text" => Shape { values: &["--text", "--mode"], ..Shape::default() },
+        "desktop scroll" => Shape { values: &["--amount"], ..Shape::default() },
         _ => Shape::default(),
     };
     Shape { said_as: Some(said_as), ..shape }
@@ -720,6 +768,7 @@ fn shape_of(verb: &[&str]) -> Shape {
         }
         ["spec", ..] => spec_shape(verb),
         ["browser", ..] => browser_shape(verb),
+        ["desktop", ..] => desktop_shape(verb),
         ["project", "specs"] => {
             Shape { values: &["--folder", "--variant"], switches: &["--on", "--off", "--follow"], ..Shape::default() }
         }
@@ -1116,6 +1165,12 @@ fn spec_commands() -> String {
 /// What `cf4 browser` takes after its name.
 fn browser_commands() -> String {
     let commands = browser_cmd::BROWSER_COMMANDS.iter().map(|command| command.trim_start_matches("browser "));
+    commands.collect::<Vec<_>>().join(", ")
+}
+
+/// What `cf4 desktop` takes after its name.
+fn desktop_commands() -> String {
+    let commands = desktop_cmd::DESKTOP_COMMANDS.iter().map(|command| command.trim_start_matches("desktop "));
     commands.collect::<Vec<_>>().join(", ")
 }
 
@@ -2065,6 +2120,40 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 None => Command::Call(BoardCall::NativeSpecExport { slug }),
             }
         }
+        ["spec", "import"] => {
+            no_more_of_a_spec(&all, 2, &written)?;
+            let preview = line.switch("--preview");
+            let apply = line.switch("--apply");
+            if preview == apply {
+                return Err("cf4 spec import requires exactly one of --preview or --apply".to_owned());
+            }
+            let from = line.option("--from");
+            let folder = line.option("--folder").map(|raw| specs_cmd::legacy_folder_of(&raw)).transpose()?;
+            if from.is_some() && folder.is_some() {
+                return Err("pass either --from <dir|zip> or --folder <path>, not both".to_owned());
+            }
+            let collision =
+                line.option("--collision").map(|raw| specs_cmd::collision_of(&raw)).transpose()?.unwrap_or_default();
+            let mut slugs = Vec::new();
+            for raw in line.every("--slug") {
+                let slug = specs_cmd::slug_of(&raw)?;
+                if !slugs.contains(&slug) {
+                    slugs.push(slug);
+                }
+            }
+            match from {
+                Some(path) if path.trim().is_empty() => return Err("--from needs a folder or .zip path".to_owned()),
+                Some(path) => Command::SpecImport { apply, from: PathBuf::from(path), collision, slugs },
+                None => {
+                    let source = SpecImportSource::LegacyFolder { folder };
+                    if apply {
+                        Command::Call(BoardCall::NativeSpecImportApply { source, collision, slugs })
+                    } else {
+                        Command::Call(BoardCall::NativeSpecImportPreview { source, collision, slugs })
+                    }
+                }
+            }
+        }
         ["spec", _] => return Err(format!("cf4 spec has no such command. It takes one of: {}", spec_commands())),
         ["browser"] => return Err(format!("cf4 browser takes one of: {}", browser_commands())),
         ["browser", "open"] => {
@@ -2169,6 +2258,75 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         }
         ["browser", _] => {
             return Err(format!("cf4 browser has no such command. It takes one of: {}", browser_commands()))
+        }
+        ["desktop"] => return Err(format!("cf4 desktop takes one of: {}", desktop_commands())),
+        ["desktop", "list-apps"] => {
+            no_more_of_a_spec(&all, 2, &written)?;
+            Command::Call(BoardCall::DesktopRun { op: DesktopOp::ListApps })
+        }
+        ["desktop", "list-windows"] => {
+            no_more_of_a_spec(&all, 2, &written)?;
+            let app = line.option("--app").map(|w| desktop_cmd::app_of(&w)).transpose()?;
+            Command::Call(BoardCall::DesktopRun { op: DesktopOp::ListWindows { app } })
+        }
+        ["desktop", "inspect-window"] => {
+            no_more_of_a_spec(&all, 3, &written)?;
+            let window_handle = desktop_cmd::handle_of(one(&all, 2, "the window handle")?, "a window handle")?;
+            let max_depth = line.option("--max-depth").map(|w| desktop_cmd::max_depth_of(&w)).transpose()?;
+            let max_nodes = line.option("--max-nodes").map(|w| desktop_cmd::max_nodes_of(&w)).transpose()?;
+            Command::Call(BoardCall::DesktopRun {
+                op: DesktopOp::InspectWindow { window_handle, max_depth, max_nodes },
+            })
+        }
+        ["desktop", "invoke-control"] => {
+            no_more_of_a_spec(&all, 3, &written)?;
+            let element_handle = desktop_cmd::handle_of(one(&all, 2, "the element handle")?, "an element handle")?;
+            Command::Call(BoardCall::DesktopRun { op: DesktopOp::InvokeControl { element_handle } })
+        }
+        ["desktop", "set-text"] => {
+            let mode = line.option("--mode").map(|w| desktop_cmd::text_mode_of(&w)).transpose()?.unwrap_or_default();
+            let text_opt = line.option("--text");
+            let element_handle = desktop_cmd::handle_of(one(&all, 2, "the element handle")?, "an element handle")?;
+            let text = if let Some(val) = text_opt {
+                if all.len() > 3 {
+                    return Err("pass the text positionally or with --text, not both".to_owned());
+                }
+                if val == "-" {
+                    text_source = Some(TextSource::Stdin);
+                    String::new()
+                } else {
+                    desktop_cmd::text_of(&val)?
+                }
+            } else {
+                no_more_of_a_spec(&all, 4, &written)?;
+                if words.len() == 4 && after.is_empty() && words[3] == "-" {
+                    text_source = Some(TextSource::Stdin);
+                    String::new()
+                } else if let Some(val) = all.get(3) {
+                    desktop_cmd::text_of(val)?
+                } else {
+                    return Err("the text to set is missing".to_owned());
+                }
+            };
+            Command::Call(BoardCall::DesktopRun { op: DesktopOp::SetText { element_handle, text, mode } })
+        }
+        ["desktop", "scroll"] => {
+            no_more_of_a_spec(&all, 4, &written)?;
+            let element_handle = desktop_cmd::handle_of(one(&all, 2, "the element handle")?, "an element handle")?;
+            let direction = desktop_cmd::direction_of(one(&all, 3, "the scroll direction (up, down, left, or right)")?)?;
+            let amount = line.option("--amount").map(|w| desktop_cmd::scroll_amount_of(&w)).transpose()?;
+            Command::Call(BoardCall::DesktopRun { op: DesktopOp::Scroll { element_handle, direction, amount } })
+        }
+        ["desktop", "status"] => {
+            no_more_of_a_spec(&all, 2, &written)?;
+            Command::Call(BoardCall::DesktopStatus)
+        }
+        ["desktop", "done"] => {
+            no_more_of_a_spec(&all, 2, &written)?;
+            Command::Call(BoardCall::DesktopDone)
+        }
+        ["desktop", _] => {
+            return Err(format!("cf4 desktop has no such command. It takes one of: {}", desktop_commands()))
         }
         other => return Err(format!("cf4 has no command {:?}", other.join(" "))),
     };

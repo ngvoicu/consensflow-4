@@ -3,6 +3,7 @@ pub mod bootstrap;
 pub mod browser;
 pub mod capabilities;
 pub mod client;
+pub mod desktop;
 pub mod desktop_feed;
 pub mod found;
 pub mod fs;

@@ -1,5 +1,6 @@
 pub mod board;
 pub mod capabilities;
+pub mod desktop;
 pub mod host;
 pub mod lease;
 pub mod memory;
@@ -22,12 +23,17 @@ pub use capabilities::{
     HarnessCapabilityState, HarnessEffectiveIntegration, HostCapabilitiesSettings, HostCapabilitiesView,
     PersistentBrowserKind,
 };
+pub use desktop::{
+    DesktopActionDisposition, DesktopAppView, DesktopErrorCode, DesktopNodeView, DesktopOp, DesktopReadinessView,
+    DesktopReply, DesktopScrollDirection, DesktopTextMode, DesktopWindowView,
+};
 pub use host::{
     negotiate_protocol, FsEntry, FsRoot, HostErrorCode, HostEvent, HostRequest, HostResponse, PaneSummary, SessionMode,
-    UpdateBlocker, BROWSER_USE_CAPABILITY, HOST_CAPABILITIES_CAPABILITY, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
-    NATIVE_SPECS_CAPABILITY, PROJECT_MEMORY_CAPABILITY, PROTOCOL_VERSION, REPLAY_CHUNK_BYTES, TASK_CHECKS_CAPABILITY,
+    UpdateBlocker, BROWSER_USE_CAPABILITY, COMPUTER_USE_CAPABILITY, HOST_CAPABILITIES_CAPABILITY, MAX_FRAME_BYTES,
+    MIN_PROTOCOL_VERSION, NATIVE_SPECS_CAPABILITY, NATIVE_SPECS_IMPORT_CAPABILITY, PROJECT_MEMORY_CAPABILITY,
+    PROTOCOL_VERSION, REPLAY_CHUNK_BYTES, TASK_CHECKS_CAPABILITY,
 };
-pub use lease::{DesktopLeaseHolder, DesktopLeaseSnapshot, DesktopLeaseWaiter};
+pub use lease::{DesktopLeaseHolder, DesktopLeaseSnapshot, DesktopLeaseState, DesktopLeaseWaiter};
 pub use memory::{
     memory_label, parse_memory_label, MemoryAttempt, MemoryBasis, MemoryContribution, MemoryFreshness, MemoryKind,
     MemoryLimitation, MemoryOrigin, MemoryRecordView, MemorySavedAck, MemoryScope, MemorySearchHit, MemoryTopic,
@@ -42,7 +48,8 @@ pub use rules::{
 pub use specs::{
     check_native_spec_slug, check_specs_folder, AppSpecs, BundledSpecVariant, BundledSpecmint, EffectiveSpecs,
     NativeSpecPriority, NativeSpecStatus, NativeSpecSummary, NativeSpecView, SpecCriterionInput, SpecCriterionView,
-    SpecEntry, SpecExportBundle, SpecExportFile, SpecLinkedMemoryView, SpecLinkedTaskView, SpecMilestoneView,
-    SpecProgressView, SpecVariant, SpecsFileView, SpecsOverride, SpecsSettingsView, SpecsTreeView,
+    SpecEntry, SpecExportBundle, SpecExportFile, SpecImportCollisionPolicy, SpecImportItemPreview, SpecImportPreview,
+    SpecImportResult, SpecImportSource, SpecImportUnsupportedFile, SpecLinkedMemoryView, SpecLinkedTaskView,
+    SpecMilestoneView, SpecProgressView, SpecVariant, SpecsFileView, SpecsOverride, SpecsSettingsView, SpecsTreeView,
     DEFAULT_SPECS_FOLDER, MAX_NATIVE_SPEC_SLUG_LEN,
 };

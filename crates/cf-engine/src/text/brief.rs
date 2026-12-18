@@ -3,7 +3,7 @@
 
 use cf_proto::MemberRole;
 
-use super::{render_commands_for, Channel};
+use super::{render_commands_for_capabilities, Channel};
 
 /// Builds a member's standing role brief for its exact transport (`Channel::Cli` or `Channel::Mcp`).
 ///
@@ -13,7 +13,7 @@ use super::{render_commands_for, Channel};
 /// shared workflow (`roles/shared-taking.md`). Every brief then includes the shared rule common to
 /// all roles (`roles/shared-all.md`) and ends with the sub-agent rule.
 pub fn role_brief(name: &str, role: MemberRole, held: &[MemberRole], channel: Channel) -> String {
-    role_brief_for(name, role, held, channel, false)
+    role_brief_for_capabilities(name, role, held, channel, false, false)
 }
 
 /// Builds a member's standing role brief for its exact transport (`Channel::Cli` or `Channel::Mcp`),
@@ -26,13 +26,33 @@ pub fn role_brief_for(
     channel: Channel,
     browser_enabled: bool,
 ) -> String {
+    role_brief_for_capabilities(name, role, held, channel, browser_enabled, false)
+}
+
+/// Builds a member's standing role brief for its exact transport (`Channel::Cli` or `Channel::Mcp`),
+/// conditionally including `browser` and/or `desktop` commands strictly when enabled and `role` is
+/// not `Counsel`.
+pub fn role_brief_for_capabilities(
+    name: &str,
+    role: MemberRole,
+    held: &[MemberRole],
+    channel: Channel,
+    browser_enabled: bool,
+    computer_enabled: bool,
+) -> String {
     let parts = Parts {
         ask: match channel {
             Channel::Cli => r#"run `cf4 ask "<question>"`"#,
             Channel::Mcp => "call the board's `ask` tool",
         },
         available_roles: available_roles(role, held),
-        commands: render_commands_for(role, channel, held.contains(&MemberRole::Lead), browser_enabled),
+        commands: render_commands_for_capabilities(
+            role,
+            channel,
+            held.contains(&MemberRole::Lead),
+            browser_enabled,
+            computer_enabled,
+        ),
         guard: match channel {
             Channel::Cli => {
                 "- If a team member's own sub-agent started you (your prompt did not come from the user or the board), \

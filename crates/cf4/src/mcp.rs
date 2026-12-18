@@ -43,6 +43,8 @@ pub struct Served<'a> {
     pub session_keys: SessionKeys<'a>,
     /// Whether this session was launched with ConsensFlow Browser Use (`CF4_BROWSER_USE=consensflow`).
     pub browser_use: bool,
+    /// Whether this session was launched with ConsensFlow Computer Use (`CF4_COMPUTER_USE=consensflow`).
+    pub computer_use: bool,
 }
 
 /// For a harness that names sessions with each tool call: the names they go by in the call's
@@ -101,7 +103,15 @@ pub fn serve_typed(
             (self.0)(call, session)
         }
     }
-    serve_board_with(input, out, Some(served.role), served.session_keys, served.browser_use, &mut Plain(board))
+    serve_board_with_capabilities(
+        input,
+        out,
+        Some(served.role),
+        served.session_keys,
+        served.browser_use,
+        served.computer_use,
+        &mut Plain(board),
+    )
 }
 
 /// How far a client's MCP handshake has come, as a server tells its [`Board`] (`BC-04`): each
@@ -165,6 +175,20 @@ pub fn serve_board_with(
     role: Option<MemberRole>,
     session_keys: SessionKeys<'_>,
     browser_use: bool,
+    board: &mut dyn Board,
+) -> u8 {
+    serve_board_with_capabilities(input, out, role, session_keys, browser_use, false, board)
+}
+
+/// As [`serve_board`], with per-session ConsensFlow Browser Use (`browser_use`) and Computer Use
+/// (`computer_use`) gating.
+pub fn serve_board_with_capabilities(
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    role: Option<MemberRole>,
+    session_keys: SessionKeys<'_>,
+    browser_use: bool,
+    computer_use: bool,
     board: &mut dyn Board,
 ) -> u8 {
     // How far the client's handshake has come: its `initialize` answered, then initialized.
@@ -261,7 +285,7 @@ pub fn serve_board_with(
             "tools/list" => Ok(json!({
                 "tools": role.map_or_else(
                     || json!([catalog::inbox_read_tool()]),
-                    |role| catalog::tools_for_with(role, browser_use),
+                    |role| catalog::tools_for_capabilities(role, browser_use, computer_use),
                 )
             })),
             "tools/call" => {
@@ -282,10 +306,12 @@ pub fn serve_board_with(
                         CatalogError::MEMBER_CONTEXT_MISSING,
                         "this server knows no team member role, so this call was not sent",
                     )),
-                    (None, Some(role)) => match catalog::call_for_with(role, browser_use, name, &arguments) {
-                        Ok(call) => board.call(call, session.map(str::to_owned)),
-                        Err(err) => Err(err),
-                    },
+                    (None, Some(role)) => {
+                        match catalog::call_for_capabilities(role, browser_use, computer_use, name, &arguments) {
+                            Ok(call) => board.call(call, session.map(str::to_owned)),
+                            Err(err) => Err(err),
+                        }
+                    }
                 };
                 match outcome {
                     Ok(text) => Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": false })),
@@ -775,6 +801,8 @@ mod tests {
                 "spec_link_memory",
                 "spec_unlink_memory",
                 "spec_export",
+                "spec_import_preview",
+                "spec_import_apply",
             ]
         );
         // The Chief holds no task: it is not offered a way to finish one.
@@ -838,6 +866,8 @@ mod tests {
                 "spec_link_memory",
                 "spec_unlink_memory",
                 "spec_export",
+                "spec_import_preview",
+                "spec_import_apply",
             ]
         );
         assert_eq!(lead[1]["result"]["isError"], true);

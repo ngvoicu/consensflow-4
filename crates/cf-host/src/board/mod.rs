@@ -1299,6 +1299,7 @@ pub(super) struct BriefOptions {
     pub(super) channel: text::Channel,
     pub(super) place: bool,
     pub(super) browser_enabled: bool,
+    pub(super) computer_enabled: bool,
 }
 
 /// What a restart of this host would cut now ([`BoardRuntime::update_readiness`], `UPD-17`).
@@ -1327,6 +1328,7 @@ pub struct BoardRuntime {
     socket_path: PathBuf,
     panes: Arc<PaneRegistry>,
     browser: Arc<crate::browser::BrowserService>,
+    desktop: Arc<crate::desktop::DesktopService>,
     harnesses: HashMap<&'static str, Arc<dyn Harness>>,
     /// Only outstanding copies own the standing conversation's retirement details.
     pending_copies: said::Copies,
@@ -1514,15 +1516,21 @@ impl BoardRuntime {
         socket_path: &Path,
         panes: Arc<PaneRegistry>,
         browser: Arc<crate::browser::BrowserService>,
+        desktop: Arc<crate::desktop::DesktopService>,
         rt: tokio::runtime::Handle,
     ) -> Result<Arc<Self>, BoardError> {
         let ledger = Ledger::open(&cfg.ledger_path)?;
-        Self::open_with_browser(ledger, Arc::new(SystemClock), cfg, socket_path, panes, browser, rt)
+        Self::open_with_services(ledger, Arc::new(SystemClock), cfg, socket_path, panes, browser, desktop, rt)
     }
 
     /// Returns the shared host [`crate::browser::BrowserService`] held by this runtime.
     pub fn browser(&self) -> &Arc<crate::browser::BrowserService> {
         &self.browser
+    }
+
+    /// Returns the shared host [`crate::desktop::DesktopService`] held by this runtime.
+    pub fn desktop(&self) -> &Arc<crate::desktop::DesktopService> {
+        &self.desktop
     }
 
     /// Root folder where per-launch files are written on this host.
@@ -1541,19 +1549,21 @@ impl BoardRuntime {
         panes: Arc<PaneRegistry>,
         rt: tokio::runtime::Handle,
     ) -> Result<Arc<Self>, BoardError> {
-        Self::open_with_browser(
+        Self::open_with_services(
             ledger,
             clock,
             cfg,
             socket_path,
             panes,
             Arc::new(crate::browser::BrowserService::new()),
+            Arc::new(crate::desktop::DesktopService::new()),
             rt,
         )
     }
 
     /// Opens a `BoardRuntime` with an explicit `Ledger`, `Clock`, and shared
     /// [`crate::browser::BrowserService`].
+    #[cfg(test)]
     pub(crate) fn open_with_browser(
         ledger: Ledger,
         clock: Arc<dyn cf_base::time::Clock>,
@@ -1561,6 +1571,31 @@ impl BoardRuntime {
         socket_path: &Path,
         panes: Arc<PaneRegistry>,
         browser: Arc<crate::browser::BrowserService>,
+        rt: tokio::runtime::Handle,
+    ) -> Result<Arc<Self>, BoardError> {
+        Self::open_with_services(
+            ledger,
+            clock,
+            cfg,
+            socket_path,
+            panes,
+            browser,
+            Arc::new(crate::desktop::DesktopService::new()),
+            rt,
+        )
+    }
+
+    /// Opens a `BoardRuntime` with an explicit `Ledger`, `Clock`, and shared host services
+    /// ([`crate::browser::BrowserService`] and [`crate::desktop::DesktopService`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_with_services(
+        ledger: Ledger,
+        clock: Arc<dyn cf_base::time::Clock>,
+        cfg: BoardConfig,
+        socket_path: &Path,
+        panes: Arc<PaneRegistry>,
+        browser: Arc<crate::browser::BrowserService>,
+        desktop: Arc<crate::desktop::DesktopService>,
         rt: tokio::runtime::Handle,
     ) -> Result<Arc<Self>, BoardError> {
         let harnesses: HashMap<&'static str, Arc<dyn Harness>> =
@@ -1608,6 +1643,7 @@ impl BoardRuntime {
             socket_path: socket_path.to_path_buf(),
             panes,
             browser,
+            desktop,
             harnesses,
             pending_copies: said::Copies::default(),
             terminals: Mutex::new(HashMap::new()),
@@ -1941,6 +1977,37 @@ impl BoardRuntime {
         task_id: Option<i64>,
     ) -> Option<cf_proto::HarnessEffectiveIntegration> {
         self.caller_effective_browser_with_run(member_id, task_id).map(|(effective, _)| effective)
+    }
+
+    /// Returns the effective `ComputerUse` integration and `run_gen` recorded before
+    /// `(member_id, task_id)`'s live terminal spawned (or `None` when no live/launching run is
+    /// registered for that key). Drops `slots()` before locking `launched_capabilities` to
+    /// preserve strict lock ordering.
+    pub(crate) fn caller_effective_computer_with_run(
+        &self,
+        member_id: i64,
+        task_id: Option<i64>,
+    ) -> Option<(cf_proto::HarnessEffectiveIntegration, i64)> {
+        let key = PaneKey { member: member_id, task: task_id };
+        let is_live = self.slots().get(&key).is_some_and(|slot| slot.live.is_some() || slot.launching_dir.is_some());
+        if !is_live {
+            return None;
+        }
+        self.launched_capabilities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .map(|entry| (entry.effective_computer, entry.run_gen))
+    }
+
+    /// Returns the effective `ComputerUse` integration recorded before `(member_id, task_id)`'s
+    /// live terminal spawned (or `None` when no live/launching run is registered for that key).
+    pub(crate) fn caller_effective_computer(
+        &self,
+        member_id: i64,
+        task_id: Option<i64>,
+    ) -> Option<cf_proto::HarnessEffectiveIntegration> {
+        self.caller_effective_computer_with_run(member_id, task_id).map(|(effective, _)| effective)
     }
 
     fn record_launched_capabilities(&self, key: PaneKey, launched: LaunchedCapabilities) {
@@ -2289,11 +2356,12 @@ impl BoardRuntime {
         let held = self.roles_held(project.id);
         let role = self.role_in(member, Some(key));
         let browser_enabled = self.pane_browser_enabled(role, key);
+        let computer_enabled = self.pane_computer_enabled(role, key);
         let (brief, _, _) = self.role_brief_read_with(
             project,
             member,
             &held,
-            BriefOptions { role, channel: channel_of(supports_mcp), place: false, browser_enabled },
+            BriefOptions { role, channel: channel_of(supports_mcp), place: false, browser_enabled, computer_enabled },
         );
         let now = fnv1a_64(brief.as_bytes());
         let roles = brief_revision.is_some_and(|given| given != now).then_some(held.as_slice());
@@ -2401,6 +2469,16 @@ impl BoardRuntime {
                 == Some(cf_proto::HarnessEffectiveIntegration::ConsensFlow)
     }
 
+    /// Whether `key`'s live terminal was launched with CF4-managed Computer Use enabled for `role`.
+    /// Counsel and persisted `--blind` tasks are always excluded regardless of host settings.
+    /// Never with `slots()` held.
+    fn pane_computer_enabled(&self, role: MemberRole, key: PaneKey) -> bool {
+        !role.is_counsel()
+            && !self.key_is_blind_task(key.task)
+            && self.caller_effective_computer(key.member, key.task)
+                == Some(cf_proto::HarnessEffectiveIntegration::ConsensFlow)
+    }
+
     /// Builds a member's full standing role brief for its terminal's `channel`, appending
     /// `## This project's specs` when Specmint is enabled for this coordinator, and last the
     /// person's global rules for `role` (`## User's global rules`). With no rules for `role`, the
@@ -2434,11 +2512,16 @@ impl BoardRuntime {
         channel: text::Channel,
         place: bool,
     ) -> (String, Option<cf_harness::specmint::PlacedSpecmint>, bool) {
-        self.role_brief_read_with(project, member, held, BriefOptions { role, channel, place, browser_enabled: false })
+        self.role_brief_read_with(
+            project,
+            member,
+            held,
+            BriefOptions { role, channel, place, browser_enabled: false, computer_enabled: false },
+        )
     }
 
     /// [`Self::role_brief_read`] with explicit launch/pane options (including whether CF4-managed
-    /// Browser Use is enabled for this terminal).
+    /// Browser Use / Computer Use are enabled for this terminal).
     pub(super) fn role_brief_read_with(
         &self,
         project: &Project,
@@ -2447,7 +2530,14 @@ impl BoardRuntime {
         opts: BriefOptions,
     ) -> (String, Option<cf_harness::specmint::PlacedSpecmint>, bool) {
         let canonical = opts.role.effective();
-        let base = text::role_brief_for(&member.name, canonical, held, opts.channel, opts.browser_enabled);
+        let base = text::role_brief_for_capabilities(
+            &member.name,
+            canonical,
+            held,
+            opts.channel,
+            opts.browser_enabled,
+            opts.computer_enabled,
+        );
         let placed = self.resolve_member_specs(project, member, canonical, opts.place);
         let brief = match &placed {
             Some(specs) => {
@@ -2483,11 +2573,12 @@ impl BoardRuntime {
         let role = self.role_in(member, Some(key));
         let held = self.roles_held(member.project_id);
         let browser_enabled = self.pane_browser_enabled(role, key);
+        let computer_enabled = self.pane_computer_enabled(role, key);
         let (brief, _, rules_read) = self.role_brief_read_with(
             project,
             member,
             &held,
-            BriefOptions { role, channel: channel_of(supports_mcp), place: true, browser_enabled },
+            BriefOptions { role, channel: channel_of(supports_mcp), place: true, browser_enabled, computer_enabled },
         );
         let revision = fnv1a_64(brief.as_bytes());
         let replaces = rules_read
@@ -2568,11 +2659,18 @@ impl BoardRuntime {
                 continue;
             };
             let browser_enabled = self.pane_browser_enabled(coord.role, key);
+            let computer_enabled = self.pane_computer_enabled(coord.role, key);
             let (brief, placed, _) = self.role_brief_read_with(
                 project,
                 coord,
                 &held,
-                BriefOptions { role: coord.role, channel: channel_of(supports_mcp), place, browser_enabled },
+                BriefOptions {
+                    role: coord.role,
+                    channel: channel_of(supports_mcp),
+                    place,
+                    browser_enabled,
+                    computer_enabled,
+                },
             );
             let brief_rev = fnv1a_64(brief.as_bytes());
             if revision == brief_rev {

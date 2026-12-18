@@ -516,8 +516,13 @@ impl BoardRuntime {
             | BoardCall::CounselCopy { .. }
             | BoardCall::BrowserRun { target: cf_proto::BrowserTarget::Authenticated, .. }
             | BoardCall::BrowserDiagnose { .. }
+            | BoardCall::DesktopRun { .. }
+            | BoardCall::DesktopStatus
+            | BoardCall::DesktopDone
             | BoardCall::NativeSpecList { .. }
             | BoardCall::NativeSpecExport { .. }
+            | BoardCall::NativeSpecImportPreview { .. }
+            | BoardCall::NativeSpecImportApply { .. }
             | BoardCall::NativeSpecCreate { .. }
             | BoardCall::NativeSpecUpdate { .. }
             | BoardCall::NativeSpecSetStatus { .. }
@@ -906,6 +911,35 @@ impl BoardRuntime {
                 ));
             }
             let reply = self.handle_browser_call(&caller, validated_run_gen, &in_project, call)?;
+            return Ok((caller, reply));
+        }
+        let is_desktop_call =
+            matches!(call, BoardCall::DesktopRun { .. } | BoardCall::DesktopStatus | BoardCall::DesktopDone);
+        if is_desktop_call {
+            if matches!(&caller, Caller::Member(member) if member.role.is_counsel()) {
+                return Err(BoardError::NotAllowed("Counsel is read-only and cannot invoke desktop tools".to_owned()));
+            }
+            if let Caller::Member(member) = &caller {
+                let key = self.key_of_caller(member);
+                let has_live = self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some();
+                if !has_live {
+                    return Err(BoardError::Refused(format!(
+                        "{}'s terminal is gone: what was asked from it is not carried out",
+                        member.name
+                    )));
+                }
+            }
+            // Dispatch desktop actions completely OUTSIDE `self.turn` so slow desktop operations
+            // never block `Stop` or concurrent board calls, and skip receipts/replay, session
+            // proofs, `rearm_failed_starts`, `touched`, and `wake.notify_one()` (`BCU-09`).
+            drop(auth);
+            let in_project = self.project_for(&caller, project)?;
+            if in_project.archived {
+                return Err(BoardError::Refused(
+                    "this project is archived: desktop tools cannot run on an archived project".to_owned(),
+                ));
+            }
+            let reply = self.handle_desktop(&caller, validated_run_gen, &in_project, call)?;
             return Ok((caller, reply));
         }
         let looks = only_looks(&call);
@@ -3556,9 +3590,17 @@ impl BoardRuntime {
                     .map(|grant| grant.run_gen);
                 self.handle_browser_call(caller, run_gen, project, call)
             }
+            call @ (BoardCall::DesktopRun { .. } | BoardCall::DesktopStatus | BoardCall::DesktopDone) => {
+                let run_gen = pass
+                    .and_then(|token| self.board.ledger().run_grant_lookup(token).ok().flatten())
+                    .map(|grant| grant.run_gen);
+                self.handle_desktop(caller, run_gen, project, call)
+            }
             call @ (BoardCall::NativeSpecList { .. }
             | BoardCall::NativeSpecGet { .. }
             | BoardCall::NativeSpecExport { .. }
+            | BoardCall::NativeSpecImportPreview { .. }
+            | BoardCall::NativeSpecImportApply { .. }
             | BoardCall::NativeSpecCreate { .. }
             | BoardCall::NativeSpecUpdate { .. }
             | BoardCall::NativeSpecSetStatus { .. }

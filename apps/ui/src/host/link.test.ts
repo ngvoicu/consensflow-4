@@ -1081,4 +1081,78 @@ describe("a board change cut off by a dropped connection", () => {
     expect(w2b.sent).toHaveLength(1);
     w2bLink.dispose();
   });
+
+  it("gates computer-use and native-specs-import capabilities and never replays desktop calls", async () => {
+    const fake = machine(["mac-a", "mac-a"]);
+    const link = new ShellLink(fake.calls, 5);
+    await settle();
+
+    // Without capabilities, desktop host requests and spec import calls are rejected locally.
+    await expect(link.request({ op: "desktopLeaseStatus" })).rejects.toThrow(/does not support CF4 computer use/i);
+    await expect(
+      link.request({ op: "desktopSuperviseArm", expected_host_id: "mac-a", expected_boot_id: "boot-1" }),
+    ).rejects.toThrow(/does not support CF4 computer use/i);
+    await expect(
+      link.request(
+        board({
+          call: "nativeSpecImportPreview",
+          source: { kind: "legacyFolder", folder: ".specs" },
+          collision: "skipExisting",
+        }),
+      ),
+    ).rejects.toThrow(/does not support native specs import/i);
+    expect(fake.sent).toEqual([]);
+    link.dispose();
+
+    // With native-specs-import: apply gets an op_id and replays once on same hostId; preview has no op_id.
+    const imp = machine(["mac-a", "mac-a"]);
+    imp.advertise("native-specs-import");
+    const impLink = new ShellLink(imp.calls, 5);
+    await settle();
+    const drop = new Error("host connection closed");
+    imp.answer(
+      () => Promise.resolve({ kind: "ok" }),
+      () => {
+        imp.say({ kind: "gone" });
+        return Promise.reject(drop);
+      },
+      () => Promise.resolve({ kind: "ok" }),
+    );
+    await impLink.request(
+      board({
+        call: "nativeSpecImportPreview",
+        source: { kind: "legacyFolder", folder: ".specs" },
+        collision: "skipExisting",
+      }),
+    );
+    expect(opIdOf(imp.sent[0])).toBeUndefined();
+    await impLink.request(
+      board({
+        call: "nativeSpecImportApply",
+        source: { kind: "legacyFolder", folder: ".specs" },
+        collision: "overwriteExisting",
+      }),
+    );
+    expect(imp.sent).toHaveLength(3);
+    expect(opIdOf(imp.sent[1])).toMatch(/.+/);
+    expect(opIdOf(imp.sent[2])).toBe(opIdOf(imp.sent[1]));
+    impLink.dispose();
+
+    // Desktop non-replayable calls (`desktopRun`, `desktopDone`) never replay on disconnect.
+    const cu = machine(["mac-a", "mac-a"]);
+    cu.advertise("computer-use");
+    const cuLink = new ShellLink(cu.calls, 5);
+    await settle();
+    for (const call of [{ call: "desktopRun", op: { op: "listApps" } }, { call: "desktopDone" }] as const) {
+      const before = cu.sent.length;
+      cu.answer(() => {
+        cu.say({ kind: "gone" });
+        return Promise.reject(drop);
+      });
+      expect(await outcome(cuLink.request(board(call)))).toEqual({ answer: undefined, error: drop });
+      await settle(30);
+      expect(cu.sent).toHaveLength(before + 1);
+    }
+    cuLink.dispose();
+  });
 });

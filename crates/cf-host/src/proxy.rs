@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cf_proto::{
-    negotiate_protocol, HostErrorCode, HostEvent, HostRequest, HostResponse, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    negotiate_protocol, BoardCall, HostErrorCode, HostEvent, HostRequest, HostResponse, MIN_PROTOCOL_VERSION,
+    PROTOCOL_VERSION,
 };
 use tokio::io::{AsyncWriteExt as _, BufReader};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -24,11 +25,12 @@ use crate::wire::{self, Accepted, LineRead, Listener};
 /// How long the proxy waits for the local host to say who it is before it refuses.
 const LOCAL_HOST_HELLO_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Browser auth and remote viewer mutations bind ownership to the upstream connection's `conn_id`.
-/// Because `LocalCliProxy` multiplexes local CLI clients over the desktop window's single shared
-/// `HostSession`, forwarding these mutations would let another local client hijack or disrupt the
-/// desktop UI's active sign-in browser/viewer (`T-1639` #2). Browser runtime setup installs
-/// software on the host, so it is the desktop owner's alone too (`m-5361`).
+/// Browser auth, remote viewer, browser runtime setup, and desktop supervision/control requests
+/// bind ownership to the upstream connection's `conn_id` or target an explicit direct host
+/// session. Because `LocalCliProxy` multiplexes local CLI clients over the desktop window's single
+/// shared `HostSession`, forwarding these frames would let another local client hijack or disrupt
+/// the desktop UI's active browser/viewer/desktop session or cross-route desktop actions (`T-1639`,
+/// `m-5361`, `BCU-09`).
 fn refused_on_multiplexed_proxy(req: &HostRequest) -> bool {
     matches!(
         req,
@@ -40,6 +42,14 @@ fn refused_on_multiplexed_proxy(req: &HostRequest) -> bool {
             | HostRequest::BrowserViewerStart { .. }
             | HostRequest::BrowserViewerInput { .. }
             | HostRequest::BrowserViewerStop { .. }
+            | HostRequest::DesktopLeaseStatus
+            | HostRequest::DesktopLeaseForceStop { .. }
+            | HostRequest::DesktopSuperviseArm { .. }
+            | HostRequest::DesktopSuperviseRenew { .. }
+            | HostRequest::Board {
+                call: BoardCall::DesktopRun { .. } | BoardCall::DesktopStatus | BoardCall::DesktopDone,
+                ..
+            }
     )
 }
 
@@ -321,7 +331,7 @@ async fn handle_proxy_client(
         if refused_on_multiplexed_proxy(&req) {
             let res = HostResponse::Error {
                 code: HostErrorCode::NotAllowed.as_str().to_owned(),
-                message: "browser runtime setup, browser authentication, and viewer controls are not allowed over the multiplexed local CLI proxy; use the desktop app directly"
+                message: "browser runtime setup, browser authentication, viewer, and desktop control requests are not allowed over the multiplexed local CLI proxy; use the desktop app directly"
                     .to_owned(),
             };
             if out_tx.send(WireFrame::Response { id, res }).await.is_err() {
@@ -586,15 +596,16 @@ mod tests {
         use cf_proto::{host::MEMBER_MCP_CAPABILITY, HostRequest};
         use std::{sync::Arc, time::Duration};
 
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch");
-        std::fs::create_dir_all(&root).unwrap();
-        let tmp = tempfile::tempdir_in(cf_base::paths::canonical(root).unwrap()).unwrap();
-        let host = tmp.path().join("up");
+        let root = std::path::Path::new("../../target/test-scratch");
+        std::fs::create_dir_all(root).unwrap();
+        let tmp = tempfile::tempdir_in(root).unwrap();
+        let dir = root.join(tmp.path().file_name().unwrap());
+        let host = dir.join("up");
         a_local_host(&host, std::process::id());
         let (upstream, mut cached) = HostSession::connect_local(&host, HelloOptions::local("fixture")).await.unwrap();
         cached.capabilities.push(MEMBER_MCP_CAPABILITY.into());
         let upstream = Arc::new(upstream);
-        let path = tmp.path().join("near");
+        let path = dir.join("near");
         let mut listener = Listener::bind(&path).unwrap();
         for request in
             [HostRequest::MemberMcpBind { member: None, role: None, prior: None }, HostRequest::MemberMcpReady]
@@ -630,14 +641,15 @@ mod tests {
         use cf_proto::HostRequest;
         use std::{sync::Arc, time::Duration};
 
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch");
-        std::fs::create_dir_all(&root).unwrap();
-        let tmp = tempfile::tempdir_in(cf_base::paths::canonical(root).unwrap()).unwrap();
-        let host = tmp.path().join("up");
+        let root = std::path::Path::new("../../target/test-scratch");
+        std::fs::create_dir_all(root).unwrap();
+        let tmp = tempfile::tempdir_in(root).unwrap();
+        let dir = root.join(tmp.path().file_name().unwrap());
+        let host = dir.join("up");
         a_local_host(&host, std::process::id());
         let (upstream, cached) = HostSession::connect_local(&host, HelloOptions::local("fixture")).await.unwrap();
         let upstream = Arc::new(upstream);
-        let near = tmp.path().join("near");
+        let near = dir.join("near");
         let mut listener = Listener::bind(&near).unwrap();
 
         let client = tokio::spawn(crate::HostClient::connect(near.clone(), "cli"));
@@ -658,6 +670,37 @@ mod tests {
                 if code == "not-allowed" && message.contains("browser runtime setup")),
             "{reply:?}"
         );
+        // Desktop control and agent desktop board calls are also refused on the multiplexed proxy.
+        for req in [
+            HostRequest::DesktopLeaseStatus,
+            HostRequest::DesktopLeaseForceStop { expected_host_id: None, expected_boot_id: None },
+            HostRequest::DesktopSuperviseArm { expected_host_id: None, expected_boot_id: None, ttl_ms: Some(3_000) },
+            HostRequest::DesktopSuperviseRenew { expected_host_id: None, expected_boot_id: None, ttl_ms: Some(3_000) },
+            HostRequest::Board {
+                member: Some("g-1".into()),
+                project: None,
+                call: cf_proto::BoardCall::DesktopRun { op: cf_proto::DesktopOp::ListApps },
+                session: None,
+                op_id: None,
+            },
+            HostRequest::Board {
+                member: Some("g-1".into()),
+                project: None,
+                call: cf_proto::BoardCall::DesktopStatus,
+                session: None,
+                op_id: None,
+            },
+            HostRequest::Board {
+                member: Some("g-1".into()),
+                project: None,
+                call: cf_proto::BoardCall::DesktopDone,
+                session: None,
+                op_id: None,
+            },
+        ] {
+            let reply = client.request_timeout(req, Duration::from_secs(5)).await.unwrap();
+            assert!(matches!(reply, HostResponse::Error { ref code, .. } if code == "not-allowed"), "{reply:?}");
+        }
         // The refusal keeps the connection open: close it so the proxy's client task ends.
         drop(client);
         tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
@@ -670,10 +713,11 @@ mod tests {
         use cf_proto::{BoardCall, HostEvent, HostRequest, SessionMode};
         use std::{sync::Arc, time::Duration};
 
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch");
-        std::fs::create_dir_all(&root).unwrap();
-        let tmp = tempfile::tempdir_in(cf_base::paths::canonical(root).unwrap()).unwrap();
-        let up_sock = tmp.path().join("up");
+        let root = std::path::Path::new("../../target/test-scratch");
+        std::fs::create_dir_all(root).unwrap();
+        let tmp = tempfile::tempdir_in(root).unwrap();
+        let dir = root.join(tmp.path().file_name().unwrap());
+        let up_sock = dir.join("up");
         let (push_tx, _) = tokio::sync::broadcast::channel::<HostEvent>(16);
         let push_up = push_tx.clone();
         let mut up_listener = Listener::bind(&up_sock).unwrap();
@@ -730,11 +774,11 @@ mod tests {
             HostSession::connect_local(&up_sock, HelloOptions::remote_desktop("desktop")).await.unwrap();
         let upstream = Arc::new(upstream);
 
-        let local_host_sock = tmp.path().join("local-host");
+        let local_host_sock = dir.join("local-host");
         a_local_host(&local_host_sock, std::process::id());
         let mut child = a_sleeper();
 
-        let near = tmp.path().join("near");
+        let near = dir.join("near");
         let mut near_listener = Listener::bind(&near).unwrap();
         let (_stop, shutdown) = tokio::sync::watch::channel(false);
 

@@ -1,4 +1,5 @@
 import { type CSSProperties, Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { DesktopLeaseSnapshot } from "../bindings/DesktopLeaseSnapshot";
 import type { MemberView } from "../bindings/MemberView";
 import type { ProjectView } from "../bindings/ProjectView";
 import type { TaskView } from "../bindings/TaskView";
@@ -17,6 +18,7 @@ import { InboxRead, type InboxShown } from "../state/inboxRead";
 import { BoardPage, BoardRailAttention, BoardRailLinks, useApprovalReviews } from "./Board";
 import { ChiefColumn } from "./ChiefColumn";
 import { BoardRailReports } from "./Cooldowns";
+import { DesktopControlBar } from "./desktop";
 import { InboxDialog, StackDialog } from "./Dialogs";
 import { AddMachineDialog } from "./dialogs/AddMachineDialog";
 import { MachineSettingsDialog } from "./dialogs/MachineSettingsDialog";
@@ -136,9 +138,58 @@ export function App({
   // Kept through a brief drop, so terminals shown through it stay mounted and resume (`R1`).
   const latched = useLatchedConnection(state, connection);
   const sessionScope = `${connection}:${latched.hostId ?? ""}`;
-  // A host that keeps a shared CF4 browser profile, and one that can say whether it has a screen.
+  // A host that keeps a shared CF4 browser profile, one that supports Computer Use, and one that can say whether it has a screen.
   const canBrowserUse = useHostCould(state, connection, "browser-use");
+  const canComputerUse = useHostCould(state, connection, "computer-use");
   const canHostCapabilities = useHostCould(state, connection, "host-capabilities");
+  const [desktopLease, setDesktopLease] = useState<DesktopLeaseSnapshot | null>(null);
+  useEffect(() => {
+    setDesktopLease(null);
+  }, [sessionScope]);
+  useEffect(() => {
+    const activeHostId = connectedHost?.hostId;
+    const activeBootId = connectedHost?.bootId;
+    const applySnapshot = (next: DesktopLeaseSnapshot) => {
+      if (activeHostId && next.hostId && next.hostId !== activeHostId) {
+        return;
+      }
+      if (activeBootId && next.bootId && next.bootId !== activeBootId) {
+        return;
+      }
+      setDesktopLease((prev) => {
+        if (
+          prev !== null &&
+          prev.hostId === next.hostId &&
+          prev.bootId === next.bootId &&
+          (next.controllerEpoch < prev.controllerEpoch ||
+            (next.controllerEpoch === prev.controllerEpoch && next.stateRevision < prev.stateRevision))
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    };
+    const off = link.onEvent((event) => {
+      if (event.event === "desktopLeaseChanged") {
+        applySnapshot(event.snapshot);
+      }
+    });
+    let live = true;
+    if (state.kind === "connected" && canComputerUse) {
+      void link
+        .request({ op: "desktopLeaseStatus" })
+        .then((answer) => {
+          if (live && answer.kind === "desktopLeaseStatus") {
+            applySnapshot(answer.snapshot);
+          }
+        })
+        .catch(() => undefined);
+    }
+    return () => {
+      live = false;
+      off();
+    };
+  }, [link, sessionScope, state.kind, canComputerUse, connectedHost?.hostId, connectedHost?.bootId]);
   const since = state.kind === "connected" ? state.since : null;
   const { projects, problem: projectsProblem } = useProjects(link, since, sessionScope);
   const [project, setProject] = useState<string | null>(null);
@@ -657,6 +708,19 @@ export function App({
           <Icon paths={ICONS.gear} />
         </button>
       </header>
+
+      <DesktopControlBar
+        bridge={link}
+        hostId={connectedHost?.hostId ?? latched.hostId}
+        bootId={connectedHost?.bootId ?? latched.bootId}
+        hostLabel={activeMachineLabel}
+        isRemote={isRemote}
+        connected={state.kind === "connected"}
+        supported={canComputerUse}
+        snapshot={desktopLease}
+        onSnapshot={setDesktopLease}
+        onSaid={setSaid}
+      />
 
       {hostLine || showBanners || inboxItems.length > 0 ? (
         <div className="shell-banners">

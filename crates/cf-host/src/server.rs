@@ -7,11 +7,12 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use cf_panes::{PaneConfig, PaneEvent, PaneHandle};
 use cf_proto::host::{
-    BROWSER_USE_CAPABILITY, HOST_CAPABILITIES_CAPABILITY, MEMBER_MCP_CAPABILITY, NATIVE_SPECS_CAPABILITY,
-    PROJECT_ARCHIVE_CAPABILITY, PROJECT_MEMORY_CAPABILITY, TASK_CHECKS_CAPABILITY,
+    BROWSER_USE_CAPABILITY, COMPUTER_USE_CAPABILITY, HOST_CAPABILITIES_CAPABILITY, MEMBER_MCP_CAPABILITY,
+    NATIVE_SPECS_CAPABILITY, NATIVE_SPECS_IMPORT_CAPABILITY, PROJECT_ARCHIVE_CAPABILITY, PROJECT_MEMORY_CAPABILITY,
+    TASK_CHECKS_CAPABILITY,
 };
 use cf_proto::{
-    negotiate_protocol, HostErrorCode, HostEvent, HostRequest, HostResponse, SessionMode, MAX_FRAME_BYTES,
+    negotiate_protocol, BoardCall, HostErrorCode, HostEvent, HostRequest, HostResponse, SessionMode, MAX_FRAME_BYTES,
     MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, REPLAY_CHUNK_BYTES,
 };
 use serde::{Deserialize, Serialize};
@@ -20,7 +21,8 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::board::{BoardConfig, BoardRuntime, LinkConn};
-use crate::lease::DesktopLeaseManager;
+use crate::desktop::DesktopService;
+use crate::lease::LEASE_REAP_INTERVAL;
 use crate::registry::PaneRegistry;
 use crate::wire::{self, Accepted, LineRead, Listener};
 
@@ -126,7 +128,9 @@ impl HostIdentity {
             TASK_CHECKS_CAPABILITY.to_owned(),
             HOST_CAPABILITIES_CAPABILITY.to_owned(),
             BROWSER_USE_CAPABILITY.to_owned(),
+            COMPUTER_USE_CAPABILITY.to_owned(),
             NATIVE_SPECS_CAPABILITY.to_owned(),
+            NATIVE_SPECS_IMPORT_CAPABILITY.to_owned(),
         ];
         Self {
             host_id,
@@ -244,7 +248,7 @@ impl OpenLines {
 pub struct HostServer {
     socket_path: PathBuf,
     panes: Arc<PaneRegistry>,
-    leases: Arc<DesktopLeaseManager>,
+    desktop: Arc<DesktopService>,
     browser: Arc<crate::browser::BrowserService>,
     shutdown_tx: watch::Sender<bool>,
     /// Kept alive from construction so `shutdown_handle().send(true)` never fails or drops the
@@ -262,7 +266,7 @@ impl HostServer {
         Self {
             socket_path: socket_path.as_ref().to_path_buf(),
             panes: Arc::new(PaneRegistry::new()),
-            leases: Arc::new(DesktopLeaseManager::new()),
+            desktop: Arc::new(DesktopService::new()),
             browser: Arc::new(crate::browser::BrowserService::new()),
             shutdown_tx,
             shutdown_rx,
@@ -299,6 +303,17 @@ impl HostServer {
 
     pub fn browser(&self) -> Arc<crate::browser::BrowserService> {
         Arc::clone(&self.browser)
+    }
+
+    /// Gives this host an explicit shared [`DesktopService`] (otherwise a default service is
+    /// created).
+    pub fn with_desktop(mut self, desktop: Arc<DesktopService>) -> Self {
+        self.desktop = desktop;
+        self
+    }
+
+    pub fn desktop(&self) -> Arc<DesktopService> {
+        Arc::clone(&self.desktop)
     }
 
     pub fn panes(&self) -> Arc<PaneRegistry> {
@@ -426,6 +441,8 @@ impl HostServer {
                 .unwrap_or_else(cf_base::env::Env::from_process),
         );
         let identity = Arc::new(HostIdentity::load(identity_dir.as_deref(), &host_env));
+        self.desktop.seed_identity(&identity.host_id, &identity.boot_id, &identity.hostname);
+        self.desktop.seed_host_env(&host_env);
 
         let board = if *shutdown_rx.borrow() {
             None
@@ -437,6 +454,7 @@ impl HostServer {
                         &self.socket_path,
                         Arc::clone(&self.panes),
                         Arc::clone(&self.browser),
+                        Arc::clone(&self.desktop),
                         tokio::runtime::Handle::current(),
                     )
                     .map_err(|e| ServerError::Board(e.to_string()))?;
@@ -448,13 +466,13 @@ impl HostServer {
         };
 
         let reaper = (!*shutdown_rx.borrow()).then(|| {
-            let leases_reaper = Arc::clone(&self.leases);
+            let desktop_reaper = Arc::clone(&self.desktop);
             let mut reaper_shutdown = self.shutdown_tx.subscribe();
             tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                let mut ticker = tokio::time::interval(LEASE_REAP_INTERVAL);
                 loop {
                     tokio::select! {
-                        _ = ticker.tick() => { let _ = leases_reaper.expire_stale(); }
+                        _ = ticker.tick() => { let _ = desktop_reaper.controller().expire_stale(); }
                         _ = wait_shutdown(&mut reaper_shutdown) => break,
                     }
                 }
@@ -465,7 +483,7 @@ impl HostServer {
             identity,
             host_env,
             panes: Arc::clone(&self.panes),
-            leases: Arc::clone(&self.leases),
+            desktop: Arc::clone(&self.desktop),
             browser: Arc::clone(&self.browser),
             board: board.clone(),
             shutdown_tx: self.shutdown_tx.clone(),
@@ -559,11 +577,7 @@ pub(crate) fn persons_alone(req: &HostRequest) -> bool {
         HostRequest::Hello { .. }
         | HostRequest::MemberMcpBind { .. }
         | HostRequest::MemberMcpReady
-        | HostRequest::Ping
-        | HostRequest::DesktopLeaseAcquire { .. }
-        | HostRequest::DesktopLeaseRenew { .. }
-        | HostRequest::DesktopLeaseRelease { .. }
-        | HostRequest::DesktopLeaseStatus => false,
+        | HostRequest::Ping => false,
         HostRequest::PaneSpawn { .. }
         | HostRequest::PaneList
         | HostRequest::PaneAttach { .. }
@@ -571,7 +585,10 @@ pub(crate) fn persons_alone(req: &HostRequest) -> bool {
         | HostRequest::PaneInput { .. }
         | HostRequest::PaneResize { .. }
         | HostRequest::PaneKill { .. }
-        | HostRequest::DesktopLeaseForceStop
+        | HostRequest::DesktopLeaseStatus
+        | HostRequest::DesktopLeaseForceStop { .. }
+        | HostRequest::DesktopSuperviseArm { .. }
+        | HostRequest::DesktopSuperviseRenew { .. }
         | HostRequest::FsRoots
         | HostRequest::FsList { .. }
         | HostRequest::FsCheck { .. }
@@ -766,18 +783,18 @@ struct ClientContext {
     identity: Arc<HostIdentity>,
     host_env: Arc<cf_base::env::Env>,
     panes: Arc<PaneRegistry>,
-    leases: Arc<DesktopLeaseManager>,
+    desktop: Arc<DesktopService>,
     browser: Arc<crate::browser::BrowserService>,
     board: Option<Arc<BoardRuntime>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
 async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Arc<ClientContext>) {
-    let ClientContext { identity, host_env, panes, leases, browser, board, shutdown_tx } = &*ctx;
+    let ClientContext { identity, host_env, panes, desktop, browser, board, shutdown_tx } = &*ctx;
     let identity = Arc::clone(identity);
     let host_env = Arc::clone(host_env);
     let panes = Arc::clone(panes);
-    let leases = Arc::clone(leases);
+    let desktop = Arc::clone(desktop);
     let browser = Arc::clone(browser);
     let board = board.clone();
     let shutdown_tx = shutdown_tx.clone();
@@ -844,7 +861,6 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
     let mut member_scoped = false;
     let mut attached: HashMap<String, (u64, tokio::task::JoinHandle<()>)> = HashMap::new();
     let mut viewer_bridge: Option<(mpsc::Sender<HostEvent>, tokio::task::JoinHandle<()>)> = None;
-    let mut lease_waiters: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut reader = BufReader::new(read_half);
     let mut line_buf = Vec::new();
     let mut stopping = shutdown_tx.subscribe();
@@ -1216,40 +1232,63 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
                     }
                 }
             }
-            HostRequest::DesktopLeaseAcquire { task_id, participant, ttl_ms } => {
-                lease_waiters.retain(|h| !h.is_finished());
-                let leases_clone = Arc::clone(&leases);
-                let tx_clone = ctrl_tx.clone();
-                let waiter = tokio::spawn(async move {
-                    let res = match leases_clone.acquire(task_id, participant, ttl_ms).await {
-                        Ok((lease_id, snapshot)) => HostResponse::DesktopLeaseGranted { lease_id, snapshot },
-                        Err(e) => HostResponse::Error {
-                            code: HostErrorCode::LeaseFailed.as_str().to_owned(),
-                            message: e.to_string(),
-                        },
-                    };
-                    let _ = tx_clone.send(WireFrame::Response { id, res }).await;
-                });
-                lease_waiters.push(waiter);
-                continue;
+            HostRequest::DesktopLeaseStatus => HostResponse::DesktopLeaseStatus { snapshot: desktop.snapshot() },
+            HostRequest::DesktopLeaseForceStop { expected_host_id, expected_boot_id } => {
+                match desktop.controller().force_stop(expected_host_id.as_deref(), expected_boot_id.as_deref()) {
+                    Ok((received, completed, snapshot)) => {
+                        HostResponse::DesktopStopAck { received, completed, snapshot }
+                    }
+                    Err(e) => HostResponse::Error {
+                        code: e.host_error_code().as_str().to_owned(),
+                        message: e.to_string(),
+                    },
+                }
             }
-            HostRequest::DesktopLeaseRenew { lease_id, ttl_ms } => match leases.renew(&lease_id, ttl_ms) {
-                Ok(snapshot) => HostResponse::DesktopLeaseStatus { snapshot },
-                Err(e) => HostResponse::Error {
-                    code: HostErrorCode::LeaseRenewFailed.as_str().to_owned(),
-                    message: e.to_string(),
-                },
-            },
-            HostRequest::DesktopLeaseRelease { lease_id } => match leases.release(&lease_id) {
-                Ok(snapshot) => HostResponse::DesktopLeaseStatus { snapshot },
-                Err(e) => HostResponse::Error {
-                    code: HostErrorCode::LeaseReleaseFailed.as_str().to_owned(),
-                    message: e.to_string(),
-                },
-            },
-            HostRequest::DesktopLeaseForceStop => HostResponse::DesktopLeaseStatus { snapshot: leases.force_stop() },
-            HostRequest::DesktopLeaseStatus => HostResponse::DesktopLeaseStatus { snapshot: leases.snapshot() },
+            HostRequest::DesktopSuperviseArm { expected_host_id, expected_boot_id, ttl_ms } => {
+                match desktop.controller().supervise_arm(
+                    conn_id,
+                    expected_host_id.as_deref(),
+                    expected_boot_id.as_deref(),
+                    ttl_ms,
+                ) {
+                    Ok(snapshot) => HostResponse::DesktopLeaseStatus { snapshot },
+                    Err(e) => HostResponse::Error {
+                        code: e.host_error_code().as_str().to_owned(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            HostRequest::DesktopSuperviseRenew { expected_host_id, expected_boot_id, ttl_ms } => {
+                match desktop.controller().supervise_renew(
+                    conn_id,
+                    expected_host_id.as_deref(),
+                    expected_boot_id.as_deref(),
+                    ttl_ms,
+                ) {
+                    Ok(snapshot) => HostResponse::DesktopLeaseStatus { snapshot },
+                    Err(e) => HostResponse::Error {
+                        code: e.host_error_code().as_str().to_owned(),
+                        message: e.to_string(),
+                    },
+                }
+            }
             HostRequest::Board { member, project, call, session, op_id } => {
+                // Agent desktop calls MUST originate from an authenticated local member peer on
+                // this host; refuse remote SSH session modes and person-scoped board calls here
+                // too (`eval-bcu-05`).
+                if matches!(call, BoardCall::DesktopRun { .. } | BoardCall::DesktopStatus | BoardCall::DesktopDone)
+                    && (!matches!(principal, CallerPrincipal::LocalPeer { .. }) || member.is_none())
+                {
+                    let res = HostResponse::Error {
+                        code: HostErrorCode::NotAllowed.as_str().to_owned(),
+                        message: "agent desktop calls require an authenticated local team member terminal on this host"
+                            .to_owned(),
+                    };
+                    if ctrl_tx.send(WireFrame::Response { id, res }).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 // Keep multiplexed `RemoteDesktop` upstream subscriptions alive because desktop UI
                 // shares one verified `RemoteDesktop` session with `LocalCliProxy`, which isolates
                 // each downstream CLI client independently (`T-1515`). Direct `LocalPeer` sessions
@@ -1404,12 +1443,20 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
             | HostRequest::HostBrowserProvision) => {
                 let board = board.clone();
                 let browser = Arc::clone(&browser);
+                let desktop = Arc::clone(&desktop);
                 let identity = Arc::clone(&identity);
                 let env = Arc::clone(&host_env);
                 let tx_clone = ctrl_tx.clone();
                 tokio::spawn(async move {
                     let res = tokio::task::spawn_blocking(move || {
-                        crate::capabilities::handle_request(req, board.as_ref(), &browser, &identity, &env)
+                        crate::capabilities::handle_request_with_desktop(
+                            req,
+                            board.as_ref(),
+                            &browser,
+                            Some(&desktop),
+                            &identity,
+                            &env,
+                        )
                     })
                     .await
                     .unwrap_or_else(|e| HostResponse::Error {
@@ -1487,17 +1534,15 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
             break;
         }
         if start_global_subs {
-            global_subs.start(&leases, board.as_ref(), &ctrl_tx);
+            global_subs.start(&desktop, board.as_ref(), &ctrl_tx);
         }
     }
 
-    for waiter in lease_waiters {
-        waiter.abort();
-    }
     for (pane_id, (_, forwarder)) in attached {
         forwarder.abort();
         panes.detach(&pane_id);
     }
+    let _ = desktop.controller().on_connection_closed(conn_id);
     let browser_cleanup = Arc::clone(&browser);
     let _ = tokio::task::spawn_blocking(move || browser_cleanup.on_client_disconnect(conn_id)).await;
     if let Some((_, viewer_forwarder)) = viewer_bridge.take() {
@@ -1520,14 +1565,14 @@ struct GlobalSubscriptions {
 impl GlobalSubscriptions {
     fn start(
         &mut self,
-        leases: &Arc<DesktopLeaseManager>,
+        desktop: &Arc<DesktopService>,
         board: Option<&Arc<BoardRuntime>>,
         ctrl_tx: &mpsc::Sender<WireFrame>,
     ) {
         self.abort();
-        let mut lease_rx = leases.subscribe();
+        let mut lease_rx = desktop.subscribe();
         let lease_out = ctrl_tx.clone();
-        let lease_now = Arc::clone(leases);
+        let lease_now = Arc::clone(desktop);
         self.lease = Some(tokio::spawn(async move {
             loop {
                 let snapshot = match lease_rx.recv().await {

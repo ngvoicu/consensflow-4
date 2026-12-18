@@ -18,6 +18,7 @@ pub mod args;
 pub mod browser_cmd;
 pub mod catalog;
 pub mod demo;
+pub mod desktop_cmd;
 pub mod doctor;
 pub mod mcp;
 mod member_mcp;
@@ -99,6 +100,9 @@ fn apply_text_source(invocation: &mut Invocation, cwd: &Path, input: &mut dyn Bu
             BoardCall::NativeSpecUpdate { body_md, .. } => *body_md = Some(require_non_empty("the spec's body")?),
             BoardCall::BrowserRun { action: cf_proto::BrowserAction::Fill { value, .. }, .. } => {
                 *value = trimmed;
+            }
+            BoardCall::DesktopRun { op: cf_proto::DesktopOp::SetText { text, .. } } => {
+                *text = desktop_cmd::text_of(&trimmed)?;
             }
             _ => {}
         }
@@ -330,6 +334,21 @@ fn needs_of(call: &BoardCall) -> Vec<Need> {
         refused_again: "it was reached again, but no longer supports CF4 browser use: nothing was sent again. \
                         Update ConsensFlow and restart its host before trying again",
     };
+    let computer_use = || Need {
+        capability: cf_proto::COMPUTER_USE_CAPABILITY,
+        refused: "this host does not support CF4 computer use (it is of a ConsensFlow from before computer use): \
+                  nothing was sent. Update ConsensFlow and restart its host, then try again",
+        refused_again: "it was reached again, but no longer supports CF4 computer use: nothing was sent again. \
+                        Update ConsensFlow and restart its host before trying again",
+    };
+    let native_specs_import = || Need {
+        capability: cf_proto::NATIVE_SPECS_IMPORT_CAPABILITY,
+        refused: "this host does not support native specs import (it is of a ConsensFlow from before specs import): \
+                  nothing was sent. Update ConsensFlow and restart its host, then try again",
+        refused_again: "it was reached again, but no longer supports native specs import: nothing was sent again, \
+                        and whether the first try was done is not known. Update ConsensFlow and restart its host \
+                        before trying again",
+    };
     match call {
         BoardCall::ProjectArchive | BoardCall::ProjectRestore => needs.push(Need {
             capability: cf_proto::host::PROJECT_ARCHIVE_CAPABILITY,
@@ -379,8 +398,14 @@ fn needs_of(call: &BoardCall) -> Vec<Need> {
         | BoardCall::NativeSpecUnlinkMemory { .. } => {
             needs.push(native_specs());
         }
+        BoardCall::NativeSpecImportPreview { .. } | BoardCall::NativeSpecImportApply { .. } => {
+            needs.push(native_specs_import());
+        }
         BoardCall::BrowserRun { .. } | BoardCall::BrowserDiagnose { .. } => {
             needs.push(browser_use());
+        }
+        BoardCall::DesktopRun { .. } | BoardCall::DesktopStatus | BoardCall::DesktopDone => {
+            needs.push(computer_use());
         }
         _ => {}
     }
@@ -420,9 +445,10 @@ fn check_host_identity_retry(
         | BoardCall::TaskNew { checks: Some(_), .. }
         | BoardCall::TaskNew { blind: true, .. }
         | BoardCall::TaskEdit { checks: Some(_), .. } => Kind::W2bWrite,
-        BoardCall::NativeSpecList { .. } | BoardCall::NativeSpecGet { .. } | BoardCall::NativeSpecExport { .. } => {
-            Kind::NativeSpecRead
-        }
+        BoardCall::NativeSpecList { .. }
+        | BoardCall::NativeSpecGet { .. }
+        | BoardCall::NativeSpecExport { .. }
+        | BoardCall::NativeSpecImportPreview { .. } => Kind::NativeSpecRead,
         BoardCall::NativeSpecCreate { .. }
         | BoardCall::NativeSpecUpdate { .. }
         | BoardCall::NativeSpecSetStatus { .. }
@@ -430,7 +456,8 @@ fn check_host_identity_retry(
         | BoardCall::NativeSpecLinkTask { .. }
         | BoardCall::NativeSpecUnlinkTask { .. }
         | BoardCall::NativeSpecLinkMemory { .. }
-        | BoardCall::NativeSpecUnlinkMemory { .. } => Kind::NativeSpecWrite,
+        | BoardCall::NativeSpecUnlinkMemory { .. }
+        | BoardCall::NativeSpecImportApply { .. } => Kind::NativeSpecWrite,
         _ => return Ok(()),
     };
     let why = match (host_id(original), host_id(fresh)) {
@@ -812,6 +839,7 @@ fn not_done(reply: &BoardReply) -> bool {
         BoardReply::MemberStarted { failed, .. } => failed.is_some(),
         BoardReply::BrowserAction { result } => !result.ok,
         BoardReply::BrowserDiagnostic { result } => !result.ok,
+        BoardReply::DesktopRun { result } => !result.ok,
         _ => false,
     }
 }
@@ -841,6 +869,11 @@ fn project_named(named: Option<&str>, cwd: &Path, home: Option<&Path>) -> String
 /// Reads whether the terminal's launch enabled ConsensFlow Browser Use (`CF4_BROWSER_USE=consensflow`).
 pub(crate) fn browser_use_from_env(env: &Env) -> bool {
     env.text("CF4_BROWSER_USE") == Some("consensflow")
+}
+
+/// Reads whether the terminal's launch enabled ConsensFlow Computer Use (`CF4_COMPUTER_USE=consensflow`).
+pub(crate) fn computer_use_from_env(env: &Env) -> bool {
+    env.text("CF4_COMPUTER_USE") == Some("consensflow")
 }
 
 /// Reads the harness-assigned session/conversation/thread ID from the environment variable named
@@ -1271,6 +1304,32 @@ pub fn run(
         say_the_role(input, out, env, &invocation, cwd);
         return 0;
     }
+    // Agent `cf4 desktop` requires the issued local socket and member grant, and MUST reject
+    // `--machine`, `CF4_MACHINE`, and `--socket` overrides BEFORE normal CLI routing (`eval-bcu-05`).
+    if matches!(
+        invocation.command,
+        Command::Call(BoardCall::DesktopRun { .. } | BoardCall::DesktopStatus | BoardCall::DesktopDone)
+    ) {
+        if invocation.machine.is_some()
+            || env.text("CF4_MACHINE").is_some_and(|v| !v.trim().is_empty())
+            || invocation.socket.is_some()
+        {
+            let refused = catalog::CatalogError::new(
+                catalog::CatalogError::INVALID_ARGUMENT,
+                "cf4 desktop runs strictly on this terminal's issued local host socket and refuses --machine, CF4_MACHINE, and --socket overrides",
+            );
+            let _ = write!(err, "{}", render::call_failed(&refused, true, invocation.json));
+            return 1;
+        }
+        if env.path("CF4_SOCKET").is_none() || env.text("CF4_MEMBER").is_none_or(|m| m.trim().is_empty()) {
+            let refused = catalog::CatalogError::new(
+                catalog::CatalogError::MEMBER_CONTEXT_MISSING,
+                "cf4 desktop requires an authenticated team member terminal with CF4_SOCKET and CF4_MEMBER",
+            );
+            let _ = write!(err, "{}", render::call_failed(&refused, true, invocation.json));
+            return 1;
+        }
+    }
     let remote_machine = invocation.machine.clone().or_else(|| env.text("CF4_MACHINE").map(str::to_owned));
     // A folder written from the person's home is under the local home only for local hosts;
     // remote `--machine` calls send raw `~` and paths untouched to the remote host (`RM-05`).
@@ -1401,9 +1460,10 @@ pub fn run(
             let has_tools = invocation.command != Command::Mcp && env.text("CF4_CHANNEL") != Some("cli");
             let instead = if has_tools {
                 let browser_use = browser_use_from_env(env);
+                let computer_use = computer_use_from_env(env);
                 format!(
                     " Use the tools of cf-board instead: {}.",
-                    catalog::tool_names_for_with(role, browser_use).join(", ")
+                    catalog::tool_names_for_capabilities(role, browser_use, computer_use).join(", ")
                 )
             } else {
                 String::new()
@@ -1454,8 +1514,12 @@ pub fn run(
                 .and_then(cf_proto::MemberRole::from_stored_word)
                 .map(cf_proto::MemberRole::effective)
                 .unwrap_or(cf_proto::MemberRole::Worker);
-            let served =
-                mcp::Served { role, session_keys: mcp::SessionKeys::of(env), browser_use: browser_use_from_env(env) };
+            let served = mcp::Served {
+                role,
+                session_keys: mcp::SessionKeys::of(env),
+                browser_use: browser_use_from_env(env),
+                computer_use: computer_use_from_env(env),
+            };
             // A harness that names its session in a variable started this server in it, maybe
             // before any turn: the board hears it now, so that a first turn its provider
             // refuses before the agent calls the board is still read.
@@ -1608,6 +1672,36 @@ pub fn run(
                 Ok(reply) => {
                     let _ = write!(err, "{}", show(&call, &reply));
                     1
+                }
+                Err(why) => {
+                    let _ = write!(err, "{}", failed(&why));
+                    1
+                }
+            }
+        }
+        Command::SpecImport { apply, ref from, collision, ref slugs } => {
+            let source_path = cwd.join(from);
+            let source = match specs_cmd::read_import_source(&source_path) {
+                Ok(src) => src,
+                Err(why) => {
+                    let invalid = catalog::CatalogError::new(catalog::CatalogError::INVALID_ARGUMENT, why);
+                    let _ = write!(err, "{}", render::call_failed(&invalid, caller_role.is_some(), invocation.json));
+                    return 1;
+                }
+            };
+            let call = if apply {
+                BoardCall::NativeSpecImportApply { source, collision, slugs: slugs.clone() }
+            } else {
+                BoardCall::NativeSpecImportPreview { source, collision, slugs: slugs.clone() }
+            };
+            match ask(call.clone(), None) {
+                Ok(reply) if not_done(&reply) => {
+                    let _ = write!(err, "{}", show(&call, &reply));
+                    1
+                }
+                Ok(reply) => {
+                    let _ = write!(out, "{}", show(&call, &reply));
+                    0
                 }
                 Err(why) => {
                     let _ = write!(err, "{}", failed(&why));
@@ -3703,5 +3797,102 @@ mod tests {
             .unwrap();
         assert_eq!(calls.len(), 1);
         assert!(matches!(call, BoardCall::ProjectStart { ref members, .. } if members[0].name == "chief"));
+    }
+
+    #[tokio::test]
+    async fn alpha36_desktop_and_spec_import_capability_gates_and_op_id_policy() {
+        const CU: &[&str] = &[cf_proto::COMPUTER_USE_CAPABILITY];
+        const IMPORT: &[&str] = &[cf_proto::NATIVE_SPECS_IMPORT_CAPABILITY];
+
+        let desktop_calls = [
+            BoardCall::DesktopRun { op: cf_proto::DesktopOp::ListApps },
+            BoardCall::DesktopStatus,
+            BoardCall::DesktopDone,
+        ];
+        // Without `computer-use`, nothing is sent.
+        let (line, _, mut heard) = line_advertising((Does::Answers, &[]), (Does::Answers, &[])).await;
+        for call in &desktop_calls {
+            let err = within_typed(&line, call.clone()).await.unwrap_err();
+            assert_eq!(err.code(), "HOST_UNSUPPORTED", "{call:?}");
+        }
+        assert!(all(&mut heard).is_empty());
+
+        // With `computer-use`: sent with no `op_id`; `DesktopRun`/`DesktopDone` never replay on drop.
+        let (line, _, mut heard) = line_advertising((Does::Answers, CU), (Does::Answers, CU)).await;
+        for call in &desktop_calls {
+            assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
+            let sent = all(&mut heard);
+            let [HostRequest::Board { call: sent, op_id, .. }] = &sent[..] else { panic!("{sent:?}") };
+            assert_eq!(sent, call);
+            assert!(op_id.is_none(), "{call:?} must not carry op_id");
+        }
+        for call in [BoardCall::DesktopRun { op: cf_proto::DesktopOp::ListApps }, BoardCall::DesktopDone] {
+            let (line, _, mut heard) = line_advertising((Does::Drops, CU), (Does::Answers, CU)).await;
+            assert!(within_typed(&line, call.clone()).await.is_err(), "{call:?} must not replay after drop");
+            assert_eq!(all(&mut heard).len(), 1, "{call:?} must only be sent once");
+        }
+
+        // Spec import preview & apply require `native-specs-import`; only apply carries an `op_id`.
+        let preview = BoardCall::NativeSpecImportPreview {
+            source: cf_proto::SpecImportSource::LegacyFolder { folder: Some(".specs".into()) },
+            collision: cf_proto::SpecImportCollisionPolicy::SkipExisting,
+            slugs: Vec::new(),
+        };
+        let apply = BoardCall::NativeSpecImportApply {
+            source: cf_proto::SpecImportSource::LegacyFolder { folder: Some(".specs".into()) },
+            collision: cf_proto::SpecImportCollisionPolicy::OverwriteExisting,
+            slugs: vec!["auth".into()],
+        };
+        let (line, _, mut heard) = line_advertising((Does::Answers, &[]), (Does::Answers, &[])).await;
+        for call in [&preview, &apply] {
+            let err = within_typed(&line, call.clone()).await.unwrap_err();
+            assert_eq!(err.code(), "HOST_UNSUPPORTED", "{call:?}");
+        }
+        assert!(all(&mut heard).is_empty());
+
+        let (line, _, mut heard) = line_advertising((Does::Answers, IMPORT), (Does::Answers, IMPORT)).await;
+        assert_eq!(within(&line, preview.clone()).await, Ok(BoardReply::Heard));
+        let sent = all(&mut heard);
+        assert!(matches!(&sent[..], [HostRequest::Board { op_id: None, .. }]));
+        assert_eq!(within(&line, apply.clone()).await, Ok(BoardReply::Heard));
+        let sent = all(&mut heard);
+        assert!(matches!(&sent[..], [HostRequest::Board { op_id: Some(_), .. }]));
+    }
+
+    #[test]
+    fn desktop_cli_pre_routing_rejects_remote_flags_socket_override_and_missing_member_env() {
+        let cwd = Path::new("/work/demo");
+        let run = |argv: &[&str], vars: &[(&str, &str)]| -> (u8, String) {
+            let args: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
+            let env = Env::from_pairs(vars.iter().copied());
+            let mut input = std::io::Cursor::new(Vec::<u8>::new());
+            let mut out = Vec::<u8>::new();
+            let mut err = Vec::<u8>::new();
+            let code = run(&args, &env, cwd, &mut input, &mut out, &mut err);
+            (code, String::from_utf8(err).unwrap())
+        };
+        for (argv, vars, expected) in [
+            (
+                &["--machine", "devbox", "desktop", "status"][..],
+                &[("CF4_SOCKET", "/tmp/x.sock"), ("CF4_MEMBER", "g-1")][..],
+                "INVALID_ARGUMENT",
+            ),
+            (
+                &["desktop", "status"][..],
+                &[("CF4_SOCKET", "/tmp/x.sock"), ("CF4_MEMBER", "g-1"), ("CF4_MACHINE", "devbox")][..],
+                "INVALID_ARGUMENT",
+            ),
+            (
+                &["--socket", "/tmp/other.sock", "desktop", "status"][..],
+                &[("CF4_SOCKET", "/tmp/x.sock"), ("CF4_MEMBER", "g-1")][..],
+                "INVALID_ARGUMENT",
+            ),
+            (&["desktop", "status"][..], &[("CF4_SOCKET", "/tmp/x.sock")][..], "MEMBER_CONTEXT_MISSING"),
+            (&["desktop", "done"][..], &[("CF4_MEMBER", "g-1")][..], "MEMBER_CONTEXT_MISSING"),
+        ] {
+            let (code, stderr) = run(argv, vars);
+            assert_eq!(code, 1, "{argv:?} {vars:?}: {stderr}");
+            assert!(stderr.contains(expected), "{argv:?} {vars:?}: {stderr}");
+        }
     }
 }

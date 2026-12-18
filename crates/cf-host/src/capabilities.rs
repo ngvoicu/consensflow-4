@@ -263,6 +263,8 @@ struct HostScanSnapshot {
     browser_engine_state: String,
     /// The browser runtime as scanned, before any verification (`disposable_verified` is false).
     browser_runtime: BrowserRuntimeStatusView,
+    /// Host Computer Use readiness snapshot probed locally without user prompts (`BCU-09`).
+    computer_runtime: cf_proto::DesktopReadinessView,
     harnesses: Vec<ScannedHarness>,
     per_harness_fingerprints: BTreeMap<String, String>,
     combined_fingerprint: String,
@@ -282,6 +284,7 @@ impl HostScanSnapshot {
 fn collect_host_scan(
     board: Option<&Arc<BoardRuntime>>,
     browser: &BrowserService,
+    desktop_svc: Option<&crate::desktop::DesktopService>,
     identity: &HostIdentity,
     env: &Env,
     installed: Option<&ProvisionLockGuard>,
@@ -294,6 +297,18 @@ fn collect_host_scan(
         None => browser.runtime_status_in_env(env, false),
     };
     let browser_engine_state = browser_engine_state_key(&browser_probe, &runtime_fp);
+    let fallback_desktop;
+    let desktop_ref = match desktop_svc {
+        Some(svc) => svc,
+        None => match board {
+            Some(b) => b.desktop().as_ref(),
+            None => {
+                fallback_desktop = crate::desktop::DesktopService::new();
+                &fallback_desktop
+            }
+        },
+    };
+    let computer_runtime = desktop_ref.probe_in_env(env, &identity.host_id, &identity.hostname);
     let folders = Folders::of(env);
 
     let launches_root = board
@@ -334,6 +349,7 @@ fn collect_host_scan(
         browser_probe,
         browser_engine_state,
         browser_runtime,
+        computer_runtime,
         harnesses,
         per_harness_fingerprints,
         combined_fingerprint,
@@ -403,6 +419,7 @@ fn view_of(
                 && snapshot.browser_runtime.state == BrowserRuntimeState::Ready,
             ..snapshot.browser_runtime.clone()
         }),
+        computer_runtime: Some(snapshot.computer_runtime.clone()),
     }
 }
 
@@ -413,7 +430,7 @@ pub(crate) fn build_view(
     identity: &HostIdentity,
     env: &Env,
 ) -> HostCapabilitiesView {
-    let snapshot = collect_host_scan(None, &BrowserService::new(), identity, env, None);
+    let snapshot = collect_host_scan(None, &BrowserService::new(), None, identity, env, None);
     view_of(settings, identity, env, &snapshot, None, &[])
 }
 
@@ -422,6 +439,7 @@ pub(crate) fn build_view(
 ///
 /// `browser` is the host's one shared browser service (the board's, when it runs one), so every
 /// request sees the same provisioning, with or without a board.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn handle_request(
     req: HostRequest,
     board: Option<&Arc<BoardRuntime>>,
@@ -429,9 +447,21 @@ pub(crate) fn handle_request(
     identity: &HostIdentity,
     env: &Env,
 ) -> HostResponse {
+    handle_request_with_desktop(req, board, browser, board.map(|b| b.desktop().as_ref()), identity, env)
+}
+
+/// Same as [`handle_request`], passing the host's shared [`crate::desktop::DesktopService`].
+pub(crate) fn handle_request_with_desktop(
+    req: HostRequest,
+    board: Option<&Arc<BoardRuntime>>,
+    browser: &BrowserService,
+    desktop: Option<&crate::desktop::DesktopService>,
+    identity: &HostIdentity,
+    env: &Env,
+) -> HostResponse {
     match req {
         HostRequest::HostCapabilitiesGet => match stored_settings(board) {
-            Ok(settings) => current_view(settings, board, browser, identity, env),
+            Ok(settings) => current_view(settings, board, browser, desktop, identity, env),
             Err(err) => board_failed(&err),
         },
         HostRequest::HostCapabilitiesSet { browser_use, computer_use } => {
@@ -442,7 +472,7 @@ pub(crate) fn handle_request(
                 };
             };
             match board.host_capabilities_set(browser_use, computer_use) {
-                Ok(settings) => current_view(settings, Some(board), browser, identity, env),
+                Ok(settings) => current_view(settings, Some(board), browser, desktop, identity, env),
                 Err(err) => board_failed(&err),
             }
         }
@@ -453,12 +483,17 @@ pub(crate) fn handle_request(
                 Ok(settings) => {
                     let self_test =
                         (settings.browser_use == CapabilityMode::ConsensFlow).then(|| browser.self_test_in_env(env));
-                    verified_view(settings, board, browser, identity, env, self_test, Verification::Requested { since })
+                    verified_view(
+                        settings,
+                        HostServices { board, browser, desktop, identity, env },
+                        self_test,
+                        Verification::Requested { since },
+                    )
                 }
                 Err(err) => board_failed(&err),
             }
         }
-        HostRequest::HostBrowserProvision => provision(board, browser, identity, env),
+        HostRequest::HostBrowserProvision => provision(board, browser, desktop, identity, env),
         _ => HostResponse::Error {
             code: HostErrorCode::InvalidFrame.as_str().to_owned(),
             message: "unexpected request routed to host capabilities handler".to_owned(),
@@ -484,11 +519,12 @@ fn current_view(
     settings: HostCapabilitiesSettings,
     board: Option<&Arc<BoardRuntime>>,
     browser: &BrowserService,
+    desktop: Option<&crate::desktop::DesktopService>,
     identity: &HostIdentity,
     env: &Env,
 ) -> HostResponse {
     let scanned_epoch = board.map(|board| board.verified_capabilities_epoch());
-    let snapshot = collect_host_scan(board, browser, identity, env, None);
+    let snapshot = collect_host_scan(board, browser, desktop, identity, env, None);
     let holds = |cache: &VerifiedCapabilitiesCache| {
         cache.revision == settings.revision
             && cache.config_fingerprint == snapshot.combined_fingerprint
@@ -520,23 +556,30 @@ enum Verification<'a> {
     Provisioned(&'a ProvisionLockGuard),
 }
 
+#[derive(Clone, Copy)]
+struct HostServices<'a> {
+    board: Option<&'a Arc<BoardRuntime>>,
+    browser: &'a BrowserService,
+    desktop: Option<&'a crate::desktop::DesktopService>,
+    identity: &'a HostIdentity,
+    env: &'a Env,
+}
+
 /// Verifies the host as scanned now: runs the zero-cost surface probes against the engine
 /// readiness `browser_self_test` shows (none ran under Native Browser Use), caches the result for
 /// this scan as `verification` allows, and returns the verified view.
 fn verified_view(
     settings: HostCapabilitiesSettings,
-    board: Option<&Arc<BoardRuntime>>,
-    browser: &BrowserService,
-    identity: &HostIdentity,
-    env: &Env,
+    host: HostServices<'_>,
     browser_self_test: Option<BrowserEngineProbe>,
     verification: Verification<'_>,
 ) -> HostResponse {
+    let HostServices { board, browser, desktop, identity, env } = host;
     let installed = match verification {
         Verification::Requested { .. } => None,
         Verification::Provisioned(guard) => Some(guard),
     };
-    let snapshot = collect_host_scan(board, browser, identity, env, installed);
+    let snapshot = collect_host_scan(board, browser, desktop, identity, env, installed);
     let engine = snapshot.engine(&identity.os, env, browser_self_test.as_ref());
     let probe_outcomes = run_verify_probes(settings, identity, env, &snapshot, &engine);
     let verified = VerifiedCapabilitiesCache {
@@ -556,7 +599,7 @@ fn verified_view(
                 if !board.verified_capabilities_publish_if_epoch(since, verified) {
                     // Something newer was cached or cleared meanwhile: show the host as that says.
                     return match stored_settings(Some(board)) {
-                        Ok(settings) => current_view(settings, Some(board), browser, identity, env),
+                        Ok(settings) => current_view(settings, Some(board), browser, desktop, identity, env),
                         Err(err) => board_failed(&err),
                     };
                 }
@@ -576,12 +619,13 @@ fn verified_view(
 fn provision(
     board: Option<&Arc<BoardRuntime>>,
     browser: &BrowserService,
+    desktop: Option<&crate::desktop::DesktopService>,
     identity: &HostIdentity,
     env: &Env,
 ) -> HostResponse {
     // Refused without touching the cache: the install already running caches its own outcome.
     match browser.acquire_provision_lock() {
-        Ok(guard) => provision_locked(board, browser, identity, env, &guard),
+        Ok(guard) => provision_locked(board, browser, desktop, identity, env, &guard),
         Err(err) => provision_refused(err),
     }
 }
@@ -592,6 +636,7 @@ fn provision(
 fn provision_locked(
     board: Option<&Arc<BoardRuntime>>,
     browser: &BrowserService,
+    desktop: Option<&crate::desktop::DesktopService>,
     identity: &HostIdentity,
     env: &Env,
     guard: &ProvisionLockGuard,
@@ -603,9 +648,12 @@ fn provision_locked(
         Err(err) => Err(provision_refused(err)),
     };
     match installed {
-        Ok((settings, self_test)) => {
-            verified_view(settings, board, browser, identity, env, Some(self_test), Verification::Provisioned(guard))
-        }
+        Ok((settings, self_test)) => verified_view(
+            settings,
+            HostServices { board, browser, desktop, identity, env },
+            Some(self_test),
+            Verification::Provisioned(guard),
+        ),
         Err(failed) => {
             if let Some(board) = board {
                 board.verified_capabilities_bump_and_set(None);
@@ -2040,7 +2088,8 @@ esac
     #[tokio::test]
     async fn owner_only_requests_advertised_and_capabilities_round_trip_over_ipc() {
         use cf_proto::{
-            BrowserViewerInputEvent, BROWSER_USE_CAPABILITY, HOST_CAPABILITIES_CAPABILITY, NATIVE_SPECS_CAPABILITY,
+            BrowserViewerInputEvent, BROWSER_USE_CAPABILITY, COMPUTER_USE_CAPABILITY, HOST_CAPABILITIES_CAPABILITY,
+            NATIVE_SPECS_CAPABILITY, NATIVE_SPECS_IMPORT_CAPABILITY,
         };
 
         use crate::client::HostClient;
@@ -2048,6 +2097,10 @@ esac
         use crate::BoardConfig;
 
         for req in [
+            HostRequest::DesktopLeaseStatus,
+            HostRequest::DesktopLeaseForceStop { expected_host_id: None, expected_boot_id: None },
+            HostRequest::DesktopSuperviseArm { expected_host_id: None, expected_boot_id: None, ttl_ms: None },
+            HostRequest::DesktopSuperviseRenew { expected_host_id: None, expected_boot_id: None, ttl_ms: None },
             HostRequest::HostCapabilitiesGet,
             HostRequest::HostCapabilitiesSet { browser_use: Some(CapabilityMode::ConsensFlow), computer_use: None },
             HostRequest::HostCapabilitiesVerify,
@@ -2094,7 +2147,13 @@ esac
 
         let (client, hello) = HostClient::connect(&sock, "desktop").await.unwrap();
         let HostResponse::Hello { capabilities, .. } = hello else { panic!("expected Hello") };
-        for cap in [HOST_CAPABILITIES_CAPABILITY, BROWSER_USE_CAPABILITY, NATIVE_SPECS_CAPABILITY] {
+        for cap in [
+            HOST_CAPABILITIES_CAPABILITY,
+            BROWSER_USE_CAPABILITY,
+            COMPUTER_USE_CAPABILITY,
+            NATIVE_SPECS_CAPABILITY,
+            NATIVE_SPECS_IMPORT_CAPABILITY,
+        ] {
             assert!(capabilities.iter().any(|c| c == cap), "missing capability {cap}: {capabilities:?}");
         }
 
@@ -2106,6 +2165,7 @@ esac
         assert_eq!(view.settings, HostCapabilitiesSettings::default());
         assert_eq!(view.rows.len(), 12);
         assert_eq!(view.verified_at_ms, None);
+        assert!(view.computer_runtime.is_some(), "capabilities view carries computer_runtime");
 
         let HostResponse::HostCapabilities { view } = client
             .request(HostRequest::HostCapabilitiesSet {
@@ -3390,7 +3450,8 @@ cp -R '{template}' "$prefix/node_modules/playwright-core"
         let cached_at = || board.verified_capabilities_get().map(|cache| cache.verified_at_ms);
 
         let guard = board.browser().acquire_provision_lock().unwrap();
-        let provisioned = view_from(provision_locked(Some(&board), board.browser(), &identity, &env, &guard));
+        let provisioned =
+            view_from(provision_locked(Some(&board), board.browser(), Some(board.desktop()), &identity, &env, &guard));
         let provisioned_at = provisioned.verified_at_ms.unwrap();
         assert_eq!(cached_at(), Some(provisioned_at), "the install has cached its verification");
 

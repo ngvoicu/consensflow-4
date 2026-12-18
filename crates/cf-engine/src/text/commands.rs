@@ -29,6 +29,17 @@ pub fn commands(role: MemberRole, has_leads: bool) -> Vec<Command> {
 /// Canonical ordered command list visible to `role`, appending the `browser` command strictly when
 /// `browser_enabled` is `true` and `role` is not `Counsel`.
 pub fn commands_for(role: MemberRole, has_leads: bool, browser_enabled: bool) -> Vec<Command> {
+    commands_for_capabilities(role, has_leads, browser_enabled, false)
+}
+
+/// Canonical ordered command list visible to `role`, conditionally appending `browser` and/or
+/// `desktop` strictly when enabled and `role` is not `Counsel`.
+pub fn commands_for_capabilities(
+    role: MemberRole,
+    has_leads: bool,
+    browser_enabled: bool,
+    computer_enabled: bool,
+) -> Vec<Command> {
     let mut out = vec![
         Command {
             op: "inbox_read",
@@ -235,34 +246,34 @@ pub fn commands_for(role: MemberRole, has_leads: bool, browser_enabled: bool) ->
     out.push(Command {
         op: "spec_list",
         cli: "cf4 spec list [--status active|paused|completed|archived]",
-        what: "List this project's specs with progress derived from their criteria and linked tasks.",
+        what: "List specs with progress from criteria and linked tasks.",
     });
     out.push(Command {
         op: "spec_get",
         cli: "cf4 spec get <slug>",
-        what: "Read one spec: objective, milestones, acceptance criteria, body, linked tasks and memory.",
+        what: "Read one spec: objective, milestones, criteria, body, links.",
     });
     if role.coordinates() {
         out.extend([
             Command {
                 op: "spec_create",
-                cli: "cf4 spec create <slug> --title \"<title>\" [--priority high|medium|low] [--objective \"<text>\"] [--body \"<markdown>\" | --body - | --file <path>] [--criterion \"<text>\" ...] [--milestone \"<id>:<title>[:<status>[:<summary>]]\" ...]",
-                what: "Create a spec when one adds value (simple tasks need none); several may be active at once.",
+                cli: "cf4 spec create <slug> --title \"<t>\" [--priority high|medium|low] [--objective \"<t>\"] [--body \"<md>\"|-|--file <p>] [--criterion \"<t>\"...] [--milestone \"<id>:<t>[:<st>[:<s>]]\"...]",
+                what: "Create a spec when helpful; several may be active at once.",
             },
             Command {
                 op: "spec_update",
-                cli: "cf4 spec update <slug> [--title ...] [--priority ...] [--objective ...] [--body ... | --file <path>] [--criterion \"[<n>:]<text>\" ...] [--milestone ...] [--recheck <n,n>]",
-                what: "Change a spec. Criteria or milestones given replace the whole list (keep a criterion by its number); a changed criterion, and any you name as affected, is flagged for recheck.",
+                cli: "cf4 spec update <slug> [--title...] [--priority...] [--objective...] [--body...|--file <p>] [--criterion \"[<n>:]<t>\"...] [--milestone...] [--recheck <n,n>]",
+                what: "Change a spec; criteria/milestones replace the list (keep by number); changed/--recheck criteria are flagged.",
             },
             Command {
                 op: "spec_pause",
                 cli: "cf4 spec pause <slug>",
-                what: "Pause a spec: its linked tasks not yet started are held; running work finishes.",
+                what: "Pause a spec: hold unstarted linked tasks.",
             },
             Command {
                 op: "spec_resume",
                 cli: "cf4 spec resume <slug>",
-                what: "Resume a spec: held linked tasks start once their needs are met; cancelled work stays cancelled.",
+                what: "Resume a spec: start held linked tasks when ready.",
             },
             Command {
                 op: "spec_status",
@@ -272,7 +283,7 @@ pub fn commands_for(role: MemberRole, has_leads: bool, browser_enabled: bool) ->
             Command {
                 op: "spec_accept",
                 cli: "cf4 spec accept <slug> <n> [--undo]",
-                what: "Explicitly accept a criterion, or withdraw it; finishing a task never accepts one.",
+                what: "Accept/withdraw a criterion (task finish never accepts).",
             },
             Command {
                 op: "spec_link_task",
@@ -287,7 +298,7 @@ pub fn commands_for(role: MemberRole, has_leads: bool, browser_enabled: bool) ->
             Command {
                 op: "spec_link_memory",
                 cli: "cf4 spec link-memory <slug> <M-n>",
-                what: "Link a CF4 Memory decision or evidence to a spec.",
+                what: "Link a CF4 Memory entry to a spec.",
             },
             Command {
                 op: "spec_unlink_memory",
@@ -297,7 +308,17 @@ pub fn commands_for(role: MemberRole, has_leads: bool, browser_enabled: bool) ->
             Command {
                 op: "spec_export",
                 cli: "cf4 spec export [<slug>] [--out <dir>]",
-                what: "Export one spec, or all, as portable Markdown.",
+                what: "Export specs as portable Markdown.",
+            },
+            Command {
+                op: "spec_import_preview",
+                cli: "cf4 spec import --preview [--from <p>|--folder <p>] [--collision skip|overwrite] [--slug <s>]",
+                what: "Preview spec import from legacy folder or portable export.",
+            },
+            Command {
+                op: "spec_import_apply",
+                cli: "cf4 spec import --apply [--from <p>|--folder <p>] [--collision skip|overwrite] [--slug <s>]",
+                what: "Import validated specs (skips existing by default).",
             },
         ]);
     }
@@ -308,18 +329,37 @@ pub fn commands_for(role: MemberRole, has_leads: bool, browser_enabled: bool) ->
             what: "Control the host's CF4-managed browser (isolated by default, or authenticated when opened by the user) and run allowlisted diagnostics.",
         });
     }
+    if !role.is_counsel() && computer_enabled {
+        out.push(Command {
+            op: "desktop",
+            cli: "cf4 desktop <list-apps|list-windows|inspect-window|invoke-control|set-text|scroll|status|done> ...",
+            what: "Control the host's interactive desktop session under the host desktop lease (never redirects remotely).",
+        });
+    }
     out
 }
 
 /// Renders `{commands}` strictly for `channel` (never mixing CLI and MCP in the same brief).
 pub fn render_commands(role: MemberRole, channel: Channel, has_leads: bool) -> String {
-    render_commands_for(role, channel, has_leads, false)
+    render_commands_for_capabilities(role, channel, has_leads, false, false)
 }
 
 /// Renders `{commands}` strictly for `channel`, appending the `browser` command strictly when
 /// `browser_enabled` is `true` and `role` is not `Counsel`.
 pub fn render_commands_for(role: MemberRole, channel: Channel, has_leads: bool, browser_enabled: bool) -> String {
-    let mut lines: Vec<String> = commands_for(role, has_leads, browser_enabled)
+    render_commands_for_capabilities(role, channel, has_leads, browser_enabled, false)
+}
+
+/// Renders `{commands}` strictly for `channel`, conditionally appending `browser` and/or
+/// `desktop` strictly when enabled and `role` is not `Counsel`.
+pub fn render_commands_for_capabilities(
+    role: MemberRole,
+    channel: Channel,
+    has_leads: bool,
+    browser_enabled: bool,
+    computer_enabled: bool,
+) -> String {
+    let mut lines: Vec<String> = commands_for_capabilities(role, has_leads, browser_enabled, computer_enabled)
         .into_iter()
         .map(|cmd| match channel {
             Channel::Cli => format!("- `{}` — {}", cmd.cli, cmd.what),

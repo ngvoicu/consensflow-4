@@ -88,8 +88,17 @@ use crate::osc7501::Osc7501Record;
 // `SlotWait::RulesConflict`, `RoleRulesConflict`, `RulesConflictChoice`, and
 // `GlobalRulesView::{architect_origin, architect_conflict}` (keeping read-only
 // `GlobalRulesView::architect_archive` outside active rules).
-pub const PROTOCOL_VERSION: u32 = 24;
-pub const MIN_PROTOCOL_VERSION: u32 = 24;
+// 25: `v4.0.0-alpha.36` Foundation (`[BCU-09]` Computer Use + `[NS-05]` Native Specs import):
+// retired legacy unauthenticated `HostRequest::DesktopLeaseAcquire`, `DesktopLeaseRenew`,
+// `DesktopLeaseRelease`, and `HostResponse::DesktopLeaseGranted`; upgraded `DesktopLeaseState`,
+// `DesktopLeaseHolder`, `DesktopLeaseWaiter`, `DesktopLeaseSnapshot`, and person-only desktop
+// control requests (`DesktopLeaseStatus`, `DesktopLeaseForceStop` -> `DesktopStopAck`,
+// `DesktopSuperviseArm`, `DesktopSuperviseRenew`); added `desktop` wire types, optional
+// `HostCapabilitiesView::computer_runtime`, agent `BoardCall::DesktopRun` / `DesktopStatus` /
+// `DesktopDone` (`"computer-use"` capability), and `SpecImport*` +
+// `BoardCall::NativeSpecImportPreview` / `NativeSpecImportApply` (`"native-specs-import"` capability).
+pub const PROTOCOL_VERSION: u32 = 25;
+pub const MIN_PROTOCOL_VERSION: u32 = 25;
 /// Only send `MemberMcpBind` and `MemberMcpReady` to a host advertising this capability.
 pub const MEMBER_MCP_CAPABILITY: &str = "member-mcp";
 /// Only send `BoardCall::ProjectArchive` and `BoardCall::ProjectRestore` to a host advertising
@@ -110,6 +119,12 @@ pub const BROWSER_USE_CAPABILITY: &str = "browser-use";
 /// Only send `BoardCall::NativeSpec*` calls to a host advertising this capability (`NS-01..04`,
 /// additive on Protocol 24).
 pub const NATIVE_SPECS_CAPABILITY: &str = "native-specs";
+/// Only send `BoardCall::DesktopRun` / `DesktopStatus` / `DesktopDone` or person-only desktop
+/// supervision/control requests to a host advertising this capability (`BCU-09`, Protocol 25).
+pub const COMPUTER_USE_CAPABILITY: &str = "computer-use";
+/// Only send `BoardCall::NativeSpecImportPreview` / `NativeSpecImportApply` to a host advertising
+/// this capability (`NS-05`, Protocol 25).
+pub const NATIVE_SPECS_IMPORT_CAPABILITY: &str = "native-specs-import";
 /// Hard ceiling on a single client request or chunked replay wire frame (1 MiB, `RM-01`/`RM-02`).
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Maximum raw byte payload inside a single `PaneAttached` / `PaneReplayChunk` replay frame (256 KiB).
@@ -321,23 +336,45 @@ pub enum HostRequest {
     PaneKill {
         pane_id: String,
     },
-    DesktopLeaseAcquire {
-        task_id: String,
-        participant: String,
-        #[ts(type = "number | null")]
-        ttl_ms: Option<u64>,
-    },
-    /// Extends a held lease from now, by `ttl_ms` or by the time it was granted for.
-    DesktopLeaseRenew {
-        lease_id: String,
-        #[ts(type = "number | null")]
-        ttl_ms: Option<u64>,
-    },
-    DesktopLeaseRelease {
-        lease_id: String,
-    },
-    DesktopLeaseForceStop,
+    /// Reads the host's authoritative Desktop Lease snapshot (`BCU-09`). Person-only and refused on
+    /// `LocalCliProxy`.
     DesktopLeaseStatus,
+    /// Immediately halts active desktop control, invalidates the controller epoch, and latches stop
+    /// until explicitly re-armed (`BCU-09`). Person-only and refused on `LocalCliProxy`.
+    DesktopLeaseForceStop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_host_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_boot_id: Option<String>,
+    },
+    /// Arms person-supervised desktop control bound to this direct connection (`BCU-09`).
+    /// Person-only and refused on `LocalCliProxy`.
+    DesktopSuperviseArm {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_host_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_boot_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        ttl_ms: Option<u64>,
+    },
+    /// Renews the active person-supervised desktop control deadline on this connection (`BCU-09`).
+    /// Person-only and refused on `LocalCliProxy`.
+    DesktopSuperviseRenew {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_host_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_boot_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        ttl_ms: Option<u64>,
+    },
     /// One call on the board. `member` is the pass a member's pane was handed at launch; without
     /// it the caller is the person. `project` names the project (its folder, a folder inside
     /// it, or its short name) for a caller that is not a member. `session` is what the harness
@@ -517,11 +554,14 @@ pub enum HostResponse {
         #[serde(default)]
         replay_chunked: bool,
     },
-    DesktopLeaseGranted {
-        lease_id: String,
+    DesktopLeaseStatus {
         snapshot: DesktopLeaseSnapshot,
     },
-    DesktopLeaseStatus {
+    /// Acknowledgment for `HostRequest::DesktopLeaseForceStop`, distinguishing immediate receipt
+    /// from confirmed teardown completion (`BCU-09`).
+    DesktopStopAck {
+        received: bool,
+        completed: bool,
         snapshot: DesktopLeaseSnapshot,
     },
     /// Opaque connection number for reconnecting. The member still needs its launch pass.
@@ -729,15 +769,15 @@ mod tests {
     fn member_mcp_wire_round_trips() {
         use serde_json::{from_value, json, to_value};
 
-        // A v24 Hello that names no capabilities negotiates, but grants no member MCP capability.
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (24, 24));
+        // A v25 Hello that names no capabilities negotiates, but grants no member MCP capability.
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (25, 25));
         assert_eq!(MEMBER_MCP_CAPABILITY, "member-mcp");
-        let hello = json!({"kind":"hello", "protocol_version":24, "host_version":"4", "host_pid":1});
+        let hello = json!({"kind":"hello", "protocol_version":25, "host_version":"4", "host_pid":1});
         assert!(matches!(
             from_value::<HostResponse>(hello).unwrap(),
             HostResponse::Hello { min_protocol, max_protocol, capabilities, .. }
                 if capabilities.is_empty()
-                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(24)
+                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(25)
         ));
 
         let empty = HostRequest::MemberMcpBind { member: None, role: None, prior: None };
@@ -821,19 +861,49 @@ mod tests {
 
     #[test]
     fn alpha35_capabilities_browser_and_native_specs_wire_round_trips() {
-        use super::{HostEvent, BROWSER_USE_CAPABILITY, HOST_CAPABILITIES_CAPABILITY, NATIVE_SPECS_CAPABILITY};
+        use super::{
+            HostEvent, BROWSER_USE_CAPABILITY, COMPUTER_USE_CAPABILITY, HOST_CAPABILITIES_CAPABILITY,
+            NATIVE_SPECS_CAPABILITY, NATIVE_SPECS_IMPORT_CAPABILITY,
+        };
         use crate::capabilities::{
             BrowserAuthSessionView, BrowserAuthState, BrowserRuntimeState, BrowserRuntimeStatusView,
             BrowserViewerInputEvent, BrowserViewerView, CapabilityMode, HostCapabilitiesSettings, HostCapabilitiesView,
             PersistentBrowserKind,
         };
+        use crate::desktop::DesktopReadinessView;
+        use crate::lease::{DesktopLeaseSnapshot, DesktopLeaseState};
 
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (24, 24));
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (25, 25));
         assert_eq!(HOST_CAPABILITIES_CAPABILITY, "host-capabilities");
         assert_eq!(BROWSER_USE_CAPABILITY, "browser-use");
         assert_eq!(NATIVE_SPECS_CAPABILITY, "native-specs");
+        assert_eq!(COMPUTER_USE_CAPABILITY, "computer-use");
+        assert_eq!(NATIVE_SPECS_IMPORT_CAPABILITY, "native-specs-import");
+
+        // Legacy unauthenticated DesktopLeaseAcquire / Renew / Release and DesktopLeaseGranted are retired.
+        for retired in [
+            serde_json::json!({"op":"desktopLeaseAcquire","task_id":"T-1","participant":"w1","ttl_ms":null}),
+            serde_json::json!({"op":"desktopLeaseRenew","lease_id":"l-1","ttl_ms":null}),
+            serde_json::json!({"op":"desktopLeaseRelease","lease_id":"l-1"}),
+        ] {
+            assert!(serde_json::from_value::<HostRequest>(retired).is_err());
+        }
+        assert!(serde_json::from_value::<HostResponse>(serde_json::json!({
+            "kind": "desktopLeaseGranted",
+            "lease_id": "l-1",
+            "snapshot": {}
+        }))
+        .is_err());
 
         let requests = [
+            HostRequest::DesktopLeaseStatus,
+            HostRequest::DesktopLeaseForceStop { expected_host_id: Some("h-1".into()), expected_boot_id: None },
+            HostRequest::DesktopSuperviseArm {
+                expected_host_id: Some("h-1".into()),
+                expected_boot_id: Some("b-1".into()),
+                ttl_ms: Some(3_000),
+            },
+            HostRequest::DesktopSuperviseRenew { expected_host_id: None, expected_boot_id: None, ttl_ms: Some(3_000) },
             HostRequest::HostCapabilitiesGet,
             HostRequest::HostCapabilitiesSet { browser_use: Some(CapabilityMode::ConsensFlow), computer_use: None },
             HostRequest::HostCapabilitiesVerify,
@@ -856,6 +926,25 @@ mod tests {
         }
 
         let responses = [
+            HostResponse::DesktopLeaseStatus { snapshot: DesktopLeaseSnapshot::default() },
+            HostResponse::DesktopStopAck {
+                received: true,
+                completed: true,
+                snapshot: DesktopLeaseSnapshot {
+                    host_id: "h-1".into(),
+                    boot_id: "b-1".into(),
+                    controller_epoch: 2,
+                    state_revision: 5,
+                    state: DesktopLeaseState::StoppedLatched,
+                    armed: false,
+                    stop_latched: true,
+                    cleanup_pending: false,
+                    session_label: None,
+                    holder: None,
+                    queue: Vec::new(),
+                    detail: Some("stopped by person".into()),
+                },
+            },
             HostResponse::HostCapabilities {
                 view: HostCapabilitiesView {
                     settings: HostCapabilitiesSettings::default(),
@@ -877,6 +966,22 @@ mod tests {
                         disposable_verified: true,
                         manual_prerequisite: None,
                         detail: None,
+                    }),
+                    computer_runtime: Some(DesktopReadinessView {
+                        session_class: "macos-aqua".into(),
+                        engine_available: false,
+                        engine_name: "none".into(),
+                        engine_version: None,
+                        semantic_supported: false,
+                        image_supported: false,
+                        input_supported: false,
+                        accessibility_granted: None,
+                        screen_recording_granted: None,
+                        responsible_app: None,
+                        evidence_level: "probe-only".into(),
+                        relaunch_required: false,
+                        reason: Some("adapter not installed".into()),
+                        remediation: None,
                     }),
                 },
             },

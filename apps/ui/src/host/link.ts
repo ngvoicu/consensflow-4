@@ -112,14 +112,15 @@ const DURABLE_BOARD_MUTATIONS = new Set([
   "nativeSpecUnlinkTask",
   "nativeSpecLinkMemory",
   "nativeSpecUnlinkMemory",
+  "nativeSpecImportApply",
 ]);
 
 /**
- * Non-idempotent live browser side-effect calls: gated on `"browser-use"` before send, never
- * auto-keyed, and never routed through `requestKeyed` / reconnect replay even when a caller
+ * Non-idempotent live browser and desktop side-effect calls: gated on capability before send,
+ * never auto-keyed, and never routed through `requestKeyed` / reconnect replay even when a caller
  * manually passes `op_id`.
  */
-const NON_REPLAYABLE_BOARD_CALLS = new Set(["browserRun", "browserDiagnose"]);
+const NON_REPLAYABLE_BOARD_CALLS = new Set(["browserRun", "browserDiagnose", "desktopRun", "desktopDone"]);
 
 /**
  * Durable calls whose reconnect replay requires a strictly matching non-empty `hostId` on both
@@ -138,6 +139,7 @@ function requiresStrictHostId(call: BoardCall): boolean {
     case "nativeSpecUnlinkTask":
     case "nativeSpecLinkMemory":
     case "nativeSpecUnlinkMemory":
+    case "nativeSpecImportApply":
       return true;
     case "taskNew":
       return call.checks !== undefined || call.blind === true;
@@ -234,10 +236,29 @@ const NATIVE_SPECS_WRITE: Need = {
     "The reconnected host does not support native specs. It was not sent again; we could not confirm whether the spec change was saved.",
 };
 
+const NATIVE_SPECS_IMPORT_READ: Need = {
+  capability: "native-specs-import",
+  refused: "This host does not support native specs import. Nothing was sent.",
+  refusedAgain: "The reconnected host does not support native specs import.",
+};
+
+const NATIVE_SPECS_IMPORT_WRITE: Need = {
+  capability: "native-specs-import",
+  refused: "This host does not support native specs import. Nothing was sent.",
+  refusedAgain:
+    "The reconnected host does not support native specs import. It was not sent again; we could not confirm whether the import was applied.",
+};
+
 const BROWSER_USE_NEED: Need = {
   capability: "browser-use",
   refused: "This host does not support CF4 browser use. Nothing was sent.",
   refusedAgain: "The reconnected host does not support CF4 browser use.",
+};
+
+const COMPUTER_USE_NEED: Need = {
+  capability: "computer-use",
+  refused: "This host does not support CF4 computer use. Nothing was sent.",
+  refusedAgain: "The reconnected host does not support CF4 computer use.",
 };
 
 const HOST_CAPABILITIES_NEED: Need = {
@@ -267,6 +288,11 @@ function hostNeedsOf(request: HostRequest): Need[] {
     case "browserViewerInput":
     case "browserViewerStop":
       return [BROWSER_USE_NEED];
+    case "desktopLeaseStatus":
+    case "desktopLeaseForceStop":
+    case "desktopSuperviseArm":
+    case "desktopSuperviseRenew":
+      return [COMPUTER_USE_NEED];
     default:
       return [];
   }
@@ -329,9 +355,17 @@ function needsOf(call: BoardCall): Need[] {
     case "nativeSpecLinkMemory":
     case "nativeSpecUnlinkMemory":
       return [NATIVE_SPECS_WRITE];
+    case "nativeSpecImportPreview":
+      return [NATIVE_SPECS_IMPORT_READ];
+    case "nativeSpecImportApply":
+      return [NATIVE_SPECS_IMPORT_WRITE];
     case "browserRun":
     case "browserDiagnose":
       return [BROWSER_USE_NEED];
+    case "desktopRun":
+    case "desktopStatus":
+    case "desktopDone":
+      return [COMPUTER_USE_NEED];
     default:
       return [];
   }

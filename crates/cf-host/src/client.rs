@@ -357,53 +357,75 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
-        let (client_a, _) = HostClient::connect(&sock, "worker-a").await.unwrap();
-        let (client_b, _) = HostClient::connect(&sock, "worker-b").await.unwrap();
+        let (client_a, hello_a) = HostClient::connect(&sock, "owner-a").await.unwrap();
+        let (client_b, _) = HostClient::connect(&sock, "owner-b").await.unwrap();
+        let (host_id, boot_id) = match hello_a {
+            HostResponse::Hello { host_id, boot_id, .. } => (host_id, boot_id),
+            other => panic!("expected hello, got {other:?}"),
+        };
 
-        let lease_a = match client_a
-            .request(HostRequest::DesktopLeaseAcquire {
-                task_id: "T-10".into(),
-                participant: "claude".into(),
-                ttl_ms: Some(15_000),
+        // Arm supervision on client_a with matching host & boot identity.
+        match client_a
+            .request(HostRequest::DesktopSuperviseArm {
+                expected_host_id: Some(host_id.clone()),
+                expected_boot_id: Some(boot_id.clone()),
+                ttl_ms: Some(10_000),
             })
             .await
             .unwrap()
         {
-            HostResponse::DesktopLeaseGranted { lease_id, snapshot } => {
-                assert_eq!(snapshot.holder.unwrap().task_id, "T-10");
-                lease_id
-            }
-            other => panic!("expected grant, got {other:?}"),
-        };
-
-        let acquire_b = tokio::spawn(async move {
-            client_b
-                .request(HostRequest::DesktopLeaseAcquire {
-                    task_id: "T-11".into(),
-                    participant: "codex".into(),
-                    ttl_ms: Some(15_000),
-                })
-                .await
-        });
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        match client_a.request(HostRequest::DesktopLeaseStatus).await.unwrap() {
             HostResponse::DesktopLeaseStatus { snapshot } => {
-                assert_eq!(snapshot.holder.unwrap().task_id, "T-10");
-                assert_eq!(snapshot.queue.len(), 1);
-                assert_eq!(snapshot.queue[0].task_id, "T-11");
+                assert!(snapshot.armed && !snapshot.stop_latched);
+                assert_eq!(snapshot.host_id, host_id);
+                assert_eq!(snapshot.boot_id, boot_id);
             }
             other => panic!("expected status, got {other:?}"),
         }
 
-        client_a.request(HostRequest::DesktopLeaseRelease { lease_id: lease_a }).await.unwrap();
+        // Another client cannot renew client_a's supervision, but can read status.
+        let wrong_owner = client_b
+            .request(HostRequest::DesktopSuperviseRenew {
+                expected_host_id: Some(host_id.clone()),
+                expected_boot_id: Some(boot_id.clone()),
+                ttl_ms: Some(10_000),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(wrong_owner, HostResponse::Error { ref code, .. } if code == "not-allowed"), "{wrong_owner:?}");
 
-        match acquire_b.await.unwrap().unwrap() {
-            HostResponse::DesktopLeaseGranted { snapshot, .. } => {
-                assert_eq!(snapshot.holder.unwrap().task_id, "T-11");
-                assert!(snapshot.queue.is_empty());
+        match client_a
+            .request(HostRequest::DesktopSuperviseRenew {
+                expected_host_id: Some(host_id.clone()),
+                expected_boot_id: Some(boot_id.clone()),
+                ttl_ms: Some(10_000),
+            })
+            .await
+            .unwrap()
+        {
+            HostResponse::DesktopLeaseStatus { snapshot } => assert!(snapshot.armed),
+            other => panic!("expected renewed status, got {other:?}"),
+        }
+
+        match client_b.request(HostRequest::DesktopLeaseStatus).await.unwrap() {
+            HostResponse::DesktopLeaseStatus { snapshot } => assert!(snapshot.armed),
+            other => panic!("expected status, got {other:?}"),
+        }
+
+        // Force-stop acknowledges receipt & completion and latches stop.
+        match client_b
+            .request(HostRequest::DesktopLeaseForceStop {
+                expected_host_id: Some(host_id),
+                expected_boot_id: Some(boot_id),
+            })
+            .await
+            .unwrap()
+        {
+            HostResponse::DesktopStopAck { received, completed, snapshot } => {
+                assert!(received && completed);
+                assert!(snapshot.stop_latched && !snapshot.armed);
+                assert_eq!(snapshot.state, cf_proto::DesktopLeaseState::StoppedLatched);
             }
-            other => panic!("expected grant for B, got {other:?}"),
+            other => panic!("expected stop ack, got {other:?}"),
         }
 
         let _ = shutdown.send(true);
@@ -848,27 +870,17 @@ mod tests {
             tokio::spawn(async move { srv.run().await })
         };
 
-        let (holder, _) = connect_when_ready(&sock, "holder").await;
-        let lease1 = match holder
-            .request(HostRequest::DesktopLeaseAcquire {
-                task_id: "T-1".into(),
-                participant: "claude".into(),
-                ttl_ms: Some(30_000),
-            })
-            .await
-            .unwrap()
-        {
-            HostResponse::DesktopLeaseGranted { lease_id, .. } => lease_id,
-            other => panic!("expected DesktopLeaseGranted, got {other:?}"),
-        };
+        // Wait until the host socket is bound before opening a raw client connection.
+        let (ready, _) = connect_when_ready(&sock, "ready").await;
+        drop(ready);
 
-        // Raw client handshakes, queues for the lease, and disconnects abruptly without releasing.
+        // Raw client arms supervision and disconnects abruptly: host disarms cleanly.
         let mut raw = UnixStream::connect(&sock).await.unwrap();
         let hello = WireFrame::Request {
             id: 0,
             req: HostRequest::Hello {
                 protocol_version: PROTOCOL_VERSION,
-                client_name: "ghost-waiter".into(),
+                client_name: "ghost-supervisor".into(),
                 min_protocol: None,
                 max_protocol: None,
                 client_version: None,
@@ -878,11 +890,7 @@ mod tests {
         };
         let req = WireFrame::Request {
             id: 1,
-            req: HostRequest::DesktopLeaseAcquire {
-                task_id: "T-ghost".into(),
-                participant: "codex".into(),
-                ttl_ms: Some(60_000),
-            },
+            req: HostRequest::DesktopSuperviseArm { expected_host_id: None, expected_boot_id: None, ttl_ms: Some(30_000) },
         };
         let line = format!("{}\n{}\n", serde_json::to_string(&hello).unwrap(), serde_json::to_string(&req).unwrap());
         raw.write_all(line.as_bytes()).await.unwrap();
@@ -890,21 +898,26 @@ mod tests {
         drop(raw);
         tokio::time::sleep(Duration::from_millis(80)).await;
 
-        // Releasing holder must leave the lease free for the next real client immediately.
-        holder.request(HostRequest::DesktopLeaseRelease { lease_id: lease1 }).await.unwrap();
         let (next, _) = connect_when_ready(&sock, "next").await;
-        let granted = next
+        match next.request_timeout(HostRequest::DesktopLeaseStatus, Duration::from_secs(2)).await.unwrap() {
+            HostResponse::DesktopLeaseStatus { snapshot } => {
+                assert!(!snapshot.armed, "disconnecting supervisor must disarm supervision: {snapshot:?}");
+                assert!(snapshot.holder.is_none());
+            }
+            other => panic!("expected DesktopLeaseStatus, got {other:?}"),
+        }
+        // Re-arming on the new connection succeeds cleanly.
+        match next
             .request_timeout(
-                HostRequest::DesktopLeaseAcquire {
-                    task_id: "T-2".into(),
-                    participant: "pi".into(),
-                    ttl_ms: Some(10_000),
-                },
+                HostRequest::DesktopSuperviseArm { expected_host_id: None, expected_boot_id: None, ttl_ms: Some(10_000) },
                 Duration::from_secs(2),
             )
             .await
-            .unwrap();
-        assert!(matches!(granted, HostResponse::DesktopLeaseGranted { .. }), "{granted:?}");
+            .unwrap()
+        {
+            HostResponse::DesktopLeaseStatus { snapshot } => assert!(snapshot.armed),
+            other => panic!("expected armed DesktopLeaseStatus, got {other:?}"),
+        }
 
         let _ = shutdown.send(true);
         let _ = srv_task.await;

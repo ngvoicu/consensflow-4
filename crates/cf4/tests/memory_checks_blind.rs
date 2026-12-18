@@ -1137,19 +1137,22 @@ async fn global_host_events_never_leak_to_blind_cli_or_member_sessions_including
     // 3. Create another same-folder project `"privatebeta"`, churn desktop lease, and burst >80
     //    board mutations to force broadcast lag (`all_changed()`).
     let b = start_project(&person, &host.project_dir, "privatebeta", &[chief]).await;
-    let lease_id = match person
-        .request(HostRequest::DesktopLeaseAcquire {
-            task_id: "T-lease".into(),
-            participant: "person".into(),
+    match person
+        .request(HostRequest::DesktopSuperviseArm {
+            expected_host_id: None,
+            expected_boot_id: None,
             ttl_ms: Some(15_000),
         })
         .await
         .unwrap()
     {
-        HostResponse::DesktopLeaseGranted { lease_id, .. } => lease_id,
-        other => panic!("expected lease grant, got {other:?}"),
-    };
-    let _ = person.request(HostRequest::DesktopLeaseRelease { lease_id }).await.unwrap();
+        HostResponse::DesktopLeaseStatus { snapshot } => assert!(snapshot.armed),
+        other => panic!("expected desktop lease status, got {other:?}"),
+    }
+    let _ = person
+        .request(HostRequest::DesktopLeaseForceStop { expected_host_id: None, expected_boot_id: None })
+        .await
+        .unwrap();
     for i in 0..80 {
         let _ = board_call(
             &person,

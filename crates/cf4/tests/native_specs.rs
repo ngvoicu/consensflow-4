@@ -11,7 +11,8 @@ use cf_host::session::{HelloOptions, HostSession};
 use cf_host::HostClient;
 use cf_proto::{
     BoardCall, MemberRole, NativeSpecPriority, NativeSpecStatus, NativeSpecView, SpecCriterionView,
-    SpecLinkedMemoryView, SpecLinkedTaskView, SpecMilestoneView, SpecProgressView, TaskState, Tier,
+    SpecImportCollisionPolicy, SpecImportSource, SpecLinkedMemoryView, SpecLinkedTaskView, SpecMilestoneView,
+    SpecProgressView, TaskState, Tier,
 };
 use serde_json::{json, Value};
 
@@ -19,7 +20,7 @@ use serde_json::{json, Value};
 mod mini_host;
 use mini_host::{start_project, MiniHost};
 
-const WRITES: [&str; 11] = [
+const WRITES: [&str; 13] = [
     "spec_create",
     "spec_update",
     "spec_pause",
@@ -31,6 +32,8 @@ const WRITES: [&str; 11] = [
     "spec_link_memory",
     "spec_unlink_memory",
     "spec_export",
+    "spec_import_preview",
+    "spec_import_apply",
 ];
 
 /// A host with one project in its folder: a Chief (`chief`) and a worker (`w1`).
@@ -472,10 +475,28 @@ fn chief_and_lead_keep_specs_and_every_other_role_only_reads_them() {
             BoardCall::NativeSpecUnlinkMemory { slug: s(), handle: "M-2".into() },
         ),
         ("spec_export", json!({}), BoardCall::NativeSpecExport { slug: None }),
+        (
+            "spec_import_preview",
+            json!({ "folder": ".specs" }),
+            BoardCall::NativeSpecImportPreview {
+                source: SpecImportSource::LegacyFolder { folder: Some(".specs".into()) },
+                collision: SpecImportCollisionPolicy::SkipExisting,
+                slugs: Vec::new(),
+            },
+        ),
+        (
+            "spec_import_apply",
+            json!({ "folder": ".specs", "collision": "overwrite", "slugs": ["native-specs"] }),
+            BoardCall::NativeSpecImportApply {
+                source: SpecImportSource::LegacyFolder { folder: Some(".specs".into()) },
+                collision: SpecImportCollisionPolicy::OverwriteExisting,
+                slugs: vec![s()],
+            },
+        ),
     ] {
         assert_eq!(cf4::catalog::call_for(MemberRole::Lead, name, &args).unwrap(), call, "{name}");
-        // The eight writes carry an `op_id`, the three reads none.
-        let looks = matches!(name, "spec_list" | "spec_get" | "spec_export");
+        // Mutations carry an `op_id`; read-only calls carry none.
+        let looks = matches!(name, "spec_list" | "spec_get" | "spec_export" | "spec_import_preview");
         assert_eq!((call.is_durable_mutation(), call.is_read_only()), (!looks, looks), "{name}");
     }
 }

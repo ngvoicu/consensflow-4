@@ -14,7 +14,8 @@ use cf_proto::board::task_label;
 use cf_proto::memory::memory_label;
 use cf_proto::{
     BoardCall, NativeSpecPriority, NativeSpecStatus, NativeSpecSummary, NativeSpecView, SpecCriterionInput,
-    SpecCriterionView, SpecExportBundle, SpecMilestoneView, SpecProgressView,
+    SpecCriterionView, SpecExportBundle, SpecExportFile, SpecImportCollisionPolicy, SpecImportPreview,
+    SpecImportResult, SpecImportSource, SpecMilestoneView, SpecProgressView,
 };
 use serde_json::{json, Map, Value};
 
@@ -40,6 +41,15 @@ pub(crate) fn title_of(raw: &str) -> Result<String, String> {
 pub(crate) fn status_of(word: &str) -> Result<NativeSpecStatus, String> {
     NativeSpecStatus::from_word(word.trim())
         .ok_or_else(|| "a spec's status is active, paused, completed, or archived".to_owned())
+}
+
+pub(crate) fn collision_of(word: &str) -> Result<SpecImportCollisionPolicy, String> {
+    SpecImportCollisionPolicy::from_word(word.trim())
+        .ok_or_else(|| "collision policy must be skipExisting (skip) or overwriteExisting (overwrite)".to_owned())
+}
+
+pub(crate) fn legacy_folder_of(raw: &str) -> Result<String, String> {
+    cf_proto::check_specs_folder(raw)
 }
 
 pub(crate) fn priority_of(word: &str) -> Result<NativeSpecPriority, String> {
@@ -306,8 +316,59 @@ fn spec_tool(name: &str) -> Value {
                 "properties": { "slug": { "type": "string", "description": "Optional spec slug; omit to export every spec" } }
             }
         }),
+        "spec_import_preview" => import_tool_schema(
+            name,
+            "Preview and validate importing Native Specs from an untouched legacy .specs folder or a portable Markdown bundle without writing anything. Never imports private Board or Memory history.",
+        ),
+        "spec_import_apply" => import_tool_schema(
+            name,
+            "Import validated Native Specs from an untouched legacy .specs folder or a portable Markdown bundle into this project (skip existing by default; leaves original files untouched and never imports private Board or Memory history).",
+        ),
         _ => Value::Null,
     }
+}
+
+fn import_tool_schema(name: &str, description: &str) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source": {
+                    "type": "string",
+                    "enum": ["legacyFolder", "portableBundle"],
+                    "description": "Import source kind: legacyFolder (default, project's untouched legacy .specs folder) or portableBundle"
+                },
+                "folder": {
+                    "type": "string",
+                    "description": "Optional relative legacy specs folder inside this project (only when source is legacyFolder)"
+                },
+                "files": {
+                    "type": "array",
+                    "description": "Portable Markdown bundle files (required when source is portableBundle)",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Relative slash-separated file path inside the bundle" },
+                            "content": { "type": "string", "description": "UTF-8 file contents" }
+                        },
+                        "required": ["path", "content"]
+                    }
+                },
+                "collision": {
+                    "type": "string",
+                    "enum": ["skipExisting", "overwriteExisting"],
+                    "description": "How to handle slugs that already exist in this project (default skipExisting)"
+                },
+                "slugs": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional list of spec slugs to preview or import; omit for all discovered specs"
+                }
+            }
+        }
+    })
 }
 
 /// The JSON type of `value`, said in place of the value itself.
@@ -552,8 +613,110 @@ pub(crate) fn call_for(tool: &str, given: &Value) -> Result<BoardCall, CatalogEr
             BoardCall::NativeSpecUnlinkMemory { slug: slug()?, handle: args.need("handle", memory_handle_of)? }
         }
         "spec_export" => BoardCall::NativeSpecExport { slug: args.read("slug", slug_of)? },
+        "spec_import_preview" | "spec_import_apply" => {
+            let (source, collision, slugs) = parse_import_args(&args)?;
+            if tool == "spec_import_preview" {
+                BoardCall::NativeSpecImportPreview { source, collision, slugs }
+            } else {
+                BoardCall::NativeSpecImportApply { source, collision, slugs }
+            }
+        }
         other => unreachable!("{other} has a schema, so it is a spec tool"),
     })
+}
+
+fn parse_import_args(
+    args: &ToolArgs<'_>,
+) -> Result<(SpecImportSource, SpecImportCollisionPolicy, Vec<String>), CatalogError> {
+    let source_kind = match args.text("source")? {
+        None => "legacyFolder",
+        Some(ref s) if s == "legacyFolder" => "legacyFolder",
+        Some(ref s) if s == "portableBundle" => "portableBundle",
+        Some(_) => return Err(args.invalid("source", "must be legacyFolder or portableBundle")),
+    };
+    let folder = args.read("folder", legacy_folder_of)?;
+    let files = match args.get("files") {
+        None => None,
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let Some(obj) = item.as_object() else {
+                    return Err(args.invalid("files", &format!("item {} must be an object", idx + 1)));
+                };
+                if obj.keys().any(|k| k != "path" && k != "content") {
+                    return Err(args.invalid("files", &format!("item {} has an unknown field", idx + 1)));
+                }
+                let path = match obj.get("path") {
+                    Some(Value::String(s)) if !s.trim().is_empty() && export_path(s).is_some() => s.clone(),
+                    Some(Value::String(_)) => {
+                        return Err(
+                            args.invalid("files", &format!("item {} path must be a valid relative path", idx + 1))
+                        );
+                    }
+                    Some(other) => return Err(args.wrong_type("files", "a string path", other)),
+                    None => {
+                        return Err(CatalogError::new(
+                            CatalogError::MISSING_ARGUMENT,
+                            format!("{} needs files[{}].path", args.tool, idx + 1),
+                        ));
+                    }
+                };
+                let content = match obj.get("content") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(other) => return Err(args.wrong_type("files", "a string content", other)),
+                    None => {
+                        return Err(CatalogError::new(
+                            CatalogError::MISSING_ARGUMENT,
+                            format!("{} needs files[{}].content", args.tool, idx + 1),
+                        ));
+                    }
+                };
+                out.push(SpecExportFile { path, content });
+            }
+            Some(out)
+        }
+        Some(other) => return Err(args.wrong_type("files", "an array", other)),
+    };
+    let source = match source_kind {
+        "legacyFolder" => {
+            if files.is_some() {
+                return Err(args.invalid("files", "is only allowed when source is portableBundle"));
+            }
+            SpecImportSource::LegacyFolder { folder }
+        }
+        "portableBundle" => {
+            if folder.is_some() {
+                return Err(args.invalid("folder", "is only allowed when source is legacyFolder"));
+            }
+            let Some(files) = files else {
+                return Err(CatalogError::new(
+                    CatalogError::MISSING_ARGUMENT,
+                    format!("{} needs files when source is portableBundle", args.tool),
+                ));
+            };
+            SpecImportSource::PortableBundle { files }
+        }
+        _ => unreachable!(),
+    };
+    let collision = args.read("collision", collision_of)?.unwrap_or_default();
+    let slugs = match args.get("slugs") {
+        None => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(raw) = item.as_str() else {
+                    return Err(args.wrong_type("slugs", "an array of strings", item));
+                };
+                let slug = slug_of(raw).map_err(|why| args.invalid("slugs", &why))?;
+                if !out.contains(&slug) {
+                    out.push(slug);
+                }
+            }
+            out
+        }
+        Some(other) => return Err(args.wrong_type("slugs", "an array", other)),
+    };
+    Ok((source, collision, slugs))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -713,6 +876,150 @@ pub fn render_spec_export_written(bundle: &SpecExportBundle, dir: &Path) -> Stri
     }
     export_warnings(&mut out, bundle);
     out
+}
+
+/// Renders a read-only `BoardReply::NativeSpecImportPreview { preview }` summary.
+pub fn render_spec_import_preview(preview: &SpecImportPreview) -> String {
+    let mut out = String::new();
+    let validity = if preview.valid { "valid" } else { "invalid" };
+    let _ = writeln!(
+        out,
+        "Import preview [{validity}] from {} ({} spec(s), {} file(s) scanned)",
+        preview.source_label,
+        preview.specs.len(),
+        preview.total_files_scanned,
+    );
+    if preview.skipped_private_history {
+        let _ = writeln!(out, "Note: private Board and Memory history is excluded.");
+    }
+    for spec in &preview.specs {
+        let action = if spec.will_import {
+            if spec.already_exists {
+                "overwrite"
+            } else {
+                "import"
+            }
+        } else {
+            "skip"
+        };
+        let _ = writeln!(
+            out,
+            "  [{action}] {} — {} ({}, {} criteria, {} milestones, source: {})",
+            spec.slug,
+            spec.title,
+            spec.status.word(),
+            spec.criteria_count,
+            spec.milestones_count,
+            spec.source_path,
+        );
+        for warning in &spec.warnings {
+            let _ = writeln!(out, "    warning: {warning}");
+        }
+    }
+    if !preview.unsupported_files.is_empty() {
+        let _ = writeln!(out, "Unsupported files ({}):", preview.unsupported_files.len());
+        for u in &preview.unsupported_files {
+            let _ = writeln!(out, "  - {}: {}", u.path, u.reason);
+        }
+    }
+    if !preview.warnings.is_empty() {
+        let _ = writeln!(out, "Warnings:");
+        for warning in &preview.warnings {
+            let _ = writeln!(out, "  - {warning}");
+        }
+    }
+    out
+}
+
+/// Renders a `BoardReply::NativeSpecImportApply { result }` summary.
+pub fn render_spec_import_apply(result: &SpecImportResult) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Imported {} spec(s), overwritten {}, skipped {}.",
+        result.imported_slugs.len(),
+        result.overwritten_slugs.len(),
+        result.skipped_slugs.len(),
+    );
+    if !result.imported_slugs.is_empty() {
+        let _ = writeln!(out, "  Imported: {}", result.imported_slugs.join(", "));
+    }
+    if !result.overwritten_slugs.is_empty() {
+        let _ = writeln!(out, "  Overwritten: {}", result.overwritten_slugs.join(", "));
+    }
+    if !result.skipped_slugs.is_empty() {
+        let _ = writeln!(out, "  Skipped: {}", result.skipped_slugs.join(", "));
+    }
+    if !result.unsupported_files.is_empty() {
+        let _ = writeln!(out, "Unsupported files ({}):", result.unsupported_files.len());
+        for u in &result.unsupported_files {
+            let _ = writeln!(out, "  - {}: {}", u.path, u.reason);
+        }
+    }
+    if !result.warnings.is_empty() {
+        let _ = writeln!(out, "Warnings:");
+        for warning in &result.warnings {
+            let _ = writeln!(out, "  - {warning}");
+        }
+    }
+    out
+}
+
+/// Reads a local `--from <dir|zip>` path into a [`SpecImportSource::PortableBundle`] without
+/// modifying any source file on disk (`[NS-05]` CLI seam for Stream B).
+pub fn read_import_source(path: &Path) -> Result<SpecImportSource, String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("could not read import source {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err("import source cannot be a symbolic link".to_owned());
+    }
+    if meta.is_file() {
+        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) {
+            return Err("zip bundle import is not implemented yet".to_owned());
+        }
+        return Err("import source must be a portable export folder or .zip archive".to_owned());
+    }
+    if !meta.is_dir() {
+        return Err("import source must be a folder or .zip archive".to_owned());
+    }
+    let mut files = Vec::new();
+    collect_bundle_dir(path, path, &mut files)?;
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(SpecImportSource::PortableBundle { files })
+}
+
+fn collect_bundle_dir(root: &Path, dir: &Path, out: &mut Vec<SpecExportFile>) -> Result<(), String> {
+    let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(dir)
+        .map_err(|e| format!("could not list import folder: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("could not read import folder entry: {e}"))?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let entry_path = entry.path();
+        let meta = std::fs::symlink_metadata(&entry_path)
+            .map_err(|e| format!("could not inspect import entry: {e}"))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_bundle_dir(root, &entry_path, out)?;
+        } else if meta.is_file() {
+            let rel = entry_path
+                .strip_prefix(root)
+                .map_err(|_| "failed to compute relative path inside import bundle".to_owned())?;
+            let rel_str = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            let bytes =
+                std::fs::read(&entry_path).map_err(|e| format!("could not read import file {rel_str}: {e}"))?;
+            if let Ok(content) = String::from_utf8(bytes) {
+                out.push(SpecExportFile { path: rel_str, content });
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------

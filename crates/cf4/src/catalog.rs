@@ -300,37 +300,67 @@ pub const OPERATIONS: &[Operation] = &[
         visibility: Visibility::Coordinators,
     },
     Operation { mcp_name: "spec_export", cli_verb: &["spec", "export"], visibility: Visibility::Coordinators },
+    Operation {
+        mcp_name: "spec_import_preview",
+        cli_verb: &["spec", "import", "--preview"],
+        visibility: Visibility::Coordinators,
+    },
+    Operation {
+        mcp_name: "spec_import_apply",
+        cli_verb: &["spec", "import", "--apply"],
+        visibility: Visibility::Coordinators,
+    },
     // Single ConsensFlow Browser interface (`BCU-08`): exposed ONLY when `CF4_BROWSER_USE=consensflow`
     // and never to Counsel. Its schema, strict no-echo decoder, and rendering are `browser_cmd`'s.
     Operation { mcp_name: "browser", cli_verb: &["browser"], visibility: Visibility::NotCounsel },
+    // Single ConsensFlow Computer Use interface (`BCU-09`): exposed ONLY when
+    // `CF4_COMPUTER_USE=consensflow` and never to Counsel. Its schema, strict no-echo decoder, and
+    // rendering are `desktop_cmd`'s.
+    Operation { mcp_name: "desktop", cli_verb: &["desktop"], visibility: Visibility::NotCounsel },
 ];
 
-/// Returns every operation visible to `role` (excluding conditional `browser`; see
-/// [`operations_for_with`]).
+/// Returns every operation visible to `role` (excluding conditional `browser` and `desktop`; see
+/// [`operations_for_capabilities`]).
 pub fn operations_for(role: MemberRole) -> Vec<Operation> {
-    operations_for_with(role, false)
+    operations_for_capabilities(role, false, false)
 }
 
 /// Returns every operation visible to `role`, including the single `browser` tool ONLY when
-/// `browser_use` is `true` and `!role.is_counsel()`.
+/// `browser_use` is `true` and `!role.is_counsel()` (with `desktop` disabled).
 pub fn operations_for_with(role: MemberRole, browser_use: bool) -> Vec<Operation> {
+    operations_for_capabilities(role, browser_use, false)
+}
+
+/// Returns every operation visible to `role`, conditionally including `browser` and/or `desktop`
+/// ONLY when enabled and `!role.is_counsel()`.
+pub fn operations_for_capabilities(role: MemberRole, browser_use: bool, computer_use: bool) -> Vec<Operation> {
     OPERATIONS
         .iter()
         .copied()
-        .filter(|op| op.visibility.allows(role) && (op.mcp_name != "browser" || browser_use))
+        .filter(|op| {
+            op.visibility.allows(role)
+                && (op.mcp_name != "browser" || browser_use)
+                && (op.mcp_name != "desktop" || computer_use)
+        })
         .collect()
 }
 
 /// Returns the MCP tool names visible to `role`, in canonical order (excluding conditional
-/// `browser`; see [`tool_names_for_with`]).
+/// `browser` and `desktop`; see [`tool_names_for_capabilities`]).
 pub fn tool_names_for(role: MemberRole) -> Vec<&'static str> {
-    tool_names_for_with(role, false)
+    tool_names_for_capabilities(role, false, false)
 }
 
 /// Returns the MCP tool names visible to `role`, including `browser` ONLY when `browser_use` is
 /// `true` and `!role.is_counsel()`.
 pub fn tool_names_for_with(role: MemberRole, browser_use: bool) -> Vec<&'static str> {
-    operations_for_with(role, browser_use).into_iter().map(|op| op.mcp_name).collect()
+    tool_names_for_capabilities(role, browser_use, false)
+}
+
+/// Returns the MCP tool names visible to `role`, conditionally including `browser` and/or
+/// `desktop` ONLY when enabled and `!role.is_counsel()`.
+pub fn tool_names_for_capabilities(role: MemberRole, browser_use: bool, computer_use: bool) -> Vec<&'static str> {
+    operations_for_capabilities(role, browser_use, computer_use).into_iter().map(|op| op.mcp_name).collect()
 }
 
 /// The roles `task_new` offers `role`, from the selectable ones that take tasks: the Chief
@@ -349,7 +379,18 @@ pub fn tools_for(role: MemberRole) -> Value {
 /// Returns the JSON array of MCP tool definitions visible to `role`, including the single
 /// `browser` tool ONLY when `browser_use` is `true` and `!role.is_counsel()`.
 pub fn tools_for_with(role: MemberRole, browser_use: bool) -> Value {
-    Value::Array(operations_for_with(role, browser_use).into_iter().map(|op| tool_schema(role, op.mcp_name)).collect())
+    tools_for_capabilities(role, browser_use, false)
+}
+
+/// Returns the JSON array of MCP tool definitions visible to `role`, conditionally including
+/// `browser` and/or `desktop` ONLY when enabled and `!role.is_counsel()`.
+pub fn tools_for_capabilities(role: MemberRole, browser_use: bool, computer_use: bool) -> Value {
+    Value::Array(
+        operations_for_capabilities(role, browser_use, computer_use)
+            .into_iter()
+            .map(|op| tool_schema(role, op.mcp_name))
+            .collect(),
+    )
 }
 
 fn text_prop(description: &str) -> Value {
@@ -886,14 +927,16 @@ fn tool_schema(role: MemberRole, name: &str) -> Value {
         }),
         spec if spec.starts_with("spec_") => crate::specs_cmd::tool_schema(spec),
         "browser" => crate::browser_cmd::tool_schema(),
+        "desktop" => crate::desktop_cmd::tool_schema(),
         other => unreachable!("unknown catalog tool: {other}"),
     }
 }
 
 /// Validates and converts an MCP tool call into a [`BoardCall`], enforcing role visibility and
-/// strict argument typing (with conditional `browser` disabled; see [`call_for_with`]).
+/// strict argument typing (with conditional `browser` and `desktop` disabled; see
+/// [`call_for_capabilities`]).
 pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<BoardCall, CatalogError> {
-    call_for_with(role, false, name, arguments)
+    call_for_capabilities(role, false, false, name, arguments)
 }
 
 /// Validates and converts an MCP tool call into a [`BoardCall`], enforcing role visibility,
@@ -904,15 +947,39 @@ pub fn call_for_with(
     name: &str,
     arguments: &Value,
 ) -> Result<BoardCall, CatalogError> {
-    let offered = OPERATIONS
-        .iter()
-        .any(|op| op.mcp_name == name && op.visibility.allows(role) && (op.mcp_name != "browser" || browser_use));
+    call_for_capabilities(role, browser_use, false, name, arguments)
+}
+
+/// Validates and converts an MCP tool call into a [`BoardCall`], enforcing role visibility,
+/// per-session ConsensFlow Browser Use (`browser_use`) and Computer Use (`computer_use`) gating,
+/// and strict argument typing.
+pub fn call_for_capabilities(
+    role: MemberRole,
+    browser_use: bool,
+    computer_use: bool,
+    name: &str,
+    arguments: &Value,
+) -> Result<BoardCall, CatalogError> {
+    let offered = OPERATIONS.iter().any(|op| {
+        op.mcp_name == name
+            && op.visibility.allows(role)
+            && (op.mcp_name != "browser" || browser_use)
+            && (op.mcp_name != "desktop" || computer_use)
+    });
     if !offered {
         if name == "browser" {
             let message = if role.is_counsel() {
                 "the browser tool is not available for Counsel (read-only advisor)"
             } else {
                 "the browser tool is not enabled for this session (ConsensFlow Browser Use is not active)"
+            };
+            return Err(CatalogError::new(CatalogError::UNKNOWN_TOOL, message));
+        }
+        if name == "desktop" {
+            let message = if role.is_counsel() {
+                "the desktop tool is not available for Counsel (read-only advisor)"
+            } else {
+                "the desktop tool is not enabled for this session (ConsensFlow Computer Use is not active)"
             };
             return Err(CatalogError::new(CatalogError::UNKNOWN_TOOL, message));
         }
@@ -1419,6 +1486,7 @@ pub fn call_for_with(
         }
         spec if spec.starts_with("spec_") => crate::specs_cmd::call_for(spec, arguments)?,
         "browser" => crate::browser_cmd::call_for(arguments)?,
+        "desktop" => crate::desktop_cmd::call_for(arguments)?,
         other => {
             return Err(CatalogError::new(
                 CatalogError::UNKNOWN_TOOL,
@@ -2017,6 +2085,51 @@ mod tests {
                 vec!["browser", "diagnose", "trace-metrics"],
                 json!({ "action": "diagnose", "diagnosticKind": "internalTraceMetrics" }),
             ),
+            (
+                "spec_import_preview",
+                MemberRole::Chief,
+                vec!["spec", "import", "--preview", "--folder", ".specs", "--collision", "overwrite", "--slug", "alpha"],
+                json!({ "folder": ".specs", "collision": "overwrite", "slugs": ["alpha"] }),
+            ),
+            (
+                "spec_import_apply",
+                MemberRole::Lead,
+                vec!["spec", "import", "--apply", "--folder", ".specs", "--collision", "skip", "--slug", "alpha"],
+                json!({ "folder": ".specs", "collision": "skip", "slugs": ["alpha"] }),
+            ),
+            ("desktop", MemberRole::Worker, vec!["desktop", "list-apps"], json!({ "op": "listApps" })),
+            (
+                "desktop",
+                MemberRole::Worker,
+                vec!["desktop", "list-windows", "--app", "Safari"],
+                json!({ "op": "listWindows", "app": "Safari" }),
+            ),
+            (
+                "desktop",
+                MemberRole::Worker,
+                vec!["desktop", "inspect-window", "win-1", "--max-depth", "4", "--max-nodes", "50"],
+                json!({ "op": "inspectWindow", "windowHandle": "win-1", "maxDepth": 4, "maxNodes": 50 }),
+            ),
+            (
+                "desktop",
+                MemberRole::Chief,
+                vec!["desktop", "invoke-control", "el-2"],
+                json!({ "op": "invokeControl", "elementHandle": "el-2" }),
+            ),
+            (
+                "desktop",
+                MemberRole::Worker,
+                vec!["desktop", "set-text", "el-3", "hello", "--mode", "insert"],
+                json!({ "op": "setText", "elementHandle": "el-3", "text": "hello", "mode": "insert" }),
+            ),
+            (
+                "desktop",
+                MemberRole::Tester,
+                vec!["desktop", "scroll", "el-4", "down", "--amount", "3"],
+                json!({ "op": "scroll", "elementHandle": "el-4", "direction": "down", "amount": 3 }),
+            ),
+            ("desktop", MemberRole::Worker, vec!["desktop", "status"], json!({ "op": "status" })),
+            ("desktop", MemberRole::Worker, vec!["desktop", "done"], json!({ "op": "done" })),
         ];
 
         // Every operation declared in OPERATIONS must be covered in the parity matrix above.
@@ -2037,7 +2150,7 @@ mod tests {
                 crate::args::Command::Board { watch: false, tasks } => BoardCall::Show { tasks },
                 other => panic!("unexpected command for {mcp_name}: {other:?}"),
             };
-            let mcp_call = call_for_with(role, mcp_name == "browser", mcp_name, &mcp_args)
+            let mcp_call = call_for_capabilities(role, mcp_name == "browser", mcp_name == "desktop", mcp_name, &mcp_args)
                 .unwrap_or_else(|e| panic!("MCP call_for failed for {mcp_name}: {e:?}"));
             assert_eq!(cli_call, mcp_call, "CLI vs MCP mismatch for {mcp_name}");
         }
@@ -2246,7 +2359,7 @@ mod tests {
     /// Every member reads specs on demand; only the Chief and leads keep them (`[NS-02]`).
     #[test]
     fn every_member_reads_specs_and_only_coordinators_keep_them() {
-        const KEEP: [&str; 11] = [
+        const KEEP: [&str; 13] = [
             "spec_create",
             "spec_update",
             "spec_pause",
@@ -2258,6 +2371,8 @@ mod tests {
             "spec_link_memory",
             "spec_unlink_memory",
             "spec_export",
+            "spec_import_preview",
+            "spec_import_apply",
         ];
         let roles = [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel].into_iter().chain(MemberRole::TAKING);
         for role in roles {
@@ -2923,6 +3038,35 @@ mod tests {
             } else {
                 assert_eq!(browser_tools, vec!["browser"], "{role:?} must see strictly one `browser` tool");
                 assert!(call_for_with(role, true, "browser", &json!({ "action": "inspect" })).is_ok(), "{role:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_tool_is_strictly_one_tool_gated_on_computer_use_and_never_counsel() {
+        let all_roles = [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel]
+            .into_iter()
+            .chain(MemberRole::TAKING.iter().copied());
+        for role in all_roles {
+            assert!(!tool_names_for(role).contains(&"desktop"), "{role:?} must hide desktop by default");
+            assert!(!tool_names_for_capabilities(role, true, false).contains(&"desktop"), "{role:?}");
+            let err =
+                call_for_capabilities(role, false, false, "desktop", &json!({ "op": "status" })).unwrap_err();
+            assert_eq!(err.code, CatalogError::UNKNOWN_TOOL, "{role:?}: {err:?}");
+
+            let names = tool_names_for_capabilities(role, false, true);
+            let desktop_tools: Vec<&str> = names.iter().copied().filter(|name| name.contains("desktop")).collect();
+            if role.is_counsel() {
+                assert!(desktop_tools.is_empty(), "Counsel must never see desktop tool: {desktop_tools:?}");
+                let err =
+                    call_for_capabilities(role, false, true, "desktop", &json!({ "op": "status" })).unwrap_err();
+                assert_eq!(err.code, CatalogError::UNKNOWN_TOOL, "{err:?}");
+            } else {
+                assert_eq!(desktop_tools, vec!["desktop"], "{role:?} must see strictly one `desktop` tool");
+                assert!(
+                    call_for_capabilities(role, false, true, "desktop", &json!({ "op": "status" })).is_ok(),
+                    "{role:?}"
+                );
             }
         }
     }

@@ -3171,6 +3171,9 @@ impl BoardRuntime {
         let channel = if supports_mcp { "mcp" } else { "cli" };
         let browser_enabled = !role_in.is_counsel()
             && cap_plan.launch.browser_effective == cf_proto::HarnessEffectiveIntegration::ConsensFlow;
+        let computer_enabled = !role_in.is_counsel()
+            && !self.key_is_blind_task(key.task)
+            && cap_plan.launch.computer_effective == cf_proto::HarnessEffectiveIntegration::ConsensFlow;
         // Issue an opaque revocable per-run grant (`ARCH-02`) bound to `(member.id, key.task, gen)`
         // so a worker terminal can neither forge a sibling task's pass nor call the board after
         // its terminal is accepted, stopped, or failed over.
@@ -3197,6 +3200,9 @@ impl BoardRuntime {
         if browser_enabled {
             agent_env.push(("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned()));
         }
+        if computer_enabled {
+            agent_env.push(("CF4_COMPUTER_USE".to_owned(), "consensflow".to_owned()));
+        }
         let held = self.roles_held(member.project_id);
         // A harness that opts in starts the board's MCP server in member mode, and its run is
         // held as unproven until that server shows it reaches the board. The run's grant reaches
@@ -3211,6 +3217,9 @@ impl BoardRuntime {
         if browser_enabled {
             mcp_env.push(("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned()));
         }
+        if computer_enabled {
+            mcp_env.push(("CF4_COMPUTER_USE".to_owned(), "consensflow".to_owned()));
+        }
         let mcp = McpServer {
             name: "cf-board".to_owned(),
             command: self.cfg.cf4.to_string_lossy().into_owned(),
@@ -3221,7 +3230,13 @@ impl BoardRuntime {
             &project,
             member,
             &held,
-            BriefOptions { role: role_in, channel: channel_of(supports_mcp), place: true, browser_enabled },
+            BriefOptions {
+                role: role_in,
+                channel: channel_of(supports_mcp),
+                place: true,
+                browser_enabled,
+                computer_enabled,
+            },
         );
         let brief_revision = fnv1a_64(brief.as_bytes());
         let spec = harness.launch_with_capabilities(
@@ -3291,6 +3306,7 @@ impl BoardRuntime {
             spec.args,
             spec.env,
             browser_enabled,
+            computer_enabled,
         );
         // The program is written down as a member's in the same moment it is started: nobody
         // who asks whose a caller is gets an answer while it is half done.
@@ -3614,17 +3630,30 @@ fn message_still_needs_turn(
     }
 }
 
-fn is_browser_use_env_name(name: &str) -> bool {
+fn is_env_var(name: &str, target: &str) -> bool {
     if cfg!(windows) {
-        name.eq_ignore_ascii_case("CF4_BROWSER_USE")
+        name.eq_ignore_ascii_case(target)
     } else {
-        name == "CF4_BROWSER_USE"
+        name == target
     }
 }
 
+fn is_browser_use_env_name(name: &str) -> bool {
+    is_env_var(name, "CF4_BROWSER_USE")
+}
+
+fn is_computer_use_env_name(name: &str) -> bool {
+    is_env_var(name, "CF4_COMPUTER_USE")
+}
+
+fn is_machine_env_name(name: &str) -> bool {
+    is_env_var(name, "CF4_MACHINE")
+}
+
 /// Builds the [`PaneConfig`] for launching a member terminal, always stripping any inherited
-/// `CF4_BROWSER_USE` from the host process environment so `Native`, `None`, and `Counsel`
-/// terminals never inherit it (and `ConsensFlow` terminals receive it solely from `agent_env`).
+/// `CF4_BROWSER_USE`, `CF4_COMPUTER_USE`, and `CF4_MACHINE` from the host process environment so
+/// `Native`, `None`, `Counsel`, and `--blind` terminals never inherit capability overrides or
+/// conflicting remote machine defaults (`BCU-08`, `BCU-09`).
 fn pane_config_for_launch(
     program: String,
     cwd: String,
@@ -3632,14 +3661,22 @@ fn pane_config_for_launch(
     args: Vec<String>,
     mut env: Vec<(String, String)>,
     browser_enabled: bool,
+    computer_enabled: bool,
 ) -> PaneConfig {
     let mut config = PaneConfig::new(program, cwd).with_env(host_env);
     if let Some(inherit) = config.inherit.as_mut() {
-        inherit.retain(|(k, _)| !k.to_str().is_some_and(is_browser_use_env_name));
+        inherit.retain(|(k, _)| {
+            !k.to_str()
+                .is_some_and(|n| is_browser_use_env_name(n) || is_computer_use_env_name(n) || is_machine_env_name(n))
+        });
     }
     if !browser_enabled {
         env.retain(|(k, _)| !is_browser_use_env_name(k));
     }
+    if !computer_enabled {
+        env.retain(|(k, _)| !is_computer_use_env_name(k));
+    }
+    env.retain(|(k, _)| !is_machine_env_name(k));
     config.args = args;
     config.env = env;
     config
@@ -3652,7 +3689,12 @@ mod tests {
 
     #[test]
     fn pane_config_for_launch_strips_inherited_cf4_browser_use() {
-        let host_env = Env::from_pairs([("HOME", "/tmp/home"), ("CF4_BROWSER_USE", "consensflow")]);
+        let host_env = Env::from_pairs([
+            ("HOME", "/tmp/home"),
+            ("CF4_BROWSER_USE", "consensflow"),
+            ("CF4_COMPUTER_USE", "consensflow"),
+            ("CF4_MACHINE", "remote-box"),
+        ]);
 
         // Disabled (`Native`, `None`, or `Counsel`): stripped from BOTH `inherit` and `env`.
         let disabled = pane_config_for_launch(
@@ -3660,12 +3702,20 @@ mod tests {
             "/tmp".to_owned(),
             &host_env,
             Vec::new(),
-            vec![("CF4_ROLE".to_owned(), "worker".to_owned()), ("CF4_BROWSER_USE".to_owned(), "stale".to_owned())],
+            vec![
+                ("CF4_ROLE".to_owned(), "worker".to_owned()),
+                ("CF4_BROWSER_USE".to_owned(), "stale".to_owned()),
+                ("CF4_COMPUTER_USE".to_owned(), "stale".to_owned()),
+                ("CF4_MACHINE".to_owned(), "stale-box".to_owned()),
+            ],
+            false,
             false,
         );
         assert!(
-            disabled.inherit.as_ref().is_some_and(|vars| vars.iter().all(|(k, _)| k != "CF4_BROWSER_USE")),
-            "disabled launch must never inherit CF4_BROWSER_USE: {:?}",
+            disabled.inherit.as_ref().is_some_and(|vars| vars
+                .iter()
+                .all(|(k, _)| k != "CF4_BROWSER_USE" && k != "CF4_COMPUTER_USE" && k != "CF4_MACHINE")),
+            "disabled launch must never inherit capability or machine overrides: {:?}",
             disabled.inherit
         );
         assert!(
@@ -3673,27 +3723,48 @@ mod tests {
             "unrelated host env vars stay intact"
         );
         assert!(
-            disabled.env.iter().all(|(k, _)| k != "CF4_BROWSER_USE"),
-            "disabled launch must not keep CF4_BROWSER_USE in config.env: {:?}",
+            disabled
+                .env
+                .iter()
+                .all(|(k, _)| k != "CF4_BROWSER_USE" && k != "CF4_COMPUTER_USE" && k != "CF4_MACHINE"),
+            "disabled launch must not keep capability or machine overrides in config.env: {:?}",
             disabled.env
         );
 
-        // Enabled (`ConsensFlow` non-Counsel): stale inherited value stripped; explicit `agent_env` kept.
+        // Enabled (`ConsensFlow` non-Counsel): stale inherited values stripped; explicit
+        // capability vars kept while `CF4_MACHINE` is always stripped.
         let enabled = pane_config_for_launch(
             "/bin/sh".to_owned(),
             "/tmp".to_owned(),
             &host_env,
             Vec::new(),
-            vec![("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())],
+            vec![
+                ("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned()),
+                ("CF4_COMPUTER_USE".to_owned(), "consensflow".to_owned()),
+                ("CF4_MACHINE".to_owned(), "remote-box".to_owned()),
+            ],
+            true,
             true,
         );
         assert!(
-            enabled.inherit.as_ref().is_some_and(|vars| vars.iter().all(|(k, _)| k != "CF4_BROWSER_USE")),
-            "inherited CF4_BROWSER_USE is stripped before explicit env applies"
+            enabled.inherit.as_ref().is_some_and(|vars| vars
+                .iter()
+                .all(|(k, _)| k != "CF4_BROWSER_USE" && k != "CF4_COMPUTER_USE" && k != "CF4_MACHINE")),
+            "inherited capability/machine overrides are stripped before explicit env applies"
         );
         assert!(
             enabled.env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())),
             "enabled launch keeps explicit CF4_BROWSER_USE=consensflow: {:?}",
+            enabled.env
+        );
+        assert!(
+            enabled.env.contains(&("CF4_COMPUTER_USE".to_owned(), "consensflow".to_owned())),
+            "enabled launch keeps explicit CF4_COMPUTER_USE=consensflow: {:?}",
+            enabled.env
+        );
+        assert!(
+            enabled.env.iter().all(|(k, _)| k != "CF4_MACHINE"),
+            "CF4_MACHINE is always stripped on member launch: {:?}",
             enabled.env
         );
     }
