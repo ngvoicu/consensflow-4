@@ -7,8 +7,8 @@ use cf_engine::{BoardError, Caller};
 use cf_ledger::{Member, Project};
 use cf_proto::{
     BoardCall, BoardReply, BrowserAction, BrowserActionResult, BrowserAuthState, BrowserDiagnosticKind,
-    BrowserDiagnosticResult, BrowserFailureDiagnostics, BrowserTarget, HarnessEffectiveIntegration, HostRequest,
-    HostResponse, MemberRole,
+    BrowserDiagnosticResult, BrowserFailureDiagnostics, BrowserFillField, BrowserFillFieldResult,
+    BrowserFillFieldStatus, BrowserTarget, HarnessEffectiveIntegration, HostRequest, HostResponse, MemberRole,
 };
 
 use super::auth::SAME_USER_NOTICE;
@@ -195,6 +195,10 @@ impl OwnedBrowserSession for MockSession {
                     ],
                     dom_changes: vec!["2 structural change(s) ?code=OAUTH_CODE_CANARY otp 654321".to_owned()],
                 }),
+                completed_count: None,
+                failed_index: None,
+                failed_ref: None,
+                field_results: None,
             });
         }
 
@@ -213,6 +217,10 @@ impl OwnedBrowserSession for MockSession {
                     failed_requests: vec!["401 GET https://app.example.test/api/me".to_owned()],
                     dom_changes: vec!["redirected to /login".to_owned()],
                 }),
+                completed_count: None,
+                failed_index: None,
+                failed_ref: None,
+                field_results: None,
             });
         }
 
@@ -236,6 +244,10 @@ impl OwnedBrowserSession for MockSession {
                     ],
                     dom_changes: vec!["removed #submit-btn --user-data-dir=/tmp/secret".to_owned()],
                 }),
+                completed_count: None,
+                failed_index: None,
+                failed_ref: None,
+                field_results: None,
             });
         }
 
@@ -251,6 +263,10 @@ impl OwnedBrowserSession for MockSession {
                     title: Some(format!("Session {}", self.launch.session_key)),
                     observation: format!("Opened {url} in {}", self.launch.session_key),
                     failure: None,
+                    completed_count: None,
+                    failed_index: None,
+                    failed_ref: None,
+                    field_results: None,
                 })
             }
             BrowserAction::Inspect => {
@@ -264,6 +280,10 @@ impl OwnedBrowserSession for MockSession {
                     title: Some(format!("Session {}", self.launch.session_key)),
                     observation: format!("Observed {}", self.launch.session_key),
                     failure: None,
+                    completed_count: None,
+                    failed_index: None,
+                    failed_ref: None,
+                    field_results: None,
                 })
             }
             BrowserAction::Fill { element_ref, value } => Ok(BrowserActionResult {
@@ -276,7 +296,39 @@ impl OwnedBrowserSession for MockSession {
                 // Intentionally echo `value` from the mock to prove BrowserService scrubs Fill values!
                 observation: format!("Filled {element_ref} with {value}"),
                 failure: None,
+                completed_count: None,
+                failed_index: None,
+                failed_ref: None,
+                field_results: None,
             }),
+            BrowserAction::FillFields { fields } => {
+                // Intentionally echo all submitted values to prove BrowserService scrubs every FillFields value!
+                let echoed: Vec<String> = fields.iter().map(|f| format!("{}={}", f.element_ref, f.value)).collect();
+                let results = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| BrowserFillFieldResult {
+                        index: i as u32,
+                        element_ref: f.element_ref.clone(),
+                        status: BrowserFillFieldStatus::Filled,
+                        reason: Some(format!("echo {}", f.value)),
+                    })
+                    .collect();
+                Ok(BrowserActionResult {
+                    ok: true,
+                    target,
+                    tab_ref: Some("tab-1".to_owned()),
+                    open_tabs: vec!["tab-1".to_owned()],
+                    url: self.current_url.lock().unwrap().clone(),
+                    title: None,
+                    observation: format!("Batch filled {}", echoed.join(", ")),
+                    failure: None,
+                    completed_count: Some(fields.len() as u32),
+                    failed_index: None,
+                    failed_ref: None,
+                    field_results: Some(results),
+                })
+            }
             _ => Ok(BrowserActionResult {
                 ok: true,
                 target,
@@ -286,6 +338,10 @@ impl OwnedBrowserSession for MockSession {
                 title: None,
                 observation: format!("Action ok in {}", self.launch.session_key),
                 failure: None,
+                completed_count: None,
+                failed_index: None,
+                failed_ref: None,
+                field_results: None,
             }),
         }
     }
@@ -978,6 +1034,10 @@ fn authenticated_encoded_path_tokens_and_chained_markers_redacted() {
                 failed_requests: vec!["403 GET https://example.test/invite/Q2FuYXJ5VGlja2V0MTIzNA%3D%3D?x=1".to_owned()],
                 dom_changes: Vec::new(),
             }),
+            completed_count: None,
+            failed_index: None,
+            failed_ref: None,
+            field_results: None,
         },
         BrowserTarget::Authenticated,
         &[],
@@ -1008,6 +1068,10 @@ fn authenticated_encoded_path_tokens_and_chained_markers_redacted() {
                 failed_requests: vec!["401 GET https://example.test/auth/callback/AbC123".to_owned()],
                 dom_changes: Vec::new(),
             }),
+            completed_count: None,
+            failed_index: None,
+            failed_ref: None,
+            field_results: None,
         },
         BrowserTarget::Authenticated,
         &[],
@@ -1031,6 +1095,10 @@ fn authenticated_encoded_path_tokens_and_chained_markers_redacted() {
             title: None,
             observation: String::new(),
             failure: None,
+            completed_count: None,
+            failed_index: None,
+            failed_ref: None,
+            field_results: None,
         },
         BrowserTarget::Authenticated,
         &[],
@@ -1500,12 +1568,255 @@ fn structured_failure_diagnostics_and_secret_canary_scrubbing() {
             title: None,
             observation: sanitize_text("Bearer supersecret", 128),
             failure: None,
+            completed_count: None,
+            failed_index: None,
+            failed_ref: None,
+            field_results: None,
         },
         BrowserTarget::Authenticated,
         &[],
     );
     assert_eq!(auth_res.url.as_deref(), Some("https://portal.example.test/home"));
     assert!(!auth_res.observation.contains("supersecret"));
+}
+
+#[test]
+fn host_fill_fields_validation_isolated_only_and_secret_scrubbing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mock, state) = MockEngine::new();
+    let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref())]);
+    let svc = BrowserService::with_engine(Arc::new(mock)).with_env(env).with_browser_root(tmp.path().join("browser"));
+    let proj = test_project(1, "ff-proj");
+    let worker = test_worker(10, 1, "w1", Some(100));
+
+    // Authenticated target MUST be refused BEFORE touching or launching any session!
+    let auth_err = svc
+        .handle_board_call(
+            &worker,
+            &proj,
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Authenticated,
+                action: BrowserAction::FillFields {
+                    fields: vec![BrowserFillField {
+                        element_ref: "el-1-1".to_owned(),
+                        value: "AUTH_SECRET_CANARY_1".to_owned(),
+                    }],
+                },
+            },
+        )
+        .unwrap_err();
+    let auth_msg = auth_err.to_string();
+    assert!(
+        auth_msg.contains("isolated")
+            && auth_msg.contains("single-field fill")
+            && !auth_msg.contains("AUTH_SECRET_CANARY_1"),
+        "{auth_msg}"
+    );
+    assert_eq!(state.starts.lock().unwrap().len(), 0, "refused authenticated fillFields must not launch any browser");
+
+    // Empty, >16, >16 KiB, duplicate ref, and blank ref MUST be refused BEFORE launching any session!
+    let too_many: Vec<BrowserFillField> =
+        (0..17).map(|i| BrowserFillField { element_ref: format!("el-1-{i}"), value: "x".to_owned() }).collect();
+    for bad_fields in [
+        Vec::new(),
+        too_many,
+        vec![
+            BrowserFillField { element_ref: "el-1-1".to_owned(), value: "a".repeat(16 * 1024) },
+            BrowserFillField { element_ref: "el-1-2".to_owned(), value: "b".to_owned() },
+        ],
+        vec![
+            BrowserFillField { element_ref: "el-1-1".to_owned(), value: "CANARY_DUP".to_owned() },
+            BrowserFillField { element_ref: "el-1-1".to_owned(), value: "other".to_owned() },
+        ],
+        vec![BrowserFillField { element_ref: " ".to_owned(), value: "CANARY_WS".to_owned() }],
+    ] {
+        let err = svc
+            .handle_board_call(
+                &worker,
+                &proj,
+                BoardCall::BrowserRun {
+                    target: BrowserTarget::Isolated,
+                    action: BrowserAction::FillFields { fields: bad_fields },
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("CANARY_DUP") && !err.contains("CANARY_WS"), "{err}");
+    }
+    assert_eq!(state.starts.lock().unwrap().len(), 0, "invalid fillFields must not launch any browser");
+
+    // Isolated happy path scrubs ALL submitted batch values from observation AND field_results!
+    let reply = svc
+        .handle_board_call(
+            &worker,
+            &proj,
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Isolated,
+                action: BrowserAction::FillFields {
+                    fields: vec![
+                        BrowserFillField { element_ref: "el-1-1".to_owned(), value: "BATCH_SECRET_ALPHA".to_owned() },
+                        BrowserFillField { element_ref: "el-1-2".to_owned(), value: "BATCH_SECRET_BETA".to_owned() },
+                    ],
+                },
+            },
+        )
+        .unwrap();
+    let BoardReply::BrowserAction { result } = reply else {
+        panic!("expected BrowserAction reply");
+    };
+    assert!(result.ok);
+    assert_eq!(result.completed_count, Some(2));
+    let wire = serde_json::to_string(&result).unwrap();
+    assert!(!wire.contains("BATCH_SECRET_ALPHA") && !wire.contains("BATCH_SECRET_BETA"), "{wire}");
+}
+
+#[test]
+fn sanitize_action_result_scrubs_clipped_short_and_overlapping_fill_fields_inputs() {
+    let long_secret = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let clipped_37 = format!("{}...", &long_secret[..37]);
+
+    // 1. Clipped 37-char + "..." prefix AND long secret straddling MAX_META_FIELD_BYTES in title.
+    let raw_long = BrowserActionResult {
+        ok: false,
+        target: BrowserTarget::Isolated,
+        tab_ref: Some("tab-1".to_owned()),
+        open_tabs: vec!["tab-1".to_owned()],
+        url: Some("http://127.0.0.1:57620/form".to_owned()),
+        title: Some(format!("{} {}", "x".repeat(495), long_secret)),
+        observation: format!(
+            "Page: Form (http://127.0.0.1:57620/form) [gen 2]\n[el-2-2] input[text] \"B\" value=\"{clipped_37}\"\n---\n{long_secret}"
+        ),
+        failure: Some(BrowserFailureDiagnostics {
+            failing_step: "fillFields[2]: element_disabled".to_owned(),
+            console_errors: vec![format!("leaked {clipped_37}")],
+            failed_requests: Vec::new(),
+            dom_changes: vec![format!("val={long_secret}")],
+        }),
+        completed_count: Some(2),
+        failed_index: Some(2),
+        failed_ref: Some("el-1-3".to_owned()),
+        field_results: None,
+    };
+    let clean_long = sanitize_action_result(raw_long, BrowserTarget::Isolated, &["first", long_secret]);
+    let wire_long = serde_json::to_string(&clean_long).unwrap();
+    assert!(!wire_long.contains("ABCDEFGHIJKLMNOP"), "clipped/straddling long secret leaked: {wire_long}");
+    assert!(!wire_long.contains("abcdefghijk"), "clipped suffix leaked: {wire_long}");
+
+    // 2. Three-digit value ("762") scrubbed everywhere WITHOUT corrupting el-1-762, tab-762, or port 57620!
+    let raw_short = BrowserActionResult {
+        ok: false,
+        target: BrowserTarget::Isolated,
+        tab_ref: Some("tab-762".to_owned()),
+        open_tabs: vec!["tab-762".to_owned()],
+        url: Some("http://127.0.0.1:57620/form".to_owned()),
+        title: Some("Code 762".to_owned()),
+        observation: "Page: Code 762 (http://127.0.0.1:57620/form) [gen 2]\n[el-1-762] input[text] \"B\" value=\"762\"\n---\necho 762 end".to_owned(),
+        failure: Some(BrowserFailureDiagnostics {
+            failing_step: "fillFields[2]: element_disabled".to_owned(),
+            console_errors: vec!["err 762!".to_owned()],
+            failed_requests: Vec::new(),
+            dom_changes: Vec::new(),
+        }),
+        completed_count: Some(2),
+        failed_index: Some(2),
+        failed_ref: Some("el-1-762".to_owned()),
+        field_results: None,
+    };
+    let clean_short = sanitize_action_result(raw_short, BrowserTarget::Isolated, &["first", "762"]);
+    assert!(!clean_short.title.as_deref().unwrap_or("").contains("762"), "{clean_short:?}");
+    assert!(!clean_short.observation.contains("value=\"762\""), "{clean_short:?}");
+    assert!(!clean_short.observation.contains("echo 762"), "{clean_short:?}");
+    assert!(!clean_short.failure.as_ref().unwrap().console_errors[0].contains("762"), "{clean_short:?}");
+    assert!(
+        clean_short.observation.contains("[el-1-762]"),
+        "hyphenated ref must stay intact: {}",
+        clean_short.observation
+    );
+    assert!(
+        clean_short.observation.contains("127.0.0.1:57620"),
+        "port number must stay intact: {}",
+        clean_short.observation
+    );
+    assert_eq!(clean_short.tab_ref.as_deref(), Some("tab-762"));
+    assert_eq!(clean_short.failed_ref.as_deref(), Some("el-1-762"));
+
+    // 3. Overlapping inputs ["first", "firstCANARYsuffix"] in input order -> longest-first scrubs completely!
+    let raw_overlap = BrowserActionResult {
+        ok: false,
+        target: BrowserTarget::Isolated,
+        tab_ref: Some("tab-1".to_owned()),
+        open_tabs: vec!["tab-1".to_owned()],
+        url: Some("http://127.0.0.1:57620/form".to_owned()),
+        title: Some("firstCANARYsuffix".to_owned()),
+        observation:
+            "[el-2-1] input[text] \"A\" value=\"first\"\n[el-2-2] input[text] \"B\" value=\"firstCANARYsuffix\""
+                .to_owned(),
+        failure: None,
+        completed_count: Some(2),
+        failed_index: Some(2),
+        failed_ref: Some("el-1-3".to_owned()),
+        field_results: None,
+    };
+    let clean_overlap = sanitize_action_result(raw_overlap, BrowserTarget::Isolated, &["first", "firstCANARYsuffix"]);
+    let wire_overlap = serde_json::to_string(&clean_overlap).unwrap();
+    assert!(!wire_overlap.contains("CANARYsuffix"), "overlapping suffix leaked: {wire_overlap}");
+    assert!(!wire_overlap.contains("first"), "overlapping prefix leaked: {wire_overlap}");
+
+    // 4. `m-5920` P0 #2: (a) 20-char bare truncated prefix WITHOUT "..." (e.g. maxLength=20 echo in
+    //    title & body) scrubbed; (b) hyphenated page text "Code-762" and path "/Code-762" scrubbed
+    //    while actual CF4 refs (`el-1-762`, `tab-762`, `[gen 762]`) and URL ports (`:762`, `:57620`)
+    //    remain intact!
+    let bare_20 = &long_secret[..20];
+    let raw_bare = BrowserActionResult {
+        ok: false,
+        target: BrowserTarget::Isolated,
+        tab_ref: Some("tab-1".to_owned()),
+        open_tabs: vec!["tab-1".to_owned()],
+        url: Some("http://127.0.0.1:57620/form".to_owned()),
+        title: Some(bare_20.to_owned()),
+        observation: format!("Page: {bare_20} (http://127.0.0.1:57620/form) [gen 2]\n---\n{bare_20}"),
+        failure: None,
+        completed_count: Some(1),
+        failed_index: Some(1),
+        failed_ref: Some("el-1-2".to_owned()),
+        field_results: None,
+    };
+    let clean_bare = sanitize_action_result(raw_bare, BrowserTarget::Isolated, &["first", long_secret]);
+    let wire_bare = serde_json::to_string(&clean_bare).unwrap();
+    assert!(!wire_bare.contains("ABCDEFGHIJKL"), "bare 20-char prefix leaked: {wire_bare}");
+    assert!(!wire_bare.contains("MNOPQRST"), "bare 20-char tail leaked: {wire_bare}");
+
+    let raw_hyphen = BrowserActionResult {
+        ok: false,
+        target: BrowserTarget::Isolated,
+        tab_ref: Some("tab-762".to_owned()),
+        open_tabs: vec!["tab-762".to_owned()],
+        url: Some("http://127.0.0.1:762/Code-762".to_owned()),
+        title: Some("Code-762".to_owned()),
+        observation: "Page: Code-762 (http://127.0.0.1:762/Code-762) [gen 762]\n[el-1-762] input[text] \"B\"\n---\nCode-762 Code_762 el-foo-762".to_owned(),
+        failure: Some(BrowserFailureDiagnostics {
+            failing_step: "fillFields[2]: element_disabled".to_owned(),
+            console_errors: vec!["Code-762".to_owned()],
+            failed_requests: Vec::new(),
+            dom_changes: Vec::new(),
+        }),
+        completed_count: Some(2),
+        failed_index: Some(2),
+        failed_ref: Some("el-1-762".to_owned()),
+        field_results: None,
+    };
+    let clean_hyphen = sanitize_action_result(raw_hyphen, BrowserTarget::Isolated, &["first", "762"]);
+    assert!(!clean_hyphen.title.as_deref().unwrap_or("").contains("762"), "{clean_hyphen:?}");
+    assert!(!clean_hyphen.observation.contains("Code-762"), "{clean_hyphen:?}");
+    assert!(!clean_hyphen.observation.contains("Code_762"), "{clean_hyphen:?}");
+    assert!(!clean_hyphen.observation.contains("el-foo-762"), "{clean_hyphen:?}");
+    assert!(!clean_hyphen.url.as_deref().unwrap_or("").contains("Code-762"), "{clean_hyphen:?}");
+    assert!(!clean_hyphen.failure.as_ref().unwrap().console_errors[0].contains("762"), "{clean_hyphen:?}");
+    assert!(clean_hyphen.observation.contains("[el-1-762]"), "{}", clean_hyphen.observation);
+    assert!(clean_hyphen.observation.contains("[gen 762]"), "{}", clean_hyphen.observation);
+    assert!(clean_hyphen.url.as_deref().unwrap_or("").starts_with("http://127.0.0.1:762/"), "{clean_hyphen:?}");
+    assert_eq!(clean_hyphen.tab_ref.as_deref(), Some("tab-762"));
+    assert_eq!(clean_hyphen.failed_ref.as_deref(), Some("el-1-762"));
 }
 
 #[test]
@@ -7550,6 +7861,791 @@ export default {{ chromium }};
                 "stable multi-line click must dispatch at verified line-1 top point (159.5, 108.5): {ml_downs:?}"
             );
         }
+    }
+
+    #[test]
+    fn embedded_adapter_fill_fields_prevalidation_execution_and_stop_on_first_failure() {
+        let Some(node_bin) = crate::found::program(&Env::from_process(), "node") else {
+            eprintln!("node is not installed: embedded fillFields adapter test skipped");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime_dir = tmp.path().join("runtime");
+        let pw_dir = runtime_dir.join("node_modules/playwright-core");
+        std::fs::create_dir_all(&pw_dir).unwrap();
+        let log_path = tmp.path().join("ff-calls.jsonl");
+        let state_flag = tmp.path().join("ff-mode.txt");
+        let set_mode = |m: &str| std::fs::write(&state_flag, m).unwrap();
+        set_mode("clean");
+
+        std::fs::write(
+            pw_dir.join("package.json"),
+            r#"{"name":"playwright-core","version":"1.66.0","type":"module","exports":"./index.mjs"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pw_dir.join("index.mjs"),
+            format!(
+                r#"import fs from "node:fs";
+const LOG = {log:?};
+const MODE_FILE = {mode_file:?};
+const record = (ev) => fs.appendFileSync(LOG, JSON.stringify(ev) + "\n");
+const getMode = () => fs.readFileSync(MODE_FILE, "utf8").trim();
+
+function makeEl(cfg, doc) {{
+  const attrs = {{ ...(cfg.attrs || {{}}) }};
+  return {{
+    nodeType: 1,
+    tagName: (cfg.tag || "input").toUpperCase(),
+    id: cfg.id || "",
+    value: cfg.value ?? "",
+    isConnected: true,
+    disabled: Boolean(cfg.disabled),
+    readOnly: Boolean(cfg.readOnly),
+    maxLength: typeof cfg.maxLength === "number" ? cfg.maxLength : -1,
+    inert: false,
+    ownerDocument: doc,
+    parentElement: null,
+    form: cfg.form || null,
+    getAttribute(k) {{
+      if (k === "id") return this.id || null;
+      return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null;
+    }},
+    hasAttribute(k) {{
+      if (k === "id") return Boolean(this.id);
+      return Object.prototype.hasOwnProperty.call(attrs, k);
+    }},
+    getBoundingClientRect() {{ return cfg.rect || {{ left: 10, top: 10, right: 210, bottom: 40, width: 200, height: 30 }}; }},
+    closest(sel) {{ return sel === "form" ? this.form : null; }},
+  }};
+}}
+
+function makePage() {{
+  let currentUrl = "about:blank";
+  let closed = false;
+  let focusedRef = null;
+  let hitEl = null;
+  let hoverOverlayOn3 = false;
+  let focusOverlayOn2 = false;
+  let disable2After1 = false;
+  const listeners = new Map();
+  const topWin = {{ innerWidth: 1280, innerHeight: 800 }};
+  topWin.parent = topWin;
+  topWin.top = topWin;
+  const overlayBtn = {{ nodeType: 1, tagName: "BUTTON", id: "hover-ov" }};
+  const doc = {{
+    baseURI: "http://127.0.0.1:4200/form",
+    defaultView: topWin,
+    get activeElement() {{ return focusedRef ? (els.get(focusedRef) || null) : null; }},
+    elementFromPoint(x, y) {{
+      if (hoverOverlayOn3 && x >= 10 && x <= 210 && y >= 110 && y <= 140) return overlayBtn;
+      if (focusOverlayOn2 && x >= 10 && x <= 210 && y >= 60 && y <= 90) return overlayBtn;
+      return hitEl;
+    }},
+    getElementById() {{ return null; }},
+    querySelector() {{ return null; }},
+  }};
+  const frameEl = {{ nodeType: 1, tagName: "IFRAME", ownerDocument: doc }};
+  const iframeWin = {{ innerWidth: 300, innerHeight: 200, parent: topWin, top: topWin, frameElement: frameEl }};
+  const iframeDoc = {{ baseURI: "http://127.0.0.1:4200/inner", defaultView: iframeWin, elementFromPoint() {{ return hitEl; }} }};
+
+  let els = new Map();
+  function setupForm(url) {{
+    currentUrl = url;
+    doc.baseURI = url;
+    focusedRef = null;
+    hoverOverlayOn3 = false;
+    focusOverlayOn2 = false;
+    disable2After1 = getMode() === "disable-on-f1";
+    els = new Map();
+    const f1 = makeEl({{ tag: "input", id: "f1", attrs: {{ type: "text", "aria-label": "First" }}, rect: {{ left: 10, top: 10, right: 210, bottom: 40, width: 200, height: 30 }} }}, doc);
+    const f2 = makeEl({{ tag: "input", id: "f2", attrs: {{ type: "number", "aria-label": "Qty" }}, rect: {{ left: 10, top: 60, right: 210, bottom: 90, width: 200, height: 30 }} }}, doc);
+    const f3 = makeEl({{ tag: "input", id: "f3", maxLength: 4, attrs: {{ type: "text", maxlength: "4", "aria-label": "Code" }}, rect: {{ left: 10, top: 110, right: 210, bottom: 140, width: 200, height: 30 }} }}, doc);
+    const fFile = makeEl({{ tag: "input", id: "f-file", attrs: {{ type: "file", "aria-label": "Upload" }}, rect: {{ left: 10, top: 160, right: 210, bottom: 190, width: 200, height: 30 }} }}, doc);
+    const fIframe = makeEl({{ tag: "input", id: "f-iframe", attrs: {{ type: "text", "aria-label": "FrameField" }}, rect: {{ left: 10, top: 10, right: 150, bottom: 40, width: 140, height: 30 }} }}, iframeDoc);
+    const delBtn = makeEl({{ tag: "button", id: "del-btn", attrs: {{ type: "button", "aria-label": "Delete" }}, rect: {{ left: 10, top: 210, right: 120, bottom: 240, width: 110, height: 30 }} }}, doc);
+    const fRange = makeEl({{ tag: "input", id: "f-range", attrs: {{ type: "range", min: "0", max: "10", step: "2", "aria-label": "Rating" }}, rect: {{ left: 10, top: 260, right: 210, bottom: 290, width: 200, height: 30 }} }}, doc);
+    const fDate = makeEl({{ tag: "input", id: "f-date", attrs: {{ type: "date", "aria-label": "When" }}, rect: {{ left: 10, top: 310, right: 210, bottom: 340, width: 200, height: 30 }} }}, doc);
+    const fText2 = makeEl({{ tag: "input", id: "f-text2", attrs: {{ type: "text", "aria-label": "SecondText" }}, rect: {{ left: 10, top: 360, right: 210, bottom: 390, width: 200, height: 30 }} }}, doc);
+    const fRangeNoMin = makeEl({{ tag: "input", id: "f-range-nomin", attrs: {{ type: "range", step: "2", value: "3", "aria-label": "OddStep" }}, rect: {{ left: 10, top: 410, right: 210, bottom: 440, width: 200, height: 30 }} }}, doc);
+    els.set("e1", f1);
+    els.set("e2", f2);
+    els.set("e3", f3);
+    els.set("e4", fFile);
+    els.set("e5", fIframe);
+    els.set("e6", delBtn);
+    els.set("e7", fRange);
+    els.set("e8", fDate);
+    els.set("e9", fText2);
+    els.set("e10", fRangeNoMin);
+  }}
+
+  let dynamicTitle = "Batch Form";
+  let dynamicBodyText = "";
+
+  return {{
+    on(evt, fn) {{
+      const list = listeners.get(evt) || [];
+      list.push(fn);
+      listeners.set(evt, list);
+    }},
+    isClosed() {{ return closed; }},
+    url() {{ return currentUrl; }},
+    async title() {{ return dynamicTitle; }},
+    async goto(url) {{ dynamicTitle = "Batch Form"; dynamicBodyText = ""; setupForm(url); }},
+    async close() {{ closed = true; for (const fn of listeners.get("close") || []) fn(); }},
+    async waitForTimeout() {{}},
+    async ariaSnapshotJSON() {{
+      return [
+        {{ role: "textbox", name: "First", ref: "e1", text: els.get("e1")?.value || "", active: focusedRef === "e1" }},
+        {{ role: "spinbutton", name: "Qty", ref: "e2", text: els.get("e2")?.value || "", disabled: Boolean(els.get("e2")?.disabled), active: focusedRef === "e2" }},
+        {{ role: "textbox", name: "Code", ref: "e3", text: els.get("e3")?.value || "", disabled: Boolean(els.get("e3")?.disabled), active: focusedRef === "e3" }},
+        {{ role: "button", name: "Upload", ref: "e4", active: focusedRef === "e4" }},
+        {{ role: "textbox", name: "FrameField", ref: "e5", text: els.get("e5")?.value || "", active: focusedRef === "e5" }},
+        {{ role: "button", name: "Delete", ref: "e6", active: focusedRef === "e6" }},
+        {{ role: "slider", name: "Rating", ref: "e7", text: els.get("e7")?.value || "", active: focusedRef === "e7" }},
+        {{ role: "textbox", name: "When", ref: "e8", text: els.get("e8")?.value || "", active: focusedRef === "e8" }},
+        {{ role: "textbox", name: "SecondText", ref: "e9", text: els.get("e9")?.value || "", disabled: Boolean(els.get("e9")?.disabled), active: focusedRef === "e9" }},
+        {{ role: "slider", name: "OddStep", ref: "e10", text: els.get("e10")?.value || "", active: focusedRef === "e10" }},
+      ];
+    }},
+    getByRef(pwRef) {{
+      const el = els.get(pwRef);
+      return {{
+        async count() {{ return el ? 1 : 0; }},
+        async evaluate(fn, arg) {{
+          hitEl = el;
+          const prevDoc = globalThis.document;
+          globalThis.document = el?.ownerDocument || doc;
+          try {{ return fn(el, arg); }} finally {{ globalThis.document = prevDoc; }}
+        }},
+        async scrollIntoViewIfNeeded() {{}},
+        async boundingBox() {{
+          const r = el?.getBoundingClientRect();
+          return r ? {{ x: r.left, y: r.top, width: r.width, height: r.height }} : null;
+        }},
+        async focus() {{
+          const m = getMode();
+          if (m === "focus-steal-delete-on-f2" && pwRef === "e2") {{
+            focusedRef = "e6";
+            return;
+          }}
+          if (m === "overlay-on-focus-f2" && pwRef === "e2") {{
+            focusedRef = pwRef;
+            focusOverlayOn2 = true;
+            return;
+          }}
+          focusedRef = pwRef;
+        }},
+        async fill(value) {{
+          const m = getMode();
+          record({{ op: "fill", id: el?.id, value }});
+          if (m === "cancel-beforeinput-f9" && el?.id === "f-text2") {{
+            return; // simulated beforeinput preventDefault(): value stays ""
+          }}
+          if (m === "truncate-beforeinput-f9" && el?.id === "f-text2") {{
+            if (el) el.value = String(value).slice(0, 1);
+            return;
+          }}
+          if (m === "truncate-6-echo-f9" && el?.id === "f-text2") {{
+            const trunc = String(value).slice(0, 6);
+            if (el) el.value = trunc;
+            dynamicTitle = trunc;
+            dynamicBodyText = trunc;
+            return;
+          }}
+          if (m === "truncate-20-echo-f9" && el?.id === "f-text2") {{
+            const trunc = String(value).slice(0, 20);
+            if (el) el.value = trunc;
+            dynamicTitle = trunc;
+            dynamicBodyText = trunc;
+            return;
+          }}
+          if (el) el.value = value;
+          if (el?.id === "f1" && disable2After1) {{
+            els.get("e2").disabled = true;
+          }}
+          if (el?.id === "f1" && m === "shrink-maxlen-f3-on-f1") {{
+            els.get("e3").maxLength = 1;
+          }}
+          if (el?.id === "f-text2" && m === "disable-f3-on-f9") {{
+            els.get("e3").disabled = true;
+            dynamicTitle = "Code-" + value;
+            dynamicBodyText = "Code-" + value;
+          }}
+        }},
+      }};
+    }},
+    mouse: {{
+      async move(x, y) {{
+        const m = getMode();
+        if (m === "hover-overlay-f3" && y >= 110 && y <= 140) {{
+          hoverOverlayOn3 = true;
+        }}
+        if (m === "hover-f3-disables-f2" && y >= 110 && y <= 140) {{
+          els.get("e2").disabled = true;
+        }}
+      }},
+      async down() {{}},
+      async up() {{}},
+    }},
+    keyboard: {{
+      async down() {{}},
+      async up() {{}},
+      async press(key) {{
+        record({{ op: "keyPress", key, focused: focusedRef }});
+      }},
+    }},
+    async evaluate() {{ return dynamicBodyText; }},
+  }};
+}}
+
+export const chromium = {{
+  async launch() {{
+    return {{
+      async newContext() {{
+        const pages = [];
+        return {{
+          async addInitScript() {{}},
+          pages() {{ return pages; }},
+          async newPage() {{ const p = makePage(); pages.push(p); return p; }},
+          async close() {{}},
+        }};
+      }},
+      async close() {{}},
+    }};
+  }},
+}};
+export default {{ chromium }};
+"#,
+                log = log_path.to_string_lossy(),
+                mode_file = state_flag.to_string_lossy(),
+            ),
+        )
+        .unwrap();
+
+        let browser_root = tmp.path().join("browser");
+        std::fs::create_dir_all(&browser_root).unwrap();
+        let fake_chrome = tmp.path().join("fake-chrome");
+        std::fs::write(&fake_chrome, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&fake_chrome, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref())]);
+        let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
+            env_override: Some(env),
+            browser_root_override: Some(browser_root),
+            node_override: Some(node_bin),
+            adapter_script_override: None,
+            executable_override: Some(fake_chrome),
+            playwright_module_override: Some(pw_dir.join("index.mjs")),
+            skip_revision_check_for_tests: true,
+            ..PlaywrightEngineConfig::default()
+        });
+        let session = engine
+            .start(BrowserLaunchRequest {
+                mode: BrowserLaunchMode::Disposable,
+                session_key: "ff-test".to_owned(),
+                profile_dir: None,
+                url: None,
+            })
+            .unwrap();
+
+        let ref_for = |obs: &str, needle: &str| -> String {
+            obs.lines()
+                .find(|l| l.contains(needle))
+                .and_then(|l| l.split('[').nth(1)?.split(']').next())
+                .unwrap_or_else(|| panic!("missing {needle} in:\n{obs}"))
+                .to_owned()
+        };
+        let fill_count = || -> usize {
+            std::fs::read_to_string(&log_path).unwrap_or_default().lines().filter(|l| !l.trim().is_empty()).count()
+        };
+
+        // 1. All-or-nothing pre-validation: field #3 invalid -> 0 mutations for EVERY failure class!
+        let open_res = session
+            .perform(&BrowserAction::Open {
+                url: "http://127.0.0.1:4200/form".to_owned(),
+                viewport: None,
+                color_scheme: None,
+            })
+            .unwrap();
+        let r1 = ref_for(&open_res.observation, "\"First\"");
+        let r2 = ref_for(&open_res.observation, "\"Qty\"");
+        let r3 = ref_for(&open_res.observation, "\"Code\"");
+        let r_file = ref_for(&open_res.observation, "\"Upload\"");
+        let r_iframe = ref_for(&open_res.observation, "\"FrameField\"");
+
+        // 1a. Missing ref at field[2]
+        let miss = session
+            .perform(&BrowserAction::FillFields {
+                fields: vec![
+                    BrowserFillField { element_ref: r1.clone(), value: "Alice".to_owned() },
+                    BrowserFillField { element_ref: r2.clone(), value: "42".to_owned() },
+                    BrowserFillField { element_ref: "el-999-999".to_owned(), value: "ABCD".to_owned() },
+                ],
+            })
+            .unwrap();
+        assert!(!miss.ok && miss.completed_count == Some(0) && miss.failed_index == Some(2));
+        assert_eq!(miss.failed_ref.as_deref(), Some("el-999-999"));
+        assert_eq!(fill_count(), 0, "missing ref must mutate 0 fields");
+
+        // 1b. Invalid HTML5 number at field[1]
+        let bad_num = session
+            .perform(&BrowserAction::FillFields {
+                fields: vec![
+                    BrowserFillField { element_ref: r1.clone(), value: "Alice".to_owned() },
+                    BrowserFillField { element_ref: r2.clone(), value: "1.".to_owned() },
+                    BrowserFillField { element_ref: r3.clone(), value: "ABCD".to_owned() },
+                ],
+            })
+            .unwrap();
+        assert!(!bad_num.ok && bad_num.completed_count == Some(0) && bad_num.failed_index == Some(1));
+        assert!(bad_num.failure.as_ref().unwrap().failing_step.contains("invalid_fill_value"));
+        assert_eq!(fill_count(), 0, "invalid number must mutate 0 fields");
+
+        // 1c. Exceeded maxlength="4" at field[2]
+        let bad_len = session
+            .perform(&BrowserAction::FillFields {
+                fields: vec![
+                    BrowserFillField { element_ref: r1.clone(), value: "Alice".to_owned() },
+                    BrowserFillField { element_ref: r2.clone(), value: "42".to_owned() },
+                    BrowserFillField { element_ref: r3.clone(), value: "TOOLONG".to_owned() },
+                ],
+            })
+            .unwrap();
+        assert!(!bad_len.ok && bad_len.completed_count == Some(0) && bad_len.failed_index == Some(2));
+        assert!(bad_len.failure.as_ref().unwrap().failing_step.contains("maxlength_exceeded"));
+        assert_eq!(fill_count(), 0, "maxlength violation must mutate 0 fields");
+
+        // 1d. <input type="file"> at field[2]
+        let bad_file = session
+            .perform(&BrowserAction::FillFields {
+                fields: vec![
+                    BrowserFillField { element_ref: r1.clone(), value: "Alice".to_owned() },
+                    BrowserFillField { element_ref: r2.clone(), value: "42".to_owned() },
+                    BrowserFillField { element_ref: r_file, value: "/etc/passwd".to_owned() },
+                ],
+            })
+            .unwrap();
+        assert!(!bad_file.ok && bad_file.completed_count == Some(0) && bad_file.failed_index == Some(2));
+        assert!(bad_file.failure.as_ref().unwrap().failing_step.contains("file_input_not_allowed"));
+        assert_eq!(fill_count(), 0, "file input must mutate 0 fields");
+
+        // 1e. Iframe input at field[2]
+        let bad_iframe = session
+            .perform(&BrowserAction::FillFields {
+                fields: vec![
+                    BrowserFillField { element_ref: r1.clone(), value: "Alice".to_owned() },
+                    BrowserFillField { element_ref: r2.clone(), value: "42".to_owned() },
+                    BrowserFillField { element_ref: r_iframe, value: "nope".to_owned() },
+                ],
+            })
+            .unwrap();
+        assert!(!bad_iframe.ok && bad_iframe.completed_count == Some(0) && bad_iframe.failed_index == Some(2));
+        assert!(bad_iframe.failure.as_ref().unwrap().failing_step.contains("iframe_not_allowed"));
+        assert_eq!(fill_count(), 0, "iframe field must mutate 0 fields");
+
+        // 1f. Hover overlay revealed on field[2] during pre-validation -> 0 mutations!
+        set_mode("hover-overlay-f3");
+        let bad_ov = session
+            .perform(&BrowserAction::FillFields {
+                fields: vec![
+                    BrowserFillField { element_ref: r1.clone(), value: "Alice".to_owned() },
+                    BrowserFillField { element_ref: r2.clone(), value: "42".to_owned() },
+                    BrowserFillField { element_ref: r3.clone(), value: "ABCD".to_owned() },
+                ],
+            })
+            .unwrap();
+        assert!(!bad_ov.ok && bad_ov.completed_count == Some(0) && bad_ov.failed_index == Some(2));
+        assert!(bad_ov.failure.as_ref().unwrap().failing_step.contains("overlay_occluded"));
+        assert_eq!(fill_count(), 0, "hover-overlay at field[2] must mutate 0 fields");
+
+        // 2. Clean 3-field happy path in 1 batch call!
+        set_mode("clean");
+        let open2 = session
+            .perform(&BrowserAction::Open {
+                url: "http://127.0.0.1:4200/form".to_owned(),
+                viewport: None,
+                color_scheme: None,
+            })
+            .unwrap();
+        let r1 = ref_for(&open2.observation, "\"First\"");
+        let r2 = ref_for(&open2.observation, "\"Qty\"");
+        let r3 = ref_for(&open2.observation, "\"Code\"");
+        let ok_res = session
+            .perform(&BrowserAction::FillFields {
+                fields: vec![
+                    BrowserFillField { element_ref: r1, value: "Alice".to_owned() },
+                    BrowserFillField { element_ref: r2, value: "42".to_owned() },
+                    BrowserFillField { element_ref: r3, value: "ABCD".to_owned() },
+                ],
+            })
+            .unwrap();
+        assert!(ok_res.ok, "{ok_res:?}");
+        assert_eq!(ok_res.completed_count, Some(3));
+        assert_eq!(ok_res.failed_index, None);
+        assert_eq!(ok_res.field_results.as_ref().unwrap().len(), 3);
+        assert!(ok_res.field_results.as_ref().unwrap().iter().all(|f| f.status == BrowserFillFieldStatus::Filled));
+        assert_eq!(fill_count(), 3);
+
+        // 3. Dynamic DOM stop-on-first-failure: filling f1 disables f2 -> stops at field[1], skips field[2]!
+        set_mode("disable-on-f1");
+        let _ = std::fs::write(&log_path, "");
+        let open3 = session
+            .perform(&BrowserAction::Open {
+                url: "http://127.0.0.1:4200/form".to_owned(),
+                viewport: None,
+                color_scheme: None,
+            })
+            .unwrap();
+        let r1 = ref_for(&open3.observation, "\"First\"");
+        let r2 = ref_for(&open3.observation, "\"Qty\"");
+        let r3 = ref_for(&open3.observation, "\"Code\"");
+        let stop_res = session
+            .perform(&BrowserAction::FillFields {
+                fields: vec![
+                    BrowserFillField { element_ref: r1, value: "Bob".to_owned() },
+                    BrowserFillField { element_ref: r2.clone(), value: "99".to_owned() },
+                    BrowserFillField { element_ref: r3, value: "WXYZ".to_owned() },
+                ],
+            })
+            .unwrap();
+        assert!(!stop_res.ok, "{stop_res:?}");
+        assert_eq!(stop_res.completed_count, Some(1));
+        assert_eq!(stop_res.failed_index, Some(1));
+        assert_eq!(stop_res.failed_ref.as_deref(), Some(r2.as_str()));
+        let fr = stop_res.field_results.as_ref().unwrap();
+        assert_eq!(fr[0].status, BrowserFillFieldStatus::Filled);
+        assert_eq!(fr[1].status, BrowserFillFieldStatus::Failed);
+        assert_eq!(fr[1].reason.as_deref(), Some("element_disabled"));
+        assert_eq!(fr[2].status, BrowserFillFieldStatus::Skipped);
+        assert!(
+            stop_res.observation.contains("Batch Form") || stop_res.observation.contains("[el-"),
+            "expected fresh snapshot in:\n{}",
+            stop_res.observation
+        );
+        assert_eq!(fill_count(), 1, "must stop after field[0] and never attempt field[1] or field[2]");
+
+        // 4. `m-5903` P0 #1 (wrong activation): focus-steal onto Delete during fillFields MUST keep
+        //    focusDrifted=true on the failure snapshot so bare `press Enter` (even after `wait`)
+        //    NEVER activates Delete!
+        set_mode("focus-steal-delete-on-f2");
+        let _ = std::fs::write(&log_path, "");
+        let open4 = session
+            .perform(&BrowserAction::Open {
+                url: "http://127.0.0.1:4200/form".to_owned(),
+                viewport: None,
+                color_scheme: None,
+            })
+            .unwrap();
+        let r1 = ref_for(&open4.observation, "\"First\"");
+        let r2 = ref_for(&open4.observation, "\"Qty\"");
+        let r3 = ref_for(&open4.observation, "\"Code\"");
+        let drift_res = session
+            .perform(&BrowserAction::FillFields {
+                fields: vec![
+                    BrowserFillField { element_ref: r1, value: "first".to_owned() },
+                    BrowserFillField { element_ref: r2, value: "42".to_owned() },
+                    BrowserFillField { element_ref: r3, value: "ABCD".to_owned() },
+                ],
+            })
+            .unwrap();
+        assert!(!drift_res.ok && drift_res.completed_count == Some(1) && drift_res.failed_index == Some(1));
+        assert_eq!(drift_res.field_results.as_ref().unwrap()[1].reason.as_deref(), Some("focus_drifted"));
+        assert!(
+            !drift_res.observation.contains("[focused]"),
+            "failure snapshot must not authorize focus: {}",
+            drift_res.observation
+        );
+        let bare_enter = session.perform(&BrowserAction::Press { key: "Enter".to_owned(), element_ref: None }).unwrap();
+        assert!(!bare_enter.ok, "bare press Enter after focus-drifted fillFields MUST refuse: {bare_enter:?}");
+        assert!(bare_enter.failure.as_ref().unwrap().failing_step.contains("focus_drifted"), "{bare_enter:?}");
+        let _ = session.perform(&BrowserAction::Wait { selector: None, text: None, timeout_ms: Some(100) }).unwrap();
+        let bare_enter_after_wait =
+            session.perform(&BrowserAction::Press { key: "Enter".to_owned(), element_ref: None }).unwrap();
+        assert!(!bare_enter_after_wait.ok, "bare press Enter after wait MUST STILL refuse: {bare_enter_after_wait:?}");
+        let log_after_enter = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(!log_after_enter.contains("keyPress"), "Delete button must NEVER receive Enter: {log_after_enter}");
+
+        // 5. `m-5903` P0 #2 (no-echo): long 62-char value, 3-digit "762", and overlapping
+        //    "first"+"firstCANARYsuffix" MUST NOT echo anywhere on failure snapshot!
+        set_mode("disable-f3-on-f9");
+        let long_62 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        for (v1, v2) in [("first", long_62), ("first", "762"), ("first", "firstCANARYsuffix")] {
+            let open5 = session
+                .perform(&BrowserAction::Open {
+                    url: "http://127.0.0.1:4200/form".to_owned(),
+                    viewport: None,
+                    color_scheme: None,
+                })
+                .unwrap();
+            let ra = ref_for(&open5.observation, "\"First\"");
+            let rb = ref_for(&open5.observation, "\"SecondText\"");
+            let rc = ref_for(&open5.observation, "\"Code\"");
+            let res = session
+                .perform(&BrowserAction::FillFields {
+                    fields: vec![
+                        BrowserFillField { element_ref: ra, value: v1.to_owned() },
+                        BrowserFillField { element_ref: rb, value: v2.to_owned() },
+                        BrowserFillField { element_ref: rc, value: "ABCD".to_owned() },
+                    ],
+                })
+                .unwrap();
+            assert!(!res.ok && res.completed_count == Some(2) && res.failed_index == Some(2), "{res:?}");
+            let wire = serde_json::to_string(&res).unwrap();
+            assert!(!wire.contains("ABCDEFGHIJKLMNOP"), "62-char prefix leaked: {wire}");
+            assert!(!wire.contains("762"), "3-digit value leaked: {wire}");
+            assert!(!wire.contains("CANARYsuffix"), "overlapping suffix leaked: {wire}");
+            assert!(
+                !res.observation.contains("value="),
+                "batch controls must suppress value snippet: {}",
+                res.observation
+            );
+        }
+
+        // 6. `m-5903` P1 #3 (false success): cancelled or truncated beforeinput MUST fail with
+        //    `fill_not_applied` at field[1] and skip field[2]!
+        for cancel_mode in ["cancel-beforeinput-f9", "truncate-beforeinput-f9"] {
+            set_mode(cancel_mode);
+            let _ = std::fs::write(&log_path, "");
+            let open6 = session
+                .perform(&BrowserAction::Open {
+                    url: "http://127.0.0.1:4200/form".to_owned(),
+                    viewport: None,
+                    color_scheme: None,
+                })
+                .unwrap();
+            let ra = ref_for(&open6.observation, "\"First\"");
+            let rb = ref_for(&open6.observation, "\"SecondText\"");
+            let rc = ref_for(&open6.observation, "\"Code\"");
+            let res = session
+                .perform(&BrowserAction::FillFields {
+                    fields: vec![
+                        BrowserFillField { element_ref: ra, value: "first".to_owned() },
+                        BrowserFillField { element_ref: rb, value: "second".to_owned() },
+                        BrowserFillField { element_ref: rc, value: "ABCD".to_owned() },
+                    ],
+                })
+                .unwrap();
+            assert!(!res.ok && res.completed_count == Some(1) && res.failed_index == Some(1), "{cancel_mode}: {res:?}");
+            let fr = res.field_results.as_ref().unwrap();
+            assert_eq!(fr[0].status, BrowserFillFieldStatus::Filled);
+            assert_eq!(fr[1].status, BrowserFillFieldStatus::Failed);
+            assert_eq!(fr[1].reason.as_deref(), Some("fill_not_applied"), "{cancel_mode}: {fr:?}");
+            assert_eq!(fr[2].status, BrowserFillFieldStatus::Skipped);
+            let calls = std::fs::read_to_string(&log_path).unwrap_or_default();
+            assert!(!calls.contains("\"f3\""), "field[2] must not be filled after fill_not_applied: {calls}");
+        }
+
+        // 7. `m-5903` P1 #4 (preflight): (a) hover on f3 disables f2 -> 0 writes;
+        //    (b) range min=0 max=10 step=2 rejects "7"/"12" (0 writes) and accepts "8";
+        //    (c) date rejects "999999-01-01" (0 writes) and accepts "2026-06-15".
+        set_mode("hover-f3-disables-f2");
+        let _ = std::fs::write(&log_path, "");
+        let open7 = session
+            .perform(&BrowserAction::Open {
+                url: "http://127.0.0.1:4200/form".to_owned(),
+                viewport: None,
+                color_scheme: None,
+            })
+            .unwrap();
+        let ra = ref_for(&open7.observation, "\"First\"");
+        let rb = ref_for(&open7.observation, "\"Qty\"");
+        let rc = ref_for(&open7.observation, "\"Code\"");
+        let hover_dis = session
+            .perform(&BrowserAction::FillFields {
+                fields: vec![
+                    BrowserFillField { element_ref: ra, value: "first".to_owned() },
+                    BrowserFillField { element_ref: rb, value: "42".to_owned() },
+                    BrowserFillField { element_ref: rc, value: "ABCD".to_owned() },
+                ],
+            })
+            .unwrap();
+        assert!(
+            !hover_dis.ok && hover_dis.completed_count == Some(0) && hover_dis.failed_index == Some(1),
+            "{hover_dis:?}"
+        );
+        assert_eq!(hover_dis.field_results.as_ref().unwrap()[1].reason.as_deref(), Some("element_disabled"));
+        assert_eq!(fill_count(), 0, "C.onmouseenter disabling B must fail in Phase 1C with 0 writes");
+
+        set_mode("clean");
+        let _ = std::fs::write(&log_path, "");
+        let open7b = session
+            .perform(&BrowserAction::Open {
+                url: "http://127.0.0.1:4200/form".to_owned(),
+                viewport: None,
+                color_scheme: None,
+            })
+            .unwrap();
+        let ra = ref_for(&open7b.observation, "\"First\"");
+        let r_range = ref_for(&open7b.observation, "\"Rating\"");
+        let r_date = ref_for(&open7b.observation, "\"When\"");
+        for bad_range in ["7", "12"] {
+            let r = session
+                .perform(&BrowserAction::FillFields {
+                    fields: vec![
+                        BrowserFillField { element_ref: ra.clone(), value: "first".to_owned() },
+                        BrowserFillField { element_ref: r_range.clone(), value: bad_range.to_owned() },
+                    ],
+                })
+                .unwrap();
+            assert!(!r.ok && r.completed_count == Some(0) && r.failed_index == Some(1), "range={bad_range}: {r:?}");
+            assert_eq!(r.field_results.as_ref().unwrap()[1].reason.as_deref(), Some("invalid_fill_value"));
+            assert_eq!(fill_count(), 0, "invalid range {bad_range} must mutate 0 fields");
+        }
+        let bad_year = session
+            .perform(&BrowserAction::FillFields {
+                fields: vec![
+                    BrowserFillField { element_ref: ra.clone(), value: "first".to_owned() },
+                    BrowserFillField { element_ref: r_date.clone(), value: "999999-01-01".to_owned() },
+                ],
+            })
+            .unwrap();
+        assert!(
+            !bad_year.ok && bad_year.completed_count == Some(0) && bad_year.failed_index == Some(1),
+            "{bad_year:?}"
+        );
+        assert_eq!(bad_year.field_results.as_ref().unwrap()[1].reason.as_deref(), Some("invalid_fill_value"));
+        assert_eq!(fill_count(), 0, "out-of-range year 999999-01-01 must mutate 0 fields");
+        let ok_constrained = session
+            .perform(&BrowserAction::FillFields {
+                fields: vec![
+                    BrowserFillField { element_ref: ra, value: "first".to_owned() },
+                    BrowserFillField { element_ref: r_range, value: "8".to_owned() },
+                    BrowserFillField { element_ref: r_date, value: "2026-06-15".to_owned() },
+                ],
+            })
+            .unwrap();
+        assert!(ok_constrained.ok && ok_constrained.completed_count == Some(3), "{ok_constrained:?}");
+
+        // 7b. `m-5920` P1 #4: `<input type="range" step="2" value="3">` without `min` sets step base
+        //     from `value` attribute -> rejects "8" in preflight (0 writes) and accepts "7"!
+        let _ = std::fs::write(&log_path, "");
+        let open7c = session
+            .perform(&BrowserAction::Open {
+                url: "http://127.0.0.1:4200/form".to_owned(),
+                viewport: None,
+                color_scheme: None,
+            })
+            .unwrap();
+        let ra = ref_for(&open7c.observation, "\"First\"");
+        let r_odd = ref_for(&open7c.observation, "\"OddStep\"");
+        let bad_even = session
+            .perform(&BrowserAction::FillFields {
+                fields: vec![
+                    BrowserFillField { element_ref: ra.clone(), value: "first".to_owned() },
+                    BrowserFillField { element_ref: r_odd.clone(), value: "8".to_owned() },
+                ],
+            })
+            .unwrap();
+        assert!(
+            !bad_even.ok && bad_even.completed_count == Some(0) && bad_even.failed_index == Some(1),
+            "{bad_even:?}"
+        );
+        assert_eq!(bad_even.field_results.as_ref().unwrap()[1].reason.as_deref(), Some("invalid_fill_value"));
+        assert_eq!(fill_count(), 0, "range step=2 value=3 without min must reject 8 in preflight with 0 writes");
+        let ok_odd = session
+            .perform(&BrowserAction::FillFields {
+                fields: vec![
+                    BrowserFillField { element_ref: ra, value: "first".to_owned() },
+                    BrowserFillField { element_ref: r_odd, value: "7".to_owned() },
+                ],
+            })
+            .unwrap();
+        assert!(ok_odd.ok && ok_odd.completed_count == Some(2), "{ok_odd:?}");
+
+        // 7c. `m-5920` P0 #2: truncated edit echoes (maxLength=20 and maxLength=6) into title & body
+        //     MUST be scrubbed via observedSlice + bare prefix without returning raw values over RPC!
+        for (trunc_mode, banned) in [("truncate-20-echo-f9", "ABCDEFGHIJKL"), ("truncate-6-echo-f9", "ABCDEF")] {
+            set_mode(trunc_mode);
+            let open_t = session
+                .perform(&BrowserAction::Open {
+                    url: "http://127.0.0.1:4200/form".to_owned(),
+                    viewport: None,
+                    color_scheme: None,
+                })
+                .unwrap();
+            let ra = ref_for(&open_t.observation, "\"First\"");
+            let rb = ref_for(&open_t.observation, "\"SecondText\"");
+            let rc = ref_for(&open_t.observation, "\"Code\"");
+            let res = session
+                .perform(&BrowserAction::FillFields {
+                    fields: vec![
+                        BrowserFillField { element_ref: ra, value: "first".to_owned() },
+                        BrowserFillField { element_ref: rb, value: long_62.to_owned() },
+                        BrowserFillField { element_ref: rc, value: "ABCD".to_owned() },
+                    ],
+                })
+                .unwrap();
+            assert!(!res.ok && res.completed_count == Some(1) && res.failed_index == Some(1), "{trunc_mode}: {res:?}");
+            assert_eq!(res.field_results.as_ref().unwrap()[1].reason.as_deref(), Some("fill_not_applied"));
+            let wire = serde_json::to_string(&res).unwrap();
+            assert!(!wire.contains(banned), "{trunc_mode} leaked {banned}: {wire}");
+        }
+
+        // 8. `m-5903` P1 #5: (a) overlay injected on B.focus() stops at B (`overlay_occluded`)
+        //    before filling B or C; (b) dynamic maxlength failure after A filled MUST NOT say
+        //    "no fields were modified".
+        set_mode("overlay-on-focus-f2");
+        let _ = std::fs::write(&log_path, "");
+        let open8a = session
+            .perform(&BrowserAction::Open {
+                url: "http://127.0.0.1:4200/form".to_owned(),
+                viewport: None,
+                color_scheme: None,
+            })
+            .unwrap();
+        let ra = ref_for(&open8a.observation, "\"First\"");
+        let rb = ref_for(&open8a.observation, "\"Qty\"");
+        let rc = ref_for(&open8a.observation, "\"Code\"");
+        let focus_ov = session
+            .perform(&BrowserAction::FillFields {
+                fields: vec![
+                    BrowserFillField { element_ref: ra, value: "first".to_owned() },
+                    BrowserFillField { element_ref: rb, value: "42".to_owned() },
+                    BrowserFillField { element_ref: rc, value: "ABCD".to_owned() },
+                ],
+            })
+            .unwrap();
+        assert!(
+            !focus_ov.ok && focus_ov.completed_count == Some(1) && focus_ov.failed_index == Some(1),
+            "{focus_ov:?}"
+        );
+        assert_eq!(focus_ov.field_results.as_ref().unwrap()[1].reason.as_deref(), Some("overlay_occluded"));
+        assert_eq!(focus_ov.field_results.as_ref().unwrap()[2].status, BrowserFillFieldStatus::Skipped);
+        assert_eq!(fill_count(), 1, "overlay injected on B.focus() must stop BEFORE filling B or C");
+
+        set_mode("shrink-maxlen-f3-on-f1");
+        let _ = std::fs::write(&log_path, "");
+        let open8b = session
+            .perform(&BrowserAction::Open {
+                url: "http://127.0.0.1:4200/form".to_owned(),
+                viewport: None,
+                color_scheme: None,
+            })
+            .unwrap();
+        let ra = ref_for(&open8b.observation, "\"First\"");
+        let rc = ref_for(&open8b.observation, "\"Code\"");
+        let dyn_ml = session
+            .perform(&BrowserAction::FillFields {
+                fields: vec![
+                    BrowserFillField { element_ref: ra, value: "first".to_owned() },
+                    BrowserFillField { element_ref: rc, value: "ABCD".to_owned() },
+                ],
+            })
+            .unwrap();
+        assert!(!dyn_ml.ok && dyn_ml.completed_count == Some(1) && dyn_ml.failed_index == Some(1), "{dyn_ml:?}");
+        assert_eq!(dyn_ml.field_results.as_ref().unwrap()[1].reason.as_deref(), Some("maxlength_exceeded"));
+        assert!(
+            !dyn_ml.observation.to_ascii_lowercase().contains("no fields were modified"),
+            "dynamic mid-batch maxlength error must NOT claim no fields were modified: {}",
+            dyn_ml.observation
+        );
+
+        let _ = session.close(2_000);
     }
 
     #[test]

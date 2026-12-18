@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use cf_base::env::Env;
 use cf_proto::{
     BrowserAction, BrowserActionResult, BrowserDiagnosticKind, BrowserDiagnosticResult, BrowserFailureDiagnostics,
-    BrowserRuntimeState, BrowserRuntimeStatusView, BrowserTarget, PersistentBrowserKind,
+    BrowserFillFieldResult, BrowserRuntimeState, BrowserRuntimeStatusView, BrowserTarget, PersistentBrowserKind,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -1006,6 +1006,14 @@ struct AdapterPerformReply {
     #[serde(default)]
     failure: Option<BrowserFailureDiagnostics>,
     #[serde(default)]
+    completed_count: Option<u32>,
+    #[serde(default)]
+    failed_index: Option<u32>,
+    #[serde(default)]
+    failed_ref: Option<String>,
+    #[serde(default)]
+    field_results: Option<Vec<BrowserFillFieldResult>>,
+    #[serde(default)]
     auth_expired: bool,
 }
 
@@ -1400,6 +1408,7 @@ impl OwnedBrowserSession for PipeBrowserSession {
     fn perform(&self, action: &BrowserAction) -> Result<BrowserActionResult, BrowserEngineError> {
         let redacted_inputs: Vec<&str> = match action {
             BrowserAction::Fill { value, .. } => vec![value.as_str()],
+            BrowserAction::FillFields { fields } => fields.iter().map(|f| f.value.as_str()).collect(),
             _ => Vec::new(),
         };
         let result_val = self.call_rpc("perform", serde_json::json!({ "action": action }), PERFORM_TIMEOUT)?;
@@ -1428,6 +1437,10 @@ impl OwnedBrowserSession for PipeBrowserSession {
             title: parsed.title,
             observation: parsed.observation,
             failure,
+            completed_count: parsed.completed_count,
+            failed_index: parsed.failed_index,
+            failed_ref: parsed.failed_ref,
+            field_results: parsed.field_results,
         };
         Ok(sanitize_action_result(raw, self.target, &redacted_inputs))
     }

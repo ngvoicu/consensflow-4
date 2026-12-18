@@ -2146,7 +2146,7 @@ mod tests {
         const SAVE_CUE: &str = "Save a project-scoped CF4 Memory entry for reusable decisions, verified findings, \
             constraints, or failed attempts worth remembering across tasks";
         const BROWSER_CLI: &str = "cf4 browser \
-            <open|inspect|click|fill|press|wait|select-tab|close-tab|close-session|request-login|diagnose> ...";
+            <open|inspect|click|fill|fill-fields|press|wait|select-tab|close-tab|close-session|request-login|diagnose> ...";
         const BROWSER_WHAT: &str = "Control the host's CF4-managed browser (isolated by default, or authenticated \
             when opened by the user) and run allowlisted diagnostics; when a site needs the user's sign-in, request \
             login (it returns at once; a board note follows).";

@@ -12,7 +12,10 @@
 
 use std::path::Path;
 
-use cf_proto::{BrowserActionResult, BrowserDiagnosticResult, BrowserFailureDiagnostics, BrowserTarget};
+use cf_proto::capabilities::{MAX_BROWSER_ELEMENT_REF_BYTES, MAX_BROWSER_FILL_FIELDS};
+use cf_proto::{
+    BrowserActionResult, BrowserDiagnosticResult, BrowserFailureDiagnostics, BrowserFillFieldResult, BrowserTarget,
+};
 
 /// Maximum UTF-8 byte size for a single browser observation string.
 pub const MAX_OBSERVATION_BYTES: usize = 16 * 1024;
@@ -713,16 +716,261 @@ pub fn sanitize_failed_request_authenticated(entry: &str) -> String {
     truncate_utf8(&format!("{s} {m} {u}"), MAX_ITEM_BYTES)
 }
 
-/// Replaces any exact occurrence of `redacted_inputs` (length >= 4 to avoid clobbering single
-/// punctuation or short words) with `[redacted]`.
+/// Returns byte intervals of CF4 structural tokens (`el-N-N`, `tab-N`, `[gen N]`, URL authority
+/// `scheme://host:port`, and `input[type]`/`button[type]`) that 3-byte token scrubbing must
+/// preserve while still scrubbing arbitrary hyphenated/underscored page text like `"Code-762"`
+/// (`m-5920`).
+fn protected_structural_spans(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < len {
+        let prev_alnum = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+        // `el-<digits>-<digits>`
+        if !prev_alnum && bytes[i..].starts_with(b"el-") {
+            let mut j = i + 3;
+            let d1_start = j;
+            while j < len && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > d1_start && j < len && bytes[j] == b'-' {
+                j += 1;
+                let d2_start = j;
+                while j < len && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > d2_start && (j == len || !bytes[j].is_ascii_alphanumeric()) {
+                    spans.push((i, j));
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        // `tab-<digits>`
+        if !prev_alnum && bytes[i..].starts_with(b"tab-") {
+            let mut j = i + 4;
+            let d_start = j;
+            while j < len && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > d_start && (j == len || !bytes[j].is_ascii_alphanumeric()) {
+                spans.push((i, j));
+                i = j;
+                continue;
+            }
+        }
+        // `[gen <digits>]`
+        if bytes[i..].starts_with(b"[gen ") {
+            let mut j = i + 5;
+            let d_start = j;
+            while j < len && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > d_start && j < len && bytes[j] == b']' {
+                spans.push((i, j + 1));
+                i = j + 1;
+                continue;
+            }
+        }
+        // `http://host:port` / `https://host:port` (authority ONLY, never the `/path`)
+        let scheme_len = if bytes[i..].starts_with(b"http://") {
+            7
+        } else if bytes[i..].starts_with(b"https://") {
+            8
+        } else {
+            0
+        };
+        if scheme_len > 0 {
+            let mut j = i + scheme_len;
+            let mut last_colon = None;
+            while j < len && !matches!(bytes[j], b'/' | b')' | b'"' | b'\'' | b' ' | b'\t' | b'\n' | b'\r') {
+                if bytes[j] == b':' {
+                    last_colon = Some(j);
+                }
+                j += 1;
+            }
+            if let Some(colon) = last_colon {
+                if colon + 1 < j && bytes[colon + 1..j].iter().all(u8::is_ascii_digit) {
+                    spans.push((i, j));
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        // `input[<type>]` / `button[<type>]`
+        if !prev_alnum {
+            let tag_prefix = if bytes[i..].starts_with(b"input[") {
+                6
+            } else if bytes[i..].starts_with(b"button[") {
+                7
+            } else {
+                0
+            };
+            if tag_prefix > 0 {
+                let mut j = i + tag_prefix;
+                let t_start = j;
+                while j < len && (bytes[j].is_ascii_lowercase() || bytes[j] == b'-') {
+                    j += 1;
+                }
+                if j > t_start && j < len && bytes[j] == b']' {
+                    spans.push((i, j + 1));
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    spans
+}
+
+/// Replaces `>= 12`-byte prefixes of a long `secret` (>= 16 bytes):
+/// - With trailing `"..."` / `"…"` for every long secret (e.g. clipped 37-char snippets).
+/// - Even without ellipsis for non-URL secrets (e.g. `maxLength=20` truncated echoes in `title` or
+///   page text, `m-5920`).
+fn scrub_long_prefix(text: String, secret: &str) -> String {
+    if secret.len() < 16 {
+        return text;
+    }
+    let allow_bare_prefix = !secret.starts_with("http://") && !secret.starts_with("https://");
+    if !allow_bare_prefix && !text.contains("...") && !text.contains('\u{2026}') {
+        return text;
+    }
+    let mut anchor_end = 12;
+    while anchor_end < secret.len() && !secret.is_char_boundary(anchor_end) {
+        anchor_end += 1;
+    }
+    if anchor_end >= secret.len() {
+        return text;
+    }
+    let anchor = &secret[..anchor_end];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    let mut changed = false;
+    while let Some(pos) = rest.find(anchor) {
+        let candidate = &rest[pos..];
+        let mut matched = anchor.len();
+        for (c_ch, s_ch) in candidate[anchor.len()..].chars().zip(secret[anchor.len()..].chars()) {
+            if c_ch == s_ch {
+                matched += c_ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let after = &candidate[matched..];
+        let ell_len = if after.starts_with("...") {
+            3
+        } else if after.starts_with('\u{2026}') {
+            '\u{2026}'.len_utf8()
+        } else {
+            0
+        };
+        if ell_len > 0 || allow_bare_prefix {
+            out.push_str(&rest[..pos]);
+            out.push_str("[redacted]");
+            rest = &candidate[matched + ell_len..];
+            changed = true;
+        } else {
+            let advance = pos + anchor.len();
+            out.push_str(&rest[..advance]);
+            rest = &rest[advance..];
+        }
+    }
+    if !changed {
+        return text;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Replaces 3-byte secrets bounded by non-alphanumerics (catching `"Code-762"`, `"value=\"762\""`,
+/// `"Code_762"`, and standalone `"762"`) while specifically preserving CF4 refs (`el-1-762`,
+/// `tab-762`), `[gen N]`, and URL authority ports (`127.0.0.1:57620`, `127.0.0.1:762`) (`m-5920`).
+fn scrub_standalone_three_byte(text: String, secret: &str) -> String {
+    if !text.contains(secret) {
+        return text;
+    }
+    let spans = protected_structural_spans(&text);
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut changed = false;
+    while let Some(rel) = text[cursor..].find(secret) {
+        let start = cursor + rel;
+        let end = start + secret.len();
+        let prev_ok = text[..start].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
+        let next_ok = text[end..].chars().next().is_none_or(|c| !c.is_alphanumeric());
+        let in_protected = spans.iter().any(|&(ps, pe)| start >= ps && end <= pe);
+        if prev_ok && next_ok && !in_protected {
+            out.push_str(&text[cursor..start]);
+            out.push_str("[redacted]");
+            cursor = end;
+            changed = true;
+        } else {
+            let step = text[start..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&text[cursor..start + step]);
+            cursor = start + step;
+        }
+    }
+    if !changed {
+        return text;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// Replaces known `redacted_inputs` longest-first (so overlapping inputs like `"first"` and
+/// `"firstCANARYsuffix"` never leak suffixes), also catching long truncated prefixes (with or
+/// without ellipsis) and 3-byte tokens outside protected CF4 refs/ports (`m-5903`, `m-5920`).
 fn scrub_known_inputs(mut text: String, redacted_inputs: &[&str]) -> String {
-    for secret in redacted_inputs {
-        let trimmed = secret.trim();
-        if trimmed.len() >= 4 && text.contains(trimmed) {
-            text = text.replace(trimmed, "[redacted]");
+    if text.is_empty() || redacted_inputs.is_empty() {
+        return text;
+    }
+    let mut candidates: Vec<String> = Vec::with_capacity(redacted_inputs.len() * 3);
+    for raw in redacted_inputs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        candidates.push(trimmed.to_owned());
+        if *raw != trimmed && raw.len() >= 4 {
+            candidates.push((*raw).to_owned());
+        }
+        if trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+            let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+            if collapsed != trimmed && collapsed.len() >= 3 {
+                candidates.push(collapsed);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return text;
+    }
+    candidates.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    candidates.dedup();
+    for secret in &candidates {
+        if secret.len() >= 4 {
+            if text.contains(secret.as_str()) {
+                text = text.replace(secret.as_str(), "[redacted]");
+            }
+            text = scrub_long_prefix(text, secret);
+        } else if secret.len() == 3 {
+            text = scrub_standalone_three_byte(text, secret);
         }
     }
     text
+}
+
+fn sanitize_and_scrub_text(input: &str, max_bytes: usize, redacted_inputs: &[&str]) -> String {
+    let pre = scrub_known_inputs(input.to_owned(), redacted_inputs);
+    let sanitized = sanitize_text(&pre, max_bytes);
+    scrub_known_inputs(sanitized, redacted_inputs)
+}
+
+fn sanitize_and_scrub_authenticated_text(input: &str, max_bytes: usize, redacted_inputs: &[&str]) -> String {
+    let pre = scrub_known_inputs(input.to_owned(), redacted_inputs);
+    let sanitized = sanitize_authenticated_text(&pre, max_bytes);
+    scrub_known_inputs(sanitized, redacted_inputs)
 }
 
 /// Sanitizes an error message before returning it on the wire or logging it.
@@ -753,24 +1001,44 @@ pub fn sanitize_action_result(
             .url
             .and_then(|u| strict_authenticated_origin_pathname(&u))
             .map(|u| scrub_known_inputs(u, redacted_inputs));
-        result.title = result
-            .title
-            .map(|t| scrub_known_inputs(sanitize_authenticated_text(&t, MAX_AUTH_TITLE_BYTES), redacted_inputs));
-        result.observation = scrub_known_inputs(
-            sanitize_authenticated_text(&result.observation, MAX_OBSERVATION_BYTES),
-            redacted_inputs,
-        );
+        result.title =
+            result.title.map(|t| sanitize_and_scrub_authenticated_text(&t, MAX_AUTH_TITLE_BYTES, redacted_inputs));
+        result.observation =
+            sanitize_and_scrub_authenticated_text(&result.observation, MAX_OBSERVATION_BYTES, redacted_inputs);
     } else {
         result.url =
             result.url.map(|u| sanitize_url_for_output(&u, false)).map(|u| scrub_known_inputs(u, redacted_inputs));
-        result.title =
-            result.title.map(|t| scrub_known_inputs(sanitize_text(&t, MAX_META_FIELD_BYTES), redacted_inputs));
-        result.observation =
-            scrub_known_inputs(sanitize_text(&result.observation, MAX_OBSERVATION_BYTES), redacted_inputs);
+        result.title = result.title.map(|t| sanitize_and_scrub_text(&t, MAX_META_FIELD_BYTES, redacted_inputs));
+        result.observation = sanitize_and_scrub_text(&result.observation, MAX_OBSERVATION_BYTES, redacted_inputs);
     }
 
     if let Some(failure) = result.failure.take() {
         result.failure = Some(sanitize_failure_diagnostics(failure, target, redacted_inputs));
+    }
+    if is_auth {
+        result.completed_count = None;
+        result.failed_index = None;
+        result.failed_ref = None;
+        result.field_results = None;
+    } else {
+        result.failed_ref =
+            result.failed_ref.map(|r| sanitize_and_scrub_text(&r, MAX_BROWSER_ELEMENT_REF_BYTES, redacted_inputs));
+        result.field_results = result.field_results.map(|items| {
+            items
+                .into_iter()
+                .take(MAX_BROWSER_FILL_FIELDS)
+                .map(|item| BrowserFillFieldResult {
+                    index: item.index,
+                    element_ref: sanitize_and_scrub_text(
+                        &item.element_ref,
+                        MAX_BROWSER_ELEMENT_REF_BYTES,
+                        redacted_inputs,
+                    ),
+                    status: item.status,
+                    reason: item.reason.map(|why| sanitize_and_scrub_text(&why, MAX_ITEM_BYTES, redacted_inputs)),
+                })
+                .collect()
+        });
     }
     result
 }
@@ -783,10 +1051,7 @@ pub fn sanitize_failure_diagnostics(
 ) -> BrowserFailureDiagnostics {
     if target == BrowserTarget::Authenticated {
         return BrowserFailureDiagnostics {
-            failing_step: scrub_known_inputs(
-                sanitize_authenticated_text(&failure.failing_step, MAX_ITEM_BYTES),
-                redacted_inputs,
-            ),
+            failing_step: sanitize_and_scrub_authenticated_text(&failure.failing_step, MAX_ITEM_BYTES, redacted_inputs),
             // Never forward raw console messages in authenticated mode (`eval-bcu-04b` §4).
             console_errors: Vec::new(),
             failed_requests: failure
@@ -799,33 +1064,34 @@ pub fn sanitize_failure_diagnostics(
                 .dom_changes
                 .into_iter()
                 .take(MAX_FAILURE_ITEMS)
-                .map(|d| scrub_known_inputs(sanitize_authenticated_text(&d, MAX_ITEM_BYTES), redacted_inputs))
+                .map(|d| sanitize_and_scrub_authenticated_text(&d, MAX_ITEM_BYTES, redacted_inputs))
                 .collect(),
         };
     }
 
     BrowserFailureDiagnostics {
-        failing_step: scrub_known_inputs(sanitize_text(&failure.failing_step, MAX_ITEM_BYTES), redacted_inputs),
+        failing_step: sanitize_and_scrub_text(&failure.failing_step, MAX_ITEM_BYTES, redacted_inputs),
         console_errors: failure
             .console_errors
             .into_iter()
             .take(MAX_FAILURE_ITEMS)
-            .map(|e| scrub_known_inputs(sanitize_text(&e, MAX_ITEM_BYTES), redacted_inputs))
+            .map(|e| sanitize_and_scrub_text(&e, MAX_ITEM_BYTES, redacted_inputs))
             .collect(),
         failed_requests: failure
             .failed_requests
             .into_iter()
             .take(MAX_FAILURE_ITEMS)
             .map(|r| {
-                let scrubbed = sanitize_embedded_urls(&r, true);
-                scrub_known_inputs(sanitize_text(&scrubbed, MAX_ITEM_BYTES), redacted_inputs)
+                let pre = scrub_known_inputs(r, redacted_inputs);
+                let scrubbed = sanitize_embedded_urls(&pre, true);
+                sanitize_and_scrub_text(&scrubbed, MAX_ITEM_BYTES, redacted_inputs)
             })
             .collect(),
         dom_changes: failure
             .dom_changes
             .into_iter()
             .take(MAX_FAILURE_ITEMS)
-            .map(|d| scrub_known_inputs(sanitize_text(&d, MAX_ITEM_BYTES), redacted_inputs))
+            .map(|d| sanitize_and_scrub_text(&d, MAX_ITEM_BYTES, redacted_inputs))
             .collect(),
     }
 }

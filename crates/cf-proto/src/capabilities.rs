@@ -337,6 +337,15 @@ pub enum BrowserTarget {
     Authenticated,
 }
 
+/// One `(element_ref, value)` entry in a typed [`BrowserAction::FillFields`] batch (`T-1869`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BrowserFillField {
+    pub element_ref: String,
+    pub value: String,
+}
+
 /// Vendor-neutral operation accepted by the single CF4 Browser control interface (`eval-bcu-04`).
 /// Never exposes arbitrary script execution, raw CDP endpoints, or host profile paths.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -359,6 +368,10 @@ pub enum BrowserAction {
     Fill {
         element_ref: String,
         value: String,
+    },
+    /// Batch-fills 1..=16 main-frame fillable fields in an isolated session (`T-1869`).
+    FillFields {
+        fields: Vec<BrowserFillField>,
     },
     Press {
         key: String,
@@ -395,6 +408,10 @@ pub enum BrowserAction {
 pub const MAX_BROWSER_PRESS_KEY_BYTES: usize = 64;
 /// Maximum UTF-8 byte length of a browser `element_ref`.
 pub const MAX_BROWSER_ELEMENT_REF_BYTES: usize = 128;
+/// Maximum number of fields accepted in one [`BrowserAction::FillFields`] batch (`T-1869`).
+pub const MAX_BROWSER_FILL_FIELDS: usize = 16;
+/// Maximum combined UTF-8 value bytes across all entries in [`BrowserAction::FillFields`] (`T-1869`).
+pub const MAX_BROWSER_FILL_FIELDS_TOTAL_BYTES: usize = 16 * 1024;
 
 /// Playwright's modifier keys in canonical spelling: the only keys a `press` chord may hold
 /// down before its base key.
@@ -455,6 +472,61 @@ pub fn validate_browser_element_ref(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validates a [`BrowserAction::FillFields`] batch without echoing raw element refs or values (`T-1869`).
+///
+/// Enforces:
+/// - `1..=16` fields ([`MAX_BROWSER_FILL_FIELDS`])
+/// - Total UTF-8 value bytes `<= 16,384` ([`MAX_BROWSER_FILL_FIELDS_TOTAL_BYTES`])
+/// - Every `element_ref` passes [`validate_browser_element_ref`]
+/// - No duplicate `element_ref` values within the same batch
+pub fn validate_browser_fill_fields(fields: &[BrowserFillField]) -> Result<(), String> {
+    if fields.is_empty() {
+        return Err("fillFields requires at least 1 field".to_owned());
+    }
+    if fields.len() > MAX_BROWSER_FILL_FIELDS {
+        return Err(format!("fillFields accepts at most {MAX_BROWSER_FILL_FIELDS} fields per call"));
+    }
+    let mut total_bytes: usize = 0;
+    let mut seen = std::collections::HashSet::with_capacity(fields.len());
+    for (idx, field) in fields.iter().enumerate() {
+        validate_browser_element_ref(&field.element_ref).map_err(|why| format!("field[{idx}]: {why}"))?;
+        if !seen.insert(field.element_ref.as_str()) {
+            return Err(format!("field[{idx}]: duplicate element reference in fillFields batch"));
+        }
+        total_bytes = total_bytes.saturating_add(field.value.len());
+        if total_bytes > MAX_BROWSER_FILL_FIELDS_TOTAL_BYTES {
+            return Err(format!(
+                "fillFields total value size exceeds maximum of {MAX_BROWSER_FILL_FIELDS_TOTAL_BYTES} bytes"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Per-field execution outcome inside a [`BrowserAction::FillFields`] batch receipt (`T-1869`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum BrowserFillFieldStatus {
+    Filled,
+    Failed,
+    Skipped,
+}
+
+/// Compact per-field outcome record returned on [`BrowserActionResult::field_results`] (`T-1869`).
+/// Never carries or echoes the submitted input value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BrowserFillFieldResult {
+    pub index: u32,
+    pub element_ref: String,
+    pub status: BrowserFillFieldStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reason: Option<String>,
+}
+
 /// Structured, compact failure diagnostics returned on browser action failure (`m-4533`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -492,6 +564,18 @@ pub struct BrowserActionResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub failure: Option<BrowserFailureDiagnostics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub completed_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub failed_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub failed_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub field_results: Option<Vec<BrowserFillFieldResult>>,
 }
 
 /// Strictly allowlisted diagnostic operation run privately inside `cf-host` (`m-4533`).
@@ -694,5 +778,126 @@ mod tests {
         assert!(validate_browser_element_ref("el-1-2").is_ok());
         assert!(validate_browser_element_ref("").is_err());
         assert!(validate_browser_element_ref("el 1").is_err());
+    }
+
+    #[test]
+    fn fill_fields_action_receipt_and_validator_round_trip() {
+        let action = BrowserAction::FillFields {
+            fields: vec![
+                BrowserFillField { element_ref: "el-1-1".to_owned(), value: "Alice".to_owned() },
+                BrowserFillField { element_ref: "el-1-2".to_owned(), value: "alice@example.test".to_owned() },
+            ],
+        };
+        let encoded = serde_json::to_value(&action).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "action": "fillFields",
+                "fields": [
+                    { "elementRef": "el-1-1", "value": "Alice" },
+                    { "elementRef": "el-1-2", "value": "alice@example.test" }
+                ]
+            })
+        );
+        assert_eq!(serde_json::from_value::<BrowserAction>(encoded).unwrap(), action);
+
+        // Single-action BrowserActionResult omits all optional batch receipt fields.
+        let single = BrowserActionResult {
+            ok: true,
+            target: BrowserTarget::Isolated,
+            tab_ref: Some("tab-1".to_owned()),
+            open_tabs: vec!["tab-1".to_owned()],
+            url: Some("http://127.0.0.1:3000/".to_owned()),
+            title: None,
+            observation: "Page ready.".to_owned(),
+            failure: None,
+            completed_count: None,
+            failed_index: None,
+            failed_ref: None,
+            field_results: None,
+        };
+        let single_val = serde_json::to_value(&single).unwrap();
+        for key in ["completedCount", "failedIndex", "failedRef", "fieldResults"] {
+            assert!(single_val.get(key).is_none(), "single reply must omit {key}: {single_val}");
+        }
+        assert_eq!(serde_json::from_value::<BrowserActionResult>(single_val).unwrap(), single);
+
+        // Batch receipt round-trips cleanly.
+        let batch = BrowserActionResult {
+            ok: false,
+            completed_count: Some(1),
+            failed_index: Some(1),
+            failed_ref: Some("el-1-2".to_owned()),
+            field_results: Some(vec![
+                BrowserFillFieldResult {
+                    index: 0,
+                    element_ref: "el-1-1".to_owned(),
+                    status: BrowserFillFieldStatus::Filled,
+                    reason: None,
+                },
+                BrowserFillFieldResult {
+                    index: 1,
+                    element_ref: "el-1-2".to_owned(),
+                    status: BrowserFillFieldStatus::Failed,
+                    reason: Some("invalid_fill_value".to_owned()),
+                },
+                BrowserFillFieldResult {
+                    index: 2,
+                    element_ref: "el-1-3".to_owned(),
+                    status: BrowserFillFieldStatus::Skipped,
+                    reason: None,
+                },
+            ]),
+            ..single
+        };
+        let batch_val = serde_json::to_value(&batch).unwrap();
+        assert_eq!(batch_val["completedCount"], 1);
+        assert_eq!(batch_val["failedIndex"], 1);
+        assert_eq!(batch_val["failedRef"], "el-1-2");
+        assert_eq!(batch_val["fieldResults"][0]["status"], "filled");
+        assert!(batch_val["fieldResults"][0].get("reason").is_none());
+        assert_eq!(batch_val["fieldResults"][1]["status"], "failed");
+        assert_eq!(batch_val["fieldResults"][1]["reason"], "invalid_fill_value");
+        assert_eq!(batch_val["fieldResults"][2]["status"], "skipped");
+        assert_eq!(serde_json::from_value::<BrowserActionResult>(batch_val).unwrap(), batch);
+
+        // Shared batch validator enforces bounds, non-empty refs, uniqueness, and no-echo.
+        assert!(validate_browser_fill_fields(&[]).is_err());
+        let max_fields: Vec<BrowserFillField> = (0..MAX_BROWSER_FILL_FIELDS)
+            .map(|i| BrowserFillField { element_ref: format!("el-1-{i}"), value: "x".to_owned() })
+            .collect();
+        assert!(validate_browser_fill_fields(&max_fields).is_ok());
+        let mut too_many = max_fields;
+        too_many.push(BrowserFillField { element_ref: "el-1-extra".to_owned(), value: "x".to_owned() });
+        assert!(validate_browser_fill_fields(&too_many).is_err());
+
+        let exact_bytes = vec![BrowserFillField {
+            element_ref: "el-1-1".to_owned(),
+            value: "a".repeat(MAX_BROWSER_FILL_FIELDS_TOTAL_BYTES),
+        }];
+        assert!(validate_browser_fill_fields(&exact_bytes).is_ok());
+        let over_bytes = vec![
+            BrowserFillField {
+                element_ref: "el-1-1".to_owned(),
+                value: "a".repeat(MAX_BROWSER_FILL_FIELDS_TOTAL_BYTES),
+            },
+            BrowserFillField { element_ref: "el-1-2".to_owned(), value: "b".to_owned() },
+        ];
+        assert!(validate_browser_fill_fields(&over_bytes).is_err());
+
+        const CANARY: &str = "SECRET_FILL_CANARY_99";
+        let dup_err = validate_browser_fill_fields(&[
+            BrowserFillField { element_ref: "el-1-1".to_owned(), value: CANARY.to_owned() },
+            BrowserFillField { element_ref: "el-1-1".to_owned(), value: "other".to_owned() },
+        ])
+        .unwrap_err();
+        assert!(dup_err.contains("field[1]") && !dup_err.contains(CANARY) && !dup_err.contains("el-1-1"), "{dup_err}");
+
+        let bad_ref_err = validate_browser_fill_fields(&[BrowserFillField {
+            element_ref: format!(" {CANARY} "),
+            value: CANARY.to_owned(),
+        }])
+        .unwrap_err();
+        assert!(bad_ref_err.contains("field[0]") && !bad_ref_err.contains(CANARY), "{bad_ref_err}");
     }
 }

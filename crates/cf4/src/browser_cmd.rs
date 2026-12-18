@@ -9,7 +9,8 @@ use std::fmt::Write as _;
 
 use cf_host::browser::sanitize::{validate_login_request_url, MAX_LOGIN_REASON_CHARS, MAX_LOGIN_URL_BYTES};
 use cf_proto::{
-    BoardCall, BrowserAction, BrowserActionResult, BrowserDiagnosticKind, BrowserDiagnosticResult, BrowserTarget,
+    BoardCall, BrowserAction, BrowserActionResult, BrowserDiagnosticKind, BrowserDiagnosticResult, BrowserFillField,
+    BrowserFillFieldStatus, BrowserTarget,
 };
 use serde_json::{json, Map, Value};
 
@@ -30,6 +31,7 @@ pub(crate) const BROWSER_COMMANDS: &[&str] = &[
     "browser inspect",
     "browser click",
     "browser fill",
+    "browser fill-fields",
     "browser press",
     "browser wait",
     "browser select-tab",
@@ -39,12 +41,13 @@ pub(crate) const BROWSER_COMMANDS: &[&str] = &[
     "browser diagnose",
 ];
 
-/// Every MCP `browser` action enum word (matching Protocol 25 camelCase).
+/// Every MCP `browser` action enum word (matching Protocol 25+ camelCase).
 const MCP_ACTIONS: &[&str] = &[
     "open",
     "inspect",
     "click",
     "fill",
+    "fillFields",
     "press",
     "wait",
     "selectTab",
@@ -63,6 +66,7 @@ const MCP_FIELDS: &[&str] = &[
     "colorScheme",
     "elementRef",
     "value",
+    "fields",
     "key",
     "text",
     "selector",
@@ -179,6 +183,70 @@ pub(crate) fn element_ref_of(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+/// Strictly decodes a JSON array of `{ elementRef, value }` entries for `fillFields` without
+/// echoing any raw field key, ref, or value. When `allow_snake_alias` is true (CLI JSON input),
+/// accepts `element_ref` as an alias for `elementRef` (never both on the same object).
+fn parse_fill_fields_value(raw: &Value, allow_snake_alias: bool) -> Result<Vec<BrowserFillField>, String> {
+    let items = raw.as_array().ok_or_else(|| {
+        "fields must be a JSON array of { \"elementRef\": \"...\", \"value\": \"...\" } objects".to_owned()
+    })?;
+    if items.is_empty() {
+        return Err("fillFields requires at least 1 field".to_owned());
+    }
+    if items.len() > cf_proto::capabilities::MAX_BROWSER_FILL_FIELDS {
+        return Err(format!(
+            "fillFields accepts at most {} fields per call",
+            cf_proto::capabilities::MAX_BROWSER_FILL_FIELDS
+        ));
+    }
+    let mut fields = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let obj = item.as_object().ok_or_else(|| format!("field[{idx}] must be an object"))?;
+        let mut ref_val: Option<&str> = None;
+        let mut value_val: Option<&str> = None;
+        for (k, v) in obj {
+            match k.as_str() {
+                "elementRef" => {
+                    if ref_val.is_some() {
+                        return Err(format!("field[{idx}]: pass elementRef once, not both elementRef and element_ref"));
+                    }
+                    let s = v.as_str().ok_or_else(|| format!("field[{idx}].elementRef must be a string"))?;
+                    ref_val = Some(s);
+                }
+                "element_ref" if allow_snake_alias => {
+                    if ref_val.is_some() {
+                        return Err(format!("field[{idx}]: pass elementRef once, not both elementRef and element_ref"));
+                    }
+                    let s = v.as_str().ok_or_else(|| format!("field[{idx}].element_ref must be a string"))?;
+                    ref_val = Some(s);
+                }
+                "value" => {
+                    let s = v.as_str().ok_or_else(|| format!("field[{idx}].value must be a string"))?;
+                    value_val = Some(s);
+                }
+                _ => {
+                    return Err(format!("field[{idx}] contains an unknown property"));
+                }
+            }
+        }
+        let raw_ref = ref_val.ok_or_else(|| format!("field[{idx}] is missing elementRef"))?;
+        let value = value_val.ok_or_else(|| format!("field[{idx}] is missing value"))?;
+        let element_ref = element_ref_of(raw_ref).map_err(|why| format!("field[{idx}]: {why}"))?;
+        fields.push(BrowserFillField { element_ref, value: value.to_owned() });
+    }
+    cf_proto::capabilities::validate_browser_fill_fields(&fields)?;
+    Ok(fields)
+}
+
+/// Strictly parses CLI `--fields` / `--file` JSON for `cf4 browser fill-fields` without echoing
+/// untrusted input (`elementRef` canonical, `element_ref` accepted as alias).
+pub(crate) fn cli_fill_fields_of(raw_json: &str) -> Result<Vec<BrowserFillField>, String> {
+    let parsed: Value = serde_json::from_str(raw_json).map_err(|_| {
+        "fields must be a valid JSON array of { \"elementRef\": \"...\", \"value\": \"...\" } objects".to_owned()
+    })?;
+    parse_fill_fields_value(&parsed, true)
+}
+
 pub(crate) fn tab_ref_of(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_TAB_REF_BYTES || trimmed.bytes().any(|b| b < 0x21 || b == 0x7f) {
@@ -248,12 +316,12 @@ pub(crate) fn tool_schema() -> Value {
                 "action": {
                     "type": "string",
                     "enum": MCP_ACTIONS,
-                    "description": "Browser operation to run: open, inspect, click, fill, press, wait, selectTab, closeTab, closeSession, requestLogin, or diagnose"
+                    "description": "Browser operation to run: open, inspect, click, fill, fillFields, press, wait, selectTab, closeTab, closeSession, requestLogin, or diagnose"
                 },
                 "target": {
                     "type": "string",
                     "enum": ["isolated", "authenticated"],
-                    "description": "Browser session target (default \"isolated\"). \"authenticated\" reuses the host's owner-signed-in CF4 browser session (not allowed for diagnose; requestLogin always uses it)"
+                    "description": "Browser session target (default \"isolated\"). \"authenticated\" reuses the host's owner-signed-in CF4 browser session (not allowed for diagnose or fillFields; requestLogin always uses it)"
                 },
                 "url": {
                     "type": "string",
@@ -275,6 +343,27 @@ pub(crate) fn tool_schema() -> Value {
                 "value": {
                     "type": "string",
                     "description": "Text value to enter into the element (required for fill)"
+                },
+                "fields": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 16,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "elementRef": {
+                                "type": "string",
+                                "description": "Main-frame fillable element reference returned by inspect"
+                            },
+                            "value": {
+                                "type": "string",
+                                "description": "Text value to enter into the element"
+                            }
+                        },
+                        "required": ["elementRef", "value"]
+                    },
+                    "description": "Ordered list of 1 to 16 unique main-frame fields to fill in one batch (required for fillFields; isolated target only; total UTF-8 value bytes at most 16384; pre-validated before mutating any field)"
                 },
                 "key": {
                     "type": "string",
@@ -427,7 +516,7 @@ pub(crate) fn call_for(given: &Value) -> Result<BoardCall, CatalogError> {
     if !MCP_ACTIONS.contains(&action_word) {
         return Err(args.invalid(
             "action",
-            "must be one of open, inspect, click, fill, press, wait, selectTab, closeTab, closeSession, requestLogin, or diagnose",
+            "must be one of open, inspect, click, fill, fillFields, press, wait, selectTab, closeTab, closeSession, requestLogin, or diagnose",
         ));
     }
 
@@ -436,6 +525,7 @@ pub(crate) fn call_for(given: &Value) -> Result<BoardCall, CatalogError> {
         "inspect" | "closeSession" => &[],
         "click" => &["elementRef"],
         "fill" => &["elementRef", "value"],
+        "fillFields" => &["fields"],
         "press" => &["key", "elementRef"],
         "wait" => &["text", "selector", "timeoutMs"],
         "selectTab" | "closeTab" => &["tabRef"],
@@ -469,6 +559,17 @@ pub(crate) fn call_for(given: &Value) -> Result<BoardCall, CatalogError> {
                 value: args.req_str("value")?.to_owned(),
             },
         }),
+        "fillFields" => {
+            if target == BrowserTarget::Authenticated {
+                return Err(args.invalid(
+                    "target",
+                    "fillFields is only supported on isolated browser sessions; use single-field fill on authenticated sessions",
+                ));
+            }
+            let raw_fields = args.fields.get("fields").ok_or_else(|| args.missing("fields"))?;
+            let fields = parse_fill_fields_value(raw_fields, false).map_err(|why| args.invalid("fields", &why))?;
+            Ok(BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::FillFields { fields } })
+        }
         "press" => Ok(BoardCall::BrowserRun {
             target,
             action: BrowserAction::Press {
@@ -553,6 +654,40 @@ pub fn render_browser_action(result: &BrowserActionResult) -> String {
     }
     if let Some(title) = result.title.as_deref().filter(|t| !t.trim().is_empty()) {
         let _ = writeln!(out, "Title: {title}");
+    }
+    if result.completed_count.is_some()
+        || result.failed_index.is_some()
+        || result.failed_ref.is_some()
+        || result.field_results.is_some()
+    {
+        let completed = result.completed_count.unwrap_or(0);
+        let total = result.field_results.as_ref().map_or(completed, |items| items.len() as u32);
+        if result.ok {
+            let _ = writeln!(out, "Filled: {completed} field(s)");
+        } else {
+            let _ = write!(out, "Batch: filled {completed}/{total}");
+            if let Some(idx) = result.failed_index {
+                let _ = write!(out, ", failed at field[{idx}]");
+                if let Some(fref) = result.failed_ref.as_deref().filter(|r| !r.trim().is_empty()) {
+                    let _ = write!(out, " ({fref})");
+                }
+            }
+            let _ = writeln!(out);
+            if let Some(items) = &result.field_results {
+                for item in items {
+                    let status_word = match item.status {
+                        BrowserFillFieldStatus::Filled => "filled",
+                        BrowserFillFieldStatus::Failed => "failed",
+                        BrowserFillFieldStatus::Skipped => "skipped",
+                    };
+                    if let Some(reason) = item.reason.as_deref().filter(|r| !r.trim().is_empty()) {
+                        let _ = writeln!(out, "  - [{}] {}: {status_word} ({reason})", item.index, item.element_ref);
+                    } else {
+                        let _ = writeln!(out, "  - [{}] {}: {status_word}", item.index, item.element_ref);
+                    }
+                }
+            }
+        }
     }
     if !result.observation.trim().is_empty() {
         let _ = writeln!(out, "{}", result.observation.trim_end());
@@ -1098,6 +1233,10 @@ mod tests {
                 failed_requests: vec!["500 POST http://127.0.0.1:3000/api/login".to_owned()],
                 dom_changes: vec!["added .alert".to_owned()],
             }),
+            completed_count: None,
+            failed_index: None,
+            failed_ref: None,
+            field_results: None,
         };
         let rendered = render_browser_action(&failed);
         for snippet in [
@@ -1134,6 +1273,166 @@ mod tests {
             "Issues:\n  - Missing meta description",
         ] {
             assert!(rendered_diag.contains(snippet), "missing {snippet:?} in:\n{rendered_diag}");
+        }
+    }
+
+    #[test]
+    fn fill_fields_mcp_cli_decoders_and_batch_rendering_enforce_bounds_and_no_echo() {
+        use cf_proto::BrowserFillFieldResult;
+
+        const CANARY: &str = "FILL_SECRET_CANARY_404";
+
+        // MCP canonical camelCase happy path
+        assert_eq!(
+            call_for(&json!({
+                "action": "fillFields",
+                "fields": [
+                    { "elementRef": "el-1-1", "value": "Alice" },
+                    { "elementRef": " el-1-2 ", "value": "" }
+                ]
+            }))
+            .unwrap(),
+            BoardCall::BrowserRun {
+                target: BrowserTarget::Isolated,
+                action: BrowserAction::FillFields {
+                    fields: vec![
+                        BrowserFillField { element_ref: "el-1-1".to_owned(), value: "Alice".to_owned() },
+                        BrowserFillField { element_ref: "el-1-2".to_owned(), value: String::new() },
+                    ],
+                },
+            }
+        );
+
+        // MCP rejects authenticated target, snake_case item keys, duplicates, >16, >16 KiB, and never echoes.
+        let auth_err = call_for(&json!({
+            "action": "fillFields",
+            "target": "authenticated",
+            "fields": [{ "elementRef": "el-1-1", "value": CANARY }]
+        }))
+        .unwrap_err();
+        assert_eq!(auth_err.code, CatalogError::INVALID_ARGUMENT);
+        assert!(auth_err.message.contains("isolated") && !auth_err.message.contains(CANARY), "{auth_err:?}");
+
+        let snake_err = call_for(&json!({
+            "action": "fillFields",
+            "fields": [{ "element_ref": "el-1-1", "value": CANARY }]
+        }))
+        .unwrap_err();
+        assert_eq!(snake_err.code, CatalogError::INVALID_ARGUMENT);
+        assert!(!snake_err.message.contains(CANARY), "{snake_err:?}");
+
+        let dup_err = call_for(&json!({
+            "action": "fillFields",
+            "fields": [
+                { "elementRef": "el-1-1", "value": CANARY },
+                { "elementRef": "el-1-1", "value": "two" }
+            ]
+        }))
+        .unwrap_err();
+        assert_eq!(dup_err.code, CatalogError::INVALID_ARGUMENT);
+        assert!(dup_err.message.contains("duplicate") && !dup_err.message.contains(CANARY), "{dup_err:?}");
+
+        let too_many: Vec<Value> =
+            (0..17).map(|i| json!({ "elementRef": format!("el-1-{i}"), "value": "x" })).collect();
+        let many_err = call_for(&json!({ "action": "fillFields", "fields": too_many })).unwrap_err();
+        assert_eq!(many_err.code, CatalogError::INVALID_ARGUMENT);
+        assert!(many_err.message.contains("16"), "{many_err:?}");
+
+        let over_bytes_err = call_for(&json!({
+            "action": "fillFields",
+            "fields": [
+                { "elementRef": "el-1-1", "value": "a".repeat(16 * 1024) },
+                { "elementRef": "el-1-2", "value": "b" }
+            ]
+        }))
+        .unwrap_err();
+        assert_eq!(over_bytes_err.code, CatalogError::INVALID_ARGUMENT);
+        assert!(over_bytes_err.message.contains("16384"), "{over_bytes_err:?}");
+
+        // CLI JSON parser accepts both elementRef and element_ref alias, rejects both together and invalid JSON without echo.
+        let cli_ok =
+            cli_fill_fields_of(r#"[{"elementRef":"el-1-1","value":"Alice"},{"element_ref":"el-1-2","value":"Bob"}]"#)
+                .unwrap();
+        assert_eq!(cli_ok.len(), 2);
+        assert_eq!(cli_ok[1].element_ref, "el-1-2");
+
+        for bad in [
+            format!("not json {CANARY}"),
+            format!(r#"[{{"elementRef":"el-1-1","element_ref":"el-1-1","value":"{CANARY}"}}]"#),
+            format!(r#"[{{"elementRef":"el-1-1","value":"{CANARY}","extra":1}}]"#),
+            format!(r#"[{{"elementRef":" ","value":"{CANARY}"}}]"#),
+            "[]".to_owned(),
+        ] {
+            let err = cli_fill_fields_of(&bad).unwrap_err();
+            assert!(!err.contains(CANARY), "{bad:?} echoed canary: {err}");
+        }
+
+        // Batch rendering: success and partial failure.
+        let ok_batch = BrowserActionResult {
+            ok: true,
+            target: BrowserTarget::Isolated,
+            tab_ref: Some("tab-1".to_owned()),
+            open_tabs: vec!["tab-1".to_owned()],
+            url: Some("http://127.0.0.1:3000/form".to_owned()),
+            title: Some("Form".to_owned()),
+            observation: "Page ready.".to_owned(),
+            failure: None,
+            completed_count: Some(2),
+            failed_index: None,
+            failed_ref: None,
+            field_results: Some(vec![
+                BrowserFillFieldResult {
+                    index: 0,
+                    element_ref: "el-1-1".to_owned(),
+                    status: BrowserFillFieldStatus::Filled,
+                    reason: None,
+                },
+                BrowserFillFieldResult {
+                    index: 1,
+                    element_ref: "el-1-2".to_owned(),
+                    status: BrowserFillFieldStatus::Filled,
+                    reason: None,
+                },
+            ]),
+        };
+        let ok_text = render_browser_action(&ok_batch);
+        assert!(ok_text.contains("Filled: 2 field(s)"), "{ok_text}");
+
+        let partial_batch = BrowserActionResult {
+            ok: false,
+            completed_count: Some(1),
+            failed_index: Some(1),
+            failed_ref: Some("el-1-2".to_owned()),
+            field_results: Some(vec![
+                BrowserFillFieldResult {
+                    index: 0,
+                    element_ref: "el-1-1".to_owned(),
+                    status: BrowserFillFieldStatus::Filled,
+                    reason: None,
+                },
+                BrowserFillFieldResult {
+                    index: 1,
+                    element_ref: "el-1-2".to_owned(),
+                    status: BrowserFillFieldStatus::Failed,
+                    reason: Some("element_disabled".to_owned()),
+                },
+                BrowserFillFieldResult {
+                    index: 2,
+                    element_ref: "el-1-3".to_owned(),
+                    status: BrowserFillFieldStatus::Skipped,
+                    reason: None,
+                },
+            ]),
+            ..ok_batch
+        };
+        let fail_text = render_browser_action(&partial_batch);
+        for snippet in [
+            "Batch: filled 1/3, failed at field[1] (el-1-2)",
+            "  - [0] el-1-1: filled",
+            "  - [1] el-1-2: failed (element_disabled)",
+            "  - [2] el-1-3: skipped",
+        ] {
+            assert!(fail_text.contains(snippet), "missing {snippet:?} in:\n{fail_text}");
         }
     }
 }
