@@ -7915,6 +7915,7 @@ function makeEl(cfg, doc) {{
       if (k === "id") return Boolean(this.id);
       return Object.prototype.hasOwnProperty.call(attrs, k);
     }},
+    setAttr(k, v) {{ attrs[k] = v; }},
     getBoundingClientRect() {{ return cfg.rect || {{ left: 10, top: 10, right: 210, bottom: 40, width: 200, height: 30 }}; }},
     closest(sel) {{ return sel === "form" ? this.form : null; }},
   }};
@@ -7927,6 +7928,7 @@ function makePage() {{
   let hitEl = null;
   let hoverOverlayOn3 = false;
   let focusOverlayOn2 = false;
+  let overlayOnRange = false;
   let disable2After1 = false;
   const listeners = new Map();
   const topWin = {{ innerWidth: 1280, innerHeight: 800 }};
@@ -7940,6 +7942,7 @@ function makePage() {{
     elementFromPoint(x, y) {{
       if (hoverOverlayOn3 && x >= 10 && x <= 210 && y >= 110 && y <= 140) return overlayBtn;
       if (focusOverlayOn2 && x >= 10 && x <= 210 && y >= 60 && y <= 90) return overlayBtn;
+      if (overlayOnRange && x >= 10 && x <= 210 && y >= 260 && y <= 290) return overlayBtn;
       return hitEl;
     }},
     getElementById() {{ return null; }},
@@ -7956,7 +7959,9 @@ function makePage() {{
     focusedRef = null;
     hoverOverlayOn3 = false;
     focusOverlayOn2 = false;
-    disable2After1 = getMode() === "disable-on-f1";
+    overlayOnRange = false;
+    const initMode = getMode();
+    disable2After1 = initMode === "disable-on-f1";
     els = new Map();
     const f1 = makeEl({{ tag: "input", id: "f1", attrs: {{ type: "text", "aria-label": "First" }}, rect: {{ left: 10, top: 10, right: 210, bottom: 40, width: 200, height: 30 }} }}, doc);
     const f2 = makeEl({{ tag: "input", id: "f2", attrs: {{ type: "number", "aria-label": "Qty" }}, rect: {{ left: 10, top: 60, right: 210, bottom: 90, width: 200, height: 30 }} }}, doc);
@@ -7964,7 +7969,8 @@ function makePage() {{
     const fFile = makeEl({{ tag: "input", id: "f-file", attrs: {{ type: "file", "aria-label": "Upload" }}, rect: {{ left: 10, top: 160, right: 210, bottom: 190, width: 200, height: 30 }} }}, doc);
     const fIframe = makeEl({{ tag: "input", id: "f-iframe", attrs: {{ type: "text", "aria-label": "FrameField" }}, rect: {{ left: 10, top: 10, right: 150, bottom: 40, width: 140, height: 30 }} }}, iframeDoc);
     const delBtn = makeEl({{ tag: "button", id: "del-btn", attrs: {{ type: "button", "aria-label": "Delete" }}, rect: {{ left: 10, top: 210, right: 120, bottom: 240, width: 110, height: 30 }} }}, doc);
-    const fRange = makeEl({{ tag: "input", id: "f-range", attrs: {{ type: "range", min: "0", max: "10", step: "2", "aria-label": "Rating" }}, rect: {{ left: 10, top: 260, right: 210, bottom: 290, width: 200, height: 30 }} }}, doc);
+    const rangeStep = (initMode === "hover-range-step2-and-overlay" || initMode === "focus-range-step2-and-overlay" || initMode === "f1-range-step2-and-overlay") ? "1" : "2";
+    const fRange = makeEl({{ tag: "input", id: "f-range", attrs: {{ type: "range", min: "0", max: "10", step: rangeStep, "aria-label": "Rating" }}, rect: {{ left: 10, top: 260, right: 210, bottom: 290, width: 200, height: 30 }} }}, doc);
     const fDate = makeEl({{ tag: "input", id: "f-date", attrs: {{ type: "date", "aria-label": "When" }}, rect: {{ left: 10, top: 310, right: 210, bottom: 340, width: 200, height: 30 }} }}, doc);
     const fText2 = makeEl({{ tag: "input", id: "f-text2", attrs: {{ type: "text", "aria-label": "SecondText" }}, rect: {{ left: 10, top: 360, right: 210, bottom: 390, width: 200, height: 30 }} }}, doc);
     const fRangeNoMin = makeEl({{ tag: "input", id: "f-range-nomin", attrs: {{ type: "range", step: "2", value: "3", "aria-label": "OddStep" }}, rect: {{ left: 10, top: 410, right: 210, bottom: 440, width: 200, height: 30 }} }}, doc);
@@ -8019,7 +8025,16 @@ function makePage() {{
           globalThis.document = el?.ownerDocument || doc;
           try {{ return fn(el, arg); }} finally {{ globalThis.document = prevDoc; }}
         }},
-        async scrollIntoViewIfNeeded() {{}},
+        async scrollIntoViewIfNeeded() {{
+          const m = getMode();
+          if (m === "ro-maxlen-and-overlay-f3" && pwRef === "e3") {{
+            hoverOverlayOn3 = true;
+            els.get("e3").maxLength = 2;
+          }}
+          if (m === "ro-probe-and-overlay-range" && pwRef === "e7") {{
+            overlayOnRange = true;
+          }}
+        }},
         async boundingBox() {{
           const r = el?.getBoundingClientRect();
           return r ? {{ x: r.left, y: r.top, width: r.width, height: r.height }} : null;
@@ -8033,6 +8048,18 @@ function makePage() {{
           if (m === "overlay-on-focus-f2" && pwRef === "e2") {{
             focusedRef = pwRef;
             focusOverlayOn2 = true;
+            return;
+          }}
+          if (m === "focus-maxlen-and-overlay-f3" && pwRef === "e3") {{
+            focusedRef = pwRef;
+            hoverOverlayOn3 = true;
+            els.get("e3").maxLength = 2;
+            return;
+          }}
+          if (m === "focus-range-step2-and-overlay" && pwRef === "e7") {{
+            focusedRef = pwRef;
+            overlayOnRange = true;
+            els.get("e7").setAttr("step", "2");
             return;
           }}
           focusedRef = pwRef;
@@ -8068,6 +8095,14 @@ function makePage() {{
           if (el?.id === "f1" && m === "shrink-maxlen-f3-on-f1") {{
             els.get("e3").maxLength = 1;
           }}
+          if (el?.id === "f1" && m === "f1-maxlen-and-overlay-f3") {{
+            hoverOverlayOn3 = true;
+            els.get("e3").maxLength = 2;
+          }}
+          if (el?.id === "f1" && m === "f1-range-step2-and-overlay") {{
+            overlayOnRange = true;
+            els.get("e7").setAttr("step", "2");
+          }}
           if (el?.id === "f-text2" && m === "disable-f3-on-f9") {{
             els.get("e3").disabled = true;
             dynamicTitle = "Code-" + value;
@@ -8084,6 +8119,14 @@ function makePage() {{
         }}
         if (m === "hover-f3-disables-f2" && y >= 110 && y <= 140) {{
           els.get("e2").disabled = true;
+        }}
+        if (m === "hover-maxlen-and-overlay-f3" && y >= 110 && y <= 140) {{
+          hoverOverlayOn3 = true;
+          els.get("e3").maxLength = 2;
+        }}
+        if (m === "hover-range-step2-and-overlay" && y >= 260 && y <= 290) {{
+          overlayOnRange = true;
+          els.get("e7").setAttr("step", "2");
         }}
       }},
       async down() {{}},
@@ -8644,6 +8687,61 @@ export default {{ chromium }};
             "dynamic mid-batch maxlength error must NOT claim no fields were modified: {}",
             dyn_ml.observation
         );
+
+        // 9. `T-1890`: Combined concurrent-failure precedence across all 3 phases:
+        //    - read-only preflight: probe -> maxLength -> occlusion
+        //    - post-hover stability: probe -> occlusion -> maxLength
+        //    - execution (pre-focus v1 & post-focus vAfterFocus): occlusion -> probe -> maxLength
+        let combined_cases: &[(&str, bool, &str, &str, usize, usize, &str)] = &[
+            ("ro-maxlen-and-overlay-f3", false, "\"Code\"", "ABCD", 0, 0, "maxlength_exceeded"),
+            ("ro-probe-and-overlay-range", false, "\"Rating\"", "7", 0, 0, "invalid_fill_value"),
+            ("hover-maxlen-and-overlay-f3", false, "\"Code\"", "ABCD", 0, 0, "overlay_occluded"),
+            ("hover-range-step2-and-overlay", false, "\"Rating\"", "3", 0, 0, "invalid_fill_value"),
+            ("focus-maxlen-and-overlay-f3", false, "\"Code\"", "ABCD", 0, 0, "overlay_occluded"),
+            ("focus-range-step2-and-overlay", false, "\"Rating\"", "3", 0, 0, "overlay_occluded"),
+            ("f1-maxlen-and-overlay-f3", true, "\"Code\"", "ABCD", 1, 1, "overlay_occluded"),
+            ("f1-range-step2-and-overlay", true, "\"Rating\"", "3", 1, 1, "overlay_occluded"),
+        ];
+        for &(mode, with_first, label, val, expected_completed, expected_failed_idx, expected_reason) in combined_cases {
+            set_mode(mode);
+            let _ = std::fs::write(&log_path, "");
+            let open9 = session
+                .perform(&BrowserAction::Open {
+                    url: "http://127.0.0.1:4200/form".to_owned(),
+                    viewport: None,
+                    color_scheme: None,
+                })
+                .unwrap();
+            let mut fields = Vec::new();
+            if with_first {
+                fields.push(BrowserFillField {
+                    element_ref: ref_for(&open9.observation, "\"First\""),
+                    value: "first".to_owned(),
+                });
+            }
+            fields.push(BrowserFillField {
+                element_ref: ref_for(&open9.observation, label),
+                value: val.to_owned(),
+            });
+            let res = session.perform(&BrowserAction::FillFields { fields }).unwrap();
+            assert!(
+                !res.ok
+                    && res.completed_count == Some(expected_completed as u32)
+                    && res.failed_index == Some(expected_failed_idx as u32),
+                "{mode}: {res:?}"
+            );
+            assert_eq!(
+                res.field_results.as_ref().unwrap()[expected_failed_idx].reason.as_deref(),
+                Some(expected_reason),
+                "{mode}: unexpected field_results reason: {res:?}"
+            );
+            assert_eq!(
+                res.failure.as_ref().map(|f| f.failing_step.as_str()),
+                Some(format!("fillFields[{expected_failed_idx}]: {expected_reason}").as_str()),
+                "{mode}: unexpected failing_step: {res:?}"
+            );
+            assert_eq!(fill_count(), expected_completed, "{mode}: unexpected write count");
+        }
 
         let _ = session.close(2_000);
     }
