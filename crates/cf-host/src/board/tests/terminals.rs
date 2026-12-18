@@ -2706,20 +2706,13 @@ async fn qm12_a34_automatic_move_then_acceptance_wire_injected() {
 
     let case = "automatic move";
     let board = qm12_board(&rt, &p);
-    let limit = qm12_limit(qm12_member(&board, "fe2"), case);
-    for (key, want) in [
-        ("kind", Some(json!("usage"))),
-        ("heading", Some(json!(QM12_HEADING))),
-        ("atMs", Some(json!(QM12_AT))),
-        ("task", Some(json!(t))),
-        ("providerResetMs", Some(json!(QM12_RESET))),
-        ("pauseUntilMs", None),
-        // The board's own move names nobody: `by` is left off.
-        ("coverage", Some(json!({"state": "moved", "to": "fe2-b"}))),
-        ("next", Some(json!({"kind": "afterTask", "task": t, "on": "fe2-b"}))),
-    ] {
-        qm12_eq(limit, key, want, case);
-    }
+    // `m-6074`: committed moves retire active member warnings immediately while keeping task
+    // provenance and real slot occupancy intact.
+    qm12_no_limit(qm12_member(&board, "fe2"), case);
+    assert_eq!(
+        rt.board.next_try(&fe2).unwrap(),
+        cf_proto::NextTry::AfterTask { task: t.clone(), on: "fe2-b".to_owned() }
+    );
     qm12_no_limit(qm12_member(&board, "fe2-b"), case);
     qm12_no_limit(qm12_member(&board, "w9"), case);
     let shown = qm12_task(&rt, &board, task.id);
@@ -2791,16 +2784,15 @@ async fn qm12_a34_backup_refused_too_keeps_the_origin_moved_wire_injected() {
     let board = qm12_board(&rt, &p);
     let held = json!({"state": "held", "why": {"reason": "alreadyMoved"}});
     // Primary and backup are one slot, and the task in it is held: both wait for it to be
-    // recovered, not for it to finish.
+    // recovered, not for it to finish. The primary's committed move is retired from active
+    // member warnings (`m-6074`) while staying recorded in SQLite and keeping slot occupancy.
     let after_held = json!({"kind": "afterHeld", "task": t});
-    let origin = qm12_limit(qm12_member(&board, "fe2"), case);
-    for (key, want) in [
-        ("atMs", Some(json!(QM12_AT))),
-        ("coverage", Some(json!({"state": "moved", "to": "fe2-b"}))),
-        ("next", Some(after_held.clone())),
-    ] {
-        qm12_eq(origin, key, want, case);
-    }
+    qm12_no_limit(qm12_member(&board, "fe2"), case);
+    assert_eq!(rt.board.next_try(&fe2).unwrap(), cf_proto::NextTry::AfterHeld { task: t.clone() });
+    assert_eq!(
+        rt.board.ledger().refusal(fe2.id, Some(task.id)).unwrap().map(|f| (f.coverage, f.to_member_id)),
+        Some((cf_ledger::RefusalCoverage::Moved(Party::Board), Some(fe2b.id)))
+    );
     let backup = qm12_limit(qm12_member(&board, "fe2-b"), case);
     for (key, want) in [
         ("kind", Some(json!("usage"))),

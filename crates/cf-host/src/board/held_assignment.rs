@@ -78,7 +78,7 @@ impl StopWord {
         self.heard.notify_all();
     }
 
-    fn heard(&self) -> bool {
+    pub(super) fn heard(&self) -> bool {
         let mut said = self.said.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
             if let Some(confirmed) = *said {
@@ -316,7 +316,7 @@ impl BoardRuntime {
 
     /// Whether the hold's own run's original wait is under way in this host: its terminal's stop
     /// guard is that run's, still `Ending`, with that run protected.
-    fn ends_now(&self, key: PaneKey, run: &StopRun) -> bool {
+    pub(super) fn ends_now(&self, key: PaneKey, run: &StopRun) -> bool {
         if run.host_open != self.board.ledger().host_open() {
             return false;
         }
@@ -328,6 +328,64 @@ impl BoardRuntime {
                     guard.state == StopState::Ending && guard.pane_id == run.pane_id && guard.run_gen == run.run_gen
                 })
         })
+    }
+
+    /// Stages a board-initiated join onto an active `Ending` hold stop for one-shot new-backup
+    /// recovery (`m-6074`), holding `self.held_joins` across staging just like [`Self::assign_held`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn stage_board_held_join(
+        &self,
+        task_id: i64,
+        from_member: i64,
+        to_member: i64,
+        why: &str,
+        run: &StopRun,
+        project_id: i64,
+        now: u64,
+    ) -> Result<(i64, Arc<StopWord>), BoardError> {
+        let mut joins = self.held_joins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stage = self.board.ledger().pending_handoff_stage(
+            HandoffRequest {
+                task_id,
+                from_member,
+                to_member,
+                why,
+                asked_by: Party::Board,
+                run: HandoffRun::Join(run),
+                reservation: None,
+            },
+            None,
+            None,
+            now,
+        )?;
+        let word = match joins.get(&task_id) {
+            Some(j) if j.run == *run => j.word.clone(),
+            _ => Arc::new(StopWord::default()),
+        };
+        joins.insert(
+            task_id,
+            Joined {
+                run: run.clone(),
+                word: word.clone(),
+                stage,
+                asked_by: Party::Board,
+                reserved: false,
+                reads_diagnostics: false,
+                project: project_id,
+                authorized: true,
+            },
+        );
+        Ok((stage, word))
+    }
+
+    /// Removes a board-initiated join entry if `stage` is still registered, returning whether it
+    /// remained authorized (not spent by a project pause/close or member stop while waiting).
+    pub(super) fn take_board_held_join(&self, task_id: i64, stage: i64) -> bool {
+        let mut joins = self.held_joins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match joins.get(&task_id) {
+            Some(joined) if joined.stage == stage => joins.remove(&task_id).is_some_and(|j| j.authorized),
+            _ => false,
+        }
     }
 
     /// Called by the original wait's owner once it has recorded the run's proof or its end as not

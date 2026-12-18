@@ -655,9 +655,11 @@ fn capitalize(s: &str) -> String {
     }
 }
 
-/// Shared coordinator routing reminder `[R]` (`T-1393 §4.2`).
+/// Shared coordinator routing reminder `[R]` (`T-1393 §4.2`, `m-6074`).
 fn routing_reminder(worker: &str, task: &str) -> String {
-    format!("Keep assigning work by role and tier as usual. Work given to @{worker} by name waits behind {task}.")
+    format!(
+        "Keep assigning work by role and tier as usual. Work given to @{worker} by name waits while {task} is held."
+    )
 }
 
 /// Non-diagnostic backup clause `[B]` from a ledger [`cf_ledger::HeldWhy`] (`T-1393 §4.2`).
@@ -743,9 +745,9 @@ pub fn task_held_body(
         let reason = person_held_backup_sentence(why);
         let head = format!("@{worker} holds {task} because its provider refused the turn ({detail}). {reason}");
         let tail = format!(
-            "New tasks for this slot wait. Give {task} to another member with: cf4 task assign {task} <member>, \
-             or resume it on @{worker} with: cf4 team start {worker} (or write to it once it can run). Nothing \
-             will retry it on its own."
+            "New tasks for this slot wait while {task} is held. Give {task} to another member with: cf4 task assign \
+             {task} <member>, or resume it on @{worker} with: cf4 team start {worker} (or write to it once it can \
+             run). Nothing will retry it on its own."
         );
         return match said {
             Some(said) => format!("{head}\nWhat its harness said (not a report):\n{}\n{tail}", quoted(&said)),
@@ -769,7 +771,7 @@ pub fn task_held_body(
     }
     let b = held_backup_clause_ledger(why);
     format!(
-        "{task} is on hold with @{worker}: it could not run there, and {b}. @{worker} may be available again at \
+        "{task} is on hold with @{worker}: it could not run there, and {b}. @{worker} may recover at \
          any time, and nothing retries {task} by itself. A new note from you to @{worker} about {task}, or your \
          answer to a question @{worker} asked on it, tries it again once; the reply says whether it was taken. \
          You can also reassign {task} to another worker, or cancel it. {r}"

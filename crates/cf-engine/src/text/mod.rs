@@ -1854,11 +1854,19 @@ mod tests {
                 for (tag, reader) in non_diag_readers {
                     let body = task_held_body("T-7", "w1", why, None, cause, reader);
                     assert_no_leaks(&format!("held/{tag}/{why:?}"), &body);
+                    assert!(body.contains("@w1 may recover at any time"), "{body}");
                     assert!(body.contains("tries it again once; the reply says whether it was taken"), "{body}");
-                    assert!(body.contains("Keep assigning work by role and tier as usual."), "{body}");
+                    assert!(
+                        body.contains(
+                            "Keep assigning work by role and tier as usual. Work given to @w1 by name waits while T-7 is held."
+                        ),
+                        "{body}"
+                    );
+                    assert!(!body.contains("waits behind"), "{body}");
                 }
                 let person = task_held_body("T-7", "w1", why, None, cause, Reader::Person);
                 assert!(person.contains(MARKER), "Person keeps quoted diagnostic: {person}");
+                assert!(person.contains("New tasks for this slot wait while T-7 is held."), "{person}");
             }
         }
 
@@ -1867,6 +1875,8 @@ mod tests {
             let body = task_held_body("T-7", "w1", HeldWhy::MoveNotCommitted, Some("w1-b"), &usage, reader);
             assert_no_leaks(&format!("interrupted/{tag}"), &body);
             assert!(body.contains("its move to @w1-b was interrupted. A note does not retry it."), "{body}");
+            assert!(body.contains("Work given to @w1 by name waits while T-7 is held."), "{body}");
+            assert!(!body.contains("waits behind"), "{body}");
             assert!(!body.contains("tries it again"), "{body}");
             match reader {
                 Reader::Lead { chief: Some(name) } => {
@@ -1883,6 +1893,8 @@ mod tests {
             let body = failover_blocked_body("T-7", "w1", "w1-b", &usage, reader);
             assert_no_leaks(&format!("blocked/{tag}"), &body);
             assert!(body.contains("A note does not retry it."), "{body}");
+            assert!(body.contains("Work given to @w1 by name waits while T-7 is held."), "{body}");
+            assert!(!body.contains("waits behind"), "{body}");
             assert!(!body.contains("tries it again"), "{body}");
         }
         let person_blocked = failover_blocked_body("T-7", "w1", "w1-b", &usage, Reader::Person);

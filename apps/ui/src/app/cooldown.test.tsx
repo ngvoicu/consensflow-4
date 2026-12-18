@@ -1595,4 +1595,90 @@ describe("names and words that agree", () => {
       }
     }
   });
+
+  it("retires moved refusal warnings from top Cooldowns strip, @fe2 member card, BoardRailReports, and Settings while preserving TaskDrawer provenance and active holds (m-6074)", async () => {
+    // Owner alpha.38 repro: @fe2 hit quota on T-1900, @chief reassigned T-1900 to @fe1 (done
+    // awaiting acceptance), and @fe2-backup was added. The host retires `fe2.limit` immediately
+    // on move commit while keeping `T-1900`'s `Moved` refusal provenance intact.
+    const fe1 = member("fe1", { role: "frontend", tier: "standard", harness: "agy", model: "gemini-4-neon-xhigh" });
+    const fe2 = member("fe2", { role: "frontend", tier: "complex", harness: "claude", model: "claude-fable-5-2", off: "ready" });
+    const fe2Backup = member("fe2-backup", { role: "frontend", tier: "complex", backupOf: "fe2", harness: "pi", model: "gemini-4-carbon", off: "ready" });
+    const t1900 = task("T-1900", {
+      title: "Polish Capabilities checks",
+      state: "done",
+      assignee: "fe1",
+      result: "Done.",
+      refusal: {
+        member: "fe2",
+        heading: "Fable limit reached",
+        atMs: clockAt(13, 5),
+        coverage: { state: "moved", to: "fe1", by: "chief" },
+      },
+    });
+
+    // 1. BoardPage: BOTH top Cooldowns strip AND @fe2 member card have zero stale warning lines.
+    const page = drawn(board([fe1, fe2, fe2Backup], false, [t1900]));
+    expect(page.querySelector(".board-cooldowns")).toBeNull();
+    expect(stripRows(page)).toEqual([]);
+    expect(said(page, "fe2", ".row-status")).toEqual(["Ready"]);
+    expect(row(page, "fe2").querySelector(".lamp")?.getAttribute("data-state")).toBe("ready");
+    expect(limitIn(row(page, "fe2"))).toBeNull();
+    expect(row(page, "fe2").querySelector(".row-limit")).toBeNull();
+    expect(row(page, "fe2").textContent).not.toMatch(/Fable limit reached|moved to @fe1|tries @fe2 first/);
+    // Provenance stays intact on T-1900's card under @fe1.
+    const doneCard = row(page, "fe1").querySelector(".card")!;
+    expect(doneCard.querySelector(".card-refusal")?.textContent).toBe("from @fe2 · Fable limit reached 13:05 · moved by @chief");
+
+    // 2. Collapsed BoardRailReports omits @fe2 completely when only a moved refusal occurred.
+    act(() => root?.render(<BoardRailReports members={[fe1, fe2, fe2Backup]} />));
+    expect(page.textContent).toBe("");
+
+    // 3. TaskDrawer still preserves full refusal provenance for T-1900 (T-1900 moved to @fe1 by @chief).
+    const drawerBoard = board([fe1, fe2, fe2Backup], false, [t1900]);
+    act(() => root?.render(
+      <TaskDrawer bridge={bridge} board={drawerBoard} task={t1900} onClose={() => undefined} onChanged={() => undefined} />,
+    ));
+    expect(page.textContent).toContain("Fable limit reached · refused 13:05 on @fe2");
+    expect(page.textContent).toContain("T-1900 moved to @fe1 by @chief");
+
+    // 4. Active holds (Held / Blocked / Moving / Swapped) STILL render normally in top strip,
+    // member cards, and BoardRailReports, while @fe2 stays clean beside them.
+    const activeHeld = held("w3");
+    const activeBlocked = held("w4", { limit: heldLimit({ task: "T-10", coverage: { state: "blocked", to: "w4-b" }, next: { kind: "afterHeld", task: "T-10" } }) });
+    const activeMoving = member("w5", { limit: heldLimit({ task: "T-11", coverage: { state: "moving", to: "w5-b" }, next: { kind: "afterTask", task: "T-11", on: "w5" } }) });
+    const swappedLimit = heldLimit({ coverage: { state: "swapped", runsOn: "lead1-b" }, next: { kind: "notRunning" } });
+    delete swappedLimit.task;
+    const activeSwapped = member("lead1", { role: "lead", tier: null, limit: swappedLimit });
+    const mixedMembers = [activeSwapped, fe1, fe2, fe2Backup, activeHeld, activeBlocked, activeMoving];
+    const mixedBoard = board(mixedMembers, false, [
+      t1900,
+      heldTask(),
+      task("T-10", { assignee: "w4", refusal: { member: "w4", heading: "Usage limit reached", atMs: clockAt(14, 2), coverage: { state: "blocked", to: "w4-b" } } }),
+      task("T-11", { assignee: "w5", refusal: { member: "w5", heading: "Usage limit reached", atMs: clockAt(14, 2), coverage: { state: "moving", to: "w5-b" } } }),
+    ]);
+    act(() => root?.render(<BoardPage bridge={bridge} board={mixedBoard} actions={actions()} />));
+    expect(stripRows(page)).toEqual(["lead1", "w3", "w4", "w5"]);
+    expect(limitIn(row(page, "fe2"))).toBeNull();
+    expect(said(page, "fe2", ".row-status")).toEqual(["Ready"]);
+    expect(limitIn(row(page, "w3"))?.coverage).toBe("T-9 on hold · no backup");
+    expect(limitIn(row(page, "w4"))?.coverage).toContain("Move of T-10 to @w4-b blocked");
+    expect(limitIn(row(page, "w5"))?.coverage).toBe("Moving T-11 to @w5-b");
+    expect(limitIn(row(page, "lead1"))?.coverage).toBe("Seat now runs its backup's model; the refused runs are on @lead1-b");
+
+    act(() => root?.render(<BoardRailReports members={mixedMembers} />));
+    expect(page.textContent).toContain("2 on hold");
+    expect(page.textContent).toContain("2 limits");
+    expect(page.textContent).not.toContain("@fe2");
+
+    // 5. Project Settings (SlotGrid) shows @fe2 as "ready" with zero limit lines.
+    act(() => root?.unmount());
+    root = null;
+    document.body.replaceChildren();
+    const appPage = await workspace(board([fe1, fe2, fe2Backup], false, [t1900]));
+    await openSettings(appPage);
+    const fe2Slot = appPage.querySelector('.slot-card[data-member="fe2"]')!;
+    expect(fe2Slot.textContent).toContain("ready");
+    expect(fe2Slot.querySelector("[data-limit]")).toBeNull();
+    expect(appPage.querySelector(".board-cooldowns")).toBeNull();
+  });
 });

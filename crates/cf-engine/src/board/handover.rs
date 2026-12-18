@@ -307,6 +307,17 @@ struct HeldMove {
 /// the stage reserved one.
 type HeldReply<'a> = Option<&'a dyn Fn(&Task) -> Result<String, BoardError>>;
 
+/// Formats the refusal heading and optional remaining reset window for provider-refusal notices.
+fn refusal_cause_detail(fact: &cf_ledger::Refusal, now: u64) -> String {
+    match fact.provider_reset_ms.filter(|&at| at > now) {
+        Some(at) => {
+            let minutes = at.saturating_sub(now).div_ceil(60_000);
+            format!("{}; resets in about {} h {} min", fact.heading, minutes / 60, minutes % 60)
+        }
+        None => fact.heading.clone(),
+    }
+}
+
 impl Board {
     /// A Switch of a Chief or a lead, done in one change once its terminal is ended: the
     /// conversation it leaves is kept for its history (by the harness's name for it, where it
@@ -965,13 +976,7 @@ impl Board {
                 return Ok(None);
             };
             let now = self.now();
-            let detail = match fact.provider_reset_ms.filter(|&at| at > now) {
-                Some(at) => {
-                    let minutes = at.saturating_sub(now).div_ceil(60_000);
-                    format!("{}; resets in about {} h {} min", fact.heading, minutes / 60, minutes % 60)
-                }
-                None => fact.heading.clone(),
-            };
+            let detail = refusal_cause_detail(&fact, now);
             let cause = Cause::ProviderRefusal {
                 kind: RefusalCause::from_ledger(fact.kind),
                 detail: &detail,
@@ -1005,6 +1010,63 @@ impl Board {
             // declines (`Ok(None)`), never mark the refusal `Moved` or discard the stage as moved.
             let Some(moved) = self.transfer_to_backup(member.id, task, backup, &cause, Transfer::Refusal)? else {
                 return hold(HeldWhy::MoveNotCommitted);
+            };
+            self.ledger.pending_handoff_finish(task, stage, cf_ledger::HandoffOutcome::Moved, None, now)?;
+            Ok(Some(moved))
+        })
+    }
+
+    /// Commits a one-shot safe failover of an open task held solely because it lacked a backup
+    /// (`NoBackup` or `BackupLeft`) after a new eligible backup is configured (`m-6074`).
+    ///
+    /// Reuses [`Self::refusal_backup`], [`Self::held_by_paused_spec`], [`Self::transfer_to_backup`]
+    /// (`Transfer::Refusal`), and the ledger's stop-proof check
+    /// ([`cf_ledger::Ledger::pending_handoff_finish`]). Declines cleanly (`Ok(None)`) without
+    /// modifying the refusal or sending extra notices if the stage, task, paused-spec state,
+    /// hold reason, or backup eligibility changed.
+    pub fn move_held_to_new_backup(&self, task: i64, stage: i64) -> Result<Option<Member>, BoardError> {
+        self.ledger.atomic(|| {
+            let Some(h) = self
+                .ledger
+                .pending_handoff_get(task)?
+                .filter(|h| h.stage_id == stage && h.asked_by == Party::Board && !h.after_turn && !h.blocked)
+            else {
+                return Ok(None);
+            };
+            let Some(member) = self.ledger.member(h.from_member)?.filter(|m| !m.left && !m.stopped) else {
+                return Ok(None);
+            };
+            if !self.work_under_way(member.id, Some(task))? {
+                return Ok(None);
+            }
+            let Some(task_row) = self.ledger.task(task)? else {
+                return Ok(None);
+            };
+            if self.held_by_paused_spec(&task_row)? {
+                return Ok(None);
+            }
+            let Some(fact) = self.ledger.refusal(member.id, Some(task))?.filter(|r| {
+                matches!(r.coverage, RefusalCoverage::Held(HeldWhy::NoBackup | HeldWhy::BackupLeft))
+                    && r.stage_id.is_none()
+            }) else {
+                return Ok(None);
+            };
+            let Ok(backup) = self.refusal_backup(&member, task)? else {
+                return Ok(None);
+            };
+            if backup.id != h.to_member {
+                return Ok(None);
+            }
+            let now = self.now();
+            let detail = refusal_cause_detail(&fact, now);
+            let cause = Cause::ProviderRefusal {
+                kind: RefusalCause::from_ledger(fact.kind),
+                detail: &detail,
+                said: None,
+                backup_why: None,
+            };
+            let Some(moved) = self.transfer_to_backup(member.id, task, backup, &cause, Transfer::Refusal)? else {
+                return Ok(None);
             };
             self.ledger.pending_handoff_finish(task, stage, cf_ledger::HandoffOutcome::Moved, None, now)?;
             Ok(Some(moved))
