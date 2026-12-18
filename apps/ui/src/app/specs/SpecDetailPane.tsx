@@ -7,15 +7,11 @@ import { useId, type RefObject } from "react";
 import type { NativeSpecView } from "../../bindings/NativeSpecView";
 import { SafeMarkdown } from "../markdown";
 import { Problem } from "../parts";
+import { MEMORY_BASIS_LABELS, MEMORY_LIMITATION_LABELS, MemoryChips } from "../projectMemory";
 import { SpecDiagram } from "../specDiagrams";
 import {
   deriveSpecBlockers,
   formatShortDate,
-  memoryAttemptLabel,
-  memoryBasisLabel,
-  memoryKindLabel,
-  memoryLimitationLabel,
-  memoryVerdictLabel,
   milestoneStatusLabel,
   priorityLabel,
   progressPercent,
@@ -458,38 +454,24 @@ export function SpecDetailPane({
             <p className="ns-empty-line">No CF4 Memory decisions or verification entries linked yet.</p>
           ) : (
             <ul className="ns-memory-list" aria-label="Linked CF4 Memory entries">
-              {spec.linkedMemory.map((entry) => {
-                const limitation = memoryLimitationLabel(entry.limitation);
-                return (
-                  <li key={entry.handle} className="ns-memory-row" data-handle={entry.handle}>
-                    <div className="ns-memory-head">
-                      <span className="ns-mono-ref">{entry.handle}</span>
-                      <span className="ns-mem-pill" data-kind={entry.kind}>
-                        {memoryKindLabel(entry.kind)}
+              {spec.linkedMemory.map((entry) => (
+                <li key={entry.handle} className="ns-memory-row" data-handle={entry.handle}>
+                  <div className="ns-memory-head">
+                    <span className="ns-mono-ref">{entry.handle}</span>
+                    <MemoryChips entry={entry} />
+                    <span className="memory-chip">{MEMORY_BASIS_LABELS[entry.basis]}</span>
+                    {entry.limitation !== "none_stated" ? (
+                      <span className="memory-chip" data-limitation={entry.limitation}>
+                        {MEMORY_LIMITATION_LABELS[entry.limitation]}
                       </span>
-                      <span className="ns-mem-pill" data-topic={entry.topic}>
-                        {entry.topic}
-                      </span>
-                      {entry.verdict ? (
-                        <span className="ns-mem-verdict" data-verdict={entry.verdict}>
-                          {memoryVerdictLabel(entry.verdict)}
-                        </span>
-                      ) : null}
-                      {entry.attempt ? (
-                        <span className="ns-mem-pill" data-attempt={entry.attempt}>
-                          {memoryAttemptLabel(entry.attempt)}
-                        </span>
-                      ) : null}
-                      <span className="ns-mem-basis">{memoryBasisLabel(entry.basis)}</span>
-                      {limitation ? <span className="ns-mem-limitation">{limitation}</span> : null}
-                      <span className="ns-memory-author">
-                        @{entry.author} ({entry.authorRole}) · {formatShortDate(entry.createdAtMs)}
-                      </span>
-                    </div>
-                    {entry.summary ? <p className="ns-memory-summary">{entry.summary}</p> : null}
-                  </li>
-                );
-              })}
+                    ) : null}
+                    <span className="ns-memory-author">
+                      @{entry.author} ({entry.authorRole}) · {formatShortDate(entry.createdAtMs)}
+                    </span>
+                  </div>
+                  {entry.summary ? <p className="ns-memory-summary">{entry.summary}</p> : null}
+                </li>
+              ))}
             </ul>
           )}
         </section>

@@ -536,7 +536,7 @@ export function SpecsDialog({
         <header className="specs-head">
           <div className="specs-viewer-title-group">
             <h2 className="specs-title" id="specs-viewer-title">
-              Specs of {projectName}
+              Project specs of {projectName}
             </h2>
             {nativeSupported && hasLegacyFiles ? (
               <div

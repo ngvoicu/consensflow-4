@@ -9,6 +9,7 @@ export { HistoryDialog } from "./dialogs/HistoryDialog";
 export { LoginTerminalDialog } from "./dialogs/LoginTerminalDialog";
 export { MemberFields, RoleAndTier } from "./dialogs/MemberFields";
 export { NewProjectDialog } from "./dialogs/NewProjectDialog";
+export { ProjectMemoryDialog } from "./dialogs/ProjectMemoryDialog";
 export { ProjectSettingsDialog } from "./dialogs/ProjectSettingsDialog";
 export { RemoveProjectDialog } from "./specs/RemoveProjectWithSpecsDialog";
 export { RenameDialog } from "./dialogs/RenameDialog";

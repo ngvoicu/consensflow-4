@@ -1,0 +1,190 @@
+/* Project memory: what an entry is, as chips, wherever one is shown (the Project memory dialog
+   and a spec's linked entries), then the dialog itself. This sheet comes before the window's
+   own (shell, dialogs), so what it changes of theirs it names more closely than they do. */
+
+.memory-chip {
+  padding: 1px 7px;
+  border: 1px solid var(--line-soft);
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.memory-chip[data-kind="decision"] { color: var(--accent); border-color: rgba(165, 180, 252, .35); background: rgba(165, 180, 252, .1); }
+.memory-chip[data-kind="verification"] { color: var(--sky); border-color: rgba(147, 197, 253, .35); background: rgba(147, 197, 253, .1); }
+/* How it came out: green held, red did not, amber is not known either way. */
+.memory-chip:is([data-verdict="pass"], [data-attempt="succeeded"]) { color: var(--ok); border-color: rgba(110, 231, 183, .42); background: rgba(110, 231, 183, .12); }
+.memory-chip:is([data-verdict="fail"], [data-attempt="failed"]) { color: var(--danger); border-color: rgba(248, 113, 113, .45); background: rgba(248, 113, 113, .12); }
+.memory-chip:is([data-verdict="inconclusive"], [data-verdict="not_run"]) { color: var(--amber); border-color: rgba(252, 211, 77, .42); background: rgba(252, 211, 77, .1); }
+.memory-chip[data-limitation] { color: var(--amber); border-color: rgba(252, 211, 77, .32); }
+
+/* The dialog: its head and filters stay put, and the entries scroll under them. */
+dialog.dialog-wide:has(> .project-memory) {
+  width: min(940px, calc(100vw - 40px));
+  height: min(88vh, 880px);
+  overflow: hidden;
+}
+dialog.dialog-wide:has(> .project-memory)[open] { display: flex; flex-direction: column; }
+.project-memory { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.project-memory-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 20px 24px 14px;
+}
+.project-memory-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; min-width: 0; }
+.project-memory-title h2 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -.015em; line-height: 1.25; }
+/* Whose memory, and how much of it is shown. */
+.project-memory-of { font: 11.5px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+.project-memory-head-actions { flex: none; display: flex; gap: 8px; }
+
+.project-memory-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 0 24px 14px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.project-memory-search, .project-memory-filters select {
+  box-sizing: border-box;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--ink);
+  color: var(--text);
+  font-size: 12px;
+}
+.project-memory-search { flex: 1 1 240px; }
+/* Clipped at its own width (as `.dialog-form` does): WKWebView otherwise sizes a <select> to its longest option. */
+.project-memory-filters select { flex: 0 1 148px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-memory-search:focus, .project-memory-filters select:focus { border-color: var(--accent); outline: none; }
+/* A filter that narrows the list is lit, so a narrowed list never passes for the whole one. */
+.project-memory-filters select[data-active="true"] { border-color: rgba(167, 139, 250, .6); background: rgba(124, 58, 237, .08); }
+.project-memory-history {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 4px;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.project-memory-history > input { width: 15px; height: 15px; margin: 0; accent-color: var(--violet); cursor: pointer; }
+.project-memory-history:has(> input:checked) { color: var(--text); }
+
+.project-memory-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 14px 24px 24px;
+  display: grid;
+  align-content: start;
+  gap: 10px;
+  background: var(--deep);
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+.project-memory-list:focus-visible { outline-offset: -2px; }
+.project-memory-archived {
+  margin: 0;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.project-memory-empty {
+  margin: 0;
+  padding: 36px 0;
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--muted);
+  text-align: center;
+}
+.project-memory-empty > p { margin: 0; max-width: 58ch; }
+.project-memory-empty-title { font-size: 14px; font-weight: 600; color: var(--text); }
+/* Said under a list the board cut short: there is no older page, only a narrower search. */
+.project-memory-more { margin: 2px 0 0; font-size: 11.5px; color: var(--muted); text-align: center; }
+
+/* One entry: what it is, what it says, then who saved it and on what grounds. */
+.memory-entries { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.memory-entry {
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: var(--strip);
+}
+.memory-entry-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.memory-entry-handle {
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--line-soft);
+  background: var(--ink);
+  font: 700 11px/1.5 var(--mono);
+  color: var(--text);
+}
+.memory-entry-summary { margin: 0; max-width: 92ch; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+.memory-entry-summary[data-empty="true"] { color: var(--muted); }
+.memory-entry-meta { margin: 0; display: flex; flex-wrap: wrap; font: 11px/1.6 var(--mono); color: var(--muted); }
+.memory-entry-meta > * + *::before { content: "·"; margin: 0 7px; color: var(--line); }
+.memory-entry-meta > time { font-variant-numeric: tabular-nums; }
+/* No longer current: kept for the record, and drawn as what is set aside. */
+.memory-entry-retired {
+  padding: 0 7px;
+  border: 1px dashed var(--line);
+  border-radius: 999px;
+  font: 600 10.5px/1.6 var(--ui);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.memory-entry-retired[data-reason="cancelled"] { color: var(--amber); border-color: rgba(252, 211, 77, .42); }
+.memory-entry:not([data-status="current"]) { border-style: dashed; background: transparent; }
+.memory-entry:not([data-status="current"]) .memory-entry-summary { color: var(--muted); }
+.memory-entry .memory-entry-withdraw { margin-left: auto; padding: 1px 8px; font: 500 10.5px/1.6 var(--ui); color: var(--muted); }
+.memory-entry .memory-entry-withdraw:hover:not(:disabled), .memory-entry .memory-entry-withdraw[aria-expanded="true"] { color: var(--text); }
+.memory-entry-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line-soft);
+  font-size: 12px;
+  color: var(--muted);
+}
+.memory-entry-confirm > span { margin-right: auto; }
+.memory-entry-confirm :is(.quiet-button, .danger-button) { padding: 3px 10px; font-size: 11.5px; }
+.memory-entry-confirm > .dialog-refusal { flex-basis: 100%; }
+
+/* Saving an entry: a form that opens over the list, the words first and how they are filed under them. */
+.dialog-form.memory-save {
+  gap: 12px;
+  padding: 14px 16px 16px;
+  border: 1px solid rgba(167, 139, 250, .35);
+  border-radius: 10px;
+  background: var(--panel);
+}
+.memory-save textarea { min-height: 84px; line-height: 1.5; }
+.memory-save-under { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+.memory-save-count { margin-left: auto; font: 11px var(--mono); font-variant-numeric: tabular-nums; }
+.memory-save-count[data-over="true"] { color: var(--danger); }
+.memory-save-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px 12px; align-items: start; }
+
+@media (max-width: 760px) {
+  .project-memory-head, .project-memory-list { padding-left: 14px; padding-right: 14px; }
+  .project-memory-filters { padding: 0 14px 12px; }
+  .project-memory-head { flex-direction: column; }
+}

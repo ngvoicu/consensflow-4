@@ -1,10 +1,5 @@
 // Pure derivation and formatting helpers for the Owner Read-First Native Specs view (`[NS-03]`).
 
-import type { MemoryAttempt } from "../../bindings/MemoryAttempt";
-import type { MemoryBasis } from "../../bindings/MemoryBasis";
-import type { MemoryKind } from "../../bindings/MemoryKind";
-import type { MemoryLimitation } from "../../bindings/MemoryLimitation";
-import type { MemoryVerdict } from "../../bindings/MemoryVerdict";
 import type { NativeSpecPriority } from "../../bindings/NativeSpecPriority";
 import type { NativeSpecStatus } from "../../bindings/NativeSpecStatus";
 import type { NativeSpecSummary } from "../../bindings/NativeSpecSummary";
@@ -224,68 +219,6 @@ export function taskOutcomeLabel(outcome: TaskOutcome): string {
       return "Partial";
     case "blocked":
       return "Blocked";
-  }
-}
-
-export function memoryKindLabel(kind: MemoryKind): string {
-  switch (kind) {
-    case "decision":
-      return "Decision";
-    case "finding":
-      return "Finding";
-    case "attempt":
-      return "Attempt";
-    case "verification":
-      return "Verification";
-  }
-}
-
-/**
- * Epistemic basis label per protocol contract (`MemoryBasis.ts`):
- * always `"author observed"` (never `"host verified"`) vs `"reported"`.
- */
-export function memoryBasisLabel(basis: MemoryBasis): string {
-  return basis === "observed" ? "author observed" : "reported";
-}
-
-export function memoryVerdictLabel(verdict: MemoryVerdict): string {
-  switch (verdict) {
-    case "pass":
-      return "Pass";
-    case "fail":
-      return "Fail";
-    case "inconclusive":
-      return "Inconclusive";
-    case "not_run":
-      return "Not run";
-  }
-}
-
-export function memoryAttemptLabel(attempt: MemoryAttempt): string {
-  switch (attempt) {
-    case "tried":
-      return "Tried";
-    case "failed":
-      return "Failed";
-    case "succeeded":
-      return "Succeeded";
-    case "cancelled":
-      return "Cancelled";
-  }
-}
-
-export function memoryLimitationLabel(limitation: MemoryLimitation): string | null {
-  switch (limitation) {
-    case "none_stated":
-      return null;
-    case "unknown":
-      return "Scope unknown";
-    case "partial":
-      return "Partial scope";
-    case "sample":
-      return "Sample only";
-    case "environment":
-      return "Env-limited";
   }
 }
 

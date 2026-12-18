@@ -153,8 +153,12 @@ button:disabled { opacity: .45; cursor: default; }
 .machine-option-meta { font: 11px var(--mono); color: var(--muted); }
 .machine-menu-sep { border: 0; border-top: 1px solid var(--line-soft); margin: 4px 2px; }
 .session-id { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
-.session-id h1 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -.01em; white-space: nowrap; }
+/* Where the bar runs out of room the folder is cut short first, then the name: neither is ever
+   drawn over the buttons beside it. The folder gives way a million times as readily, so the name
+   loses not even the part of a pixel that would draw its ellipsis while the folder still shows. */
+.session-id h1 { margin: 0; min-width: 0; font-size: 15px; font-weight: 600; letter-spacing: -.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .project-directory {
+  flex-shrink: 1000000;
   font: 11px var(--mono);
   color: var(--muted);
   overflow: hidden;
@@ -166,13 +170,28 @@ button:disabled { opacity: .45; cursor: default; }
 .command-bar .bar-gear { flex: none; width: 29px; height: 29px; border-radius: 6px; }
 .command-bar .bar-gear:hover:not(:disabled) { background: var(--panel-raised); border-color: #52525b; }
 .quiet-button[data-waiting="true"] { border-color: var(--amber); color: var(--amber); }
-/* Said of the window itself: that what it shows is a preview, or comes through a dev server. */
+/* A narrow window keeps the bar's one row (the app's own is never under 960px wide): first what
+   is in it draws closer and the name beside the mark goes, then a machine that is connected is
+   told by its name and its lamp alone. One that is not keeps its words, and the project's name
+   is cut short for them. Under 760px the bar wraps instead (see dialogs.css). */
+@media (min-width: 761px) and (max-width: 1280px) {
+  .command-bar { gap: 8px; }
+  .brand-name { display: none; }
+}
+@media (min-width: 761px) and (max-width: 1100px) {
+  .machine-os, .machine-status[data-tone="ok"] { display: none; }
+}
+/* Said of the window itself: that what it shows is a preview, or comes through a dev server.
+   Cut short, as the project's folder is, where the bar has no room for all of it. */
 .bar-note {
+  min-width: 0;
   padding: 2px 8px;
   border: 1px solid rgba(252, 211, 77, .4);
   border-radius: 999px;
   font: 11px var(--mono);
   color: var(--amber);
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -367,9 +386,8 @@ button:disabled { opacity: .45; cursor: default; }
 }
 .project-name + .project-shared { margin-top: -3px; }
 /* Over the board it sits between the name and the folder: lit, to be read apart from the folder,
-   and where the bar is narrow the folder is cut short before it. */
-.session-id .project-shared { color: var(--text); }
-.session-id .project-shared + .project-directory { flex-shrink: 999; }
+   and where the bar is narrow the folder is cut short before it, and it before the name. */
+.session-id .project-shared { flex-shrink: 1000; color: var(--text); }
 /* Over the board, of a project shown while it is archived. */
 .project-state {
   flex: none;

@@ -386,7 +386,7 @@ describe("the window's top bar", () => {
       const page = await mount(<App link={windowHost(capabilities).link} />);
       const words = barWords(page);
       expect(words).not.toContain("Browser");
-      expect(words.slice(words.indexOf("Specs"), words.indexOf("Specs") + 2)).toEqual(["Specs", "Project settings"]);
+      expect(words.slice(words.indexOf("Project specs"), words.indexOf("Project specs") + 3)).toEqual(["Project specs", "Project memory", "Project settings"]);
       expect(page.querySelector(".command-bar")?.textContent).not.toMatch(/browser/i);
       act(() => root?.unmount());
       document.body.replaceChildren();

@@ -1391,7 +1391,7 @@ else
 close_dialogs
 if wanted specs-history || wanted store-03-specs-history; then
   read_inbox
-  door "window.__t.btn('Specs'); return 1" > /dev/null || fail "no Specs"
+  door "window.__t.btn('Project specs'); return 1" > /dev/null || fail "no Project specs"
   sleep 2
   door "const a = document.querySelector('.specs-tree button[data-path\$=\"use-by-alerts/SPEC.md\"]'); if (!a) throw new Error('no use-by-alerts/SPEC.md'); a.click(); return 1" > /dev/null || fail "the spec could not be opened"
   sleep 2
