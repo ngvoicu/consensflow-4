@@ -2085,23 +2085,19 @@ mod tests {
             let _before = start_mock_host(&prev_dir, &cf_home, &socket).await.expect("prev hello");
 
             // Now simulate both prev and bad executables failing with exit 1 on restart.
-            write_exec(&prev_dir.join("cf-host"), "#!/bin/sh\nexit 1\n");
+            let rollback_marker = cf_home.join("rollback-started");
+            write_exec(&prev_dir.join("cf-host"), &format!("#!/bin/sh\n: > '{}'\nexit 1\n", rollback_marker.display()));
             write_exec(&bad_dir.join("cf-host"), "#!/bin/sh\nexit 1\n");
             write_dummy_cf4(&bad_dir);
 
             let watch_home = cf_home.clone();
-            let watch_prev = prev_dir.clone();
-            let watch_bad = bad_dir.clone();
+            let watch_marker = rollback_marker.clone();
             let watch_late = late_dir.clone();
             let watch_sock = socket.clone();
             let late_task = tokio::spawn(async move {
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-                let mut saw_bad = false;
                 while tokio::time::Instant::now() < deadline {
-                    let cur = read_current_release(&watch_home);
-                    if cur.as_deref() == Some(watch_bad.as_path()) {
-                        saw_bad = true;
-                    } else if saw_bad && cur.as_deref() == Some(watch_prev.as_path()) {
+                    if watch_marker.exists() {
                         tokio::time::sleep(Duration::from_millis(120)).await;
                         let (host_bin, cf4_bin) = release_binaries(&watch_late);
                         if let Ok(proc) = spawn_detached_host(&host_bin, &cf4_bin, &watch_home, &watch_sock) {
@@ -2109,11 +2105,11 @@ mod tests {
                         }
                         return;
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             });
 
-            let err = stage_activate(&cf_home, &bad_dir, "4.0.0-new", Duration::from_millis(600)).await.unwrap_err();
+            let err = stage_activate(&cf_home, &bad_dir, "4.0.0-new", Duration::from_millis(1200)).await.unwrap_err();
             late_task.abort();
             assert!(
                 matches!(err, ServiceError::RollbackPointerOnly { .. }),
@@ -2132,8 +2128,12 @@ mod tests {
             let prev_dir = cf_home.join("r/prev");
             let bad_dir = cf_home.join("r/bad");
             let spoof_dir = cf_home.join("r/spoof");
+            let rollback_marker = cf_home.join("rollback-started");
 
-            write_exec(&prev_dir.join("cf-host"), "#!/bin/sh\nexec sleep 10\n");
+            write_exec(
+                &prev_dir.join("cf-host"),
+                &format!("#!/bin/sh\n: > '{}'\nexec sleep 10\n", rollback_marker.display()),
+            );
             write_dummy_cf4(&prev_dir);
             set_current_release(&cf_home, &prev_dir).unwrap();
 
@@ -2142,18 +2142,13 @@ mod tests {
             write_mock_host(&spoof_dir, "4.0.0-prev", "auto", "hello", guard.pidfile());
 
             let watch_home = cf_home.clone();
-            let watch_prev = prev_dir.clone();
-            let watch_bad = bad_dir.clone();
+            let watch_marker = rollback_marker.clone();
             let watch_spoof = spoof_dir.clone();
             let watch_sock = socket.clone();
             let spoof_task = tokio::spawn(async move {
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-                let mut saw_bad = false;
                 while tokio::time::Instant::now() < deadline {
-                    let cur = read_current_release(&watch_home);
-                    if cur.as_deref() == Some(watch_bad.as_path()) {
-                        saw_bad = true;
-                    } else if saw_bad && cur.as_deref() == Some(watch_prev.as_path()) {
+                    if watch_marker.exists() {
                         tokio::time::sleep(Duration::from_millis(60)).await;
                         let (host_bin, cf4_bin) = release_binaries(&watch_spoof);
                         if let Ok(proc) = spawn_detached_host(&host_bin, &cf4_bin, &watch_home, &watch_sock) {
@@ -2161,11 +2156,11 @@ mod tests {
                         }
                         return;
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             });
 
-            let err = stage_activate(&cf_home, &bad_dir, "4.0.0-new", Duration::from_millis(500)).await.unwrap_err();
+            let err = stage_activate(&cf_home, &bad_dir, "4.0.0-new", Duration::from_millis(1200)).await.unwrap_err();
             spoof_task.abort();
             assert!(
                 matches!(err, ServiceError::RollbackPointerOnly { .. }),
@@ -2185,11 +2180,15 @@ mod tests {
         let prev_dir = cf_home.join("r/prev");
         let bad_dir = cf_home.join("r/bad");
         let rogue_old_dir = cf_home.join("r/rogue-old-proto");
+        let rollback_marker = cf_home.join("rollback-started");
 
         // No prior running host (`prior_version = None`). Previous binary stays alive without
         // binding (simulating a slow/blocked start), while a different process binds `host.sock`
-        // 80ms after `current` returns to `prev` and answers `protocol-mismatch`.
-        write_exec(&prev_dir.join("cf-host"), "#!/bin/sh\nexec sleep 10\n");
+        // 80ms after rollback starts and answers `protocol-mismatch`.
+        write_exec(
+            &prev_dir.join("cf-host"),
+            &format!("#!/bin/sh\n: > '{}'\nexec sleep 10\n", rollback_marker.display()),
+        );
         write_dummy_cf4(&prev_dir);
         set_current_release(&cf_home, &prev_dir).unwrap();
 
@@ -2198,18 +2197,13 @@ mod tests {
         write_mock_host(&rogue_old_dir, "4.0.0-old", "auto", "old-protocol", guard.pidfile());
 
         let watch_home = cf_home.clone();
-        let watch_prev = prev_dir.clone();
-        let watch_bad = bad_dir.clone();
+        let watch_marker = rollback_marker.clone();
         let watch_rogue = rogue_old_dir.clone();
         let watch_sock = socket.clone();
         let rogue_task = tokio::spawn(async move {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-            let mut saw_bad = false;
             while tokio::time::Instant::now() < deadline {
-                let cur = read_current_release(&watch_home);
-                if cur.as_deref() == Some(watch_bad.as_path()) {
-                    saw_bad = true;
-                } else if saw_bad && cur.as_deref() == Some(watch_prev.as_path()) {
+                if watch_marker.exists() {
                     tokio::time::sleep(Duration::from_millis(80)).await;
                     let (host_bin, cf4_bin) = release_binaries(&watch_rogue);
                     if let Ok(proc) = spawn_detached_host(&host_bin, &cf4_bin, &watch_home, &watch_sock) {
@@ -2217,11 +2211,11 @@ mod tests {
                     }
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         });
 
-        let err = stage_activate(&cf_home, &bad_dir, "4.0.0-new", Duration::from_millis(600)).await.unwrap_err();
+        let err = stage_activate(&cf_home, &bad_dir, "4.0.0-new", Duration::from_millis(1200)).await.unwrap_err();
         rogue_task.abort();
         assert!(
             matches!(err, ServiceError::RollbackPointerOnly { .. }),
