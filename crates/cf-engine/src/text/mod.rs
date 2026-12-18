@@ -1372,13 +1372,11 @@ mod tests {
     /// channel's own, under `## Commands`.
     #[test]
     fn approved_chief_and_lead_keep_native_specs_in_plain_words() {
-        const CHIEF_CLARIFY: &str = "\n- For substantial or ambiguous work, clarify open requirements, trade-offs and \
-            constraints with the user, and research the code and options, directly or through an Architect, before \
-            settling on a design.\n";
-        const CHIEF_SPECS: &str = "\n- When a specification or plan adds value, keep it as a Native Spec: the \
-            objective, verifiable acceptance criteria, milestones and key decisions, with Mermaid diagrams where they \
-            help. Link the relevant tasks and CF4 Memory, update it as scope changes and accept criteria only after \
-            verification.\n";
+        const CHIEF_CLARIFY: &str = "\n- Clarify ambiguous requirements and constraints with the user and research \
+            code and options before locking a design.\n";
+        const CHIEF_SPECS: &str = "\n- Keep valuable specs as Native Specs (objective, verifiable criteria, \
+            milestones, decisions, Mermaid where helpful); link tasks and CF4 Memory, keep them current, and accept \
+            criteria only after verification.\n";
         const LEAD_SPECS: &str = "\n- When a feature belongs to a Native Spec, follow it and link its tasks and \
             relevant CF4 Memory. When scope or key decisions change, update the spec or tell the Chief.\n";
         for name in ["chief", "lead"] {
