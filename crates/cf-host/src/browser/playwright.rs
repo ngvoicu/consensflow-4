@@ -45,7 +45,7 @@ pub use super::discovery::{
 };
 use super::process::{
     check_tracked_child_clean_exit, ensure_private_dir, resolve_browser_root, spawn_tracked, stop_tracked_child,
-    write_private_file_atomic, OwnedProcessKind, SpawnStdio, TrackedChild, TrackedSpawn,
+    stop_tracked_child_until, write_private_file_atomic, OwnedProcessKind, SpawnStdio, TrackedChild, TrackedSpawn,
 };
 use super::provision::provision_runtime_and_browser;
 pub use super::provision::PINNED_PLAYWRIGHT_VERSION;
@@ -1369,16 +1369,17 @@ impl OwnedBrowserSession for PipeBrowserSession {
 
         let total_budget_ms = deadline_ms.clamp(200, 15_000);
         let started = Instant::now();
+        let deadline = started + Duration::from_millis(total_budget_ms);
         let mut exited_on_eof = false;
         if stdin_closed {
             // Give the adapter a bounded orderly EOF grace window to finish
             // `rl.on("close") -> shutdownAndExit(0) -> context.close()` and flush Chromium cookies
             // cleanly WITHOUT receiving a competing `SIGTERM`, while reserving escalation room
-            // inside `total_budget_ms` for stuck adapters (`T-1717`).
+            // inside the single absolute `deadline` for stuck adapters (`T-1717`, `T-1725`).
             let eof_grace_ms = (total_budget_ms.saturating_mul(2) / 3)
-                .min(2_500)
-                .min(total_budget_ms.saturating_sub(1_200).max(total_budget_ms / 3));
-            let eof_deadline = started + Duration::from_millis(eof_grace_ms);
+                .min(2_000)
+                .min(total_budget_ms.saturating_sub(1_800).max(total_budget_ms / 3));
+            let eof_deadline = (started + Duration::from_millis(eof_grace_ms)).min(deadline);
             loop {
                 match tracked.child.try_wait() {
                     Ok(Some(_)) => {
@@ -1398,13 +1399,11 @@ impl OwnedBrowserSession for PipeBrowserSession {
             }
         }
 
-        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(total_budget_ms);
-        let remaining_ms = total_budget_ms.saturating_sub(elapsed_ms);
         // Even when the child exited cleanly during the EOF grace window, still call
-        // `stop_tracked_child(..., false, remaining_ms)` so `tree::end`, `identity_gone`, temp-dir
-        // cleanup, and recovery-manifest removal confirm zero orphans. Otherwise escalate with
-        // `graceful_first = true` (`SIGTERM` -> `tree::end` -> `SIGKILL`).
-        let state = stop_tracked_child(&mut tracked, !exited_on_eof, remaining_ms);
+        // `stop_tracked_child_until(..., false, deadline)` so `tree::end`, `identity_gone`,
+        // temp-dir cleanup, and recovery-manifest removal confirm zero orphans under the SAME
+        // single absolute deadline. Otherwise escalate with `graceful_first = true`.
+        let state = stop_tracked_child_until(&mut tracked, !exited_on_eof, deadline);
         if matches!(state, BrowserShutdownState::CleanupPending { .. }) {
             // Retain the TrackedChild so a subsequent close() retry can terminate/reap it!
             *child_guard = Some(tracked);

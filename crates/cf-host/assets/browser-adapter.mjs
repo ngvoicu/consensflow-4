@@ -10,7 +10,7 @@
 //   fields, tokens/secrets, query strings, fragments, console errors, or raw vendor errors).
 // - Layer 3 diagnostics invoke real local `lighthouse` when installed (returning `unavailable`
 //   instead of synthetic scores when absent) and real `largest-contentful-paint` entries only.
-// - Exits cleanly on stdin EOF (parent-death containment) or SIGTERM/SIGINT.
+// - Exits cleanly on stdin EOF (parent-death containment) or SIGTERM/SIGINT/SIGHUP.
 
 import fs from "node:fs";
 import net from "node:net";
@@ -1438,6 +1438,9 @@ process.on("SIGTERM", () => {
   void shutdownAndExit(0);
 });
 process.on("SIGINT", () => {
+  void shutdownAndExit(0);
+});
+process.on("SIGHUP", () => {
   void shutdownAndExit(0);
 });
 

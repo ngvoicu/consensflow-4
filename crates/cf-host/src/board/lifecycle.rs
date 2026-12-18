@@ -4099,6 +4099,7 @@ mod tests {
     /// 2. `ProjectRemove` MUST retire `project_incarnation` cleanly without reinserting it, and
     ///    any subsequent `lookup_live_project_incarnation(&removed_project)` MUST return `None`
     ///    without mutating `project_incarnations`.
+    #[cfg(unix)]
     #[tokio::test]
     async fn browser_delayed_old_run_gen_refused_and_removed_project_incarnation_never_reinserts() {
         use crate::browser::{

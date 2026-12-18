@@ -140,21 +140,211 @@ pub(crate) fn encode_time_unique(time_units: u64, pid: u32) -> u64 {
     ((time_units & 0x03ff_ffff_ffff) << 22) | (u64::from(pid) & 0x003f_ffff)
 }
 
+/// Parsed Linux `/proc/<pid>/stat` fields needed for live identity and zombie/orphan-group
+/// verification, scanning from the last `')'` so process names containing spaces or parentheses
+/// are parsed unambiguously (`ARCH-28`, `T-1725`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LinuxProcStat {
+    is_dead_or_zombie: bool,
+    ppid: u32,
+    pgrp: u32,
+    starttime: u64,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_linux_proc_stat_full(contents: &str) -> Option<LinuxProcStat> {
+    let after_comm = contents.rsplit_once(')')?.1;
+    let mut fields = after_comm.split_whitespace();
+    let state = fields.next()?;
+    let is_dead_or_zombie = matches!(state, "Z" | "X" | "x");
+    let ppid: u32 = fields.next()?.parse().ok()?;
+    let pgrp: u32 = fields.next()?.parse().ok()?;
+    // Field 5 is pgrp (index 2 after ')'); field 22 is starttime (index 19 after ')').
+    let starttime: u64 = fields.nth(16)?.parse().ok()?;
+    Some(LinuxProcStat { is_dead_or_zombie, ppid, pgrp, starttime })
+}
+
 /// Parses Linux `/proc/<pid>/stat` extracting `(ppid, starttime_ticks)` for live processes,
 /// rejecting zombie/dead states (`Z`, `X`, `x`) and handling arbitrary process names containing
 /// spaces or parentheses by scanning from the last `')'` (`ARCH-28`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_linux_proc_stat(contents: &str) -> Option<(u32, u64)> {
-    let after_comm = contents.rsplit_once(')')?.1;
-    let mut fields = after_comm.split_whitespace();
-    let state = fields.next()?;
-    if matches!(state, "Z" | "X" | "x") {
-        return None;
+    let stat = parse_linux_proc_stat_full(contents)?;
+    (!stat.is_dead_or_zombie).then_some((stat.ppid, stat.starttime))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linux_identity_matches(pid: u32, starttime: u64, unique: u64, version: u32) -> bool {
+    encode_time_unique(starttime, pid) == unique && ((starttime as u32) ^ pid) == version
+}
+
+/// Result of inspecting a recorded Linux process-group leader after [`of`] returned `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxRecordedLeaderState {
+    /// `/proc/<pid>/stat` is still present as a zombie/dead (`Z`/`X`/`x`) process matching the
+    /// exact recorded `(unique, version)` (never a reused PID).
+    ZombieMatching {
+        /// Whether at least one live (non-zombie/dead) process currently runs in the recorded
+        /// process group (`group == pid`, `pgrp == group`, `starttime >= leader.starttime`).
+        has_live_group_members: bool,
+    },
+    /// `/proc/<pid>/stat` is absent (already reaped), `confirmed_same_boot` holds, `group == pid`,
+    /// `(unique, version)` is a valid Linux identity encoding for `pid`, and at least one live
+    /// process currently runs in `group` with `starttime >= recorded_leader_starttime`.
+    ReapedWithLiveGroupMembers,
+    /// `/proc/<pid>/stat` belongs to a different/reused process, or the leader is gone with no
+    /// confirmed live members in its process group, or this platform is not Linux.
+    GoneOrReused,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy)]
+struct LinuxLeaderQuery {
+    pid: u32,
+    group: u32,
+    unique: u64,
+    version: u32,
+    confirmed_same_boot: bool,
+    exclude_pid: u32,
+    exclude_pgrp: Option<u32>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn classify_linux_recorded_leader(
+    query: LinuxLeaderQuery,
+    leader_stat: Option<LinuxProcStat>,
+    other_procs: impl IntoIterator<Item = (u32, LinuxProcStat)>,
+) -> LinuxRecordedLeaderState {
+    if query.pid <= 1 || query.pid == query.exclude_pid {
+        return LinuxRecordedLeaderState::GoneOrReused;
     }
-    let ppid: u32 = fields.next()?.parse().ok()?;
-    // Field 4 is ppid (index 1 after ')'); field 22 is starttime (index 19 after ')').
-    let starttime: u64 = fields.nth(17)?.parse().ok()?;
-    Some((ppid, starttime))
+    let leader_starttime = query.unique >> 22;
+    if !linux_identity_matches(query.pid, leader_starttime, query.unique, query.version) {
+        return LinuxRecordedLeaderState::GoneOrReused;
+    }
+    let owns_safe_group = query.group == query.pid
+        && query.group > 1
+        && query.group != query.exclude_pid
+        && query.exclude_pgrp != Some(query.group);
+
+    let has_live_member = |min_starttime: u64| -> bool {
+        owns_safe_group
+            && other_procs.into_iter().any(|(pid, p)| {
+                pid > 1
+                    && pid != query.exclude_pid
+                    && pid != query.pid
+                    && !p.is_dead_or_zombie
+                    && p.pgrp == query.group
+                    && p.starttime >= min_starttime
+            })
+    };
+
+    match leader_stat {
+        Some(stat) => {
+            if !stat.is_dead_or_zombie
+                || !linux_identity_matches(query.pid, stat.starttime, query.unique, query.version)
+            {
+                return LinuxRecordedLeaderState::GoneOrReused;
+            }
+            let has_live_group_members = has_live_member(stat.starttime);
+            LinuxRecordedLeaderState::ZombieMatching { has_live_group_members }
+        }
+        None => {
+            if query.confirmed_same_boot && owns_safe_group && has_live_member(leader_starttime) {
+                return LinuxRecordedLeaderState::ReapedWithLiveGroupMembers;
+            }
+            LinuxRecordedLeaderState::GoneOrReused
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_proc_stat(pid: u32) -> Option<LinuxProcStat> {
+    let contents = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_linux_proc_stat_full(&contents)
+}
+
+/// Inspects Linux `/proc` when [`of`] returned `None` for a recorded process-group leader so
+/// orphan cleanup can terminate live helpers still running in a zombie or already-reaped leader's
+/// exact recorded process group without ever signalling a reused or mismatched PID (`T-1725`).
+#[cfg(target_os = "linux")]
+pub fn inspect_linux_recorded_leader(
+    pid: u32,
+    group: u32,
+    recorded_unique: u64,
+    recorded_version: u32,
+    confirmed_same_boot: bool,
+) -> LinuxRecordedLeaderState {
+    let me = std::process::id();
+    if pid <= 1 || pid == me {
+        return LinuxRecordedLeaderState::GoneOrReused;
+    }
+    let leader_starttime = recorded_unique >> 22;
+    if !linux_identity_matches(pid, leader_starttime, recorded_unique, recorded_version) {
+        return LinuxRecordedLeaderState::GoneOrReused;
+    }
+    let my_pgrp = read_linux_proc_stat(me).map(|s| s.pgrp);
+    let owns_safe_group = group == pid && group > 1 && group != me && my_pgrp != Some(group);
+    let leader_stat = read_linux_proc_stat(pid);
+
+    match leader_stat {
+        Some(stat) => {
+            if !stat.is_dead_or_zombie
+                || !linux_identity_matches(pid, stat.starttime, recorded_unique, recorded_version)
+            {
+                return LinuxRecordedLeaderState::GoneOrReused;
+            }
+            if !owns_safe_group {
+                return LinuxRecordedLeaderState::ZombieMatching { has_live_group_members: false };
+            }
+        }
+        None => {
+            if !confirmed_same_boot || !owns_safe_group {
+                return LinuxRecordedLeaderState::GoneOrReused;
+            }
+        }
+    }
+
+    let other_procs: Vec<(u32, LinuxProcStat)> = numbers()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|&p| p > 1 && p != me && p != pid)
+        .filter_map(|p| read_linux_proc_stat(p).map(|st| (p, st)))
+        .collect();
+    let verdict = classify_linux_recorded_leader(
+        LinuxLeaderQuery {
+            pid,
+            group,
+            unique: recorded_unique,
+            version: recorded_version,
+            confirmed_same_boot,
+            exclude_pid: me,
+            exclude_pgrp: my_pgrp,
+        },
+        leader_stat,
+        other_procs,
+    );
+    // Re-verify `/proc/<pid>/stat` after scanning `/proc` to prevent any PID-reuse TOCTOU race
+    // where `pid` was allocated to a different process while we scanned `/proc`.
+    if read_linux_proc_stat(pid)
+        .is_some_and(|after| !linux_identity_matches(pid, after.starttime, recorded_unique, recorded_version))
+    {
+        return LinuxRecordedLeaderState::GoneOrReused;
+    }
+    verdict
+}
+
+/// Non-Linux stub returning [`LinuxRecordedLeaderState::GoneOrReused`].
+#[cfg(not(target_os = "linux"))]
+pub fn inspect_linux_recorded_leader(
+    _pid: u32,
+    _group: u32,
+    _recorded_unique: u64,
+    _recorded_version: u32,
+    _confirmed_same_boot: bool,
+) -> LinuxRecordedLeaderState {
+    LinuxRecordedLeaderState::GoneOrReused
 }
 
 #[cfg(target_os = "linux")]
@@ -1118,5 +1308,114 @@ mod cross_platform_tests {
         let child = encode_time_unique(1_001, 200);
         assert!(parent < child);
         assert_ne!(encode_time_unique(1_000, 500), encode_time_unique(1_000, 501));
+    }
+
+    #[test]
+    fn classifies_linux_zombie_and_reaped_leaders_while_blocking_pid_reuse() {
+        let leader_pid = 4242_u32;
+        let leader_start = 987_654_u64;
+        let unique = encode_time_unique(leader_start, leader_pid);
+        let version = (leader_start as u32) ^ leader_pid;
+
+        let make_stat = |pid: u32, comm: &str, state: &str, ppid: u32, pgrp: u32, start: u64| {
+            let line = format!(
+                "{pid} ({comm}) {state} {ppid} {pgrp} 1001 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 {start} 12345 67"
+            );
+            parse_linux_proc_stat_full(&line).expect("synthetic /proc stat must parse")
+        };
+
+        let matching_zombie = make_stat(leader_pid, "node (adapter)", "Z", 1001, leader_pid, leader_start);
+        let live_helper = make_stat(4243, "chrome (gpu)", "S", 1, leader_pid, leader_start + 5);
+        let zombie_helper = make_stat(4244, "chrome", "Z", 1, leader_pid, leader_start + 5);
+        let older_unrelated = make_stat(4245, "other", "S", 1, leader_pid, leader_start - 1);
+        let other_group_proc = make_stat(4246, "unrelated", "S", 1, 9000, leader_start + 10);
+
+        let base_query = LinuxLeaderQuery {
+            pid: leader_pid,
+            group: leader_pid,
+            unique,
+            version,
+            confirmed_same_boot: true,
+            exclude_pid: 9999,
+            exclude_pgrp: Some(9999),
+        };
+
+        // 1. Matching zombie leader + live helper in recorded group -> ZombieMatching { has_live_group_members: true }.
+        assert_eq!(
+            classify_linux_recorded_leader(
+                base_query,
+                Some(matching_zombie),
+                [(4243, live_helper), (4246, other_group_proc)],
+            ),
+            LinuxRecordedLeaderState::ZombieMatching { has_live_group_members: true }
+        );
+        // Works even if boot_id was absent because the zombie `/proc/<pid>/stat` proves exact identity!
+        assert_eq!(
+            classify_linux_recorded_leader(
+                LinuxLeaderQuery { confirmed_same_boot: false, ..base_query },
+                Some(matching_zombie),
+                [(4243, live_helper)],
+            ),
+            LinuxRecordedLeaderState::ZombieMatching { has_live_group_members: true }
+        );
+
+        // 2. Matching zombie leader with NO live helpers (only zombie/unrelated/older) -> has_live_group_members: false.
+        assert_eq!(
+            classify_linux_recorded_leader(
+                base_query,
+                Some(matching_zombie),
+                [(4244, zombie_helper), (4245, older_unrelated), (4246, other_group_proc)],
+            ),
+            LinuxRecordedLeaderState::ZombieMatching { has_live_group_members: false }
+        );
+
+        // 3. PID reuse: `/proc/<pid>/stat` is a DIFFERENT process (live OR zombie) -> NEVER match!
+        let reused_live = make_stat(leader_pid, "innocent", "S", 1001, leader_pid, leader_start + 500);
+        let reused_zombie = make_stat(leader_pid, "innocent", "Z", 1001, leader_pid, leader_start + 500);
+        assert_eq!(
+            classify_linux_recorded_leader(base_query, Some(reused_live), [(4243, live_helper)]),
+            LinuxRecordedLeaderState::GoneOrReused
+        );
+        assert_eq!(
+            classify_linux_recorded_leader(base_query, Some(reused_zombie), [(4243, live_helper)]),
+            LinuxRecordedLeaderState::GoneOrReused
+        );
+
+        // 4. Already-reaped leader (leader_stat == None) + confirmed_same_boot + live same-group helper -> ReapedWithLiveGroupMembers.
+        assert_eq!(
+            classify_linux_recorded_leader(base_query, None, [(4243, live_helper)]),
+            LinuxRecordedLeaderState::ReapedWithLiveGroupMembers
+        );
+        // Without confirmed_same_boot -> GoneOrReused!
+        assert_eq!(
+            classify_linux_recorded_leader(
+                LinuxLeaderQuery { confirmed_same_boot: false, ..base_query },
+                None,
+                [(4243, live_helper)],
+            ),
+            LinuxRecordedLeaderState::GoneOrReused
+        );
+        // Shared group (group != pid) or host's own group -> NEVER touch!
+        assert_eq!(
+            classify_linux_recorded_leader(LinuxLeaderQuery { group: 1001, ..base_query }, None, [(4243, live_helper)],),
+            LinuxRecordedLeaderState::GoneOrReused
+        );
+        assert_eq!(
+            classify_linux_recorded_leader(
+                LinuxLeaderQuery { exclude_pgrp: Some(leader_pid), ..base_query },
+                None,
+                [(4243, live_helper)],
+            ),
+            LinuxRecordedLeaderState::GoneOrReused
+        );
+        // Corrupted/tampered `(unique, version)` -> GoneOrReused!
+        assert_eq!(
+            classify_linux_recorded_leader(
+                LinuxLeaderQuery { version: version.wrapping_add(1), ..base_query },
+                Some(matching_zombie),
+                [(4243, live_helper)],
+            ),
+            LinuxRecordedLeaderState::GoneOrReused
+        );
     }
 }

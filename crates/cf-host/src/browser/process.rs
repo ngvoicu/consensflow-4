@@ -358,25 +358,41 @@ pub fn unrecord_owned_process(browser_root: &Path, record_id: &str) {
 pub fn stop_tracked_child(tracked: &mut TrackedChild, graceful_first: bool, deadline_ms: u64) -> BrowserShutdownState {
     let clamped_ms = deadline_ms.clamp(200, 15_000);
     let deadline = Instant::now() + Duration::from_millis(clamped_ms);
+    stop_tracked_child_until(tracked, graceful_first, deadline)
+}
+
+/// Same as [`stop_tracked_child`], honoring a single caller-supplied absolute `deadline` without
+/// re-clamping remaining time (`T-1725`).
+pub(crate) fn stop_tracked_child_until(
+    tracked: &mut TrackedChild,
+    graceful_first: bool,
+    deadline: Instant,
+) -> BrowserShutdownState {
+    let started = Instant::now();
+    let remaining_ms = u64::try_from(deadline.saturating_duration_since(started).as_millis()).unwrap_or(u64::MAX);
     let mut already_exited = matches!(tracked.child.try_wait(), Ok(Some(_)));
 
-    // 1. If requested (e.g. manual browser flushing cookies/storage), send graceful TERM first,
-    //    reserving enough room inside `deadline` for `tree::end` + `SIGKILL` escalation.
+    // 1. If requested (e.g. manual browser flushing cookies/storage or stuck adapter escalation),
+    //    send graceful TERM first while reserving enough room inside `deadline` for `tree::end` +
+    //    `SIGKILL` escalation.
     if !already_exited && graceful_first {
         let delivered = match &tracked.identity {
             Some(id) => send_signal_to_same_process(id, false) != cf_process::identity::Sent::NotThere,
             None => true,
         };
         if delivered {
-            let kill_reserve_ms = if cfg!(unix) && tracked.tree_root.is_some() { 1_100 } else { clamped_ms / 3 };
-            let term_grace_ms = 1200u64.min(clamped_ms.saturating_sub(kill_reserve_ms));
+            let kill_reserve_ms = if cfg!(unix) && tracked.tree_root.is_some() { 1_600 } else { remaining_ms / 3 };
+            let term_grace_ms = 1_200u64.min(remaining_ms.saturating_sub(kill_reserve_ms));
             let grace_end = (Instant::now() + Duration::from_millis(term_grace_ms)).min(deadline);
             while Instant::now() < grace_end {
                 if matches!(tracked.child.try_wait(), Ok(Some(_))) {
                     already_exited = true;
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                let sleep_for = Duration::from_millis(25).min(grace_end.saturating_duration_since(Instant::now()));
+                if !sleep_for.is_zero() {
+                    std::thread::sleep(sleep_for);
+                }
             }
         } else if matches!(tracked.child.try_wait(), Ok(Some(_))) {
             already_exited = true;
@@ -411,7 +427,12 @@ pub fn stop_tracked_child(tracked: &mut TrackedChild, graceful_first: bool, dead
                     already_exited = true;
                     break;
                 }
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Ok(None) => {
+                    let sleep_for = Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now()));
+                    if !sleep_for.is_zero() {
+                        std::thread::sleep(sleep_for);
+                    }
+                }
                 Err(_) => {
                     // Never treat a `try_wait` I/O error as confirmed exit!
                     break;
@@ -461,7 +482,7 @@ pub fn stop_tracked_child(tracked: &mut TrackedChild, graceful_first: bool, dead
         // or temp directory removal is unconfirmed so startup reconciliation can retry safely.
         let mut reasons = Vec::new();
         if !identity_gone {
-            reasons.push(format!("process {} did not confirm exit within {deadline_ms} ms", tracked.record.pid));
+            reasons.push(format!("process {} did not confirm exit within {remaining_ms} ms", tracked.record.pid));
         }
         if !tree_confirmed {
             reasons
@@ -614,6 +635,23 @@ fn send_signal_to_same_process(id: &cf_process::identity::Identity, force: bool)
     cf_process::identity::Sent::NotThere
 }
 
+/// Checks whether a non-live recorded Linux leader (`Z`/`X`/`x` matching exact `(unique, version)`,
+/// or already reaped on the same boot with `group == pid`) still has live helper processes running
+/// in its recorded process group (`T-1725`). Always returns `false` on non-Linux platforms and on
+/// any reused/mismatched PID.
+fn linux_orphan_group_has_live_helpers(
+    rec: &OwnedProcessRecord,
+    unique: u64,
+    version: u32,
+    confirmed_same_boot: bool,
+) -> bool {
+    matches!(
+        cf_process::identity::inspect_linux_recorded_leader(rec.pid, rec.group, unique, version, confirmed_same_boot),
+        cf_process::identity::LinuxRecordedLeaderState::ZombieMatching { has_live_group_members: true }
+            | cf_process::identity::LinuxRecordedLeaderState::ReapedWithLiveGroupMembers
+    )
+}
+
 /// Checks whether `pid` is currently running as the recorded process instance (allowing macOS
 /// post-`exec` `idversion` increments while preserving boot-unique `uniqueid` matching).
 pub fn is_same_live_process(pid: u32, expected_unique: Option<u64>, expected_version: Option<u32>) -> bool {
@@ -709,8 +747,37 @@ pub fn reconcile_orphans(data_dir: &Path) -> usize {
                     reaped += 1;
                     tree_confirmed = tree_res.unwrap_or(!cfg!(windows));
                 }
+            } else if linux_orphan_group_has_live_helpers(&rec, unique, version, confirmed_same_boot) {
+                // On Linux, `cf_process::identity::of()` rejects zombie/dead (`Z`/`X`/`x`) states.
+                // When the recorded leader is a zombie matching exact `(unique, version)` OR was
+                // reaped on the same boot while live helpers still run in its recorded process
+                // group (`rec.group == rec.pid`), terminate that exact process tree and retain the
+                // recovery record unless teardown is confirmed (`T-1725`).
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let root = cf_process::tree::Root {
+                    pid: rec.pid,
+                    started: rec.started_at.clone().unwrap_or_default(),
+                    tty: None,
+                    group: rec.group,
+                    session: rec.session,
+                };
+                let (tree_ok, terminated_any) = match cf_process::tree::end(&root) {
+                    cf_process::tree::Ending::Nothing => (true, false),
+                    cf_process::tree::Ending::Under(handle) => (join_within(handle, deadline), true),
+                    cf_process::tree::Ending::Unknown => (false, false),
+                };
+                let helpers_remain = linux_orphan_group_has_live_helpers(&rec, unique, version, confirmed_same_boot);
+                if tree_ok && !helpers_remain {
+                    if terminated_any {
+                        reaped += 1;
+                    }
+                    tree_confirmed = true;
+                } else {
+                    still_alive = true;
+                    tree_confirmed = false;
+                }
             } else {
-                // PID is gone or reused by another process -> original owned process is dead!
+                // PID is gone, reused by another process, or a Linux zombie with zero live helpers.
                 tree_confirmed = true;
             }
         } else if confirmed_same_boot {

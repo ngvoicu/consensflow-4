@@ -2208,7 +2208,7 @@ fn windows_npm_discovery_prefers_npm_cli_js_falls_back_to_npm_cmd_and_never_pick
 
     // 3. Add `<node_dir>/node_modules/npm/bin/npm-cli.js` -> PREFERS NodeCliScript(npm-cli.js)
     //    over `npm.cmd` and invokes `<node.exe> <npm-cli.js> ...` directly (zero cmd.exe / PowerShell!).
-    let npm_cli_js = node_dir.join("node_modules/npm/bin/npm-cli.js");
+    let npm_cli_js = node_dir.join("node_modules").join("npm").join("bin").join("npm-cli.js");
     std::fs::create_dir_all(npm_cli_js.parent().unwrap()).unwrap();
     std::fs::write(&npm_cli_js, "console.log('npm-cli');\n").unwrap();
     let found_cli = find_npm_runner_for_platform(None, Some(&node_exe), &env_with_cmd, true);
@@ -2231,7 +2231,7 @@ fn windows_npm_discovery_prefers_npm_cli_js_falls_back_to_npm_cmd_and_never_pick
 
     // 4. Even when `node_bin` has no adjacent npm-cli.js, a `PATH` dir with `npm-cli.js` behind a
     //    `ps1-first` dir still skips `npm.ps1` and prefers `npm-cli.js`.
-    let other_node = tmp.path().join("other/node.exe");
+    let other_node = tmp.path().join("other").join("node.exe");
     std::fs::create_dir_all(other_node.parent().unwrap()).unwrap();
     std::fs::write(&other_node, "fake-node").unwrap();
     let found_via_path = find_npm_runner_for_platform(None, Some(&other_node), &env_with_cmd, true);
@@ -2531,8 +2531,8 @@ mod unix_tests {
     use super::*;
     use crate::browser::playwright::{materialize_adapter_script, PlaywrightEngineConfig};
     use crate::browser::process::{
-        is_same_live_process, record_owned_process, spawn_tracked, stop_tracked_child, OwnedProcessKind,
-        OwnedProcessRecord, SpawnStdio, TrackedSpawn, OWNED_PROCESSES_FILE,
+        is_same_live_process, record_owned_process, spawn_tracked, stop_tracked_child, stop_tracked_child_until,
+        OwnedProcessKind, OwnedProcessRecord, SpawnStdio, TrackedSpawn, OWNED_PROCESSES_FILE,
     };
 
     #[test]
@@ -8205,15 +8205,443 @@ while true; do sleep 0.2; done
             .unwrap();
         let (pid2, uniq2, ver2, temp2) = read_single_manifest_record(&root_kill);
         let t1 = std::time::Instant::now();
-        let state2 = sess_kill.close(2_500).unwrap();
+        let state2 = sess_kill.close(4_000).unwrap();
         let elapsed2 = t1.elapsed();
         assert_eq!(state2, BrowserShutdownState::Closed);
         assert!(
-            elapsed2 <= Duration::from_millis(3_000),
+            elapsed2 <= Duration::from_millis(4_500),
             "SIGKILL escalation must complete promptly within bounded deadline (took {elapsed2:?})"
         );
         assert!(!is_same_live_process(pid2, uniq2, ver2));
         assert!(!temp2.exists());
         assert_manifest_empty(&root_kill);
+    }
+
+    /// Regression for `T-1722` #1 / `T-1725`:
+    /// Because `browser-adapter.mjs` passes `handleSIGHUP: false` to Playwright, it MUST register
+    /// its own `process.on("SIGHUP", ...)` handler invoking `shutdownAndExit(0)` so both `SIGHUP`
+    /// alone (while stdin is open) and `SIGHUP` arriving mid-flight during a delayed EOF
+    /// `context.close()` complete `context.close()` + `browser.close()` cleanly exactly once with
+    /// exit status 0 (zero abrupt SIGHUP termination).
+    #[test]
+    fn real_embedded_browser_adapter_handles_sighup_alone_and_during_delayed_eof_close() {
+        use std::io::BufRead as _;
+
+        let Some(node_bin) = crate::found::program(&Env::from_process(), "node") else {
+            eprintln!("node is not installed: real embedded browser-adapter.mjs SIGHUP test skipped");
+            return;
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let browser_root = tmp.path().join("browser");
+        let adapter_script = materialize_adapter_script(&browser_root).unwrap();
+
+        let write_stub = |log_path: &Path| {
+            let stub_path = log_path.with_extension("pw.mjs");
+            std::fs::write(
+                &stub_path,
+                format!(
+                    r##"import fs from "node:fs";
+const LOG = {log_path};
+function record(op) {{
+  fs.appendFileSync(LOG, JSON.stringify({{ op }}) + "\n");
+}}
+export const chromium = {{
+  async launch() {{
+    return {{
+      async newContext() {{
+        return {{
+          async close() {{
+            record("closeContextStart");
+            await new Promise((r) => setTimeout(r, 250));
+            record("closeContextDone");
+          }},
+        }};
+      }},
+      async close() {{
+        record("closeBrowserStart");
+        record("closeBrowserDone");
+      }},
+    }};
+  }},
+}};
+export default {{ chromium }};
+"##,
+                    log_path = serde_json::to_string(&log_path.to_string_lossy().into_owned()).unwrap(),
+                ),
+            )
+            .unwrap();
+            stub_path
+        };
+
+        let read_ops = |log_path: &Path| -> Vec<String> {
+            let Ok(raw) = std::fs::read_to_string(log_path) else {
+                return Vec::new();
+            };
+            raw.lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter_map(|v| v["op"].as_str().map(str::to_owned))
+                .collect()
+        };
+
+        let spawn_and_init = |stub_path: &Path| {
+            let mut tracked = spawn_tracked(TrackedSpawn {
+                kind: OwnedProcessKind::Adapter,
+                program: node_bin.clone(),
+                args: vec![adapter_script.as_os_str().to_os_string()],
+                cwd: None,
+                env: Vec::new(),
+                clear_env: false,
+                stdio: SpawnStdio::PipedAll,
+                hide_window: true,
+                browser_root: browser_root.clone(),
+                owned_temp_root: None,
+            })
+            .unwrap();
+            let mut stdin = tracked.child.stdin.take().unwrap();
+            let stdout = tracked.child.stdout.take().unwrap();
+            let mut reader = std::io::BufReader::new(stdout);
+            let init = serde_json::json!({
+                "id": 1,
+                "method": "init",
+                "params": {
+                    "mode": "disposable",
+                    "playwrightModule": stub_path.to_string_lossy(),
+                }
+            });
+            writeln!(stdin, "{init}").unwrap();
+            stdin.flush().unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let reply: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(reply["ok"], true, "adapter init failed: {reply}");
+            (tracked, stdin, reader)
+        };
+
+        let wait_exit = |tracked: &mut crate::browser::process::TrackedChild| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(status) = tracked.child.try_wait().unwrap() {
+                    return status;
+                }
+                assert!(Instant::now() < deadline, "adapter did not exit cleanly after SIGHUP");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        // 1. SIGHUP alone (stdin still open) -> runs close() cleanly once and exits 0.
+        let log1 = tmp.path().join("sighup-alone.jsonl");
+        let stub1 = write_stub(&log1);
+        let (mut tracked1, _stdin1_held_open, _reader1) = spawn_and_init(&stub1);
+        let pid1 = rustix::process::Pid::from_raw(i32::try_from(tracked1.child.id()).unwrap()).unwrap();
+        rustix::process::kill_process(pid1, rustix::process::Signal::HUP).unwrap();
+        let status1 = wait_exit(&mut tracked1);
+        assert!(status1.success(), "SIGHUP alone must exit 0 cleanly (not abrupt signal death): {status1:?}");
+        assert_eq!(stop_tracked_child(&mut tracked1, false, 1_000), BrowserShutdownState::Closed);
+        let ops1 = read_ops(&log1);
+        assert_eq!(
+            ops1,
+            vec!["closeContextStart", "closeContextDone", "closeBrowserStart", "closeBrowserDone"],
+            "SIGHUP alone must finish context.close() and browser.close() cleanly once: {ops1:?}"
+        );
+
+        // 2. SIGHUP arriving mid-flight during delayed EOF close -> idempotent single clean close, exit 0.
+        let log2 = tmp.path().join("sighup-during-eof.jsonl");
+        let stub2 = write_stub(&log2);
+        let (mut tracked2, stdin2, _reader2) = spawn_and_init(&stub2);
+        let pid2 = rustix::process::Pid::from_raw(i32::try_from(tracked2.child.id()).unwrap()).unwrap();
+        drop(stdin2); // Trigger stdin EOF -> rl.on("close") -> shutdownAndExit(0) -> delayed context.close().
+
+        let wait_start = Instant::now() + Duration::from_secs(3);
+        loop {
+            let ops = read_ops(&log2);
+            if ops.iter().any(|op| op == "closeContextStart") {
+                assert!(
+                    !ops.iter().any(|op| op == "closeContextDone"),
+                    "expected to deliver SIGHUP while delayed context.close() is still in flight: {ops:?}"
+                );
+                break;
+            }
+            assert!(Instant::now() < wait_start, "EOF close did not begin context.close() in time");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        rustix::process::kill_process(pid2, rustix::process::Signal::HUP).unwrap();
+        let status2 = wait_exit(&mut tracked2);
+        assert!(
+            status2.success(),
+            "SIGHUP during delayed EOF close must exit 0 cleanly (not abrupt signal death): {status2:?}"
+        );
+        assert_eq!(stop_tracked_child(&mut tracked2, false, 1_000), BrowserShutdownState::Closed);
+        let ops2 = read_ops(&log2);
+        assert_eq!(
+            ops2,
+            vec!["closeContextStart", "closeContextDone", "closeBrowserStart", "closeBrowserDone"],
+            "SIGHUP during EOF close must finish context.close() and browser.close() cleanly exactly once: {ops2:?}"
+        );
+    }
+
+    /// Regression for `T-1722` #3 / `T-1725`:
+    /// `stop_tracked_child_until` and `PipeBrowserSession::close` share a single absolute
+    /// `deadline` without re-clamping remaining time to `200 ms`, while retaining unconfirmed
+    /// handles/records/temp dirs until a follow-up close confirms exit.
+    #[test]
+    fn single_absolute_deadline_does_not_reclamp_tight_budgets_and_retains_pending_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let browser_root = tmp.path().join("browser");
+        let temp_dir = browser_root.join("tmp").join("tight-deadline-1");
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        std::fs::write(temp_dir.join("keep.txt"), b"keep").unwrap();
+
+        let mut tracked = spawn_tracked(TrackedSpawn {
+            kind: OwnedProcessKind::Adapter,
+            program: PathBuf::from("/bin/sh"),
+            args: vec![OsString::from("-c"), OsString::from("trap '' TERM; while true; do sleep 0.2; done")],
+            cwd: None,
+            env: Vec::new(),
+            clear_env: false,
+            stdio: SpawnStdio::NullAll,
+            hide_window: true,
+            browser_root: browser_root.clone(),
+            owned_temp_root: Some(temp_dir.clone()),
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+
+        // Passing a 25 ms absolute deadline MUST NOT re-clamp to 200 ms.
+        let tight_deadline = Instant::now() + Duration::from_millis(25);
+        let state = stop_tracked_child_until(&mut tracked, true, tight_deadline);
+        assert!(
+            matches!(state, BrowserShutdownState::CleanupPending { .. }),
+            "SIGTERM-ignoring child with 25 ms remaining budget must report CleanupPending: {state:?}"
+        );
+        assert!(temp_dir.join("keep.txt").is_file(), "CleanupPending must retain ephemeral temp dir");
+
+        // Follow-up close with full budget cleans up everything with zero orphans.
+        let final_state = stop_tracked_child_until(&mut tracked, false, Instant::now() + Duration::from_secs(4));
+        assert_eq!(final_state, BrowserShutdownState::Closed);
+        assert!(!temp_dir.exists());
+        assert_manifest_empty(&browser_root);
+
+        // Also exercise `PipeBrowserSession::close(200)` end-to-end on an EOF+SIGTERM-ignoring
+        // adapter: returns `CleanupPending` while retaining the handle/temp/record, then a
+        // follow-up `close(4_000)` finishes teardown with zero orphans.
+        let root_pipe = tmp.path().join("browser-pipe-tight");
+        let stuck_adapter = tmp.path().join("stuck-tight-adapter.sh");
+        std::fs::write(
+            &stuck_adapter,
+            r#"#!/bin/sh
+trap '' TERM
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -z "$id" ] && id=1
+  case "$line" in
+    *'"method":"init"'*)
+      printf '{"id":%s,"ok":true,"result":{"ready":true}}\n' "$id"
+      ;;
+  esac
+done
+while true; do sleep 0.2; done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&stuck_adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref()), ("PATH", "/usr/bin:/bin")]);
+        let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
+            env_override: Some(env.clone()),
+            browser_root_override: Some(root_pipe.clone()),
+            node_override: Some(PathBuf::from("/bin/sh")),
+            adapter_script_override: Some(stuck_adapter),
+            ..PlaywrightEngineConfig::default()
+        });
+        let sess = engine
+            .start_in_env(
+                BrowserLaunchRequest {
+                    mode: BrowserLaunchMode::Disposable,
+                    session_key: "tight-pipe-1".to_owned(),
+                    profile_dir: None,
+                    url: None,
+                },
+                &env,
+                None,
+            )
+            .unwrap();
+        let (pid, uniq, ver, pipe_temp) = read_single_manifest_record(&root_pipe);
+        let first_close = sess.close(200).unwrap();
+        assert!(
+            matches!(first_close, BrowserShutdownState::CleanupPending { .. }),
+            "tight 200 ms close on SIGTERM-ignoring adapter must report CleanupPending: {first_close:?}"
+        );
+        assert!(pipe_temp.is_dir(), "CleanupPending must retain ephemeral temp dir");
+        assert_eq!(sess.close(4_000).unwrap(), BrowserShutdownState::Closed);
+        assert!(!is_same_live_process(pid, uniq, ver));
+        assert!(!pipe_temp.exists());
+        assert_manifest_empty(&root_pipe);
+    }
+
+    /// Regression for `T-1722` #2 / `T-1725` (Linux):
+    /// When a recorded Linux leader has already become a zombie (`Z`) while a live helper child
+    /// still runs in its recorded process group (`rec.group == rec.pid`), `reconcile_orphans`
+    /// MUST terminate the live helper group, clean the ephemeral temp dir, and remove the manifest
+    /// record — while NEVER touching a reused/mismatched PID (whether live or zombie with its own
+    /// live child).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_reconcile_orphans_cleans_zombie_leader_live_helper_and_never_touches_reused_pid() {
+        use std::io::BufRead as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let browser_root = data_dir.join("browser");
+        let zombie_temp = browser_root.join("tmp").join("zombie-leader-orphan");
+        std::fs::create_dir_all(&zombie_temp).unwrap();
+        std::fs::write(zombie_temp.join("scratch.txt"), b"orphan").unwrap();
+
+        let sleep_bin = if Path::new("/bin/sleep").is_file() { "/bin/sleep" } else { "/usr/bin/sleep" };
+        // Keep `/bin/sh` alive waiting on stdin EOF until `spawn_tracked` records its real Linux
+        // identity and we read the helper PID from stdout, then close stdin so `/bin/sh` exits 0
+        // and becomes an unreaped zombie (`Z`) while its helper remains alive in its process group.
+        let spawn_zombie_with_helper = |owned_temp: Option<PathBuf>| {
+            let mut tracked = spawn_tracked(TrackedSpawn {
+                kind: OwnedProcessKind::Adapter,
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                    OsString::from("-c"),
+                    OsString::from(format!(
+                        "{sleep_bin} 30 </dev/null >/dev/null 2>&1 & printf '%s\\n' \"$!\"; read _go; exit 0"
+                    )),
+                ],
+                cwd: None,
+                env: Vec::new(),
+                clear_env: false,
+                stdio: SpawnStdio::PipedAll,
+                hide_window: true,
+                browser_root: browser_root.clone(),
+                owned_temp_root: owned_temp,
+            })
+            .unwrap();
+            let stdout = tracked.child.stdout.take().unwrap();
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let helper_pid: u32 = line.trim().parse().expect("helper pid line");
+            // Drop stdin so the leader shell exits immediately and becomes a zombie (`Z`).
+            drop(tracked.child.stdin.take());
+            let leader_pid = tracked.child.id();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let is_zombie = std::fs::read_to_string(format!("/proc/{leader_pid}/stat"))
+                    .ok()
+                    .and_then(|s| s.rsplit_once(')').map(|(_, rest)| rest.split_whitespace().next() == Some("Z")))
+                    .unwrap_or(false);
+                if is_zombie && cf_process::identity::of(helper_pid).is_some() {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for zombie leader {leader_pid} + live helper");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            (tracked, helper_pid)
+        };
+
+        // 1. Confirmed zombie leader (unreaped Child handle) + live helper in its recorded group.
+        let (mut zombie_leader, helper_pid) = spawn_zombie_with_helper(Some(zombie_temp.clone()));
+        let zombie_pid = zombie_leader.child.id();
+        assert!(zombie_leader.identity.is_some(), "leader identity must have been captured while alive");
+        assert!(
+            cf_process::identity::of(zombie_pid).is_none(),
+            "cf_process::identity::of() must continue rejecting Linux zombies"
+        );
+
+        // 2. Reused-PID safeguard (live innocent process with mismatched identity).
+        let mut innocent_live = spawn_tracked(TrackedSpawn {
+            kind: OwnedProcessKind::Adapter,
+            program: PathBuf::from(sleep_bin),
+            args: vec![OsString::from("30")],
+            cwd: None,
+            env: Vec::new(),
+            clear_env: false,
+            stdio: SpawnStdio::NullAll,
+            hide_window: true,
+            browser_root: browser_root.clone(),
+            owned_temp_root: None,
+        })
+        .unwrap();
+        let innocent_live_pid = innocent_live.child.id();
+        let innocent_live_id = innocent_live.identity.expect("Linux identity");
+        let innocent_live_start = innocent_live_id.unique >> 22;
+        let fake_live_start = innocent_live_start.checked_sub(50).unwrap_or(innocent_live_start + 50);
+        record_owned_process(
+            &browser_root,
+            &OwnedProcessRecord {
+                record_id: innocent_live.record.record_id.clone(),
+                kind: OwnedProcessKind::Adapter,
+                pid: innocent_live_pid,
+                start_unique: Some(
+                    ((fake_live_start & 0x03ff_ffff_ffff) << 22) | (u64::from(innocent_live_pid) & 0x003f_ffff),
+                ),
+                start_version: Some((fake_live_start as u32) ^ innocent_live_pid),
+                started_at: Some("Thu Jan 01 00:00:00 1970".to_owned()),
+                group: innocent_live_pid,
+                session: 0,
+                boot_id: cf_process::identity::boot(),
+                owned_temp_root: None,
+                recorded_at_ms: 1,
+            },
+        )
+        .unwrap();
+
+        // 3. Reused-PID safeguard (mismatched zombie leader + its own live helper in its group).
+        let (mut innocent_zombie, innocent_helper_pid) = spawn_zombie_with_helper(None);
+        let innocent_zombie_pid = innocent_zombie.child.id();
+        let innocent_zombie_id = innocent_zombie.identity.expect("Linux identity");
+        let innocent_zombie_start = innocent_zombie_id.unique >> 22;
+        let fake_zombie_start = innocent_zombie_start.checked_sub(50).unwrap_or(innocent_zombie_start + 50);
+        record_owned_process(
+            &browser_root,
+            &OwnedProcessRecord {
+                record_id: innocent_zombie.record.record_id.clone(),
+                kind: OwnedProcessKind::Adapter,
+                pid: innocent_zombie_pid,
+                start_unique: Some(
+                    ((fake_zombie_start & 0x03ff_ffff_ffff) << 22) | (u64::from(innocent_zombie_pid) & 0x003f_ffff),
+                ),
+                start_version: Some((fake_zombie_start as u32) ^ innocent_zombie_pid),
+                started_at: Some("Thu Jan 01 00:00:00 1970".to_owned()),
+                group: innocent_zombie_pid,
+                session: 0,
+                boot_id: cf_process::identity::boot(),
+                owned_temp_root: None,
+                recorded_at_ms: 1,
+            },
+        )
+        .unwrap();
+
+        let svc = BrowserService::new();
+        let reaped = svc.reconcile_orphans(data_dir);
+        assert_eq!(reaped, 1, "only the confirmed zombie leader's live helper group must be reaped");
+        assert!(
+            cf_process::identity::of(helper_pid).is_none(),
+            "live helper of matching Linux zombie leader must be terminated"
+        );
+        assert!(!zombie_temp.exists(), "ephemeral temp root must be removed once helper group is confirmed exited");
+        assert_manifest_empty(&browser_root);
+
+        // Neither innocent reused-PID process may be touched!
+        assert!(matches!(innocent_live.child.try_wait(), Ok(None)), "mismatched live process must never be killed");
+        assert!(
+            cf_process::identity::of(innocent_helper_pid).is_some(),
+            "live helper of mismatched zombie PID must never be killed"
+        );
+
+        // Clean up test handles and innocent helper processes cleanly.
+        let _ = zombie_leader.child.wait();
+        let _ = innocent_live.child.kill();
+        let _ = innocent_live.child.wait();
+        if let Some(root) = &innocent_zombie.tree_root {
+            if let cf_process::tree::Ending::Under(handle) = cf_process::tree::end(root) {
+                let _ = handle.join();
+            }
+        }
+        let _ = innocent_zombie.child.wait();
     }
 }
