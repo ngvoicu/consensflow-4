@@ -8702,7 +8702,8 @@ export default {{ chromium }};
             ("f1-maxlen-and-overlay-f3", true, "\"Code\"", "ABCD", 1, 1, "overlay_occluded"),
             ("f1-range-step2-and-overlay", true, "\"Rating\"", "3", 1, 1, "overlay_occluded"),
         ];
-        for &(mode, with_first, label, val, expected_completed, expected_failed_idx, expected_reason) in combined_cases {
+        for &(mode, with_first, label, val, expected_completed, expected_failed_idx, expected_reason) in combined_cases
+        {
             set_mode(mode);
             let _ = std::fs::write(&log_path, "");
             let open9 = session
@@ -8719,10 +8720,7 @@ export default {{ chromium }};
                     value: "first".to_owned(),
                 });
             }
-            fields.push(BrowserFillField {
-                element_ref: ref_for(&open9.observation, label),
-                value: val.to_owned(),
-            });
+            fields.push(BrowserFillField { element_ref: ref_for(&open9.observation, label), value: val.to_owned() });
             let res = session.perform(&BrowserAction::FillFields { fields }).unwrap();
             assert!(
                 !res.ok
