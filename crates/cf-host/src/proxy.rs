@@ -681,7 +681,12 @@ mod tests {
             HostRequest::BrowserLoginDismiss { request_id: "login-1".into() },
             HostRequest::DesktopLeaseStatus,
             HostRequest::DesktopLeaseForceStop { expected_host_id: None, expected_boot_id: None },
-            HostRequest::DesktopSuperviseArm { expected_host_id: None, expected_boot_id: None, ttl_ms: Some(3_000) },
+            HostRequest::DesktopSuperviseArm {
+                expected_host_id: None,
+                expected_boot_id: None,
+                ttl_ms: Some(3_000),
+                auto_restore: false,
+            },
             HostRequest::DesktopSuperviseRenew { expected_host_id: None, expected_boot_id: None, ttl_ms: Some(3_000) },
             HostRequest::Board {
                 member: Some("g-1".into()),
@@ -939,6 +944,7 @@ mod tests {
                 expected_host_id: Some("remote".into()),
                 expected_boot_id: Some("boot".into()),
                 ttl_ms: Some(3_000),
+                auto_restore: false,
             },
             HostRequest::DesktopSuperviseRenew {
                 expected_host_id: Some("remote".into()),

@@ -35,6 +35,14 @@
 }
 .computer-use[data-look="on"] .computer-use-button > .icon { color: var(--sky); }
 .computer-use[data-look="on"] .computer-use-button:hover:not([aria-disabled="true"]) { border-color: var(--sky); background: color-mix(in srgb, var(--sky) 16%, transparent); }
+/* Enabled while live supervision is paused or recovering: subtle amber tint and border, distinct from live sky-blue. */
+.computer-use[data-look="recovering"] .computer-use-button {
+  border-color: color-mix(in srgb, var(--amber) 55%, transparent);
+  background: color-mix(in srgb, var(--amber) 10%, transparent);
+  color: var(--amber);
+}
+.computer-use[data-look="recovering"] .computer-use-button > .icon { color: var(--amber); }
+.computer-use[data-look="recovering"] .computer-use-button:hover:not([aria-disabled="true"]) { border-color: var(--amber); background: color-mix(in srgb, var(--amber) 16%, transparent); }
 /* In use: Stop is the one filled button in the bar that is not the bar's own act, found at a glance. */
 .computer-use[data-look="active"] .computer-use-button { border-color: var(--danger); background: var(--danger); color: var(--ink); font-weight: 600; }
 .computer-use[data-look="active"] .computer-use-button > .icon { color: var(--ink); fill: currentColor; }

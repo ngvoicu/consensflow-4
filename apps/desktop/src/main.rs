@@ -1553,14 +1553,21 @@ mod tests {
         SessionIdentity { host_id: "host-a".to_owned(), boot_id: "boot-1".to_owned(), connection_gen: 3 }
     }
 
-    /// Arm, Renew and Stop, each pinned to `host_id` and `boot_id`.
-    fn desktop_controls(host_id: Option<&str>, boot_id: Option<&str>) -> [HostRequest; 3] {
+    /// Arm (explicit and auto_restore), Renew and Stop, each pinned to `host_id` and `boot_id`.
+    fn desktop_controls(host_id: Option<&str>, boot_id: Option<&str>) -> [HostRequest; 4] {
         let (expected_host_id, expected_boot_id) = (host_id.map(str::to_owned), boot_id.map(str::to_owned));
         [
             HostRequest::DesktopSuperviseArm {
                 expected_host_id: expected_host_id.clone(),
                 expected_boot_id: expected_boot_id.clone(),
                 ttl_ms: Some(3_000),
+                auto_restore: false,
+            },
+            HostRequest::DesktopSuperviseArm {
+                expected_host_id: expected_host_id.clone(),
+                expected_boot_id: expected_boot_id.clone(),
+                ttl_ms: Some(3_000),
+                auto_restore: true,
             },
             HostRequest::DesktopSuperviseRenew {
                 expected_host_id: expected_host_id.clone(),

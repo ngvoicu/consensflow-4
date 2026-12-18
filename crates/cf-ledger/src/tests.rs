@@ -5216,6 +5216,70 @@ fn host_capabilities_defaults_atomic_patch_unknown_keys_reopen_and_malformed() {
     }
 }
 
+/// Per-host `app_settings['desktop_control_enabled']` (`m-6098`): defaults to `false`, never
+/// implicitly enabled by `host_capabilities_set(ConsensFlow)`, persists across reopen, fails
+/// closed on malformed/non-text rows, and always allows explicit `false`/`true` writes.
+#[test]
+fn desktop_control_enabled_defaults_persists_across_reopen_and_fails_closed_on_corrupt_rows() {
+    use cf_proto::CapabilityMode;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("desktop-enabled.sqlite3");
+    {
+        let store = Ledger::open(&path).unwrap();
+        assert!(!store.desktop_control_enabled().unwrap(), "default must be false");
+
+        // Selecting ConsensFlow Computer Use in capabilities MUST NOT enable desktop control.
+        store.host_capabilities_set(None, Some(CapabilityMode::ConsensFlow)).unwrap();
+        assert!(!store.desktop_control_enabled().unwrap(), "provider selection must never grant implicit enable");
+
+        store.desktop_control_enabled_set(true).unwrap();
+        assert!(store.desktop_control_enabled().unwrap());
+
+        // Switching `computer_use` away from `ConsensFlow` atomically clears persisted consent
+        // in the SAME SQLite transaction, and switching back to `ConsensFlow` stays false.
+        store.host_capabilities_set(None, Some(CapabilityMode::Native)).unwrap();
+        assert!(
+            !store.desktop_control_enabled().unwrap(),
+            "switching away from ConsensFlow must atomically clear enabled"
+        );
+        store.host_capabilities_set(None, Some(CapabilityMode::ConsensFlow)).unwrap();
+        assert!(
+            !store.desktop_control_enabled().unwrap(),
+            "switching back to ConsensFlow must never implicitly re-enable"
+        );
+
+        store.desktop_control_enabled_set(true).unwrap();
+        assert!(store.desktop_control_enabled().unwrap());
+    }
+
+    // Survives reopen (host restart).
+    {
+        let store = Ledger::open(&path).unwrap();
+        assert!(store.desktop_control_enabled().unwrap(), "persisted enabled=true must survive reopen");
+
+        // Malformed or non-text values fail closed to false on read, and explicit write repairs cleanly.
+        store
+            .conn()
+            .execute("UPDATE app_settings SET value = 'yes-invalid' WHERE key = 'desktop_control_enabled'", [])
+            .unwrap();
+        assert!(!store.desktop_control_enabled().unwrap());
+        store
+            .conn()
+            .execute("UPDATE app_settings SET value = X'FF00FE' WHERE key = 'desktop_control_enabled'", [])
+            .unwrap();
+        assert!(!store.desktop_control_enabled().unwrap());
+
+        store.desktop_control_enabled_set(false).unwrap();
+        assert!(!store.desktop_control_enabled().unwrap());
+    }
+
+    {
+        let store = Ledger::open(&path).unwrap();
+        assert!(!store.desktop_control_enabled().unwrap(), "persisted enabled=false must survive reopen");
+    }
+}
+
 /// `T-1549` Blocker 1: narrow blind-safe spec queries (`spec_get_linked_neutral`,
 /// `spec_criteria_neutral_list`) join `spec_task_links` inside SQL and select ONLY allowlisted
 /// columns (`id`, `slug`, `title`, `objective` and `seq`, `text`), so malformed non-UTF-8 bytes in

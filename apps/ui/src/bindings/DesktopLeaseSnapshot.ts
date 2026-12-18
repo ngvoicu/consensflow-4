@@ -6,5 +6,10 @@ import type { DesktopLeaseWaiter } from "./DesktopLeaseWaiter";
 /**
  * Authoritative host-scoped snapshot of desktop supervision, active lease ownership, stop latch,
  * and admission queue (`[BCU-09]`).
+ *
+ * `enabled` reflects the saved per-host user choice (`app_settings['desktop_control_enabled']`,
+ * default `false`), distinct from live supervision (`armed`). `recovery_needed` is a transient
+ * wake hint set while an agent `DesktopRun` waits for a connected supervising UI to restore
+ * supervision (`DesktopSuperviseArm { auto_restore: true }`).
  */
-export type DesktopLeaseSnapshot = { hostId: string, bootId: string, controllerEpoch: number, stateRevision: number, state: DesktopLeaseState, armed: boolean, stopLatched: boolean, cleanupPending: boolean, sessionLabel?: string, holder: DesktopLeaseHolder | null, queue: Array<DesktopLeaseWaiter>, detail?: string, };
+export type DesktopLeaseSnapshot = { hostId: string, bootId: string, controllerEpoch: number, stateRevision: number, state: DesktopLeaseState, armed: boolean, enabled?: boolean, recoveryNeeded?: boolean, stopLatched: boolean, cleanupPending: boolean, sessionLabel?: string, holder: DesktopLeaseHolder | null, queue: Array<DesktopLeaseWaiter>, detail?: string, };

@@ -353,6 +353,11 @@ pub enum HostRequest {
     },
     /// Arms person-supervised desktop control bound to this direct connection (`BCU-09`).
     /// Person-only and refused on `LocalCliProxy`.
+    ///
+    /// When `auto_restore` is `false` (explicit user click), persists `enabled = true`, clears
+    /// `stop_latched`, and arms live supervision. When `auto_restore` is `true` (automatic
+    /// reconnect/recovery), succeeds ONLY if persisted `enabled == true`, `!stop_latched`, no
+    /// other controller is active, and the OS session is unlocked & eligible.
     DesktopSuperviseArm {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -363,6 +368,9 @@ pub enum HostRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional, type = "number")]
         ttl_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        auto_restore: bool,
     },
     /// Renews the active person-supervised desktop control deadline on this connection (`BCU-09`).
     /// Person-only and refused on `LocalCliProxy`.
@@ -913,6 +921,13 @@ mod tests {
                 expected_host_id: Some("h-1".into()),
                 expected_boot_id: Some("b-1".into()),
                 ttl_ms: Some(3_000),
+                auto_restore: false,
+            },
+            HostRequest::DesktopSuperviseArm {
+                expected_host_id: Some("h-1".into()),
+                expected_boot_id: Some("b-1".into()),
+                ttl_ms: Some(3_000),
+                auto_restore: true,
             },
             HostRequest::DesktopSuperviseRenew { expected_host_id: None, expected_boot_id: None, ttl_ms: Some(3_000) },
             HostRequest::HostCapabilitiesGet,
@@ -948,6 +963,8 @@ mod tests {
                     state_revision: 5,
                     state: DesktopLeaseState::StoppedLatched,
                     armed: false,
+                    enabled: false,
+                    recovery_needed: false,
                     stop_latched: true,
                     cleanup_pending: false,
                     session_label: None,
@@ -1039,6 +1056,26 @@ mod tests {
         assert_eq!(dismiss_val["op"], "browserLoginDismiss");
         assert_eq!(dismiss_val["request_id"], "login-1");
         assert_eq!(serde_json::from_value::<HostRequest>(dismiss_val).unwrap(), dismiss);
+
+        // `DesktopSuperviseArm.auto_restore` is additive and omitted when false for wire compatibility.
+        let explicit_arm = HostRequest::DesktopSuperviseArm {
+            expected_host_id: Some("h-1".into()),
+            expected_boot_id: Some("b-1".into()),
+            ttl_ms: Some(3_000),
+            auto_restore: false,
+        };
+        let explicit_val = serde_json::to_value(&explicit_arm).unwrap();
+        assert!(explicit_val.get("auto_restore").is_none());
+        assert_eq!(serde_json::from_value::<HostRequest>(explicit_val).unwrap(), explicit_arm);
+        let auto_arm = HostRequest::DesktopSuperviseArm {
+            expected_host_id: Some("h-1".into()),
+            expected_boot_id: Some("b-1".into()),
+            ttl_ms: Some(3_000),
+            auto_restore: true,
+        };
+        let auto_val = serde_json::to_value(&auto_arm).unwrap();
+        assert_eq!(auto_val["auto_restore"], true);
+        assert_eq!(serde_json::from_value::<HostRequest>(auto_val).unwrap(), auto_arm);
 
         let auth_ev = HostEvent::BrowserAuthChanged {
             session: BrowserAuthSessionView {

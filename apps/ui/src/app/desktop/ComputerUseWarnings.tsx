@@ -8,8 +8,8 @@ import "../../styles/desktop.css";
  * of. One that is the person's to put away has a Dismiss; one that says how things still stand
  * goes when they no longer do.
  *
- * Draws nothing while there is nothing to warn of: Computer Use off, on, or in use takes no room
- * under the bar.
+ * Draws nothing while there is nothing to warn of: Computer Use off, on, recovering supervision,
+ * or in use takes no room under the bar.
  */
 export function ComputerUseWarnings({ warnings }: { warnings: readonly ComputerUseWarning[] }) {
   if (warnings.length === 0) {
