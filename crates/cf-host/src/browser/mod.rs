@@ -2351,8 +2351,14 @@ impl BrowserService {
                     reason,
                 ),
             BoardCall::BrowserRun { target, action } => {
-                if let BrowserAction::Open { ref url, .. } = action {
-                    validate_http_url(url).map_err(BoardError::Refused)?;
+                match &action {
+                    BrowserAction::Open { url, .. } => {
+                        validate_http_url(url).map_err(BoardError::Refused)?;
+                    }
+                    BrowserAction::Press { key, element_ref } => {
+                        validate_press_action(key, element_ref.as_deref()).map_err(BoardError::Refused)?;
+                    }
+                    _ => {}
                 }
                 match target {
                     BrowserTarget::Isolated => self.run_isolated(
@@ -3030,6 +3036,14 @@ fn safe_authenticated_engine_error(err: &BrowserEngineError) -> &'static str {
         BrowserEngineError::SessionClosed(_) => "authenticated browser session exited unexpectedly",
         BrowserEngineError::Internal(_) => "authenticated browser action failed",
     }
+}
+
+fn validate_press_action(key: &str, element_ref: Option<&str>) -> Result<(), String> {
+    cf_proto::capabilities::canonicalize_browser_press_key(key)?;
+    if let Some(el_ref) = element_ref {
+        cf_proto::capabilities::validate_browser_element_ref(el_ref)?;
+    }
+    Ok(())
 }
 
 fn is_auth_expired_result(result: &BrowserActionResult) -> bool {

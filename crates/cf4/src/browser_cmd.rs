@@ -17,12 +17,8 @@ use crate::catalog::CatalogError;
 
 /// Maximum accepted URL length (matching `cf-host`'s `sanitize::MAX_URL_BYTES`).
 const MAX_URL_BYTES: usize = 4096;
-/// Maximum accepted element reference length.
-const MAX_ELEMENT_REF_BYTES: usize = 128;
 /// Maximum accepted tab reference length.
 const MAX_TAB_REF_BYTES: usize = 64;
-/// Maximum accepted keyboard key name length.
-const MAX_KEY_BYTES: usize = 64;
 /// Maximum accepted wait text length.
 const MAX_WAIT_TEXT_BYTES: usize = 1024;
 /// Maximum accepted CSS selector length.
@@ -179,9 +175,7 @@ pub(crate) fn color_scheme_of(raw: &str) -> Result<String, String> {
 
 pub(crate) fn element_ref_of(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_ELEMENT_REF_BYTES || trimmed.bytes().any(|b| b < 0x21 || b == 0x7f) {
-        return Err("an element reference must be non-empty without spaces or control characters".to_owned());
-    }
+    cf_proto::capabilities::validate_browser_element_ref(trimmed)?;
     Ok(trimmed.to_owned())
 }
 
@@ -193,12 +187,10 @@ pub(crate) fn tab_ref_of(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+/// The key `press` sends, validated via the shared `cf_proto` chord validator (`m-5820`) so CLI,
+/// MCP, and host enforce identical modifier-only chord rules (including rejecting `Shift+Shift`).
 pub(crate) fn key_of(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_KEY_BYTES || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err("a key name must be non-empty without control characters".to_owned());
-    }
-    Ok(trimmed.to_owned())
+    cf_proto::capabilities::canonicalize_browser_press_key(raw)
 }
 
 pub(crate) fn wait_text_of(raw: &str) -> Result<String, String> {
@@ -248,7 +240,7 @@ fn mcp_diagnostic_kind_of(raw: &str) -> Result<BrowserDiagnosticKind, String> {
 pub(crate) fn tool_schema() -> Value {
     json!({
         "name": "browser",
-        "description": "Control the host-managed ConsensFlow browser or run allowlisted browser diagnostics. Uses an isolated browser by default (`target: \"isolated\"`); pass `target: \"authenticated\"` only for owner-signed-in persistent sessions (actions only; diagnostics always use `isolated`). When an authenticated site needs the owner to sign in, call `requestLogin` with `url` and `reason`: it returns at once, and a board note follows when sign-in completes, is dismissed, or expires. Never runs arbitrary scripts.",
+        "description": "Control the host-managed ConsensFlow browser or run allowlisted browser diagnostics. Uses an isolated browser by default (`target: \"isolated\"`); pass `target: \"authenticated\"` only for owner-signed-in persistent sessions (actions only; diagnostics always use `isolated`). When an authenticated site needs the owner to sign in, call `requestLogin` with `url` and `reason`: it returns at once, and a board note follows when sign-in completes, is dismissed, or expires. `press` sends navigation and page-level keys (Escape, Tab, Arrow keys, Home, End, PageUp, PageDown) without a control target; an activating key (Enter, NumpadEnter, or Space sent as key \" \") needs a verified focus target: pass `elementRef` from `inspect`, or keep focus unchanged on the control you last inspected. Otherwise `press` refuses without sending the key and asks you to run `inspect`. Never runs arbitrary scripts.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -278,7 +270,7 @@ pub(crate) fn tool_schema() -> Value {
                 },
                 "elementRef": {
                     "type": "string",
-                    "description": "Element reference returned by inspect (required for click and fill)"
+                    "description": "Element reference returned by inspect (required for click and fill). Optional for press: the control an activating key (Enter, NumpadEnter, or Space as \" \") acts on; leave it out to act on unchanged focus from your last inspect"
                 },
                 "value": {
                     "type": "string",
@@ -286,7 +278,7 @@ pub(crate) fn tool_schema() -> Value {
                 },
                 "key": {
                     "type": "string",
-                    "description": "Keyboard key name to press, such as \"Enter\", \"Tab\", or \"Escape\" (required for press)"
+                    "description": "Keyboard key name to press (required for press), such as \"Escape\", \"Tab\", \"ArrowDown\", or \"Enter\"; a single space \" \" presses Space. A chord may hold only Shift, Control, Alt, Meta, or ControlOrMeta before its last key, joined by + (e.g. \"Shift+Tab\"). Navigation and page-level keys need no control target. Activating keys (Enter, NumpadEnter, \" \") need elementRef or unchanged focus on the control you last inspected, or press refuses and asks you to run inspect"
                 },
                 "text": {
                     "type": "string",
@@ -444,7 +436,7 @@ pub(crate) fn call_for(given: &Value) -> Result<BoardCall, CatalogError> {
         "inspect" | "closeSession" => &[],
         "click" => &["elementRef"],
         "fill" => &["elementRef", "value"],
-        "press" => &["key"],
+        "press" => &["key", "elementRef"],
         "wait" => &["text", "selector", "timeoutMs"],
         "selectTab" | "closeTab" => &["tabRef"],
         "requestLogin" => &["url", "reason"],
@@ -477,9 +469,13 @@ pub(crate) fn call_for(given: &Value) -> Result<BoardCall, CatalogError> {
                 value: args.req_str("value")?.to_owned(),
             },
         }),
-        "press" => {
-            Ok(BoardCall::BrowserRun { target, action: BrowserAction::Press { key: args.req_parsed("key", key_of)? } })
-        }
+        "press" => Ok(BoardCall::BrowserRun {
+            target,
+            action: BrowserAction::Press {
+                key: args.req_parsed("key", key_of)?,
+                element_ref: args.opt_parsed("elementRef", element_ref_of)?,
+            },
+        }),
         "wait" => Ok(BoardCall::BrowserRun {
             target,
             action: BrowserAction::Wait {
@@ -651,6 +647,114 @@ mod tests {
     }
 
     #[test]
+    fn mcp_schema_discloses_when_press_needs_a_focus_target() {
+        let schema = tool_schema();
+        let props = &schema["inputSchema"]["properties"];
+        let described = |text: &Value| text.as_str().unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
+        let tool = described(&schema["description"]);
+        for says in [
+            "navigation and page-level keys (Escape, Tab, Arrow keys, Home, End, PageUp, PageDown) without a control target",
+            "an activating key (Enter, NumpadEnter, or Space sent as key \" \") needs a verified focus target",
+            "pass `elementRef` from `inspect`, or keep focus unchanged on the control you last inspected",
+            "`press` refuses without sending the key and asks you to run `inspect`",
+        ] {
+            assert!(tool.contains(says), "tool description lacks {says:?}: {tool}");
+        }
+        let key = described(&props["key"]["description"]);
+        for says in [
+            "a single space \" \" presses Space",
+            "A chord may hold only Shift, Control, Alt, Meta, or ControlOrMeta before its last key, joined by + (e.g. \"Shift+Tab\")",
+            "Navigation and page-level keys need no control target",
+            "Activating keys (Enter, NumpadEnter, \" \") need elementRef or unchanged focus",
+            "press refuses and asks you to run inspect",
+        ] {
+            assert!(key.contains(says), "key description lacks {says:?}: {key}");
+        }
+        let element_ref = described(&props["elementRef"]["description"]);
+        for says in [
+            "required for click and fill",
+            "Optional for press: the control an activating key (Enter, NumpadEnter, or Space as \" \") acts on",
+        ] {
+            assert!(element_ref.contains(says), "elementRef description lacks {says:?}: {element_ref}");
+        }
+    }
+
+    #[test]
+    fn key_takes_a_name_or_a_modifier_chord_and_never_echoes() {
+        for (raw, taken) in [
+            ("Enter", "Enter"),
+            ("NumpadEnter", "NumpadEnter"),
+            ("Escape", "Escape"),
+            ("a", "a"),
+            ("F5", "F5"),
+            (" ", " "),
+            ("+", "+"),
+            ("Shift+Tab", "Shift+Tab"),
+            ("Shift+Enter", "Shift+Enter"),
+            ("Shift+ ", "Shift+ "),
+            ("Control+Shift+Enter", "Control+Shift+Enter"),
+            ("Control++", "Control++"),
+            ("ControlOrMeta+a", "ControlOrMeta+a"),
+            ("control+enter", "Control+enter"),
+            ("ALT+meta+controlormeta+F5", "Alt+Meta+ControlOrMeta+F5"),
+        ] {
+            assert_eq!(key_of(raw).as_deref(), Ok(taken), "{raw:?}");
+        }
+        assert_eq!(
+            key_of(&"k".repeat(cf_proto::capabilities::MAX_BROWSER_PRESS_KEY_BYTES)),
+            Ok("k".repeat(cf_proto::capabilities::MAX_BROWSER_PRESS_KEY_BYTES))
+        );
+
+        // Playwright holds down every key before the last, so only the five modifiers may come
+        // first: `Enter+Tab` would fire `Enter` on whatever has focus before pressing `Tab`.
+        const CANARY: &str = "KEY_CANARY_31";
+        let refused = key_of("Enter+Tab").unwrap_err();
+        for raw in [
+            "Enter+Tab".to_owned(),
+            "Space+Escape".to_owned(),
+            "Tab+Enter".to_owned(),
+            "Shift+Enter+Tab".to_owned(),
+            "Foo+Enter".to_owned(),
+            "a+b".to_owned(),
+            "Shift+".to_owned(),
+            "Control+".to_owned(),
+            "+Enter".to_owned(),
+            "+ ".to_owned(),
+            "++".to_owned(),
+            "+++".to_owned(),
+            "Shift++Enter".to_owned(),
+            "Shift+Shift+Enter".to_owned(),
+            "control+Control+Enter".to_owned(),
+            "Enter Tab".to_owned(),
+            "Shift+ Enter".to_owned(),
+            "Shift +Enter".to_owned(),
+            " Escape ".to_owned(),
+            " Enter".to_owned(),
+            "Shift+  ".to_owned(),
+            String::new(),
+            "  ".to_owned(),
+            "\t".to_owned(),
+            "\n".to_owned(),
+            " \u{a0}".to_owned(),
+            format!("{CANARY}+Enter"),
+            format!("Shift+{CANARY}+Tab"),
+            format!("Enter {CANARY}"),
+            format!("{CANARY}\n"),
+            format!("\t{CANARY}"),
+            format!("{CANARY}\u{1b}[31m"),
+            format!("{CANARY}\u{7f}"),
+            format!("{CANARY}\u{85}"),
+            format!("{CANARY}{}", "k".repeat(cf_proto::capabilities::MAX_BROWSER_PRESS_KEY_BYTES)),
+            format!("Shift+{}", "k".repeat(cf_proto::capabilities::MAX_BROWSER_PRESS_KEY_BYTES)),
+            "Shift+Shift".to_owned(),
+            "Control+control".to_owned(),
+        ] {
+            assert_eq!(key_of(&raw), Err(refused.clone()), "{raw:?}");
+        }
+        assert!(!refused.contains(CANARY) && !refused.contains("Enter+Tab"), "{refused}");
+    }
+
+    #[test]
     fn mcp_decoder_maps_all_actions_cleanly() {
         assert_eq!(
             call_for(&json!({
@@ -688,13 +792,26 @@ mod tests {
                 action: BrowserAction::Fill { element_ref: "el-5".to_owned(), value: String::new() },
             }
         );
-        assert_eq!(
-            call_for(&json!({ "action": "press", "key": "Enter" })).unwrap(),
-            BoardCall::BrowserRun {
-                target: BrowserTarget::Isolated,
-                action: BrowserAction::Press { key: "Enter".to_owned() },
-            }
-        );
+        for (args, key, element_ref) in [
+            (json!({ "action": "press", "key": "Enter" }), "Enter", None),
+            (json!({ "action": "press", "key": " " }), " ", None),
+            (json!({ "action": "press", "key": "Enter", "elementRef": "el-1-2" }), "Enter", Some("el-1-2")),
+            (json!({ "action": "press", "key": " ", "elementRef": " el-1-2 " }), " ", Some("el-1-2")),
+            (json!({ "action": "press", "key": "+" }), "+", None),
+            (json!({ "action": "press", "key": "Shift+Tab" }), "Shift+Tab", None),
+            (json!({ "action": "press", "key": "Shift+ ", "elementRef": "el-1-2" }), "Shift+ ", Some("el-1-2")),
+            (json!({ "action": "press", "key": "Control++" }), "Control++", None),
+            (json!({ "action": "press", "key": "control+enter" }), "Control+enter", None),
+        ] {
+            assert_eq!(
+                call_for(&args).unwrap(),
+                BoardCall::BrowserRun {
+                    target: BrowserTarget::Isolated,
+                    action: BrowserAction::Press { key: key.to_owned(), element_ref: element_ref.map(str::to_owned) },
+                },
+                "{args}"
+            );
+        }
         assert_eq!(
             call_for(&json!({ "action": "wait", "text": "Saved", "selector": "#ok", "timeoutMs": 2500 })).unwrap(),
             BoardCall::BrowserRun {
@@ -837,6 +954,32 @@ mod tests {
             json!({ "action": "click", "elementRef": "el-1", "value": CANARY }),
             json!({ "action": "fill", "elementRef": "el-1", "value": CANARY, "url": "http://127.0.0.1:3000" }),
             json!({ "action": "press", "key": "Enter", "selector": "#ok" }),
+            json!({ "action": "press", "key": "Enter", "value": CANARY }),
+            json!({ "action": "press", "key": "Enter", "tabRef": CANARY }),
+            json!({ "action": "press", "key": "Enter", "url": format!("https://{CANARY}.example.com") }),
+            // press's own values:
+            json!({ "action": "press", "key": null }),
+            json!({ "action": "press", "key": "" }),
+            json!({ "action": "press", "key": "  " }),
+            json!({ "action": "press", "key": "\t" }),
+            json!({ "action": "press", "key": format!("{CANARY}\n") }),
+            json!({ "action": "press", "key": format!("{CANARY}\u{7}") }),
+            json!({ "action": "press", "key": "Enter+Tab", "elementRef": "el-1" }),
+            json!({ "action": "press", "key": "Space+Escape" }),
+            json!({ "action": "press", "key": "Shift+Enter+Tab" }),
+            json!({ "action": "press", "key": "Shift+" }),
+            json!({ "action": "press", "key": "+Enter" }),
+            json!({ "action": "press", "key": "Shift+Shift+Enter" }),
+            json!({ "action": "press", "key": "Enter Tab" }),
+            json!({ "action": "press", "key": format!("{CANARY}+Enter") }),
+            json!({ "action": "press", "key": format!("Shift+{CANARY}+Tab") }),
+            json!({ "action": "press", "key": format!("Enter {CANARY}") }),
+            json!({ "action": "press", "key": format!("{CANARY}{}", "k".repeat(64)) }),
+            json!({ "action": "press", "key": "Enter", "elementRef": null }),
+            json!({ "action": "press", "key": "Enter", "elementRef": "" }),
+            json!({ "action": "press", "key": "Enter", "elementRef": [CANARY] }),
+            json!({ "action": "press", "key": "Enter", "elementRef": format!("bad {CANARY}") }),
+            json!({ "action": "press", "key": "Enter", "elementRef": format!("{CANARY}{}", "e".repeat(128)) }),
             json!({ "action": "wait", "elementRef": "el-1" }),
             json!({ "action": "selectTab", "tabRef": "tab-1", "url": "http://127.0.0.1:3000" }),
             json!({ "action": "closeTab", "tabRef": "tab-1", "key": "Escape" }),

@@ -1,17 +1,38 @@
-// ConsensFlow 4 host-private Playwright library adapter (`BCU-08`, `m-4556`).
+// ConsensFlow 4 host-private Playwright library adapter (`BCU-08`, `m-4556`, `T-1807`, `m-5798`).
 //
 // Strictly line-delimited JSON-RPC over private stdin/stdout pipes:
 // - Zero TCP debug ports or exposed CDP endpoints for automation sessions.
 // - Zero dependency on personal Chrome profiles or Playwright browser extensions.
 // - Chromium sandbox enforced ON by default (`chromiumSandbox: true`) unless explicit opt-in.
+// - Uses public, documented `playwright-core` 1.66.0 APIs for element discovery, targeting, and
+//   actions (`page.ariaSnapshotJSON({ mode: "ai" })`, `page.getByRef(ref)`, native `.click()`,
+//   `.focus()`, `.fill()`, and `page.keyboard.*`) — zero hand-rolled DOM selector engine and
+//   zero direct `.value` setters or synthetic `input`/`change` events.
+// - Minimal, explicitly scoped read-only supplements cover ONLY the four facts omitted by
+//   `ariaSnapshotJSON`:
+//     1. HTML sensitive-field / readOnly / input-type / non-editable target attributes for
+//        authenticated redaction, target identity binding, and pre-focus constrained input syntax
+//        validation (never reading editable `.value` and never falling back to ancestor
+//        `innerText`/`textContent`).
+//     2. Owning `<form>` live object identity (`WeakMap`), resolved `action`/`formaction`
+//        (including empty default actions following `pushState`), and implicit default submitter
+//        identity (including `<input type="image">`).
+//     3. Prototype-free closed shadow-root detection via Playwright's public Chromium CDP session
+//        (`context.newCDPSession(page)` + `DOM.describeNode`), catching both JS `attachShadow` and
+//        declarative `<template shadowrootmode="closed">` with zero page prototype mutation.
+//     4. Read-only `elementFromPoint` occlusion wait before hover/click and temporary non-mutating
+//        event-capture guard during native `locator.fill()` to cancel focus-stealing `beforeinput`
+//        and `selectionchange` handlers before text can reach a foreign input.
 // - Authenticated (`controlledPersistent`) mode emits ONLY strict structured metadata
 //   (`origin+pathname`, redacted safe title, structural element catalog with short strictly
-//   sanitized non-sensitive control labels — NEVER body text, form input values, password/OTP
-//   fields, tokens/secrets, query strings, fragments, console errors, or raw vendor errors).
+//   sanitized non-sensitive control labels — NEVER body text, container text, form input values,
+//   password/OTP fields, tokens/secrets, query strings, fragments, console errors, or raw vendor
+//   errors).
 // - Layer 3 diagnostics invoke real local `lighthouse` when installed (returning `unavailable`
 //   instead of synthetic scores when absent) and real `largest-contentful-paint` entries only.
 // - Exits cleanly on stdin EOF (parent-death containment) or SIGTERM/SIGINT/SIGHUP.
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -21,7 +42,12 @@ import { pathToFileURL } from "node:url";
 const MAX_ITEMS = 16;
 const MAX_ITEM_CHARS = 240;
 const MAX_OBSERVATION_CHARS = 14000;
+const MAX_OBSERVATION_CONTROLS = 60;
 const MAX_AUTH_LABEL_CHARS = 64;
+const MAX_AUTH_RAW_LABEL_CHARS = 2048;
+const MAX_PRESS_KEY_BYTES = 64;
+const MAX_ELEMENT_REF_BYTES = 128;
+
 const AUTH_SENSITIVE_FIELD_RE =
   /(password|passwd|passphrase|passcode|pwd|(?<![a-z0-9])(?:pass|sid|sig)(?![a-z0-9])|signature|otp|totp|token|access[-_\s]?token|refresh[-_\s]?token|id[-_\s]?token|secret|client[-_\s]?secret|code|pin|cvv|cvc|ssn|one-time-code|cc-number|cc-csc|mfa|2fa|verify|auth|api[-_\s]?key|apikey|bearer|credential|private[-_\s]?key|access[-_\s]?key|session[-_\s]?id|sessionid|recovery[-_\s]?key|seed[-_\s]?phrase|mnemonic)/i;
 const AUTH_TOKEN_PREFIX_RE =
@@ -64,6 +90,117 @@ const SENSITIVE_QUERY_KEYS = new Set([
   "signature",
 ]);
 
+const INTERACTIVE_ARIA_ROLES = new Set([
+  "button",
+  "link",
+  "textbox",
+  "searchbox",
+  "combobox",
+  "spinbutton",
+  "checkbox",
+  "radio",
+  "switch",
+  "tab",
+  "menuitem",
+  "menuitemcheckbox",
+  "menuitemradio",
+  "slider",
+  "option",
+  "treeitem",
+]);
+const EDITABLE_ARIA_ROLES = new Set(["textbox", "searchbox", "combobox", "spinbutton"]);
+const ACTION_ARIA_ROLES = new Set([
+  "button",
+  "menuitem",
+  "menuitemcheckbox",
+  "menuitemradio",
+  "tab",
+  "checkbox",
+  "radio",
+  "switch",
+  "slider",
+  "option",
+  "treeitem",
+]);
+const LIVE_ARIA_ROLES = new Set(["status", "alert", "log", "timer", "marquee", "progressbar"]);
+const SEMANTIC_CONTAINER_ROLES = new Set([
+  "row",
+  "listitem",
+  "form",
+  "group",
+  "radiogroup",
+  "dialog",
+  "alertdialog",
+  "region",
+  "tabpanel",
+  "article",
+]);
+const NESTED_BOUNDARY_ROLES = new Set(["row", "listitem", "dialog", "alertdialog", "form", "table", "grid", "treegrid"]);
+
+const CANONICAL_MODIFIERS = new Map([
+  ["shift", "Shift"],
+  ["control", "Control"],
+  ["alt", "Alt"],
+  ["meta", "Meta"],
+  ["controlormeta", "ControlOrMeta"],
+]);
+const ACTIVATING_BASE_KEYS = new Set(["enter", "numpadenter", "return", "space", "spacebar"]);
+const HTML_NUMBER_RE = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const HTML_DATE_RE = /^(\d{4,})-(\d{2})-(\d{2})$/;
+const HTML_MONTH_RE = /^(\d{4,})-(0[1-9]|1[0-2])$/;
+const HTML_WEEK_RE = /^(\d{4,})-W(0[1-9]|[1-4]\d|5[0-3])$/;
+const HTML_TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d)(?:\.(\d{1,3}))?)?$/;
+const HTML_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+const STALE_REASON_MESSAGES = Object.freeze({
+  stale_ref: "Stale or unknown element reference; run inspect to refresh.",
+  element_detached: "Target element is no longer attached to the document; run inspect to refresh.",
+  document_changed: "Page document changed or reloaded since last observation; run inspect to refresh.",
+  tag_changed: "Target element changed since last observation; run inspect to refresh.",
+  type_changed: "Target input type changed since last observation; run inspect to refresh.",
+  role_changed: "Target element role changed since last observation; run inspect to refresh.",
+  sensitivity_changed: "Target element sensitivity changed since last observation; run inspect to refresh.",
+  label_changed: "Target element label changed since last observation; run inspect to refresh.",
+  identity_changed: "Target element identity changed since last observation; run inspect to refresh.",
+  href_changed: "Target link destination changed since last observation; run inspect to refresh.",
+  form_changed: "Target form destination or default submitter changed since last observation; run inspect to refresh.",
+  container_changed: "Target element moved to a different enclosing record, row, or form; run inspect to refresh.",
+  container_context_changed: "Target element enclosing record or context changed since last observation; run inspect to refresh.",
+  element_hidden: "Target element is no longer visible; run inspect to refresh.",
+  element_inert: "Target element is inert and cannot be interacted with; run inspect to refresh.",
+  element_disabled: "Target element is disabled; run inspect to refresh.",
+  element_not_editable: "Target element is not editable; run inspect to refresh.",
+  element_readonly: "Target element is read-only; run inspect to refresh.",
+  invalid_fill_value: "Target input does not accept the provided value; existing value was not changed.",
+  ambiguous_focus: "Target control uses a closed shadow root whose internal focus cannot be verified; run inspect to refresh.",
+  focus_drifted: "Focused control drifted since last observation; run inspect or pass element_ref.",
+  no_focused_control: "No verified focused control for activating key; run inspect or pass element_ref.",
+  pre_dispatch_failed: "Target element could not be interacted with before dispatch; run inspect to refresh.",
+  verify_failed: "Target element could not be verified on the current page; run inspect to refresh.",
+});
+
+const PRESS_FOCUS_REASON_MESSAGES = Object.freeze({
+  document_changed: "Page document changed or reloaded since last observation; run inspect or pass element_ref.",
+  focus_drifted: "Focused control drifted since last observation; run inspect or pass element_ref.",
+  no_focused_control: "No verified focused control for activating key; run inspect or pass element_ref.",
+  ambiguous_focus: "Focused control uses a closed shadow root whose internal focus cannot be verified; run inspect.",
+  element_detached: "Focused control is no longer attached to the document; run inspect or pass element_ref.",
+  tag_changed: "Focused control changed since last observation; run inspect or pass element_ref.",
+  type_changed: "Focused control input type changed since last observation; run inspect or pass element_ref.",
+  role_changed: "Focused control role changed since last observation; run inspect or pass element_ref.",
+  sensitivity_changed: "Focused control changed since last observation; run inspect or pass element_ref.",
+  label_changed: "Focused control label changed since last observation; run inspect or pass element_ref.",
+  identity_changed: "Focused control identity changed since last observation; run inspect or pass element_ref.",
+  href_changed: "Focused control link destination changed since last observation; run inspect or pass element_ref.",
+  form_changed: "Focused control form destination or default submitter changed since last observation; run inspect or pass element_ref.",
+  container_changed: "Focused control moved to a different enclosing record, row, or form; run inspect or pass element_ref.",
+  container_context_changed: "Focused control enclosing record or context changed since last observation; run inspect or pass element_ref.",
+  element_hidden: "Focused control is no longer visible; run inspect or pass element_ref.",
+  element_inert: "Focused control is inert; run inspect or pass element_ref.",
+  element_disabled: "Focused control is disabled; run inspect or pass element_ref.",
+  verify_failed: "Focused control could not be verified on the current page; run inspect or pass element_ref.",
+});
+
 let shuttingDown = false;
 let mode = "disposable";
 let playwrightMod = null;
@@ -75,9 +212,11 @@ let context = null;
 let tabCounter = 0;
 let activeTabRef = null;
 let generation = 0;
+const liveObjIdSymbolKey = `cf4_obj_id_${crypto.randomBytes(16).toString("hex")}`;
+const fillGuardSymbolKey = `cf4_fill_guard_${crypto.randomBytes(16).toString("hex")}`;
 const tabs = new Map(); // tabRef -> Page
-const tabState = new Map(); // tabRef -> { consoleErrors, failedRequests, domChanges, structuralChangeCount, lastMainStatus, lastNavUrl }
-let elementRefs = new Map(); // elementRef -> { generation, tabRef, selector, sensitive }
+const tabState = new Map(); // tabRef -> { consoleErrors, failedRequests, domChanges, structuralChangeCount, lastMainStatus, lastNavUrl, docLoadSeq, lastClearedByReload, cdpSession }
+let activeObservation = null;
 
 // Prevent EPIPE on stdout from leaving orphaned browser children on sudden host kill.
 process.stdout.on("error", () => {
@@ -92,6 +231,10 @@ function writeResponse(payload) {
   } catch {
     void shutdownAndExit(0);
   }
+}
+
+function sha256(text) {
+  return crypto.createHash("sha256").update(String(text ?? "")).digest("hex");
 }
 
 function clip(str, max = MAX_ITEM_CHARS) {
@@ -136,7 +279,6 @@ function decodePathSegment(seg) {
 
 function isSensitivePathToken(decoded) {
   if (!decoded) return false;
-  // Non-ASCII or ASCII control characters in an authenticated URL segment -> redact.
   if (/[^\x20-\x7e]/.test(decoded)) return true;
   if (/\d{4,}/.test(decoded)) return true;
   if (decoded.length >= 16 && /^[0-9a-fA-F]+$/.test(decoded)) return true;
@@ -169,7 +311,6 @@ function scrubAuthenticatedPathname(pathname) {
     }
     if (SENSITIVE_PATH_MARKERS.has(decoded.toLowerCase())) {
       out.push(decoded);
-      // Preserve/set redactNext across chained markers (e.g. `/auth/callback/<secret>`).
       redactNext = true;
       continue;
     }
@@ -178,22 +319,11 @@ function scrubAuthenticatedPathname(pathname) {
       redactNext = false;
       continue;
     }
-    if (isSensitivePathToken(decoded)) {
-      out.push("[redacted]");
-    } else {
-      out.push(seg);
-    }
+    out.push(isSensitivePathToken(decoded) ? "[redacted]" : seg);
   }
   return out.join("/") || "/";
 }
 
-/**
- * Strips any URL strictly to `origin + pathname` (dropping username, password, query, fragment).
- * When `scrubAuthSegments` is true (authenticated mode), also redacts OTPs/4+ digit runs, long
- * opaque/hex/base64 tokens, and path segments following sensitive markers (`otp`, `code`, `token`,
- * `auth`, `verify`, `callback`, `session`, `magic`, `reset`).
- * Returns "" for non-http(s) URLs except "about:blank".
- */
 function strictOriginPath(raw, scrubAuthSegments = false) {
   if (!raw || typeof raw !== "string") return "";
   if (raw === "about:blank") return "about:blank";
@@ -224,10 +354,6 @@ function safeAuthenticatedErrorMessage(method, code) {
   return "authenticated browser session failed";
 }
 
-/**
- * Strips URL query/fragment/tokens and 4+ digit sequences (OTPs/PINs) from short authenticated
- * metadata such as page titles.
- */
 function sanitizeAuthenticatedTitle(raw) {
   let s = sanitizeText(raw, 120);
   s = s.replace(/https?:\/\/\S+/gi, (m) => strictAuthOriginPath(m) || "[redacted-url]");
@@ -324,29 +450,32 @@ function looksLikeOpaqueSecretWord(word) {
 }
 
 /**
- * Strictly sanitizes a candidate interactive control label for `controlledPersistent` mode:
- * - Marks sensitive-looking labels as `sensitive: true` with an empty label (`""`).
- * - Rejects token-like (`Bearer ...`, `sk-...`, `ghp_...`, JWTs, long hex/base64 secrets),
- *   secret-like `key=value`, email addresses, URLs/query strings (`?key=val`), and standalone
- *   4+ digit OTP/PIN sequences.
- * - Collapses whitespace and caps length to `MAX_AUTH_LABEL_CHARS` (64).
+ * Strictly sanitizes a candidate interactive control label for `controlledPersistent` mode BEFORE
+ * clipping to `MAX_AUTH_LABEL_CHARS` (64), so emails/OTPs/tokens straddling char 64 can never be
+ * truncated into bypassing redaction.
  */
 function sanitizeAuthenticatedControlLabel(raw) {
   if (typeof raw !== "string") return { label: "", sensitive: false };
+  if (raw.length > MAX_AUTH_RAW_LABEL_CHARS) return { label: "", sensitive: true };
   const collapsed = raw
     .replace(/[\x00-\x1f\x7f]+/g, " ")
     .replace(/["`]+/g, "'")
     .replace(/\s+/g, " ")
     .trim();
   if (!collapsed) return { label: "", sensitive: false };
+  if (collapsed.length > MAX_AUTH_RAW_LABEL_CHARS) return { label: "", sensitive: true };
 
   const tightened = collapsed.replace(/\s*([-_./+:=@?#])\s*/g, "$1");
   const suffixVariants = [];
   for (const base of [collapsed, tightened]) {
     const words = base.split(" ");
     for (let i = 0; i < words.length; i += 1) {
-      const joinedSuffix = words.slice(i).join("");
-      if (joinedSuffix) suffixVariants.push(joinedSuffix);
+      const joinedWindow = words.slice(i, i + 24).join("");
+      if (joinedWindow) suffixVariants.push(joinedWindow);
+    }
+    if (words.length > 24) {
+      const joinedAll = words.join("");
+      if (joinedAll) suffixVariants.push(joinedAll);
     }
   }
 
@@ -395,13 +524,166 @@ function sanitizeAuthenticatedControlLabel(raw) {
   return { label: clip(cleaned, MAX_AUTH_LABEL_CHARS), sensitive: false };
 }
 
+/**
+ * Parses and strictly validates a Playwright keyboard `press` key or chord.
+ * Mirrors `cf4::browser_cmd::key_of` and `cf-host::browser::validate_press_key_chord`:
+ * only `Shift`, `Control`, `Alt`, `Meta`, and `ControlOrMeta` may precede `+` (each once).
+ */
+function parseKeyChord(rawKey) {
+  if (typeof rawKey !== "string" || rawKey.length === 0) {
+    return { ok: false, error: "press key must not be empty" };
+  }
+  if (Buffer.byteLength(rawKey, "utf8") > MAX_PRESS_KEY_BYTES) {
+    return { ok: false, error: `press key exceeds maximum length of ${MAX_PRESS_KEY_BYTES} bytes` };
+  }
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(rawKey)) {
+    return { ok: false, error: "press key must not contain control characters" };
+  }
+  if (rawKey === " " || rawKey === "+") {
+    return { ok: true, modifiers: [], baseKey: rawKey, canonical: rawKey, activating: rawKey === " " };
+  }
+  if (!rawKey.includes("+")) {
+    if (rawKey.trim().length === 0) {
+      return { ok: false, error: "press key must not be blank" };
+    }
+    if (/\s/.test(rawKey)) {
+      return { ok: false, error: "press key must not contain spaces" };
+    }
+    const activating = ACTIVATING_BASE_KEYS.has(rawKey.toLowerCase());
+    return { ok: true, modifiers: [], baseKey: rawKey, canonical: rawKey, activating };
+  }
+
+  let prefix;
+  let baseKey;
+  if (rawKey.endsWith("++")) {
+    prefix = rawKey.slice(0, -2);
+    baseKey = "+";
+  } else if (rawKey.endsWith("+")) {
+    return { ok: false, error: "press key chord must include a base key after modifier prefixes" };
+  } else {
+    const idx = rawKey.lastIndexOf("+");
+    prefix = rawKey.slice(0, idx);
+    baseKey = rawKey.slice(idx + 1);
+  }
+
+  if (!prefix || (baseKey !== " " && baseKey !== "+" && (!baseKey || /\s/.test(baseKey) || baseKey.includes("+")))) {
+    return {
+      ok: false,
+      error: "press key chord must use modifier prefixes (Shift, Control, Alt, Meta, ControlOrMeta) and one valid base key",
+    };
+  }
+
+  const modifiers = [];
+  for (const seg of prefix.split("+")) {
+    if (!seg || /\s/.test(seg)) {
+      return {
+        ok: false,
+        error: "press key chord must use modifier prefixes (Shift, Control, Alt, Meta, ControlOrMeta) and one valid base key",
+      };
+    }
+    const canonicalMod = CANONICAL_MODIFIERS.get(seg.toLowerCase());
+    if (!canonicalMod) {
+      return {
+        ok: false,
+        error: "press key chord prefixes must be modifiers (Shift, Control, Alt, Meta, ControlOrMeta)",
+      };
+    }
+    if (modifiers.includes(canonicalMod)) {
+      return { ok: false, error: "press key chord must not contain duplicate modifiers" };
+    }
+    modifiers.push(canonicalMod);
+  }
+
+  const baseAsMod = CANONICAL_MODIFIERS.get(baseKey.toLowerCase());
+  if (baseAsMod && modifiers.includes(baseAsMod)) {
+    return { ok: false, error: "press key chord must not contain duplicate modifiers" };
+  }
+
+  const activating = baseKey === " " || ACTIVATING_BASE_KEYS.has(baseKey.toLowerCase());
+  const canonical = [...modifiers, baseKey].join("+");
+  return { ok: true, modifiers, baseKey, canonical, activating };
+}
+
+function validateElementRefParam(rawElRef) {
+  if (rawElRef === null || rawElRef === undefined) return null;
+  if (typeof rawElRef !== "string" || rawElRef.length === 0) {
+    return "press element_ref must not be empty";
+  }
+  if (Buffer.byteLength(rawElRef, "utf8") > MAX_ELEMENT_REF_BYTES) {
+    return `press element_ref exceeds maximum length of ${MAX_ELEMENT_REF_BYTES} bytes`;
+  }
+  if (/[\s\u0000-\u001f\u007f-\u009f]/.test(rawElRef)) {
+    return "press element_ref must not contain spaces or control characters";
+  }
+  return null;
+}
+
+function isLeapYear(year) {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+function isValidHtmlDate(s) {
+  const m = HTML_DATE_RE.exec(s);
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (!Number.isFinite(year) || year < 1 || month < 1 || month > 12 || day < 1) return false;
+  const maxDays = [31, isLeapYear(year) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  return day <= maxDays;
+}
+
+function isoWeeksInYear(year) {
+  const jan1Day = new Date(Date.UTC(year, 0, 1)).getUTCDay(); // 0=Sun, 4=Thu
+  return jan1Day === 4 || (jan1Day === 3 && isLeapYear(year)) ? 53 : 52;
+}
+
+/**
+ * Validates HTML5 constrained `<input>` syntax BEFORE calling `focus()` or `loc.fill()` so invalid
+ * values leave existing data untouched with zero events (`m-5792`, `m-5820`).
+ */
+function isValidHtmlConstrainedInputValue(inputType, raw) {
+  const s = String(raw ?? "");
+  if (inputType === "number") {
+    if (s === "") return true;
+    return HTML_NUMBER_RE.test(s) && Number.isFinite(Number(s));
+  }
+  if (inputType === "range") {
+    return s !== "" && HTML_NUMBER_RE.test(s) && Number.isFinite(Number(s));
+  }
+  if (inputType === "date") {
+    return s === "" || isValidHtmlDate(s);
+  }
+  if (inputType === "month") {
+    if (s === "") return true;
+    const m = HTML_MONTH_RE.exec(s);
+    return Boolean(m && Number(m[1]) >= 1);
+  }
+  if (inputType === "week") {
+    if (s === "") return true;
+    const m = HTML_WEEK_RE.exec(s);
+    if (!m) return false;
+    const year = Number(m[1]);
+    const week = Number(m[2]);
+    return year >= 1 && week >= 1 && week <= isoWeeksInYear(year);
+  }
+  if (inputType === "time") {
+    return s === "" || HTML_TIME_RE.test(s);
+  }
+  if (inputType === "datetime-local") {
+    if (s === "") return true;
+    const sepIdx = s.indexOf("T") >= 0 ? s.indexOf("T") : s.indexOf(" ");
+    if (sepIdx < 0) return false;
+    return isValidHtmlDate(s.slice(0, sepIdx)) && HTML_TIME_RE.test(s.slice(sepIdx + 1));
+  }
+  if (inputType === "color") {
+    return HTML_COLOR_RE.test(s);
+  }
+  return true;
+}
+
 function launchChromiumOptions(extra = {}, launchMode = mode) {
   const isDisposable = launchMode === "disposable";
-  // Disposable (`Verify` & temporary `Isolated`, zero persistent credentials) allows and passes
-  // `--use-mock-keychain` so headless/ephemeral checks never trigger OS keychain dialogs while
-  // keeping Chromium sandbox ON and `--password-store=basic` stripped.
-  // `controlledPersistent` ALWAYS strips `--use-mock-keychain`, `--password-store=basic`, and
-  // `--no-sandbox` (unless explicit opt-in) so real OS credential storage is honored honestly.
   const ignoreDefaultArgs = isDisposable
     ? ["--password-store=basic"]
     : ["--use-mock-keychain", "--password-store=basic"];
@@ -454,7 +736,6 @@ async function resolveLocalLighthouse(explicitPath) {
     candidates.push(path.resolve(explicitPath));
   }
   if (playwrightModulePath) {
-    // Walk up from `<runtime>/node_modules/playwright-core/index.mjs` to `<runtime>/node_modules`.
     const nmDir = path.resolve(path.dirname(playwrightModulePath), "..");
     for (const rel of ["lighthouse/core/index.js", "lighthouse/core/index.cjs", "lighthouse/index.js"]) {
       const p = path.join(nmDir, rel);
@@ -496,6 +777,10 @@ function allocateLoopbackPort() {
   });
 }
 
+function clearActiveObservation() {
+  activeObservation = null;
+}
+
 function attachPageListeners(tabRef, page) {
   const st = {
     consoleErrors: [],
@@ -504,11 +789,20 @@ function attachPageListeners(tabRef, page) {
     structuralChangeCount: 0,
     lastMainStatus: null,
     lastNavUrl: "",
+    docLoadSeq: 0,
+    lastClearedByReload: false,
+    cdpSession: null,
   };
   tabState.set(tabRef, st);
 
+  page.on("domcontentloaded", () => {
+    st.docLoadSeq += 1;
+    if (activeObservation && activeObservation.tabRef === tabRef) {
+      st.lastClearedByReload = true;
+      activeObservation = null;
+    }
+  });
   page.on("console", (msg) => {
-    // Never capture console text in authenticated mode (`eval-bcu-04b` §4).
     if (mode === "controlledPersistent") return;
     if (msg.type() === "error") {
       pushBounded(st.consoleErrors, sanitizeText(msg.text()));
@@ -542,6 +836,14 @@ function attachPageListeners(tabRef, page) {
     }
   });
   page.on("close", () => {
+    if (activeObservation && activeObservation.tabRef === tabRef) {
+      activeObservation = null;
+    }
+    if (st.cdpSession) {
+      const cdp = st.cdpSession;
+      st.cdpSession = null;
+      cdp.detach?.().catch(() => {});
+    }
     tabs.delete(tabRef);
     tabState.delete(tabRef);
     if (activeTabRef === tabRef) {
@@ -606,10 +908,1162 @@ async function detectAuthExpiry(page, st, requestedUrl) {
   return false;
 }
 
-async function buildObservation(tabRef, page) {
+// =============================================================================
+// Public Playwright `ariaSnapshotJSON({ mode: "ai" })` indexing & context logic
+// =============================================================================
+
+function ariaNodeHasContent(node) {
+  if (!node || typeof node !== "object") return false;
+  if (INTERACTIVE_ARIA_ROLES.has(node.role)) return true;
+  if (node.name && String(node.name).trim()) return true;
+  if (!EDITABLE_ARIA_ROLES.has(node.role) && !LIVE_ARIA_ROLES.has(node.role) && typeof node.text === "string" && node.text.trim()) {
+    return true;
+  }
+  if (Array.isArray(node.children)) {
+    for (const ch of node.children) {
+      if (typeof ch === "string" && ch.trim()) return true;
+      if (typeof ch === "object" && ariaNodeHasContent(ch)) return true;
+    }
+  }
+  return false;
+}
+
+function isRepeatedGenericItem(node, parent) {
+  if (!node || node.role !== "generic" || !parent || !Array.isArray(parent.children)) {
+    return false;
+  }
+  for (const sib of parent.children) {
+    if (sib && sib !== node && typeof sib === "object" && sib.role === "generic" && ariaNodeHasContent(sib)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Collects child accessible names/roles inside an interactive control (e.g. `<button><img alt="Save">`)
+ * purely from the public `ariaSnapshotJSON` node, skipping editable controls and live regions.
+ */
+function collectControlDescendantSig(node) {
+  if (!node || typeof node !== "object" || EDITABLE_ARIA_ROLES.has(node.role)) {
+    return { digest: sha256(""), fallbackLabel: "" };
+  }
+  const parts = [];
+  const labelPieces = [];
+  const walk = (n) => {
+    if (!n) return;
+    if (typeof n === "string") {
+      const t = n.replace(/\s+/g, " ").trim();
+      if (t) {
+        parts.push(`t:${t}`);
+        if (labelPieces.length < 4) labelPieces.push(t);
+      }
+      return;
+    }
+    if (typeof n !== "object") return;
+    if (EDITABLE_ARIA_ROLES.has(n.role) || LIVE_ARIA_ROLES.has(n.role)) return;
+    parts.push(`r:${n.role || ""}|n:${n.name || ""}|u:${n.url || ""}`);
+    if (typeof n.text === "string") {
+      const nt = n.text.replace(/\s+/g, " ").trim();
+      if (nt) {
+        parts.push(`t:${nt}`);
+        if (labelPieces.length < 4) labelPieces.push(nt);
+      }
+    }
+    if (n.name && labelPieces.length < 4) {
+      const nm = String(n.name).replace(/\s+/g, " ").trim();
+      if (nm) labelPieces.push(nm);
+    }
+    if (Array.isArray(n.children)) {
+      for (const ch of n.children) walk(ch);
+    }
+  };
+  if (Array.isArray(node.children)) {
+    for (const ch of node.children) walk(ch);
+  }
+  return {
+    digest: sha256(parts.join("\u001f")),
+    fallbackLabel: labelPieces.join(" ").replace(/\s+/g, " ").trim(),
+  };
+}
+
+/**
+ * Extracts static and link context tokens for an enclosing `ariaSnapshotJSON` container, excluding
+ * the target control (`excludeRef`), sibling action controls, live regions, and editable input
+ * values. Captures row/item labels, headings, `<a href>` link text & URLs (linked table rows!),
+ * and `<img alt>` names so enclosing record changes (`"One"` -> `"Two"`, `"Jane"` -> `"Joe"`)
+ * always change `contextDigest`.
+ */
+function extractAriaContainerContext(containerNode, excludeRef) {
+  const sigTokens = [];
+  const displayParts = [];
+  const pushTextToken = (text) => {
+    const t = String(text || "").replace(/\s+/g, " ").trim();
+    if (!t) return;
+    if (sigTokens.length > 0 && sigTokens[sigTokens.length - 1].startsWith("s:")) {
+      sigTokens[sigTokens.length - 1] += " " + t;
+    } else {
+      sigTokens.push(`s:${t}`);
+    }
+    if (displayParts.length < 4) displayParts.push(t);
+  };
+  if (containerNode.name) {
+    const clean = String(containerNode.name).replace(/\s+/g, " ").trim();
+    if (clean) {
+      sigTokens.push(`name:${clean}`);
+      displayParts.push(clean);
+    }
+  }
+  const walk = (node, depth) => {
+    if (!node || depth > 10 || sigTokens.length >= 64) return;
+    if (typeof node === "string") {
+      pushTextToken(node);
+      return;
+    }
+    if (typeof node !== "object") return;
+    if (excludeRef && node.ref === excludeRef) return;
+    const r = node.role || "";
+    if (EDITABLE_ARIA_ROLES.has(r) || LIVE_ARIA_ROLES.has(r) || ACTION_ARIA_ROLES.has(r)) {
+      return;
+    }
+    if (depth > 0 && NESTED_BOUNDARY_ROLES.has(r)) {
+      return;
+    }
+    if (r === "link") {
+      const ln = String(node.name || "").replace(/\s+/g, " ").trim();
+      const lu = String(node.url || "").trim();
+      if (ln || lu) {
+        sigTokens.push(`link:${ln}|${lu}`);
+        if (ln && displayParts.length < 4) displayParts.push(ln);
+      }
+      return;
+    }
+    if (r === "img") {
+      const alt = String(node.name || "").replace(/\s+/g, " ").trim();
+      if (alt) sigTokens.push(`img:${alt}`);
+      return;
+    }
+    if (r === "heading" && node.name) {
+      const hn = String(node.name).replace(/\s+/g, " ").trim();
+      if (hn) {
+        sigTokens.push(`h:${hn}`);
+        if (displayParts.length < 4) displayParts.push(hn);
+      }
+      return;
+    }
+    if (node.name && r !== "cell" && r !== "gridcell" && r !== "rowheader" && r !== "columnheader") {
+      const nn = String(node.name).replace(/\s+/g, " ").trim();
+      if (nn) {
+        sigTokens.push(`n:${r}:${nn}`);
+        if (displayParts.length < 4) displayParts.push(nn);
+      }
+    }
+    if (typeof node.text === "string" && node.text.trim()) {
+      pushTextToken(node.text);
+    }
+    if (Array.isArray(node.children)) {
+      for (const ch of node.children) walk(ch, depth + 1);
+    }
+  };
+  if (Array.isArray(containerNode.children)) {
+    for (const ch of containerNode.children) walk(ch, 0);
+  }
+  const hasContext = sigTokens.length > 0;
+  return {
+    hasContext,
+    contextDigest: sha256(sigTokens.join("\u001f")),
+    displayLabel: displayParts.join(" ").replace(/\s+/g, " ").trim().slice(0, 64),
+  };
+}
+
+function buildAncestorRecords(ancestors, targetRef) {
+  const records = [];
+  let hasNamedOrRepeatedItem = false;
+
+  // Walk nearest ancestor first (up to 4 enclosing records).
+  for (let i = ancestors.length - 1; i >= 0 && records.length < 4; i -= 1) {
+    const { node, parent } = ancestors[i];
+    if (!node || typeof node !== "object") continue;
+    const r = node.role || "";
+    if (SEMANTIC_CONTAINER_ROLES.has(r)) {
+      const ctx = extractAriaContainerContext(node, targetRef);
+      records.push({
+        ref: node.ref || null,
+        role: r,
+        kind: r === "listitem" ? "item" : r === "radiogroup" ? "group" : r === "alertdialog" ? "dialog" : r,
+        nameDigest: sha256(node.name || ""),
+        contextDigest: ctx.contextDigest,
+        displayLabel: ctx.displayLabel,
+        displayable: true,
+      });
+      hasNamedOrRepeatedItem = true;
+    } else if (isRepeatedGenericItem(node, parent)) {
+      const ctx = extractAriaContainerContext(node, targetRef);
+      records.push({
+        ref: node.ref || null,
+        role: "generic",
+        kind: "item",
+        nameDigest: sha256(node.name || ""),
+        contextDigest: ctx.contextDigest,
+        displayLabel: ctx.displayLabel,
+        displayable: Boolean(ctx.displayLabel),
+      });
+      hasNamedOrRepeatedItem = true;
+    }
+  }
+
+  // Fallback for a single enclosing `generic` record wrapper (e.g. `<div class="record">One <button>Save</button></div>`)
+  // when no semantic container or repeated peer `generic` item matched yet.
+  if (!hasNamedOrRepeatedItem) {
+    for (let i = ancestors.length - 1; i >= 0; i -= 1) {
+      const { node } = ancestors[i];
+      if (!node || node.role !== "generic") continue;
+      const ctx = extractAriaContainerContext(node, targetRef);
+      if (ctx.hasContext) {
+        records.push({
+          ref: node.ref || null,
+          role: "generic",
+          kind: "record",
+          nameDigest: sha256(node.name || ""),
+          contextDigest: ctx.contextDigest,
+          displayLabel: ctx.displayLabel,
+          displayable: false,
+        });
+        break;
+      }
+    }
+  }
+  return records;
+}
+
+/**
+ * Indexes a `page.ariaSnapshotJSON({ mode: "ai" })` tree in pure JS.
+ * Returns `{ byRef: Map<pwRef, IndexedNode>, ordered: IndexedNode[], activeNodes: IndexedNode[] }`.
+ */
+function indexAriaTree(rawTree) {
+  const roots = Array.isArray(rawTree) ? rawTree : rawTree && typeof rawTree === "object" ? [rawTree] : [];
+  const byRef = new Map();
+  const ordered = [];
+  const activeNodes = [];
+
+  const visit = (node, parent, ancestors) => {
+    if (!node || typeof node !== "object") return;
+    const role = String(node.role || "");
+    const ref = typeof node.ref === "string" && node.ref ? node.ref : null;
+    const isInteractive = Boolean(ref && INTERACTIVE_ARIA_ROLES.has(role));
+
+    if (isInteractive) {
+      const descSig = collectControlDescendantSig(node);
+      const record = {
+        pwRef: ref,
+        role,
+        name: String(node.name || ""),
+        fallbackLabel: descSig.fallbackLabel,
+        nameDigest: sha256(node.name || ""),
+        childNameDigest: descSig.digest,
+        url: String(node.url || ""),
+        urlDigest: sha256(node.url || ""),
+        disabled: Boolean(node.disabled),
+        active: Boolean(node.active),
+        editableRole: EDITABLE_ARIA_ROLES.has(role),
+        // `node.text` carries input values in Playwright ARIA snapshots: NEVER used in authenticated mode!
+        text: typeof node.text === "string" ? node.text : "",
+        ancestors: buildAncestorRecords(ancestors, ref),
+      };
+      byRef.set(ref, record);
+      ordered.push(record);
+      if (record.active) activeNodes.push(record);
+    }
+
+    if (Array.isArray(node.children)) {
+      const nextAncestors = [...ancestors, { node, parent }];
+      for (const ch of node.children) {
+        if (ch && typeof ch === "object") {
+          visit(ch, node, nextAncestors);
+        }
+      }
+    }
+  };
+
+  for (const r of roots) {
+    visit(r, null, []);
+  }
+  return { byRef, ordered, activeNodes };
+}
+
+// =============================================================================
+// Minimal, read-only HTML supplement (ONLY facts absent from ariaSnapshotJSON)
+// =============================================================================
+
+/**
+ * Runs via `page.getByRef(pwRef).evaluate(readMinimalControlMeta, arg)` on a single Playwright-resolved
+ * element. Reads ONLY HTML facts omitted by `ariaSnapshotJSON({ mode: "ai" })`:
+ *   1. `tag`, `rawType`, `inputType`, `readOnly`, `editable`, `disabled`, `inert`
+ *   2. Sensitive-field attributes & unclipped safe label candidate (never reading editable `.value`)
+ *   3. Owning `<form>` full resolved `action` (incl. query/fragment) + implicit default submitter
+ *   4. Optional read-only `elementFromPoint` occlusion check (including ancestor frames when `arg.checkOcclusion` is true).
+ */
+function readMinimalControlMeta(el, arg) {
+  if (!el || el.nodeType !== 1 || !el.isConnected) {
+    return { connected: false };
+  }
+  const SENSITIVE_RE =
+    /(password|passwd|passphrase|passcode|pwd|(?<![a-z0-9])(?:pass|sid|sig)(?![a-z0-9])|signature|otp|totp|token|access[-_\s]?token|refresh[-_\s]?token|id[-_\s]?token|secret|client[-_\s]?secret|code|pin|cvv|cvc|ssn|one-time-code|cc-number|cc-csc|mfa|2fa|verify|auth|api[-_\s]?key|apikey|bearer|credential|private[-_\s]?key|access[-_\s]?key|session[-_\s]?id|sessionid|recovery[-_\s]?key|seed[-_\s]?phrase|mnemonic)/i;
+  const EDITABLE_TAGS = new Set(["input", "textarea", "select"]);
+  const EDITABLE_ROLES = new Set(["textbox", "searchbox", "combobox", "spinbutton"]);
+  const NON_FILLABLE_INPUT_TYPES = new Set(["button", "submit", "reset", "checkbox", "radio", "file", "image", "hidden"]);
+  const KNOWN_INPUT_TYPES = new Set([
+    "button", "checkbox", "color", "date", "datetime-local", "email", "file", "hidden", "image",
+    "month", "number", "password", "radio", "range", "reset", "search", "submit", "tel", "text",
+    "time", "url", "week",
+  ]);
+  const norm = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
+  const attr = (n, k) => (n && typeof n.getAttribute === "function" ? n.getAttribute(k) : null);
+  const hasA = (n, k) => (n && typeof n.hasAttribute === "function" ? n.hasAttribute(k) : attr(n, k) !== null);
+  const isCe = (n) => {
+    if (!n || n.nodeType !== 1) return false;
+    if (n.isContentEditable === true) return true;
+    const ce = attr(n, "contenteditable");
+    return ce !== null && String(ce).trim().toLowerCase() !== "false";
+  };
+  const isEditableNode = (n) => {
+    if (!n || n.nodeType !== 1) return false;
+    const t = (n.tagName || "").toLowerCase();
+    if (EDITABLE_TAGS.has(t) || isCe(n)) return true;
+    const r = norm(attr(n, "role") || "").toLowerCase();
+    return Boolean(r && r.split(" ").some((tok) => EDITABLE_ROLES.has(tok)));
+  };
+  const insideEditable = (n) => {
+    let cur = n && n.nodeType === 1 ? n : n?.parentElement || null;
+    for (let d = 0; cur && d < 48; d += 1) {
+      if (isEditableNode(cur)) return true;
+      cur = cur.parentElement || (cur.parentNode?.host?.nodeType === 1 ? cur.parentNode.host : null);
+    }
+    return false;
+  };
+  const doc = el.ownerDocument || document;
+  const win = doc.defaultView || (typeof window !== "undefined" ? window : null);
+  const BLOCK_TAGS = new Set([
+    "div", "p", "li", "tr", "td", "th", "section", "article", "header", "footer", "nav", "aside", "main",
+    "h1", "h2", "h3", "h4", "h5", "h6", "dt", "dd", "blockquote", "pre", "figcaption",
+  ]);
+  const safeText = (n) => {
+    if (!n) return "";
+    if (n.nodeType === 3) return n.nodeValue || "";
+    if (n.nodeType !== 1 || isEditableNode(n)) return "";
+    if (n.hidden === true || hasA(n, "hidden") || String(attr(n, "aria-hidden") || "").trim().toLowerCase() === "true") {
+      return "";
+    }
+    const cs = win && typeof win.getComputedStyle === "function" ? win.getComputedStyle(n) : null;
+    if (cs && cs.display === "none") return "";
+    const visHidden = Boolean(cs && (cs.visibility === "hidden" || cs.visibility === "collapse"));
+    const t = (n.tagName || "").toLowerCase();
+    if (t === "option" || t === "script" || t === "style" || t === "template" || t === "noscript") return "";
+    if (t === "img" || t === "area") {
+      return visHidden ? "" : norm(attr(n, "alt") || attr(n, "aria-label") || attr(n, "title") || "");
+    }
+    if (t === "svg") {
+      if (visHidden) return "";
+      const al = norm(attr(n, "aria-label") || "");
+      if (al) return al;
+      const titleEl = typeof n.querySelector === "function" ? n.querySelector("title") : null;
+      return titleEl ? norm(titleEl.textContent || "") : "";
+    }
+    if (t === "br" || t === "hr") return visHidden ? "" : " ";
+    if (n.childNodes && n.childNodes.length > 0) {
+      let out = "";
+      for (const ch of n.childNodes) {
+        if (ch.nodeType === 3 && visHidden) continue;
+        const chTag = ch.nodeType === 1 ? (ch.tagName || "").toLowerCase() : "";
+        const piece = safeText(ch);
+        if (!piece) continue;
+        if (BLOCK_TAGS.has(chTag) && out && !out.endsWith(" ") && !piece.startsWith(" ")) {
+          out += " ";
+        }
+        out += piece;
+        if (BLOCK_TAGS.has(chTag) && !out.endsWith(" ")) {
+          out += " ";
+        }
+      }
+      // Always return the filtered child text even when empty; NEVER fall back to ancestor
+      // `innerText`/`textContent` (prevents leaking `<label><textarea>`, hidden/CSS-hidden spans,
+      // or contenteditable-only children in `controlledPersistent` mode).
+      return out;
+    }
+    if (visHidden) return "";
+    if (n.children && n.children.length > 0) {
+      return norm(attr(n, "aria-label") || "");
+    }
+    return norm(attr(n, "aria-label") || n.innerText || n.textContent || "");
+  };
+  const resolveHref = (raw, fallbackToBase = false) => {
+    const s = norm(raw || "");
+    if (!s && !fallbackToBase) return "";
+    try {
+      const base = doc?.baseURI || win?.location?.href || "http://cf4.local/";
+      return new URL(s, base).href;
+    } catch {
+      return s;
+    }
+  };
+  // HTML Living Standard §4.10.21.3: omitted or empty `action`/`formaction` submits to the current
+  // document URL (ignoring `<base href>`), while non-empty values resolve against `doc.baseURI`.
+  const resolveFormAction = (rawAttr) => {
+    const s = norm(rawAttr || "");
+    if (!s) {
+      return String(win?.location?.href || doc?.URL || doc?.baseURI || "");
+    }
+    return resolveHref(s, true);
+  };
+  // Native `.form` on form-associated elements is authoritative (`null` when `form="missing"`).
+  // Only fall back to `closest("form")` when no native `.form` property exists.
+  const formOwnerOf = (node) => {
+    if (!node) return null;
+    if ("form" in node && node.form !== undefined) return node.form;
+    return typeof node.closest === "function" ? node.closest("form") : null;
+  };
+  const liveObjId = (node) => {
+    if (!node || !arg?.objIdKey) return "0";
+    const sym = Symbol.for(arg.objIdKey);
+    let store = globalThis[sym];
+    if (!store) {
+      store = { map: new WeakMap(), next: 1 };
+      try {
+        Object.defineProperty(globalThis, sym, {
+          value: store,
+          enumerable: false,
+          configurable: true,
+          writable: false,
+        });
+      } catch {
+        return "0";
+      }
+    }
+    let oid = store.map.get(node);
+    if (!oid) {
+      oid = store.next;
+      store.next += 1;
+      store.map.set(node, oid);
+    }
+    return String(oid);
+  };
+
+  const tag = (el.tagName || "").toLowerCase();
+  const rawType = norm(attr(el, "type") || "").toLowerCase();
+  const inputType = tag === "input" ? (KNOWN_INPUT_TYPES.has(rawType) ? rawType : "text") : "";
+  const explicitRole = norm(attr(el, "role") || "").toLowerCase();
+  const name = norm(attr(el, "name") || "");
+  const id = norm(el.id || attr(el, "id") || "");
+  const ariaLabel = norm(attr(el, "aria-label") || "");
+  const title = norm(attr(el, "title") || "");
+  const placeholder = norm(attr(el, "placeholder") || "");
+  const autocomplete = norm(attr(el, "autocomplete") || "");
+
+  // Structural `<label>` / `aria-labelledby` (in element's own tree root, excluding editable subtrees).
+  const elTreeRoot = typeof el.getRootNode === "function" ? el.getRootNode() : doc;
+  const labelParts = [];
+  const labelledBy = norm(attr(el, "aria-labelledby") || "");
+  if (labelledBy && elTreeRoot && typeof elTreeRoot.getElementById === "function") {
+    for (const refId of labelledBy.split(" ")) {
+      const refEl = refId ? elTreeRoot.getElementById(refId) : null;
+      if (refEl && !insideEditable(refEl)) {
+        const t = norm(safeText(refEl));
+        if (t) labelParts.push(t);
+      }
+    }
+  }
+  if (labelParts.length === 0 && el.labels && el.labels.length > 0) {
+    for (const lbl of el.labels) {
+      if (lbl && !insideEditable(lbl)) {
+        const t = norm(safeText(lbl));
+        if (t) labelParts.push(t);
+      }
+    }
+  }
+  if (labelParts.length === 0 && id && elTreeRoot && typeof elTreeRoot.querySelector === "function") {
+    try {
+      const esc = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(id) : id;
+      const lbl = elTreeRoot.querySelector(`label[for="${esc}"]`);
+      if (lbl && !insideEditable(lbl)) {
+        const t = norm(safeText(lbl));
+        if (t) labelParts.push(t);
+      }
+    } catch {}
+  }
+  if (labelParts.length === 0 && typeof el.closest === "function") {
+    const wrap = el.closest("label");
+    if (wrap && !insideEditable(wrap)) {
+      const t = norm(safeText(wrap));
+      if (t) labelParts.push(t);
+    }
+  }
+  const structuralLabel = norm(labelParts.join(" "));
+
+  const isButtonInput = tag === "input" && (inputType === "submit" || inputType === "button" || inputType === "reset" || inputType === "image");
+  const isActionControl = tag === "button" || tag === "a" || tag === "summary" || (!EDITABLE_TAGS.has(tag) && !isCe(el) && !EDITABLE_ROLES.has(explicitRole));
+  const buttonText = isActionControl ? norm(safeText(el)) : "";
+  const inputCaption = isButtonInput ? norm((inputType === "image" ? attr(el, "alt") : attr(el, "value")) || "") : "";
+
+  let authLabelCandidate = "";
+  if (isActionControl) {
+    authLabelCandidate = ariaLabel || structuralLabel || buttonText || title || "";
+  } else if (isButtonInput) {
+    authLabelCandidate = ariaLabel || structuralLabel || inputCaption || title || name || "";
+  } else {
+    // Editable fields: NEVER read `el.value`, `el.innerText`, or `el.textContent`.
+    authLabelCandidate = ariaLabel || structuralLabel || placeholder || name || "";
+  }
+
+  const sensitive =
+    inputType === "password" ||
+    inputType === "hidden" ||
+    SENSITIVE_RE.test(name) ||
+    SENSITIVE_RE.test(id) ||
+    SENSITIVE_RE.test(ariaLabel) ||
+    SENSITIVE_RE.test(title) ||
+    SENSITIVE_RE.test(placeholder) ||
+    SENSITIVE_RE.test(autocomplete) ||
+    SENSITIVE_RE.test(structuralLabel) ||
+    SENSITIVE_RE.test(authLabelCandidate);
+
+  const readOnly = Boolean(el.readOnly === true || hasA(el, "readonly") || String(attr(el, "aria-readonly") || "").trim().toLowerCase() === "true");
+  const disabled = Boolean(el.disabled === true || hasA(el, "disabled") || String(attr(el, "aria-disabled") || "").trim().toLowerCase() === "true");
+  const editable = tag === "textarea" || (tag === "input" && !NON_FILLABLE_INPUT_TYPES.has(inputType)) || isCe(el);
+  let inert = false;
+  for (let c = el, d = 0; c && d < 48; d += 1) {
+    if (c.inert === true || hasA(c, "inert")) {
+      inert = true;
+      break;
+    }
+    c = c.parentElement || (c.parentNode?.host?.nodeType === 1 ? c.parentNode.host : null);
+  }
+
+  // Non-editable target submission/field metadata (NEVER reads editable `.value`).
+  const nonEditableValue = !editable ? (attr(el, "value") ?? "") : "";
+  const resolvedLinkHref = tag === "a" && hasA(el, "href") ? resolveHref(attr(el, "href") || "", true) : "";
+  const targetMetaRaw = [
+    `name:${name}`,
+    `val:${nonEditableValue}`,
+    `href:${resolvedLinkHref}`,
+    `tgt:${norm(attr(el, "target") || "")}`,
+    `ftgt:${norm(attr(el, "formtarget") || "")}`,
+    `fenc:${norm(attr(el, "formenctype") || "").toLowerCase()}`,
+    `fnv:${hasA(el, "formnovalidate") ? "1" : "0"}`,
+  ].join("\u001f");
+
+  // Owning `<form>` live object identity, actual resolved destination (defaulting omitted/empty
+  // action to current document URL even with `<base href>`), and implicit default submitter
+  // (including `<input type="image">` and honoring authoritative `.form === null`).
+  const owningForm = formOwnerOf(el);
+  const formParts = [];
+  if (
+    owningForm ||
+    hasA(el, "formaction") ||
+    hasA(el, "formmethod") ||
+    hasA(el, "formtarget") ||
+    hasA(el, "formenctype") ||
+    hasA(el, "formnovalidate")
+  ) {
+    const resolvedFormAction = hasA(el, "formaction")
+      ? resolveFormAction(attr(el, "formaction"))
+      : owningForm
+        ? resolveFormAction(attr(owningForm, "action"))
+        : "";
+    const resolvedFormMethod = norm(
+      attr(el, "formmethod") || (owningForm ? attr(owningForm, "method") : "") || "get",
+    ).toLowerCase();
+    const resolvedFormTarget = norm(attr(el, "formtarget") || (owningForm ? attr(owningForm, "target") : "") || "");
+    const resolvedFormEnctype = norm(
+      attr(el, "formenctype") || (owningForm ? attr(owningForm, "enctype") : "") || "",
+    ).toLowerCase();
+    const resolvedFormNoValidate = hasA(el, "formnovalidate") || (owningForm && hasA(owningForm, "novalidate")) ? "1" : "0";
+    formParts.push(
+      `f:${owningForm ? "1" : "0"}`,
+      `fobj:${owningForm ? liveObjId(owningForm) : "0"}`,
+      `fid:${owningForm ? norm(owningForm.id || attr(owningForm, "id") || "") : ""}`,
+      `fname:${owningForm ? norm(attr(owningForm, "name") || "") : ""}`,
+      `fa:${resolvedFormAction}`,
+      `fm:${resolvedFormMethod}`,
+      `ft:${resolvedFormTarget}`,
+      `fe:${resolvedFormEnctype}`,
+      `fnv:${resolvedFormNoValidate}`,
+    );
+    if (owningForm) {
+      const formTreeRoot = typeof owningForm.getRootNode === "function" ? owningForm.getRootNode() : doc;
+      let candidates = [];
+      if (owningForm.id && formTreeRoot && typeof formTreeRoot.querySelectorAll === "function") {
+        candidates = Array.from(formTreeRoot.querySelectorAll("button, input"));
+      } else if (typeof owningForm.querySelectorAll === "function") {
+        candidates = Array.from(owningForm.querySelectorAll("button, input"));
+      } else if (owningForm.elements) {
+        candidates = Array.from(owningForm.elements);
+      }
+      let submitter = null;
+      for (const candidate of candidates) {
+        if (!candidate || candidate.nodeType !== 1) continue;
+        if (formOwnerOf(candidate) !== owningForm) continue;
+        const ct = (candidate.tagName || "").toLowerCase();
+        const ctype = norm(attr(candidate, "type") || "").toLowerCase();
+        if (
+          (ct === "button" && ctype !== "button" && ctype !== "reset") ||
+          (ct === "input" && (ctype === "submit" || ctype === "image"))
+        ) {
+          submitter = candidate;
+          break;
+        }
+      }
+      if (submitter) {
+        const st = (submitter.tagName || "").toLowerCase();
+        const stype = norm(attr(submitter, "type") || "").toLowerCase();
+        const sLabel =
+          st === "input"
+            ? norm(attr(submitter, "aria-label") || (stype === "image" ? attr(submitter, "alt") : attr(submitter, "value")) || attr(submitter, "title") || "")
+            : norm(attr(submitter, "aria-label") || safeText(submitter) || attr(submitter, "title") || "");
+        const sAction = hasA(submitter, "formaction")
+          ? resolveFormAction(attr(submitter, "formaction"))
+          : resolveFormAction(attr(owningForm, "action"));
+        const sMethod = norm(attr(submitter, "formmethod") || attr(owningForm, "method") || "get").toLowerCase();
+        const sTarget = norm(attr(submitter, "formtarget") || attr(owningForm, "target") || "");
+        const sEnctype = norm(attr(submitter, "formenctype") || attr(owningForm, "enctype") || "").toLowerCase();
+        const sNoVal = hasA(submitter, "formnovalidate") || hasA(owningForm, "novalidate") ? "1" : "0";
+        const sVal = attr(submitter, "value") ?? "";
+        const sAlt = attr(submitter, "alt") ?? "";
+        formParts.push(
+          `sub:${liveObjId(submitter)}|${st}|${stype}|${norm(attr(submitter, "role") || "").toLowerCase()}|${norm(submitter.id || "")}|${norm(attr(submitter, "name") || "")}|${sVal}|${sAlt}|${submitter.disabled ? "1" : "0"}|${sLabel}|${sAction}|${sMethod}|${sTarget}|${sEnctype}|${sNoVal}`,
+        );
+      } else {
+        formParts.push("sub:none");
+      }
+    }
+  }
+
+  const formSigRaw = formParts.join("\u001f");
+  let hasDomActive = false;
+  let isFocused = false;
+  if (doc && "activeElement" in doc && doc.activeElement !== undefined) {
+    hasDomActive = true;
+    let deepAe = doc.activeElement;
+    for (let d = 0; deepAe && deepAe.shadowRoot && deepAe.shadowRoot.activeElement && d < 8; d += 1) {
+      deepAe = deepAe.shadowRoot.activeElement;
+    }
+    isFocused = Boolean(deepAe === el);
+  }
+  // Optional read-only hit-test check when waiting for an overlay to clear or verifying the exact
+  // pointer coordinate (`hitPoint` in target doc + `topPoint` in top-level viewport) before
+  // `page.mouse.move` / `page.mouse.down` / `page.mouse.up`.
+  let occluded = false;
+  let hitPoint = null;
+  let topPoint = null;
+  if (arg?.checkOcclusion) {
+    const rect = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+    if (!rect || rect.width <= 0 || rect.height <= 0) {
+      occluded = true;
+    } else if (typeof doc.elementFromPoint === "function") {
+      const vw = win && win.innerWidth ? win.innerWidth : rect.right;
+      const vh = win && win.innerHeight ? win.innerHeight : rect.bottom;
+      const bLeft = Math.max(rect.left, 0);
+      const bRight = Math.min(rect.right, vw);
+      const bTop = Math.max(rect.top, 0);
+      const bBottom = Math.min(rect.bottom, vh);
+      if (bRight <= bLeft || bBottom <= bTop) {
+        occluded = true;
+      } else {
+        const MATRIX2D_RE =
+          /^matrix\(\s*([-+eE0-9.]+)\s*,\s*([-+eE0-9.]+)\s*,\s*([-+eE0-9.]+)\s*,\s*([-+eE0-9.]+)\s*,/;
+        const hitInDoc = (targetDoc, x, y) => {
+          let h = targetDoc.elementFromPoint(x, y);
+          for (let sd = 0; h && h.shadowRoot && typeof h.shadowRoot.elementFromPoint === "function" && sd < 8; sd += 1) {
+            const inner = h.shadowRoot.elementFromPoint(x, y);
+            if (!inner || inner === h) break;
+            h = inner;
+          }
+          return h;
+        };
+        const hitsTargetEl = (targetDoc, x, y) => {
+          const hit = hitInDoc(targetDoc, x, y);
+          for (let cur = hit, d = 0; cur && d < 48; d += 1) {
+            if (cur === el) return true;
+            cur = cur.parentElement || (cur.parentNode?.host?.nodeType === 1 ? cur.parentNode.host : null);
+          }
+          return false;
+        };
+        const verifyPoint = (cx, cy, expectedTop) => {
+          if (cx < bLeft || cx > bRight || cy < bTop || cy > bBottom) return null;
+          if (!hitsTargetEl(doc, cx, cy)) return null;
+          // Top-level document: local viewport coordinates ARE top-level viewport coordinates.
+          if (!win || !win.parent || win.parent === win) {
+            if (expectedTop) {
+              const topX = expectedTop.x;
+              const topY = expectedTop.y;
+              if (
+                typeof topX !== "number" ||
+                typeof topY !== "number" ||
+                Math.abs(cx - topX) > 1 ||
+                Math.abs(cy - topY) > 1 ||
+                topX < 0 ||
+                topX > vw ||
+                topY < 0 ||
+                topY > vh ||
+                !hitsTargetEl(doc, topX, topY)
+              ) {
+                return null;
+              }
+            }
+            return { hitPoint: { cx, cy }, topPoint: { x: cx, y: cy } };
+          }
+          // Walk ancestor frames up to the top-level page, computing the exact top-level viewport
+          // coordinate for `(cx, cy)` and checking every enclosing `<iframe>`. Fails closed for
+          // cross-origin ancestors, CSS `zoom !== 1`, non-axis-aligned transforms, or depth > 8.
+          let curWin = win;
+          let px = cx;
+          let py = cy;
+          for (let fd = 0; curWin && curWin.parent && curWin.parent !== curWin && fd < 8; fd += 1) {
+            let frameEl = null;
+            let parentDoc = null;
+            try {
+              frameEl = curWin.frameElement;
+              parentDoc = frameEl?.ownerDocument || null;
+            } catch {
+              return null;
+            }
+            if (!frameEl || !parentDoc || typeof parentDoc.elementFromPoint !== "function") {
+              return null;
+            }
+            const pWin = parentDoc.defaultView || null;
+            if (pWin && typeof pWin.getComputedStyle === "function") {
+              for (let anc = frameEl, ad = 0; anc && anc.nodeType === 1 && ad < 48; ad += 1) {
+                const acs = pWin.getComputedStyle(anc);
+                if (acs) {
+                  if (acs.zoom && acs.zoom !== "normal" && acs.zoom !== "1") {
+                    const z = parseFloat(acs.zoom);
+                    if (!Number.isFinite(z) || Math.abs(z - 1) > 1e-4) return null;
+                  }
+                  if (
+                    acs.rotate &&
+                    acs.rotate !== "none" &&
+                    !/^[+-]?0(?:\.0+)?(?:deg|rad|grad|turn)?$/i.test(acs.rotate.trim())
+                  ) {
+                    return null;
+                  }
+                  if (acs.scale && acs.scale !== "none") {
+                    const parts = acs.scale.trim().split(/\s+/).map(Number);
+                    if (parts.length === 0 || parts.some((n) => !Number.isFinite(n) || !(n > 0))) return null;
+                  }
+                  if (acs.transform && acs.transform !== "none") {
+                    const m = MATRIX2D_RE.exec(acs.transform);
+                    if (!m) return null;
+                    const a = Number(m[1]);
+                    const b = Number(m[2]);
+                    const c = Number(m[3]);
+                    const d = Number(m[4]);
+                    if (!(a > 0) || !(d > 0) || Math.abs(b) > 1e-4 || Math.abs(c) > 1e-4) return null;
+                  }
+                }
+                anc = anc.parentElement || (anc.parentNode?.host?.nodeType === 1 ? anc.parentNode.host : null);
+              }
+            }
+            const fRect = frameEl.getBoundingClientRect();
+            const fCs = pWin && typeof pWin.getComputedStyle === "function" ? pWin.getComputedStyle(frameEl) : null;
+            const bl = fCs ? parseFloat(fCs.borderLeftWidth) || 0 : 0;
+            const br = fCs ? parseFloat(fCs.borderRightWidth) || 0 : 0;
+            const bt = fCs ? parseFloat(fCs.borderTopWidth) || 0 : 0;
+            const bb = fCs ? parseFloat(fCs.borderBottomWidth) || 0 : 0;
+            const pl = fCs ? parseFloat(fCs.paddingLeft) || 0 : 0;
+            const pr = fCs ? parseFloat(fCs.paddingRight) || 0 : 0;
+            const pt = fCs ? parseFloat(fCs.paddingTop) || 0 : 0;
+            const pb = fCs ? parseFloat(fCs.paddingBottom) || 0 : 0;
+            const layoutW = frameEl.offsetWidth || bl + br + pl + pr + (curWin.innerWidth || 0);
+            const layoutH = frameEl.offsetHeight || bt + bb + pt + pb + (curWin.innerHeight || 0);
+            if (!(layoutW > 0) || !(layoutH > 0) || !(fRect.width > 0) || !(fRect.height > 0)) {
+              return null;
+            }
+            const sx = fRect.width / layoutW;
+            const sy = fRect.height / layoutH;
+            px = fRect.left + (bl + pl + px) * sx;
+            py = fRect.top + (bt + pt + py) * sy;
+            const pvw = pWin && pWin.innerWidth ? pWin.innerWidth : fRect.right;
+            const pvh = pWin && pWin.innerHeight ? pWin.innerHeight : fRect.bottom;
+            if (px < 0 || px > pvw || py < 0 || py > pvh) return null;
+            if (hitInDoc(parentDoc, px, py) !== frameEl) return null;
+            if (pWin && pWin.parent === pWin && expectedTop) {
+              const topX = expectedTop.x;
+              const topY = expectedTop.y;
+              if (
+                typeof topX !== "number" ||
+                typeof topY !== "number" ||
+                Math.abs(px - topX) > 1 ||
+                Math.abs(py - topY) > 1 ||
+                topX < 0 ||
+                topX > pvw ||
+                topY < 0 ||
+                topY > pvh ||
+                hitInDoc(parentDoc, topX, topY) !== frameEl
+              ) {
+                return null;
+              }
+            }
+            curWin = pWin;
+          }
+          if (curWin && curWin.parent && curWin.parent !== curWin) return null;
+          return { hitPoint: { cx, cy }, topPoint: { x: px, y: py } };
+        };
+
+        const expectedPt = arg?.expectedHitPoint;
+        if (expectedPt && typeof expectedPt.cx === "number" && typeof expectedPt.cy === "number") {
+          const verified = verifyPoint(expectedPt.cx, expectedPt.cy, arg?.expectedTopPoint || null);
+          if (verified) {
+            occluded = false;
+            hitPoint = verified.hitPoint;
+            topPoint = verified.topPoint;
+          } else {
+            occluded = true;
+            hitPoint = { cx: expectedPt.cx, cy: expectedPt.cy };
+            topPoint = null;
+          }
+        } else {
+          // Discovery: evaluate individual `getClientRects()` first (so multi-line inline links
+          // pick an actual line-box center, matching quad geometry), then bounding rect fallback.
+          const candidates = [];
+          const pushRectCenter = (r) => {
+            if (!r || !(r.width > 0) || !(r.height > 0)) return;
+            const cl = Math.max(r.left, 0);
+            const cr = Math.min(r.right, vw);
+            const ct = Math.max(r.top, 0);
+            const cb = Math.min(r.bottom, vh);
+            if (cr <= cl || cb <= ct) return;
+            const cx = (cl + cr) / 2;
+            const cy = (ct + cb) / 2;
+            if (!candidates.some((p) => Math.abs(p.cx - cx) < 0.25 && Math.abs(p.cy - cy) < 0.25)) {
+              candidates.push({ cx, cy });
+            }
+          };
+          if (typeof el.getClientRects === "function") {
+            const rects = el.getClientRects();
+            for (let i = 0; rects && i < rects.length && candidates.length < 16; i += 1) {
+              pushRectCenter(rects[i]);
+            }
+          }
+          pushRectCenter(rect);
+          let verified = null;
+          for (const cand of candidates) {
+            verified = verifyPoint(cand.cx, cand.cy, null);
+            if (verified) break;
+          }
+          if (verified) {
+            occluded = false;
+            hitPoint = verified.hitPoint;
+            topPoint = verified.topPoint;
+          } else {
+            occluded = true;
+            hitPoint = candidates[0] || { cx: (bLeft + bRight) / 2, cy: (bTop + bBottom) / 2 };
+            topPoint = null;
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    connected: true,
+    tag,
+    rawType,
+    inputType,
+    explicitRole,
+    sensitive,
+    disabled,
+    readOnly,
+    editable,
+    inert,
+    hasClosedShadow: false,
+    hasDomActive,
+    isFocused,
+    occluded,
+    hitPoint,
+    topPoint,
+    // Only send raw strings back to Node for immediate SHA-256 hashing; never emitted to callers.
+    targetMetaRaw,
+    formSigRaw,
+    // Unclipped candidate for `sanitizeAuthenticatedControlLabel` in Node (never emitted unredacted).
+    authLabelCandidate: arg?.authMode && !sensitive ? authLabelCandidate : "",
+    formLabel: owningForm ? norm(attr(owningForm, "aria-label") || attr(owningForm, "name") || "") : "",
+  };
+}
+
+async function fetchControlMeta(page, pwRef, options = {}) {
+  try {
+    const loc = page.getByRef(pwRef);
+    const meta = await loc.evaluate(
+      readMinimalControlMeta,
+      {
+        authMode: Boolean(options.authMode),
+        objIdKey: liveObjIdSymbolKey,
+        checkOcclusion: Boolean(options.checkOcclusion),
+        expectedHitPoint: options.expectedHitPoint || null,
+        expectedTopPoint: options.expectedTopPoint || null,
+      },
+      { timeout: options.timeout ?? 1500 },
+    );
+    if (!meta || !meta.connected) return null;
+    return {
+      tag: meta.tag,
+      rawType: meta.rawType,
+      inputType: meta.inputType,
+      explicitRole: meta.explicitRole,
+      sensitive: Boolean(meta.sensitive),
+      disabled: Boolean(meta.disabled),
+      readOnly: Boolean(meta.readOnly),
+      editable: Boolean(meta.editable),
+      inert: Boolean(meta.inert),
+      hasClosedShadow: Boolean(meta.hasClosedShadow),
+      hasDomActive: Boolean(meta.hasDomActive),
+      isFocused: Boolean(meta.isFocused),
+      occluded: Boolean(meta.occluded),
+      hitPoint: meta.hitPoint || null,
+      topPoint: meta.topPoint || null,
+      targetMetaDigest: sha256(meta.targetMetaRaw || ""),
+      formDigest: sha256(meta.formSigRaw || ""),
+      authLabelCandidate: meta.authLabelCandidate || "",
+      formLabel: meta.formLabel || "",
+    };
+  } catch {
+    return null;
+  }
+}
+
+function cdpNodeHasClosedShadow(node) {
+  if (!node || typeof node !== "object") return false;
+  if (Array.isArray(node.shadowRoots)) {
+    for (const sr of node.shadowRoots) {
+      if (sr && sr.shadowRootType === "closed") return true;
+      if (cdpNodeHasClosedShadow(sr)) return true;
+    }
+  }
+  if (Array.isArray(node.children)) {
+    for (const ch of node.children) {
+      if (cdpNodeHasClosedShadow(ch)) return true;
+    }
+  }
+  return false;
+}
+
+async function ensureCdpSession(tabRef, page) {
+  if (!context || typeof context.newCDPSession !== "function") return null;
+  const st = tabState.get(tabRef);
+  if (st?.cdpSession) return st.cdpSession;
+  try {
+    const cdp = await context.newCDPSession(page);
+    if (st) st.cdpSession = cdp;
+    return cdp;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Prototype-free check for whether the currently focused element (or a descendant inside it) hosts a
+ * closed shadow root — catches BOTH JS `attachShadow({ mode: "closed" })` AND parser-created
+ * declarative `<template shadowrootmode="closed">` via Playwright's public `context.newCDPSession`.
+ * Fails closed (`true`) if CDP inspection errors on a real Chromium session.
+ */
+async function activeElementHasClosedShadow(tabRef, page) {
+  if (!context || typeof context.newCDPSession !== "function") return false;
+  const cdp = await ensureCdpSession(tabRef, page);
+  if (!cdp) return true;
+  const group = "cf4_closed_shadow_chk";
+  try {
+    const evalRes = await cdp.send("Runtime.evaluate", {
+      expression:
+        "(() => { let d = document; let a = d.activeElement; for (let i = 0; i < 8 && a; i++) { if (a.shadowRoot && a.shadowRoot.activeElement) { a = a.shadowRoot.activeElement; continue; } if (a.tagName === 'IFRAME') { try { if (a.contentDocument && a.contentDocument.activeElement) { d = a.contentDocument; a = d.activeElement; continue; } } catch { break; } } break; } return a; })()",
+      objectGroup: group,
+    });
+    if (evalRes?.exceptionDetails) return true;
+    const objectId = evalRes?.result?.objectId;
+    if (!objectId) return false;
+    const desc = await cdp.send("DOM.describeNode", { objectId, depth: 8, pierce: true });
+    return cdpNodeHasClosedShadow(desc?.node);
+  } catch {
+    return true;
+  } finally {
+    await cdp.send("Runtime.releaseObjectGroup", { objectGroup: group }).catch(() => {});
+  }
+}
+
+function compareEntries(expected, actualNode, actualMeta, opts = {}) {
+  if (!actualNode) return { ok: false, reason: "element_detached" };
+  if (!actualMeta) return { ok: false, reason: "element_detached" };
+  const isFocusedNow = actualMeta.hasDomActive ? Boolean(actualMeta.isFocused) : Boolean(actualNode.active);
+  if (opts.rejectAmbiguousFocus && actualMeta.hasClosedShadow) {
+    return { ok: false, reason: "ambiguous_focus" };
+  }
+  if (opts.requireFocused && !isFocusedNow) {
+    return { ok: false, reason: "focus_drifted" };
+  }
+  if (actualMeta.tag !== expected.meta.tag) return { ok: false, reason: "tag_changed" };
+  if (actualMeta.inputType !== expected.meta.inputType || actualMeta.rawType !== expected.meta.rawType) {
+    return { ok: false, reason: "type_changed" };
+  }
+  if (actualNode.role !== expected.aria.role || actualMeta.explicitRole !== expected.meta.explicitRole) {
+    return { ok: false, reason: "role_changed" };
+  }
+  if (actualMeta.sensitive !== expected.meta.sensitive) return { ok: false, reason: "sensitivity_changed" };
+  if (actualNode.nameDigest !== expected.aria.nameDigest || actualNode.childNameDigest !== expected.aria.childNameDigest) {
+    return { ok: false, reason: "label_changed" };
+  }
+  if (actualNode.urlDigest !== expected.aria.urlDigest) return { ok: false, reason: "href_changed" };
+  if (actualMeta.targetMetaDigest !== expected.meta.targetMetaDigest) return { ok: false, reason: "identity_changed" };
+  if (actualMeta.formDigest !== expected.meta.formDigest) return { ok: false, reason: "form_changed" };
+
+  if (actualMeta.inert) return { ok: false, reason: "element_inert" };
+  const isDisabledNow = Boolean(actualNode.disabled || actualMeta.disabled);
+  const wasDisabled = Boolean(expected.aria.disabled || expected.meta.disabled);
+  if (opts.requireActionable !== false && isDisabledNow) {
+    return { ok: false, reason: "element_disabled" };
+  }
+  if (isDisabledNow !== wasDisabled) {
+    return { ok: false, reason: "identity_changed" };
+  }
+  if (opts.requireEditable) {
+    if (!actualMeta.editable) return { ok: false, reason: "element_not_editable" };
+    if (actualMeta.readOnly) return { ok: false, reason: "element_readonly" };
+    if (actualMeta.readOnly !== expected.meta.readOnly) {
+      return { ok: false, reason: "identity_changed" };
+    }
+  }
+
+  // Enclosing record / row / form / card chain verification.
+  const expAnc = expected.aria.ancestors || [];
+  const actAnc = actualNode.ancestors || [];
+  if (expAnc.length !== actAnc.length) return { ok: false, reason: "container_changed" };
+  for (let i = 0; i < expAnc.length; i += 1) {
+    if (expAnc[i].ref !== actAnc[i].ref || expAnc[i].role !== actAnc[i].role) {
+      return { ok: false, reason: "container_changed" };
+    }
+    if (expAnc[i].nameDigest !== actAnc[i].nameDigest || expAnc[i].contextDigest !== actAnc[i].contextDigest) {
+      return { ok: false, reason: "container_context_changed" };
+    }
+  }
+  return {
+    ok: true,
+    isFocused: isFocusedNow,
+    occluded: Boolean(actualMeta.occluded),
+    hitPoint: actualMeta.hitPoint || null,
+    topPoint: actualMeta.topPoint || null,
+  };
+}
+
+async function verifyTargetFresh(page, obs, expected, opts = {}) {
+  if (!obs || !expected || !expected.pwRef) {
+    return { ok: false, reason: "stale_ref" };
+  }
+  const tabSt = tabState.get(obs.tabRef);
+  if (tabSt && obs.docLoadSeq !== tabSt.docLoadSeq) {
+    return { ok: false, reason: "document_changed" };
+  }
+  let freshTree;
+  try {
+    freshTree = await page.ariaSnapshotJSON({ mode: "ai", timeout: 2000 });
+  } catch (err) {
+    if (tabSt && obs.docLoadSeq !== tabSt.docLoadSeq) return { ok: false, reason: "document_changed" };
+    const msg = String(err?.message || "").toLowerCase();
+    if (msg.includes("navigation") || msg.includes("execution context") || msg.includes("target closed") || msg.includes("detached")) {
+      return { ok: false, reason: "document_changed" };
+    }
+    return { ok: false, reason: "verify_failed" };
+  }
+  if (tabSt && obs.docLoadSeq !== tabSt.docLoadSeq) {
+    return { ok: false, reason: "document_changed" };
+  }
+  const indexed = indexAriaTree(freshTree);
+  const actualNode = indexed.byRef.get(expected.pwRef) || null;
+  if (!actualNode) {
+    return { ok: false, reason: "element_detached" };
+  }
+  const actualMeta = await fetchControlMeta(page, expected.pwRef, {
+    authMode: mode === "controlledPersistent",
+    checkOcclusion: Boolean(opts.checkOcclusion),
+    expectedHitPoint: opts.expectedHitPoint || null,
+    expectedTopPoint: opts.expectedTopPoint || null,
+  });
+  if (tabSt && obs.docLoadSeq !== tabSt.docLoadSeq) {
+    return { ok: false, reason: "document_changed" };
+  }
+  const focusedNow = actualMeta ? (actualMeta.hasDomActive ? Boolean(actualMeta.isFocused) : Boolean(actualNode.active)) : false;
+  if (actualMeta && opts.rejectAmbiguousFocus && focusedNow && !actualMeta.hasClosedShadow) {
+    if (await activeElementHasClosedShadow(obs.tabRef, page)) {
+      actualMeta.hasClosedShadow = true;
+    }
+  }
+  return compareEntries(expected, actualNode, actualMeta, opts);
+}
+
+function resolveEntry(tabRef, elRef, st) {
+  if (!elRef || typeof elRef !== "string") {
+    return { ok: false, reason: "stale_ref" };
+  }
+  const obs = activeObservation;
+  if (!obs || obs.tabRef !== tabRef) {
+    return { ok: false, reason: st?.lastClearedByReload ? "document_changed" : "stale_ref" };
+  }
+  if (st && obs.docLoadSeq !== st.docLoadSeq) {
+    return { ok: false, reason: "document_changed" };
+  }
+  const entry = obs.entries.get(elRef);
+  if (!entry || entry.generation !== generation || entry.tabRef !== tabRef) {
+    return { ok: false, reason: "stale_ref" };
+  }
+  return { ok: true, obs, entry };
+}
+
+function makeStaleTargetResult(kind, reason, tabRef, page, st) {
+  const isAuth = mode === "controlledPersistent";
+  const safeReason = Object.prototype.hasOwnProperty.call(STALE_REASON_MESSAGES, reason) ? reason : "verify_failed";
+  const safeStep = ["click", "fill", "press"].includes(kind) ? kind : "action";
+  return {
+    ok: false,
+    tabRef,
+    openTabs: [...tabs.keys()],
+    url: (isAuth ? strictAuthOriginPath(page.url()) : sanitizeUrl(page.url(), false)) || null,
+    title: null,
+    observation: STALE_REASON_MESSAGES[safeReason],
+    failure: makeFailure(`${safeStep}: ${safeReason}`, st),
+    authExpired: false,
+  };
+}
+
+function makePressFocusRefusal(reason, tabRef, page, st) {
+  const isAuth = mode === "controlledPersistent";
+  const safeReason = Object.prototype.hasOwnProperty.call(PRESS_FOCUS_REASON_MESSAGES, reason)
+    ? reason
+    : "focus_drifted";
+  return {
+    ok: false,
+    tabRef,
+    openTabs: [...tabs.keys()],
+    url: (isAuth ? strictAuthOriginPath(page.url()) : sanitizeUrl(page.url(), false)) || null,
+    title: null,
+    observation: PRESS_FOCUS_REASON_MESSAGES[safeReason],
+    failure: makeFailure(`press: ${safeReason}`, st),
+    authExpired: false,
+  };
+}
+
+function pickDisposableContext(entry) {
+  for (const anc of entry.aria.ancestors || []) {
+    if (anc.displayable && anc.displayLabel) {
+      return { kind: anc.kind, label: anc.displayLabel };
+    }
+  }
+  if (entry.meta.formLabel) {
+    return { kind: "form", label: entry.meta.formLabel };
+  }
+  return null;
+}
+
+async function buildObservation(tabRef, page, options = {}) {
+  const st = tabState.get(tabRef);
+  const startDocLoadSeq = st ? st.docLoadSeq : 0;
   generation += 1;
   const currentGen = generation;
-  elementRefs = new Map();
 
   const isAuth = mode === "controlledPersistent";
   const safeUrl = isAuth ? strictAuthOriginPath(page.url()) : sanitizeUrl(page.url(), false);
@@ -621,301 +2075,210 @@ async function buildObservation(tabRef, page) {
     title = "";
   }
 
-  let snapshot = { items: [], textPreview: "" };
+  let ariaTree = [];
   try {
-    snapshot = await page.evaluate((authMode) => {
-      const SENSITIVE_RE =
-        /(password|passwd|passphrase|passcode|pwd|(?<![a-z0-9])(?:pass|sid|sig)(?![a-z0-9])|signature|otp|totp|token|access[-_\s]?token|refresh[-_\s]?token|id[-_\s]?token|secret|client[-_\s]?secret|code|pin|cvv|cvc|ssn|one-time-code|cc-number|cc-csc|mfa|2fa|verify|auth|api[-_\s]?key|apikey|bearer|credential|private[-_\s]?key|access[-_\s]?key|session[-_\s]?id|sessionid|recovery[-_\s]?key|seed[-_\s]?phrase|mnemonic)/i;
-      const EDITABLE_ROLES = new Set(["textbox", "searchbox", "combobox", "spinbutton"]);
-      const EDITABLE_TAGS = new Set(["input", "textarea", "select"]);
-      const BLOCK_TAGS = new Set([
-        "address",
-        "article",
-        "aside",
-        "blockquote",
-        "br",
-        "dd",
-        "details",
-        "dialog",
-        "div",
-        "dl",
-        "dt",
-        "fieldset",
-        "figcaption",
-        "figure",
-        "footer",
-        "form",
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "h5",
-        "h6",
-        "header",
-        "hr",
-        "li",
-        "main",
-        "nav",
-        "ol",
-        "p",
-        "pre",
-        "section",
-        "summary",
-        "table",
-        "tbody",
-        "td",
-        "tfoot",
-        "th",
-        "thead",
-        "tr",
-        "ul",
-      ]);
-      const isEditableElement = (el) => {
-        if (!el || el.nodeType !== 1) return false;
-        const t = (el.tagName || "").toLowerCase();
-        if (EDITABLE_TAGS.has(t)) return true;
-        if (el.isContentEditable) return true;
-        const ceAttr = typeof el.getAttribute === "function" ? el.getAttribute("contenteditable") : null;
-        if (ceAttr !== null && String(ceAttr).trim().toLowerCase() !== "false") return true;
-        const nodeRole =
-          typeof el.getAttribute === "function" ? String(el.getAttribute("role") || "").trim().toLowerCase() : "";
-        return Boolean(nodeRole && nodeRole.split(/\s+/).some((token) => EDITABLE_ROLES.has(token)));
-      };
-      const isInsideEditableSubtree = (node) => {
-        let cur = node && node.nodeType === 1 ? node : node?.parentElement || node?.parentNode || null;
-        let depth = 0;
-        while (cur && cur.nodeType === 1 && depth < 64) {
-          if (isEditableElement(cur)) return true;
-          cur = cur.parentElement || (cur.parentNode && cur.parentNode.nodeType === 1 ? cur.parentNode : null);
-          depth += 1;
-        }
-        if (node && node.nodeType === 1 && typeof node.closest === "function") {
-          try {
-            if (
-              node.closest(
-                'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role~="textbox"], [role~="searchbox"], [role~="combobox"], [role~="spinbutton"]',
-              )
-            ) {
-              return true;
-            }
-          } catch {}
-        }
-        return false;
-      };
-      const safeSubtreeText = (node) => {
-        if (!node) return "";
-        if (node.nodeType === 3) return node.nodeValue || "";
-        if (node.nodeType !== 1) return "";
-        if (isEditableElement(node)) return "";
-        const t = (node.tagName || "").toLowerCase();
-        if (t === "option" || t === "script" || t === "style") {
-          return "";
-        }
-        if (t === "br") return " ";
-        if (node.childNodes && node.childNodes.length > 0) {
-          let out = "";
-          for (const child of node.childNodes) {
-            const piece = safeSubtreeText(child);
-            if (!piece) continue;
-            const childTag = child && child.nodeType === 1 ? (child.tagName || "").toLowerCase() : "";
-            if (childTag && BLOCK_TAGS.has(childTag)) {
-              out += " " + piece + " ";
-            } else {
-              out += piece;
-            }
-          }
-          return out;
-        }
-        return node.innerText || node.textContent || "";
-      };
-      const safeNodeText = (node) => {
-        if (!node || isInsideEditableSubtree(node)) return "";
-        return safeSubtreeText(node);
-      };
-      const getStructuralLabelText = (el) => {
-        const parts = [];
-        const labelledBy = (el.getAttribute("aria-labelledby") || "").trim();
-        if (labelledBy && typeof document.getElementById === "function") {
-          for (const refId of labelledBy.split(/\s+/)) {
-            const refEl = refId ? document.getElementById(refId) : null;
-            if (refEl && !isInsideEditableSubtree(refEl)) {
-              const t = safeNodeText(refEl).replace(/\s+/g, " ").trim();
-              if (t) parts.push(t);
-            }
-          }
-        }
-        if (parts.length === 0 && el.labels && el.labels.length > 0) {
-          for (const lbl of el.labels) {
-            if (lbl && !isInsideEditableSubtree(lbl)) {
-              const t = safeNodeText(lbl).replace(/\s+/g, " ").trim();
-              if (t) parts.push(t);
-            }
-          }
-        }
-        if (parts.length === 0 && el.id && typeof document.querySelector === "function") {
-          try {
-            const escId = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(el.id) : el.id;
-            const lbl = document.querySelector(`label[for="${escId}"]`);
-            if (lbl && !isInsideEditableSubtree(lbl)) {
-              const t = safeNodeText(lbl).replace(/\s+/g, " ").trim();
-              if (t) parts.push(t);
-            }
-          } catch {}
-        }
-        if (parts.length === 0 && typeof el.closest === "function") {
-          const wrapping = el.closest("label");
-          if (wrapping && !isInsideEditableSubtree(wrapping)) {
-            const t = safeNodeText(wrapping).replace(/\s+/g, " ").trim();
-            if (t) parts.push(t);
-          }
-        }
-        return parts.join(" ").replace(/\s+/g, " ").trim();
-      };
-      const selectorFor = (el) => {
-        if (el.id) {
-          const escId = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(el.id) : el.id;
-          return `#${escId}`;
-        }
-        const parts = [];
-        let cur = el;
-        while (cur && cur.nodeType === 1 && parts.length < 6) {
-          const tag = cur.tagName.toLowerCase();
-          let idx = 1;
-          let sib = cur.previousElementSibling;
-          while (sib) {
-            if (sib.tagName === cur.tagName) idx += 1;
-            sib = sib.previousElementSibling;
-          }
-          parts.unshift(`${tag}:nth-of-type(${idx})`);
-          cur = cur.parentElement;
-        }
-        return parts.join(" > ");
-      };
-
-      const nodes = document.querySelectorAll(
-        'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"]',
-      );
-      const items = [];
-      for (const el of nodes) {
-        if (items.length >= 60) break;
-        const rect = el.getBoundingClientRect();
-        if (rect.width === 0 && rect.height === 0) continue;
-        const tag = el.tagName.toLowerCase();
-        const type = (el.getAttribute("type") || "").toLowerCase();
-        const role = (el.getAttribute("role") || "").toLowerCase();
-        const name = el.getAttribute("name") || "";
-        const id = el.id || "";
-        const aria = el.getAttribute("aria-label") || "";
-        const placeholder = el.getAttribute("placeholder") || "";
-        const autocomplete = el.getAttribute("autocomplete") || "";
-        const structuralLabel = getStructuralLabelText(el);
-        const isActionControl = tag === "button" || tag === "a" || role === "button" || role === "link";
-        const isButtonInput = tag === "input" && (type === "submit" || type === "button" || type === "reset");
-
-        let authCandidate = "";
-        if (isActionControl) {
-          authCandidate = aria || structuralLabel || safeNodeText(el) || el.getAttribute("title") || "";
-        } else if (isButtonInput) {
-          authCandidate =
-            aria || structuralLabel || el.getAttribute("value") || el.getAttribute("title") || name || "";
-        } else {
-          // Non-button form fields (`input`, `textarea`, `select`, `[role="textbox"]`):
-          // NEVER read `el.value`, `el.innerText`, or `el.textContent`.
-          authCandidate = aria || structuralLabel || placeholder || name || "";
-        }
-
-        const sensitive =
-          type === "password" ||
-          type === "hidden" ||
-          SENSITIVE_RE.test(name) ||
-          SENSITIVE_RE.test(id) ||
-          SENSITIVE_RE.test(aria) ||
-          SENSITIVE_RE.test(placeholder) ||
-          SENSITIVE_RE.test(autocomplete) ||
-          SENSITIVE_RE.test(structuralLabel) ||
-          SENSITIVE_RE.test(authCandidate);
-
-        if (authMode) {
-          // Authenticated mode: strictly structural element catalog + short sanitized safe control
-          // labels ONLY — never extract form input values, password/OTP text, or body text.
-          items.push({
-            selector: selectorFor(el),
-            tag,
-            type,
-            role,
-            label: sensitive ? "" : authCandidate.replace(/\s+/g, " ").trim().slice(0, 128),
-            valueSnippet: "",
-            sensitive,
-          });
-          continue;
-        }
-
-        const label = (el.innerText || aria || placeholder || name || id || tag)
-          .replace(/\s+/g, " ")
-          .trim()
-          .slice(0, 80);
-        let valueSnippet = "";
-        if (!sensitive && (tag === "input" || tag === "textarea" || tag === "select")) {
-          const val = typeof el.value === "string" ? el.value.trim() : "";
-          if (val) valueSnippet = ` value="${val.slice(0, 40)}"`;
-        } else if (sensitive) {
-          valueSnippet = " [sensitive-redacted]";
-        }
-        items.push({
-          selector: selectorFor(el),
-          tag,
-          type,
-          role,
-          label,
-          valueSnippet,
-          sensitive,
-        });
-      }
-      const textPreview = authMode
-        ? ""
-        : (document.body?.innerText || "").replace(/\s+/g, " ").trim().slice(0, 1200);
-      return { items, textPreview };
-    }, isAuth);
+    ariaTree = await page.ariaSnapshotJSON({ mode: "ai", timeout: 3000 });
   } catch {
-    snapshot = { items: [], textPreview: "" };
+    ariaTree = [];
+  }
+
+  const indexed = indexAriaTree(ariaTree);
+  const selected = indexed.ordered.slice(0, MAX_OBSERVATION_CONTROLS);
+  const metas = await Promise.all(
+    selected.map((node) => fetchControlMeta(page, node.pwRef, { authMode: isAuth, timeout: 1500 })),
+  );
+
+  // If the active interactive control lies past MAX_OBSERVATION_CONTROLS, fetch its meta too.
+  let extraActiveNode = null;
+  let extraActiveMeta = null;
+  const primaryActive = indexed.activeNodes.length === 1 ? indexed.activeNodes[0] : null;
+  const activeInSelectedIdx = primaryActive ? selected.findIndex((n) => n.pwRef === primaryActive.pwRef) : -1;
+  if (primaryActive && activeInSelectedIdx < 0) {
+    extraActiveNode = primaryActive;
+    extraActiveMeta = await fetchControlMeta(page, primaryActive.pwRef, { authMode: isAuth, timeout: 1500 });
+  }
+
+  let textPreview = "";
+  if (!isAuth) {
+    try {
+      textPreview = await page.evaluate(() => (document.body?.innerText || "").replace(/\s+/g, " ").trim().slice(0, 1200));
+    } catch {
+      textPreview = "";
+    }
+  }
+
+  const navRaced = Boolean(st && st.docLoadSeq !== startDocLoadSeq);
+  const entries = new Map();
+  const renderedRows = [];
+  let verifiedFocusedRef = null;
+  let focusedTarget = null;
+  let focusDrifted = false;
+
+  // Build entry records for the catalog.
+  const catalogEntries = [];
+  for (let idx = 0; idx < selected.length; idx += 1) {
+    const aria = selected[idx];
+    const meta = metas[idx];
+    if (!meta) continue;
+    const ref = `el-${currentGen}-${catalogEntries.length + 1}`;
+    const entry = {
+      ref,
+      pwRef: aria.pwRef,
+      generation: currentGen,
+      tabRef,
+      docLoadSeq: startDocLoadSeq,
+      aria,
+      meta,
+    };
+    catalogEntries.push(entry);
+    entries.set(ref, entry);
+  }
+
+  // Determine verified focused control respecting post-action / post-wait focus-drift guards.
+  // Prefer deep DOM `activeElement` match (handles open shadow DOM inputs where `ariaSnapshotJSON`
+  // only marks the outer host `active`), falling back to `ariaSnapshotJSON`'s `active` node.
+  let activeCandidate = catalogEntries.find((e) => e.meta.hasDomActive && e.meta.isFocused) || null;
+  if (!activeCandidate && primaryActive) {
+    const matched = catalogEntries.find((e) => e.pwRef === primaryActive.pwRef);
+    if (matched) {
+      if (!matched.meta.hasDomActive || matched.meta.isFocused) {
+        activeCandidate = matched;
+      }
+    } else if (extraActiveNode && extraActiveMeta) {
+      if (!extraActiveMeta.hasDomActive || extraActiveMeta.isFocused) {
+        activeCandidate = {
+          ref: null,
+          pwRef: extraActiveNode.pwRef,
+          generation: currentGen,
+          tabRef,
+          docLoadSeq: startDocLoadSeq,
+          aria: extraActiveNode,
+          meta: extraActiveMeta,
+        };
+      }
+    }
+  }
+
+  if (activeCandidate && !activeCandidate.meta.hasClosedShadow) {
+    if (await activeElementHasClosedShadow(tabRef, page)) {
+      activeCandidate.meta.hasClosedShadow = true;
+    }
+  }
+
+  const expectedTarget = options.expectedTarget || null;
+  const hasPreserve = Object.prototype.hasOwnProperty.call(options, "preserveFocusFrom");
+  const preserveTarget = hasPreserve ? options.preserveFocusFrom : null;
+
+  if (expectedTarget) {
+    // After `click`, `fill`, or activating `press`: authorize focus ONLY if focus remained on the
+    // EXACT same live control AND its original pre-action identity/context/form did not change!
+    if (activeCandidate && activeCandidate.pwRef === expectedTarget.pwRef) {
+      const same = compareEntries(expectedTarget, activeCandidate.aria, activeCandidate.meta, {
+        requireFocused: true,
+        requireActionable: true,
+        rejectAmbiguousFocus: true,
+      });
+      if (same.ok) {
+        focusedTarget = activeCandidate;
+        verifiedFocusedRef = activeCandidate.ref;
+      } else {
+        focusDrifted = true;
+      }
+    } else if (activeCandidate) {
+      focusDrifted = true;
+    }
+  } else if (hasPreserve) {
+    // After `wait`: preserve focus ONLY if the exact prior focused control kept focus unchanged.
+    if (preserveTarget && activeCandidate && activeCandidate.pwRef === preserveTarget.pwRef) {
+      const same = compareEntries(preserveTarget, activeCandidate.aria, activeCandidate.meta, {
+        requireFocused: true,
+        requireActionable: true,
+        rejectAmbiguousFocus: true,
+      });
+      if (same.ok) {
+        focusedTarget = activeCandidate;
+        verifiedFocusedRef = activeCandidate.ref;
+      } else {
+        focusDrifted = true;
+      }
+    } else if (preserveTarget || activeCandidate) {
+      focusDrifted = true;
+    } else if (options.prevFocusDrifted) {
+      focusDrifted = true;
+    }
+  } else if (activeCandidate) {
+    const actionable =
+      !activeCandidate.aria.disabled &&
+      !activeCandidate.meta.disabled &&
+      !activeCandidate.meta.inert &&
+      !activeCandidate.meta.hasClosedShadow;
+    if (actionable) {
+      focusedTarget = activeCandidate;
+      verifiedFocusedRef = activeCandidate.ref;
+    }
+  }
+
+  if (!navRaced) {
+    activeObservation = {
+      generation: currentGen,
+      tabRef,
+      docLoadSeq: startDocLoadSeq,
+      entries,
+      focusedTarget,
+      focusDrifted,
+    };
+    if (st) st.lastClearedByReload = false;
+  } else {
+    activeObservation = null;
   }
 
   const lines = [`Page: ${title || "(untitled)"} (${safeUrl || "about:blank"}) [gen ${currentGen}]`];
-  snapshot.items.forEach((item, idx) => {
-    const ref = `el-${currentGen}-${idx + 1}`;
-    const kind = item.type ? `${item.tag}[${item.type}]` : item.tag;
+  for (const entry of catalogEntries) {
+    const { ref, aria, meta } = entry;
+    const kind = meta.rawType ? `${meta.tag}[${meta.rawType}]` : meta.tag;
+    const stateFlags = [];
+    if (ref === verifiedFocusedRef) stateFlags.push("[focused]");
+    if (aria.disabled || meta.disabled) stateFlags.push("[disabled]");
+    if (meta.editable && meta.readOnly) stateFlags.push("[readonly]");
+    const statePart = stateFlags.length > 0 ? ` ${stateFlags.join(" ")}` : "";
+
     if (isAuth) {
-      const checked = item.sensitive
+      // Authenticated mode: NEVER emit container text (`@r1` Blocker #6), input values, or unredacted copy.
+      const checked = meta.sensitive
         ? { label: "", sensitive: true }
-        : sanitizeAuthenticatedControlLabel(item.label || "");
-      const effectiveSensitive = Boolean(item.sensitive || checked.sensitive);
-      elementRefs.set(ref, {
-        generation: currentGen,
-        tabRef,
-        selector: item.selector,
-        sensitive: effectiveSensitive,
-      });
-      const rolePart = item.role ? ` role=${sanitizeText(item.role, 32)}` : "";
+        : sanitizeAuthenticatedControlLabel(meta.authLabelCandidate || "");
+      const effectiveSensitive = Boolean(meta.sensitive || checked.sensitive);
+      const rolePart = meta.explicitRole ? ` role=${sanitizeText(meta.explicitRole, 32)}` : "";
       if (effectiveSensitive) {
-        lines.push(`[${ref}] ${kind}${rolePart} [sensitive-redacted]`);
+        renderedRows.push(`[${ref}] ${kind}${rolePart} [sensitive-redacted]${statePart}`);
       } else if (checked.label) {
-        lines.push(`[${ref}] ${kind}${rolePart} "${checked.label}"`);
+        renderedRows.push(`[${ref}] ${kind}${rolePart} "${checked.label}"${statePart}`);
       } else {
-        lines.push(`[${ref}] ${kind}${rolePart}`);
+        renderedRows.push(`[${ref}] ${kind}${rolePart}${statePart}`);
       }
     } else {
-      elementRefs.set(ref, {
-        generation: currentGen,
-        tabRef,
-        selector: item.selector,
-        sensitive: Boolean(item.sensitive),
-      });
-      lines.push(`[${ref}] ${kind} "${sanitizeText(item.label, 80)}"${item.valueSnippet}`);
+      const label = sanitizeText(aria.name || aria.fallbackLabel || meta.tag, 80);
+      let valueSnippet = "";
+      if (!meta.sensitive && (meta.tag === "input" || meta.tag === "textarea" || meta.tag === "select")) {
+        const val = aria.text.trim();
+        if (val) valueSnippet = ` value="${sanitizeText(val, 40)}"`;
+      } else if (meta.sensitive) {
+        valueSnippet = " [sensitive-redacted]";
+      }
+      const ctx = pickDisposableContext(entry);
+      let contextPart = "";
+      if (ctx) {
+        const cleanCtx = sanitizeText(ctx.label, 48).replace(/["`]+/g, "'");
+        if (cleanCtx) contextPart = ` (in ${sanitizeText(ctx.kind, 16)} "${cleanCtx}")`;
+      }
+      renderedRows.push(`[${ref}] ${kind} "${label}"${valueSnippet}${contextPart}${statePart}`);
     }
-  });
-  if (!isAuth && snapshot.textPreview) {
+  }
+
+  lines.push(...renderedRows);
+  if (!isAuth && textPreview) {
     lines.push("---");
-    lines.push(sanitizeText(snapshot.textPreview, 1200));
+    lines.push(sanitizeText(textPreview, 1200));
   }
 
   return {
@@ -946,6 +2309,155 @@ function makeFailure(step, st, extraDom = []) {
   };
 }
 
+/**
+ * Registers inert capture-phase event listeners BEFORE any page script runs (ZERO prototype
+ * mutation!) so during native `loc.fill()` our `beforeinput`/`blur`/`focus`/`input` guard ALWAYS
+ * executes before page `window`-capture `beforeinput` handlers (`m-5824` Finding #3) and uses
+ * `composedPath()[0]` for open shadow DOM inputs (`m-5824` Finding #4).
+ */
+async function installFillGuardDispatcher(ctx) {
+  if (!ctx || typeof ctx.addInitScript !== "function") return;
+  await ctx.addInitScript((symKey) => {
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+    const sym = Symbol.for(symKey);
+    if (window[sym]) return;
+    const ctrl = { active: null };
+    const realTargetOf = (e) => (typeof e.composedPath === "function" && e.composedPath().length > 0 ? e.composedPath()[0] : e.target);
+    const deepActive = () => {
+      let a = typeof document !== "undefined" ? document.activeElement : null;
+      for (let i = 0; i < 8 && a?.shadowRoot?.activeElement; i += 1) a = a.shadowRoot.activeElement;
+      return a;
+    };
+    const cancelActive = (st) => {
+      if (st.activeBi && st.activeBi.cancelable) {
+        st.activeBi.preventDefault();
+        st.canceled = true;
+      }
+    };
+    const onBiCap = (e) => {
+      const st = ctrl.active;
+      if (!st) return;
+      st.activeBi = e;
+      const rt = realTargetOf(e);
+      if (st.stolen || rt !== st.el || deepActive() !== st.el) {
+        st.stolen = true;
+        if (e.cancelable) {
+          e.preventDefault();
+          st.canceled = true;
+        }
+      }
+    };
+    const onBiBub = (e) => {
+      const st = ctrl.active;
+      if (!st) return;
+      const rt = realTargetOf(e);
+      if (deepActive() !== st.el || rt !== st.el) {
+        st.stolen = true;
+        if (e.cancelable) {
+          e.preventDefault();
+          st.canceled = true;
+        }
+      }
+      if (st.activeBi === e) st.activeBi = null;
+    };
+    const onBlurCap = (e) => {
+      const st = ctrl.active;
+      if (!st || st.inputOnTarget) return;
+      if (realTargetOf(e) === st.el) {
+        st.stolen = true;
+        cancelActive(st);
+      }
+    };
+    const onFocusCap = (e) => {
+      const st = ctrl.active;
+      if (!st || st.inputOnTarget) return;
+      if (realTargetOf(e) !== st.el) {
+        st.stolen = true;
+        cancelActive(st);
+      }
+    };
+    const onInputCap = (e) => {
+      const st = ctrl.active;
+      if (!st) return;
+      if (realTargetOf(e) === st.el) st.inputOnTarget = true;
+      else st.foreignInput = true;
+    };
+    window.addEventListener("beforeinput", onBiCap, true);
+    window.addEventListener("beforeinput", onBiBub, false);
+    window.addEventListener("blur", onBlurCap, true);
+    window.addEventListener("focus", onFocusCap, true);
+    window.addEventListener("focusout", onBlurCap, true);
+    window.addEventListener("focusin", onFocusCap, true);
+    window.addEventListener("input", onInputCap, true);
+
+    ctrl.arm = (el, token) => {
+      if (ctrl.active?.cleanupShadow) ctrl.active.cleanupShadow();
+      const root = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+      const shadowRoot =
+        root && typeof document !== "undefined" && root !== document && root !== window && typeof root.addEventListener === "function"
+          ? root
+          : null;
+      let cleanupShadow = null;
+      if (shadowRoot) {
+        shadowRoot.addEventListener("blur", onBlurCap, true);
+        shadowRoot.addEventListener("focus", onFocusCap, true);
+        cleanupShadow = () => {
+          shadowRoot.removeEventListener("blur", onBlurCap, true);
+          shadowRoot.removeEventListener("focus", onFocusCap, true);
+        };
+      }
+      ctrl.active = {
+        token,
+        el,
+        stolen: false,
+        canceled: false,
+        inputOnTarget: false,
+        foreignInput: false,
+        activeBi: null,
+        cleanupShadow,
+      };
+      return true;
+    };
+    ctrl.disarm = (token) => {
+      const st = ctrl.active;
+      if (!st || st.token !== token) return null;
+      if (st.cleanupShadow) st.cleanupShadow();
+      ctrl.active = null;
+      return {
+        stolen: Boolean(st.stolen),
+        canceled: Boolean(st.canceled),
+        inputOnTarget: Boolean(st.inputOnTarget),
+        foreignInput: Boolean(st.foreignInput),
+      };
+    };
+    try {
+      Object.defineProperty(window, sym, { value: ctrl, enumerable: false, configurable: false, writable: false });
+    } catch {
+      window[sym] = ctrl;
+    }
+  }, fillGuardSymbolKey);
+}
+
+async function disarmFillGuardAcrossFrames(page, token) {
+  const frames = typeof page.frames === "function" ? page.frames() : [page];
+  let result = null;
+  for (const fr of frames) {
+    try {
+      const snap = await fr.evaluate(
+        ({ symKey, tok }) => {
+          const ctrl = typeof window !== "undefined" ? window[Symbol.for(symKey)] : null;
+          return ctrl && typeof ctrl.disarm === "function" ? ctrl.disarm(tok) : null;
+        },
+        { symKey: fillGuardSymbolKey, tok: token },
+      );
+      if (snap) result = snap;
+    } catch {
+      // Frame may be navigating or detached; continue checking remaining frames.
+    }
+  }
+  return result;
+}
+
 async function handleInit(params) {
   mode = params.mode || "disposable";
   executablePath = params.executablePath || null;
@@ -964,9 +2476,7 @@ async function handleInit(params) {
       params.profileDir,
       launchChromiumOptions({ viewport, colorScheme }, "controlledPersistent"),
     );
-    // Clean session boundary: open one fresh blank page and close ALL preexisting/restored pages
-    // so previous projects' or manual sign-in tabs/URLs/DOM state are never inherited across
-    // holders while preserving saved cookies/auth state in `<browser_root>/host-profile`.
+    await installFillGuardDispatcher(context);
     const preexisting = [...context.pages()];
     const freshPage = await context.newPage();
     for (const oldPage of preexisting) {
@@ -986,8 +2496,89 @@ async function handleInit(params) {
   } else {
     browser = await pw.chromium.launch(launchChromiumOptions({}, "disposable"));
     context = await browser.newContext({ viewport, colorScheme });
+    await installFillGuardDispatcher(context);
   }
   return { ready: true, mode };
+}
+
+/**
+ * Waits read-only (ZERO `pointerover` / mouse events!) if an overlay currently covers `entry`,
+ * aborting immediately if the target mutates, detaches, or changes enclosing context while waiting.
+ * Once `!occluded` is observed at `t1`, performs a fresh `verifyTargetFresh` at `t2 > t1` so any
+ * mutation coupled with overlay removal (`t_mutate <= t_uncover <= t1`) is guaranteed to be seen
+ * before native `locator.click()` runs.
+ */
+async function waitUnoccludedAndVerified(page, obs, entry, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const v = await verifyTargetFresh(page, obs, entry, {
+      requireEditable: false,
+      requireFocused: false,
+      requireActionable: true,
+      checkOcclusion: true,
+    });
+    if (!v.ok) return v;
+    if (!v.occluded) {
+      const confirm = await verifyTargetFresh(page, obs, entry, {
+        requireEditable: false,
+        requireFocused: false,
+        requireActionable: true,
+        checkOcclusion: true,
+        expectedHitPoint: v.hitPoint || null,
+        expectedTopPoint: v.topPoint || null,
+      });
+      if (!confirm.ok) return confirm;
+      if (!confirm.occluded) {
+        return {
+          ok: true,
+          hitPoint: confirm.hitPoint || v.hitPoint || null,
+          topPoint: confirm.topPoint || v.topPoint || null,
+        };
+      }
+    }
+    if (Date.now() >= deadline) {
+      return { ok: false, reason: "pre_dispatch_failed" };
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+/**
+ * Dispatches a verified key chord against `target`: holds modifiers, re-verifies focus/identity via
+ * fresh `ariaSnapshotJSON` (catching `Shift`/`Control` keydown focus-steal), dispatches the base
+ * key, and always releases held modifiers in `finally`.
+ */
+async function executeVerifiedChordPress(page, obs, target, parsedKey, rejectAmbiguousFocus, setDispatched) {
+  if (parsedKey.modifiers.length === 0) {
+    setDispatched(true);
+    await page.keyboard.press(parsedKey.baseKey, { delay: 10 });
+    setDispatched(false);
+    return { ok: true };
+  }
+  const pressedMods = [];
+  try {
+    for (const mod of parsedKey.modifiers) {
+      await page.keyboard.down(mod);
+      pressedMods.push(mod);
+    }
+    const postMod = await verifyTargetFresh(page, obs, target, {
+      requireEditable: false,
+      requireFocused: true,
+      requireActionable: true,
+      rejectAmbiguousFocus,
+    });
+    if (!postMod.ok) {
+      return { ok: false, reason: postMod.reason };
+    }
+    setDispatched(true);
+    await page.keyboard.press(parsedKey.baseKey, { delay: 10 });
+    setDispatched(false);
+    return { ok: true };
+  } finally {
+    for (const mod of [...pressedMods].reverse()) {
+      await page.keyboard.up(mod).catch(() => {});
+    }
+  }
 }
 
 async function handlePerform(params) {
@@ -1031,6 +2622,7 @@ async function handlePerform(params) {
     const page = tabs.get(ref);
     const st = tabState.get(ref);
     try {
+      clearActiveObservation();
       await page.bringToFront();
       const obs = await buildObservation(ref, page);
       return { ok: true, ...obs, failure: null, authExpired: false };
@@ -1069,6 +2661,9 @@ async function handlePerform(params) {
     }
     const st = tabState.get(ref);
     try {
+      if (activeObservation && activeObservation.tabRef === ref) {
+        clearActiveObservation();
+      }
       await page.close();
       return {
         ok: true,
@@ -1100,10 +2695,15 @@ async function handlePerform(params) {
   const { tabRef, page } = await ensureActivePage();
   const st = tabState.get(tabRef);
   let requestedUrl = null;
+  let dispatched = false;
+  let observeOptions = {};
 
   try {
     if (kind === "open") {
       requestedUrl = action.url;
+      clearActiveObservation();
+      st.docLoadSeq += 1;
+      st.lastClearedByReload = false;
       const vp = parseViewport(action.viewport);
       if (vp) await page.setViewportSize(vp);
       const cs = parseColorScheme(action.color_scheme ?? action.colorScheme);
@@ -1125,28 +2725,229 @@ async function handlePerform(params) {
       // Read-only observation below.
     } else if (kind === "click") {
       const elRef = action.element_ref ?? action.elementRef;
-      const entry = elementRefs.get(elRef);
-      if (!entry || entry.generation !== generation || entry.tabRef !== tabRef) {
-        return {
-          ok: false,
-          tabRef,
-          openTabs: [...tabs.keys()],
-          url: (isAuth ? strictAuthOriginPath(page.url()) : sanitizeUrl(page.url(), false)) || null,
-          title: null,
-          observation: isAuth
-            ? "Stale or unknown element reference; run inspect to refresh."
-            : `Stale or unknown element reference ${elRef}; run inspect to refresh.`,
-          failure: makeFailure(isAuth ? "click: stale element reference" : `click(${elRef}): stale element reference`, st),
-          authExpired: false,
-        };
+      const resolved = resolveEntry(tabRef, elRef, st);
+      if (!resolved.ok) {
+        return makeStaleTargetResult("click", resolved.reason, tabRef, page, st);
       }
-      await page.locator(entry.selector).first().click({ timeout: 10000 });
+      const { obs, entry } = resolved;
+      const v1 = await verifyTargetFresh(page, obs, entry, {
+        requireEditable: false,
+        requireFocused: false,
+        requireActionable: true,
+      });
+      if (!v1.ok) {
+        if (v1.reason === "document_changed") clearActiveObservation();
+        return makeStaleTargetResult("click", v1.reason, tabRef, page, st);
+      }
+      const loc = page.getByRef(entry.pwRef);
+      try {
+        if (typeof loc.scrollIntoViewIfNeeded === "function") {
+          await loc.scrollIntoViewIfNeeded({ timeout: 2000 });
+        }
+      } catch {
+        const vErr = await verifyTargetFresh(page, obs, entry, { requireActionable: true });
+        if (!vErr.ok) {
+          if (vErr.reason === "document_changed") clearActiveObservation();
+          return makeStaleTargetResult("click", vErr.reason, tabRef, page, st);
+        }
+        return makeStaleTargetResult("click", "pre_dispatch_failed", tabRef, page, st);
+      }
+      const ready = await waitUnoccludedAndVerified(page, obs, entry, 2000);
+      if (!ready.ok) {
+        if (ready.reason === "document_changed") clearActiveObservation();
+        return makeStaleTargetResult("click", ready.reason, tabRef, page, st);
+      }
+      // Single-verified-point click (`m-5824`, `m-5833`, `m-5843`):
+      // Move the pointer explicitly to the exact pre-verified top-level coordinate (`preHoverTopPoint`,
+      // derived from `getClientRects()` so multi-line inline elements match their real line box),
+      // wait 2 animation frames, re-verify that EXACT `(preHoverHitPoint, preHoverTopPoint)` across
+      // the target document and every ancestor frame plus `boundingBox()` stability, and only then
+      // dispatch `mouse.down()` + `mouse.up()` at that exact already-verified pointer position.
+      let boxBeforeHover = null;
+      const preHoverHitPoint = ready.hitPoint || null;
+      const preHoverTopPoint = ready.topPoint || null;
+      const hasExplicitMouse = Boolean(
+        page.mouse &&
+          typeof page.mouse.move === "function" &&
+          typeof page.mouse.down === "function" &&
+          typeof page.mouse.up === "function",
+      );
+      if (hasExplicitMouse) {
+        if (!preHoverHitPoint || !preHoverTopPoint) {
+          return makeStaleTargetResult("click", "pre_dispatch_failed", tabRef, page, st);
+        }
+        try {
+          if (typeof loc.boundingBox === "function") {
+            boxBeforeHover = await loc.boundingBox({ timeout: 1000 });
+            if (
+              !boxBeforeHover ||
+              !(boxBeforeHover.width > 0) ||
+              !(boxBeforeHover.height > 0) ||
+              preHoverTopPoint.x < boxBeforeHover.x - 1 ||
+              preHoverTopPoint.x > boxBeforeHover.x + boxBeforeHover.width + 1 ||
+              preHoverTopPoint.y < boxBeforeHover.y - 1 ||
+              preHoverTopPoint.y > boxBeforeHover.y + boxBeforeHover.height + 1
+            ) {
+              return makeStaleTargetResult("click", "pre_dispatch_failed", tabRef, page, st);
+            }
+          }
+          await page.mouse.move(preHoverTopPoint.x, preHoverTopPoint.y);
+        } catch {
+          const vErr = await verifyTargetFresh(page, obs, entry, { requireActionable: true });
+          if (!vErr.ok) {
+            if (vErr.reason === "document_changed") clearActiveObservation();
+            return makeStaleTargetResult("click", vErr.reason, tabRef, page, st);
+          }
+          return makeStaleTargetResult("click", "pre_dispatch_failed", tabRef, page, st);
+        }
+        await page
+          .evaluate(() =>
+            typeof requestAnimationFrame === "function"
+              ? new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+              : undefined,
+          )
+          .catch(() => {});
+        const postHover = await verifyTargetFresh(page, obs, entry, {
+          requireEditable: false,
+          requireFocused: false,
+          requireActionable: true,
+          checkOcclusion: true,
+          expectedHitPoint: preHoverHitPoint,
+          expectedTopPoint: preHoverTopPoint,
+        });
+        if (!postHover.ok) {
+          if (postHover.reason === "document_changed") clearActiveObservation();
+          return makeStaleTargetResult("click", postHover.reason, tabRef, page, st);
+        }
+        if (postHover.occluded) {
+          return makeStaleTargetResult("click", "pre_dispatch_failed", tabRef, page, st);
+        }
+        if (boxBeforeHover && typeof loc.boundingBox === "function") {
+          const afterBox = await loc.boundingBox({ timeout: 1000 }).catch(() => null);
+          if (
+            !afterBox ||
+            Math.abs(afterBox.x - boxBeforeHover.x) > 1 ||
+            Math.abs(afterBox.y - boxBeforeHover.y) > 1 ||
+            Math.abs(afterBox.width - boxBeforeHover.width) > 1 ||
+            Math.abs(afterBox.height - boxBeforeHover.height) > 1
+          ) {
+            return makeStaleTargetResult("click", "pre_dispatch_failed", tabRef, page, st);
+          }
+        }
+        dispatched = true;
+        await page.mouse.down();
+        await page.mouse.up();
+      } else {
+        dispatched = true;
+        await loc.click({ timeout: 2000 });
+      }
+      dispatched = false;
       st.structuralChangeCount += 1;
       if (!isAuth) pushBounded(st.domChanges, `clicked ${elRef}`);
+      observeOptions = { expectedTarget: entry };
     } else if (kind === "fill") {
       const elRef = action.element_ref ?? action.elementRef;
-      const entry = elementRefs.get(elRef);
-      if (!entry || entry.generation !== generation || entry.tabRef !== tabRef) {
+      const resolved = resolveEntry(tabRef, elRef, st);
+      if (!resolved.ok) {
+        return makeStaleTargetResult("fill", resolved.reason, tabRef, page, st);
+      }
+      const { obs, entry } = resolved;
+      const val = String(action.value ?? "");
+      const v1 = await verifyTargetFresh(page, obs, entry, {
+        requireEditable: true,
+        requireFocused: false,
+        requireActionable: true,
+      });
+      if (!v1.ok) {
+        if (v1.reason === "document_changed") clearActiveObservation();
+        return makeStaleTargetResult("fill", v1.reason, tabRef, page, st);
+      }
+      // Pre-validate HTML5 constrained `<input>` syntax BEFORE focusing or mutating so invalid
+      // values (`number` "1."/"1,5"/"oops", `date`/`month`/`week`/`time`/`datetime-local`/`color`)
+      // leave existing data untouched with zero events anywhere on the page (`m-5792`, `m-5820`).
+      if (entry.meta.tag === "input" && !isValidHtmlConstrainedInputValue(entry.meta.inputType, val)) {
+        return makeStaleTargetResult("fill", "invalid_fill_value", tabRef, page, st);
+      }
+      const loc = page.getByRef(entry.pwRef);
+      try {
+        if (typeof loc.scrollIntoViewIfNeeded === "function") {
+          await loc.scrollIntoViewIfNeeded({ timeout: 2000 });
+        }
+        await loc.focus({ timeout: 2000 });
+      } catch {
+        const vErr = await verifyTargetFresh(page, obs, entry, { requireEditable: true, requireActionable: true });
+        if (!vErr.ok) {
+          if (vErr.reason === "document_changed") clearActiveObservation();
+          return makeStaleTargetResult("fill", vErr.reason, tabRef, page, st);
+        }
+        return makeStaleTargetResult("fill", "pre_dispatch_failed", tabRef, page, st);
+      }
+      // Re-verify AFTER `focus()` so `onfocus` focus-stealing handlers (Input A -> Input B) are
+      // caught BEFORE native `locator.fill()` ever runs (`T-1824` Blocker #1).
+      const vAfterFocus = await verifyTargetFresh(page, obs, entry, {
+        requireEditable: true,
+        requireFocused: true,
+        requireActionable: true,
+      });
+      if (!vAfterFocus.ok) {
+        if (vAfterFocus.reason === "document_changed") clearActiveObservation();
+        return makeStaleTargetResult("fill", vAfterFocus.reason, tabRef, page, st);
+      }
+      // Arm the pre-registered capture-phase fill guard (`m-5820` Finding #2, `m-5824` Findings #3/#4):
+      // runs BEFORE any page `window`-capture `beforeinput` listener, uses `composedPath()[0]` for
+      // open shadow inputs, disarms via `page.frames()` even if `entry` detaches on `input`, fails
+      // closed if arming fails on real Chromium, and reports `dispatch_uncertain` if guard state is
+      // missing after dispatch.
+      const fillGuardToken = crypto.randomBytes(12).toString("hex");
+      let armStatus = { armed: false, mockNoDom: false };
+      try {
+        armStatus = await loc.evaluate(
+          (el, arg) => {
+            const doc = el?.ownerDocument || (typeof document !== "undefined" ? document : null);
+            const win = doc?.defaultView || (typeof window !== "undefined" ? window : null);
+            if (!win || typeof win.addEventListener !== "function") {
+              return { armed: false, mockNoDom: true };
+            }
+            const ctrl = win[Symbol.for(arg.symKey)];
+            if (!ctrl || typeof ctrl.arm !== "function") {
+              return { armed: false, mockNoDom: false };
+            }
+            return { armed: Boolean(ctrl.arm(el, arg.tok)), mockNoDom: false };
+          },
+          { symKey: fillGuardSymbolKey, tok: fillGuardToken },
+          { timeout: 1000 },
+        );
+      } catch {
+        armStatus = { armed: false, mockNoDom: false };
+      }
+      if (!armStatus?.mockNoDom && !armStatus?.armed) {
+        return makeStaleTargetResult("fill", "pre_dispatch_failed", tabRef, page, st);
+      }
+
+      let guardResult = null;
+      dispatched = true;
+      try {
+        await loc.fill(val, { timeout: 2000 });
+      } catch (fillErr) {
+        const msg = String(fillErr?.message || "").toLowerCase();
+        if (
+          msg.includes("cannot type text into input") ||
+          msg.includes("malformed value") ||
+          msg.includes("cannot be filled") ||
+          msg.includes("not an <input>")
+        ) {
+          dispatched = false;
+          return makeStaleTargetResult("fill", "invalid_fill_value", tabRef, page, st);
+        }
+        throw fillErr;
+      } finally {
+        if (armStatus?.armed) {
+          guardResult = await disarmFillGuardAcrossFrames(page, fillGuardToken);
+        }
+      }
+      dispatched = false;
+      if (armStatus?.armed && (!guardResult || guardResult.foreignInput)) {
+        clearActiveObservation();
         return {
           ok: false,
           tabRef,
@@ -1154,44 +2955,193 @@ async function handlePerform(params) {
           url: (isAuth ? strictAuthOriginPath(page.url()) : sanitizeUrl(page.url(), false)) || null,
           title: null,
           observation: isAuth
-            ? "Stale or unknown element reference; run inspect to refresh."
-            : `Stale or unknown element reference ${elRef}; run inspect to refresh.`,
-          failure: makeFailure(isAuth ? "fill: stale element reference" : `fill(${elRef}): stale element reference`, st),
+            ? "Authenticated browser action dispatch was attempted and its outcome is uncertain; run inspect before retrying."
+            : "Action dispatch was attempted and its outcome is uncertain; run inspect before retrying.",
+          failure: makeFailure("fill: dispatch_uncertain", st),
           authExpired: false,
         };
       }
-      await page.locator(entry.selector).first().fill(String(action.value ?? ""), { timeout: 10000 });
+      if (guardResult?.stolen && !guardResult?.inputOnTarget) {
+        return makeStaleTargetResult("fill", "focus_drifted", tabRef, page, st);
+      }
       st.structuralChangeCount += 1;
       if (!isAuth) pushBounded(st.domChanges, `filled ${elRef}`);
+      observeOptions = { expectedTarget: entry };
     } else if (kind === "press") {
-      await page.keyboard.press(String(action.key ?? ""), { delay: 10 });
+      const elRef = action.element_ref ?? action.elementRef ?? null;
+      const parsedKey = parseKeyChord(action.key);
+      const elRefErr = validateElementRefParam(elRef);
+      if (!parsedKey.ok || elRefErr) {
+        return {
+          ok: false,
+          tabRef,
+          openTabs: [...tabs.keys()],
+          url: (isAuth ? strictAuthOriginPath(page.url()) : sanitizeUrl(page.url(), false)) || null,
+          title: null,
+          observation: !parsedKey.ok ? parsedKey.error : elRefErr,
+          failure: makeFailure("press: invalid_args", st),
+          authExpired: false,
+        };
+      }
+
+      if (elRef !== null) {
+        const resolved = resolveEntry(tabRef, elRef, st);
+        if (!resolved.ok) {
+          return makeStaleTargetResult("press", resolved.reason, tabRef, page, st);
+        }
+        const { obs, entry } = resolved;
+        const v1 = await verifyTargetFresh(page, obs, entry, {
+          requireEditable: false,
+          requireFocused: false,
+          requireActionable: true,
+          rejectAmbiguousFocus: parsedKey.activating,
+        });
+        if (!v1.ok) {
+          if (v1.reason === "document_changed") clearActiveObservation();
+          return makeStaleTargetResult("press", v1.reason, tabRef, page, st);
+        }
+        const loc = page.getByRef(entry.pwRef);
+        if (!v1.isFocused) {
+          try {
+            await loc.focus({ timeout: 2000 });
+          } catch {
+            const vErr = await verifyTargetFresh(page, obs, entry, {
+              requireFocused: true,
+              requireActionable: true,
+              rejectAmbiguousFocus: parsedKey.activating,
+            });
+            if (!vErr.ok) {
+              if (vErr.reason === "document_changed") clearActiveObservation();
+              return makeStaleTargetResult("press", vErr.reason, tabRef, page, st);
+            }
+            return makeStaleTargetResult("press", "pre_dispatch_failed", tabRef, page, st);
+          }
+          const v2 = await verifyTargetFresh(page, obs, entry, {
+            requireFocused: true,
+            requireActionable: true,
+            rejectAmbiguousFocus: parsedKey.activating,
+          });
+          if (!v2.ok) {
+            if (v2.reason === "document_changed") clearActiveObservation();
+            return makeStaleTargetResult("press", v2.reason, tabRef, page, st);
+          }
+        }
+        const chordRes = await executeVerifiedChordPress(
+          page,
+          obs,
+          entry,
+          parsedKey,
+          parsedKey.activating,
+          (v) => {
+            dispatched = v;
+          },
+        );
+        if (!chordRes.ok) {
+          if (chordRes.reason === "document_changed") clearActiveObservation();
+          return makeStaleTargetResult("press", chordRes.reason, tabRef, page, st);
+        }
+        if (parsedKey.activating) {
+          observeOptions = { expectedTarget: entry };
+        }
+      } else if (parsedKey.activating) {
+        const obs = activeObservation;
+        if (!obs || obs.tabRef !== tabRef || obs.docLoadSeq !== st.docLoadSeq) {
+          return makePressFocusRefusal(
+            st.lastClearedByReload ? "document_changed" : "no_focused_control",
+            tabRef,
+            page,
+            st,
+          );
+        }
+        if (obs.focusDrifted) {
+          return makePressFocusRefusal("focus_drifted", tabRef, page, st);
+        }
+        if (!obs.focusedTarget) {
+          return makePressFocusRefusal("no_focused_control", tabRef, page, st);
+        }
+        const target = obs.focusedTarget;
+        const vFocus = await verifyTargetFresh(page, obs, target, {
+          requireEditable: false,
+          requireFocused: true,
+          requireActionable: true,
+          rejectAmbiguousFocus: true,
+        });
+        if (!vFocus.ok) {
+          if (vFocus.reason === "document_changed") clearActiveObservation();
+          return makePressFocusRefusal(vFocus.reason, tabRef, page, st);
+        }
+        const chordRes = await executeVerifiedChordPress(
+          page,
+          obs,
+          target,
+          parsedKey,
+          true,
+          (v) => {
+            dispatched = v;
+          },
+        );
+        if (!chordRes.ok) {
+          if (chordRes.reason === "document_changed") clearActiveObservation();
+          return makePressFocusRefusal(chordRes.reason, tabRef, page, st);
+        }
+        observeOptions = { expectedTarget: target };
+      } else {
+        // Untargeted non-activating chord: always release modifiers in `finally` even if the base
+        // key is unknown/invalid (`m-5820` Finding #8: prevents stuck Shift on `Shift+Invalid`).
+        if (parsedKey.modifiers.length > 0) {
+          const pressedMods = [];
+          try {
+            for (const mod of parsedKey.modifiers) {
+              await page.keyboard.down(mod);
+              pressedMods.push(mod);
+            }
+            dispatched = true;
+            await page.keyboard.press(parsedKey.baseKey, { delay: 10 });
+            dispatched = false;
+          } finally {
+            for (const mod of [...pressedMods].reverse()) {
+              await page.keyboard.up(mod).catch(() => {});
+            }
+          }
+        } else {
+          dispatched = true;
+          await page.keyboard.press(parsedKey.baseKey, { delay: 10 });
+          dispatched = false;
+        }
+      }
       st.structuralChangeCount += 1;
       if (!isAuth) pushBounded(st.domChanges, "pressed key");
     } else if (kind === "wait") {
+      const prevObs = activeObservation && activeObservation.tabRef === tabRef ? activeObservation : null;
+      const prevFocused = prevObs?.focusedTarget ?? null;
       const rawTimeout = action.timeout_ms ?? action.timeoutMs ?? 5000;
       const parsedTimeout = Number(rawTimeout);
       const timeout = Math.min(30000, Math.max(100, Number.isFinite(parsedTimeout) ? parsedTimeout : 5000));
       if (action.selector && action.text) {
         const deadline = Date.now() + timeout;
-        await page.waitForSelector(action.selector, { timeout });
+        const h = await page.waitForSelector(action.selector, { timeout });
+        if (h && typeof h.dispose === "function") await h.dispose().catch(() => {});
         const remaining = deadline - Date.now();
         if (remaining <= 0) {
           throw new Error("wait timed out before text matched");
         }
         await page.getByText(action.text).first().waitFor({ timeout: remaining });
       } else if (action.selector) {
-        await page.waitForSelector(action.selector, { timeout });
+        const h = await page.waitForSelector(action.selector, { timeout });
+        if (h && typeof h.dispose === "function") await h.dispose().catch(() => {});
       } else if (action.text) {
         await page.getByText(action.text).first().waitFor({ timeout });
       } else {
         await page.waitForTimeout(Math.min(timeout, 5000));
       }
+      observeOptions = { preserveFocusFrom: prevFocused, prevFocusDrifted: Boolean(prevObs?.focusDrifted) };
     } else {
       throw new Error(`unsupported browser action ${kind}`);
     }
 
     const expired = await detectAuthExpiry(page, st, requestedUrl);
     if (expired) {
+      clearActiveObservation();
       return {
         ok: false,
         tabRef,
@@ -1204,13 +3154,29 @@ async function handlePerform(params) {
       };
     }
 
-    const obs = await buildObservation(tabRef, page);
+    const obs = await buildObservation(tabRef, page, observeOptions);
     return { ok: true, ...obs, failure: null, authExpired: false };
   } catch (err) {
     const safeUrl = (isAuth ? strictAuthOriginPath(page.url()) : sanitizeUrl(page.url(), false)) || null;
+    if (dispatched) {
+      clearActiveObservation();
+      const safeStep = ["open", "inspect", "click", "fill", "press", "wait", "selectTab", "closeTab"].includes(kind)
+        ? kind
+        : "action";
+      return {
+        ok: false,
+        tabRef,
+        openTabs: [...tabs.keys()],
+        url: safeUrl,
+        title: null,
+        observation: isAuth
+          ? "Authenticated browser action dispatch was attempted and its outcome is uncertain; run inspect before retrying."
+          : "Action dispatch was attempted and its outcome is uncertain; run inspect before retrying.",
+        failure: makeFailure(`${safeStep}: dispatch_uncertain`, st),
+        authExpired: false,
+      };
+    }
     if (isAuth) {
-      // Never forward raw Playwright/vendor error messages, console text, or raw page content
-      // in authenticated mode (`eval-bcu-04b` §4).
       const safeStep = ["open", "inspect", "click", "fill", "press", "wait", "selectTab", "closeTab"].includes(kind)
         ? kind
         : "action";
@@ -1264,7 +3230,6 @@ async function handleDiagnose(params) {
   const pw = await loadPlaywright(params.playwrightModule);
 
   if (kind === "lighthousePerformanceSeo") {
-    // Require real local Lighthouse — NEVER invent synthetic scores when absent.
     const lighthouseFn = await resolveLocalLighthouse(params.lighthouseModule);
     if (!lighthouseFn) {
       throw makeTypedError("unavailable", "Lighthouse diagnostic runner is not installed on this host.");
@@ -1328,8 +3293,6 @@ async function handleDiagnose(params) {
     }
   }
 
-  // `internalTraceMetrics`: read REAL PerformanceObserver / largest-contentful-paint entries only;
-  // NEVER substitute FCP/DOMInteractive as `lcpMs` and NEVER fabricate synthetic scores.
   let diagBrowser = null;
   let diagContext = null;
   try {
@@ -1411,9 +3374,15 @@ async function handleDiagnose(params) {
 }
 
 async function closeBrowserResources() {
+  clearActiveObservation();
+  for (const st of tabState.values()) {
+    if (st?.cdpSession) {
+      await st.cdpSession.detach?.().catch(() => {});
+      st.cdpSession = null;
+    }
+  }
   tabs.clear();
   tabState.clear();
-  elementRefs.clear();
   activeTabRef = null;
   if (context) {
     const c = context;
