@@ -1360,15 +1360,51 @@ impl OwnedBrowserSession for PipeBrowserSession {
 
         // Non-blocking stdin close via `try_lock()`: NEVER block Stop behind a contended/full
         // pipe write! Dropping `stdin` triggers immediate EOF parent-death shutdown in the adapter.
-        if let Ok(mut guard) = self.stdin.try_lock() {
-            drop(guard.take());
-        }
+        let stdin_closed = if let Ok(mut guard) = self.stdin.try_lock() { guard.take().is_some() } else { false };
 
         let mut child_guard = self.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(mut tracked) = child_guard.take() else {
             return Ok(if was_closed { BrowserShutdownState::AlreadyClosed } else { BrowserShutdownState::Closed });
         };
-        let state = stop_tracked_child(&mut tracked, true, deadline_ms);
+
+        let total_budget_ms = deadline_ms.clamp(200, 15_000);
+        let started = Instant::now();
+        let mut exited_on_eof = false;
+        if stdin_closed {
+            // Give the adapter a bounded orderly EOF grace window to finish
+            // `rl.on("close") -> shutdownAndExit(0) -> context.close()` and flush Chromium cookies
+            // cleanly WITHOUT receiving a competing `SIGTERM`, while reserving escalation room
+            // inside `total_budget_ms` for stuck adapters (`T-1717`).
+            let eof_grace_ms = (total_budget_ms.saturating_mul(2) / 3)
+                .min(2_500)
+                .min(total_budget_ms.saturating_sub(1_200).max(total_budget_ms / 3));
+            let eof_deadline = started + Duration::from_millis(eof_grace_ms);
+            loop {
+                match tracked.child.try_wait() {
+                    Ok(Some(_)) => {
+                        exited_on_eof = true;
+                        break;
+                    }
+                    Ok(None) => {
+                        let now = Instant::now();
+                        if now >= eof_deadline {
+                            break;
+                        }
+                        let sleep_for = Duration::from_millis(20).min(eof_deadline.saturating_duration_since(now));
+                        std::thread::sleep(sleep_for);
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(total_budget_ms);
+        let remaining_ms = total_budget_ms.saturating_sub(elapsed_ms);
+        // Even when the child exited cleanly during the EOF grace window, still call
+        // `stop_tracked_child(..., false, remaining_ms)` so `tree::end`, `identity_gone`, temp-dir
+        // cleanup, and recovery-manifest removal confirm zero orphans. Otherwise escalate with
+        // `graceful_first = true` (`SIGTERM` -> `tree::end` -> `SIGKILL`).
+        let state = stop_tracked_child(&mut tracked, !exited_on_eof, remaining_ms);
         if matches!(state, BrowserShutdownState::CleanupPending { .. }) {
             // Retain the TrackedChild so a subsequent close() retry can terminate/reap it!
             *child_guard = Some(tracked);

@@ -140,13 +140,17 @@ pub(crate) fn encode_time_unique(time_units: u64, pid: u32) -> u64 {
     ((time_units & 0x03ff_ffff_ffff) << 22) | (u64::from(pid) & 0x003f_ffff)
 }
 
-/// Parses Linux `/proc/<pid>/stat` extracting `(ppid, starttime_ticks)`, handling arbitrary
-/// process names containing spaces or parentheses by scanning from the last `')'` (`ARCH-28`).
+/// Parses Linux `/proc/<pid>/stat` extracting `(ppid, starttime_ticks)` for live processes,
+/// rejecting zombie/dead states (`Z`, `X`, `x`) and handling arbitrary process names containing
+/// spaces or parentheses by scanning from the last `')'` (`ARCH-28`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_linux_proc_stat(contents: &str) -> Option<(u32, u64)> {
     let after_comm = contents.rsplit_once(')')?.1;
     let mut fields = after_comm.split_whitespace();
-    let _state = fields.next()?;
+    let state = fields.next()?;
+    if matches!(state, "Z" | "X" | "x") {
+        return None;
+    }
     let ppid: u32 = fields.next()?.parse().ok()?;
     // Field 4 is ppid (index 1 after ')'); field 22 is starttime (index 19 after ')').
     let starttime: u64 = fields.nth(17)?.parse().ok()?;
@@ -1092,6 +1096,20 @@ mod cross_platform_tests {
         let stat = "4242 (my (weird) proc) S 1001 4242 1001 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 987654 12345 67";
         assert_eq!(parse_linux_proc_stat(stat), Some((1001, 987654)));
         assert_eq!(parse_linux_proc_stat("malformed"), None);
+    }
+
+    #[test]
+    fn rejects_linux_zombie_and_dead_proc_stat_states_while_accepting_live_states() {
+        for dead in ["Z", "X", "x"] {
+            let stat =
+                format!("4242 (sleep) {dead} 1001 4242 1001 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 987654 12345 67");
+            assert_eq!(parse_linux_proc_stat(&stat), None, "state {dead:?} must be rejected as dead/zombie");
+        }
+        for live in ["S", "R", "D", "T"] {
+            let stat =
+                format!("4242 (sleep) {live} 1001 4242 1001 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 987654 12345 67");
+            assert_eq!(parse_linux_proc_stat(&stat), Some((1001, 987654)), "live state {live:?} must parse");
+        }
     }
 
     #[test]

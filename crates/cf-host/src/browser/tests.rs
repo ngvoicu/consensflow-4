@@ -2238,6 +2238,279 @@ fn windows_npm_discovery_prefers_npm_cli_js_falls_back_to_npm_cmd_and_never_pick
     assert_eq!(found_via_path, Some(DiscoveredNpm::NodeCliScript(npm_cli_js)));
 }
 
+#[test]
+fn vendor_provenance_parsers_and_profile_state_detection() {
+    use super::auth::HANDOVER_INTERRUPTED_MARKER;
+    use super::playwright::{
+        classify_linux_vendor_elf_path, has_existing_profile_state, parse_macos_codesign_output,
+        parse_windows_authenticode_output, verify_vendor_signed_browser, VerifiedVendorBrowser, BROWSER_BINDING_FILE,
+    };
+
+    // 1. macOS codesign provenance parser: requires exact paired (TeamIdentifier, Identifier).
+    for (team, ident, expected_label) in [
+        ("EQHXZ8M8AV", "com.google.Chrome", "Google Chrome"),
+        ("UBF8T346G9", "com.microsoft.edgemac", "Microsoft Edge"),
+        ("KL8N8XSYF4", "com.brave.Browser", "Brave Browser"),
+    ] {
+        let valid_cs = format!(
+            "Identifier={ident}\nAuthority=Developer ID Application: Vendor ({team})\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTeamIdentifier={team}\n"
+        );
+        assert_eq!(
+            parse_macos_codesign_output(&valid_cs),
+            Some(VerifiedVendorBrowser { label: expected_label }),
+            "valid ({team}, {ident}) must return exact browser label"
+        );
+    }
+    // Signed Microsoft Teams MUST be rejected (never VendorSigned / "Google Chrome")!
+    assert_eq!(
+        parse_macos_codesign_output(
+            "Identifier=com.microsoft.teams2\nAuthority=Developer ID Application: Microsoft Corporation (UBF8T346G9)\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTeamIdentifier=UBF8T346G9\n"
+        ),
+        None,
+        "signed Microsoft Teams must be rejected"
+    );
+    // Missing Identifier, cross-paired team/identifier, adhoc, wrong team, or missing root CA must fail!
+    assert_eq!(
+        parse_macos_codesign_output(
+            "Authority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTeamIdentifier=EQHXZ8M8AV\n"
+        ),
+        None
+    );
+    assert_eq!(
+        parse_macos_codesign_output(
+            "Identifier=com.microsoft.edgemac\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTeamIdentifier=EQHXZ8M8AV\n"
+        ),
+        None
+    );
+    assert_eq!(
+        parse_macos_codesign_output(
+            "Identifier=com.google.Chrome\nSignature=adhoc\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTeamIdentifier=EQHXZ8M8AV\n"
+        ),
+        None
+    );
+    assert_eq!(
+        parse_macos_codesign_output(
+            "Identifier=com.google.Chrome\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTeamIdentifier=WRONGTEAM1\n"
+        ),
+        None
+    );
+    assert_eq!(
+        parse_macos_codesign_output(
+            "Identifier=com.google.Chrome\nAuthority=Developer ID Certification Authority\nTeamIdentifier=EQHXZ8M8AV\n"
+        ),
+        None
+    );
+
+    // 2. Windows Authenticode + VersionInfo parser: requires Valid + exact allowlisted (CN, OriginalFilename, ProductName).
+    assert_eq!(
+        parse_windows_authenticode_output(
+            "Status=Valid\nSubject=CN=Google LLC, O=Google LLC, L=Mountain View, C=US\nOriginalFilename=chrome.exe\nProductName=Google Chrome\n"
+        ),
+        Some(VerifiedVendorBrowser { label: "Google Chrome" })
+    );
+    assert_eq!(
+        parse_windows_authenticode_output(
+            "Status=Valid\nSubject=CN=Microsoft Corporation, O=Microsoft Corporation, C=US\nOriginalFilename=msedge.exe\nProductName=Microsoft Edge\n"
+        ),
+        Some(VerifiedVendorBrowser { label: "Microsoft Edge" })
+    );
+    assert_eq!(
+        parse_windows_authenticode_output(
+            "Status=Valid\nSubject=CN=\"Brave Software, Inc.\", O=\"Brave Software, Inc.\"\nOriginalFilename=brave.exe\nProductName=Brave\n"
+        ),
+        Some(VerifiedVendorBrowser { label: "Brave Browser" })
+    );
+    // Signed non-browsers, CfT, WebView2 Runtime, spoofed CN substrings, and renamed binaries MUST be rejected!
+    for rejected_win in [
+        "Status=Valid\nSubject=CN=Microsoft Corporation, O=Microsoft Corporation, C=US\nOriginalFilename=ms-teams.exe\nProductName=Microsoft Teams\n",
+        "Status=Valid\nSubject=CN=Microsoft Corporation, O=Microsoft Corporation, C=US\nOriginalFilename=msedge.exe\nProductName=Microsoft Teams\n",
+        "Status=Valid\nSubject=CN=Google LLC, O=Google LLC, L=Mountain View, C=US\nOriginalFilename=chrome.exe\nProductName=Google Chrome for Testing\n",
+        "Status=Valid\nSubject=CN=Microsoft Corporation, O=Microsoft Corporation, C=US\nOriginalFilename=msedge.exe\nProductName=Microsoft Edge WebView2 Runtime\n",
+        "Status=Valid\nSubject=CN=Fake Org, O=Google LLC\nOriginalFilename=chrome.exe\nProductName=Google Chrome\n",
+        "Status=NotSigned\nSubject=CN=Google LLC, O=Google LLC\nOriginalFilename=chrome.exe\nProductName=Google Chrome\n",
+        "Status=Valid\nSubject=CN=Untrusted Local Cert, O=Nobody\nOriginalFilename=chrome.exe\nProductName=Google Chrome\n",
+    ] {
+        assert_eq!(
+            parse_windows_authenticode_output(rejected_win),
+            None,
+            "Windows non-browser/CfT/WebView2/spoofed metadata must be rejected: {rejected_win}"
+        );
+    }
+
+    // 3. Linux ELF verification: binds and launches ONLY the three exact canonical vendor ELFs
+    //    (rejects arbitrary `/usr/bin/*` ELFs, `/opt/...` helpers, and shell wrapper scripts).
+    assert_eq!(
+        classify_linux_vendor_elf_path(Path::new("/opt/google/chrome/chrome")),
+        Some(VerifiedVendorBrowser { label: "Google Chrome" })
+    );
+    assert_eq!(
+        classify_linux_vendor_elf_path(Path::new("/opt/microsoft/msedge/msedge")),
+        Some(VerifiedVendorBrowser { label: "Microsoft Edge" })
+    );
+    assert_eq!(
+        classify_linux_vendor_elf_path(Path::new("/opt/brave.com/brave/brave")),
+        Some(VerifiedVendorBrowser { label: "Brave Browser" })
+    );
+    for rejected in [
+        "/usr/bin/env",
+        "/usr/bin/python3",
+        "/usr/bin/chromium",
+        "/usr/bin/teams",
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/microsoft-edge-stable",
+        "/usr/bin/brave-browser",
+        "/opt/google/chrome/google-chrome",
+        "/opt/google/chrome/chrome_crashpad_handler",
+        "/opt/google/chrome/nacl_helper",
+        "/opt/microsoft/msedge/msedge_crashpad_handler",
+        "/opt/brave.com/brave/chrome_sandbox",
+        "/tmp/chrome",
+    ] {
+        assert_eq!(
+            classify_linux_vendor_elf_path(Path::new(rejected)),
+            None,
+            "Linux non-ELF/helper/wrapper path {rejected} must be rejected"
+        );
+    }
+
+    // 4. Fail-closed verification on missing or zero-byte binaries (no OS subprocesses spawned).
+    let tmp = tempfile::tempdir().unwrap();
+    assert_eq!(verify_vendor_signed_browser(&tmp.path().join("missing-browser")), None);
+    let zero_byte = tmp.path().join("empty-browser");
+    std::fs::write(&zero_byte, "").unwrap();
+    assert_eq!(verify_vendor_signed_browser(&zero_byte), None);
+
+    // 5. `has_existing_profile_state` ignores CF4 markers and detects real browser profile state.
+    let profile_dir = tmp.path().join("host-profile");
+    assert!(!has_existing_profile_state(&profile_dir));
+    std::fs::create_dir_all(&profile_dir).unwrap();
+    assert!(!has_existing_profile_state(&profile_dir));
+    std::fs::write(profile_dir.join(BROWSER_BINDING_FILE), "{}").unwrap();
+    std::fs::write(profile_dir.join(HANDOVER_INTERRUPTED_MARKER), "1").unwrap();
+    std::fs::write(profile_dir.join(".cf4-storage-probe-1"), "1").unwrap();
+    assert!(!has_existing_profile_state(&profile_dir), "CF4 markers alone must not count as profile state");
+    std::fs::write(profile_dir.join("Local State"), r#"{"os_crypt":{}}"#).unwrap();
+    assert!(has_existing_profile_state(&profile_dir), "Local State counts as existing profile state");
+}
+
+#[test]
+fn stderr_credential_store_failure_pattern_matcher_precision() {
+    use super::playwright::stderr_line_indicates_credential_store_failure;
+
+    // Pattern matcher precision: catches known Chromium credential-store failures, spares benign lines.
+    for bad in [
+        "[123:456:ERROR:os_crypt_mac.mm(100)] Encryption is not available.",
+        "ERROR: Keychain Not Found while opening login keychain",
+        "Failed to connect to Secret Service (org.freedesktop.secrets)",
+        "gnome-keyring error: unable to unlock default keyring",
+        "KWallet error: could not open wallet",
+        "password-store failed to initialize",
+        "DPAPI CryptProtectData failed with error 5",
+    ] {
+        assert!(stderr_line_indicates_credential_store_failure(bad), "expected failure match: {bad}");
+    }
+    for benign in [
+        "DevTools listening on ws://127.0.0.1:9222",
+        "INFO: Using kwallet5 backend",
+        "INFO: os_crypt initialized successfully",
+    ] {
+        assert!(!stderr_line_indicates_credential_store_failure(benign), "unexpected false positive: {benign}");
+    }
+}
+
+#[test]
+fn manual_stderr_stream_catches_os_crypt_after_overlong_lines_and_fails_closed_on_incomplete_scan() {
+    use super::playwright::{scan_manual_stderr_stream, ManualBrowserSession};
+
+    // 1. Overlong line followed by failure on the next line.
+    for prefix_len in [4095usize, 4096, 4200] {
+        let mut payload = vec![b'x'; prefix_len];
+        payload.push(b'\n');
+        payload.extend_from_slice(b"[1:2:ERROR:os_crypt_mac.mm(100)] Encryption is not available.\n");
+        let failed = AtomicBool::new(false);
+        let reached_eof = scan_manual_stderr_stream(payload.as_slice(), &failed);
+        assert!(reached_eof, "prefix_len={prefix_len}: clean stream should reach EOF");
+        assert!(
+            failed.load(Ordering::SeqCst),
+            "prefix_len={prefix_len}: must catch Encryption is not available after overlong line"
+        );
+    }
+
+    // 2. Failure phrase on the SAME overlong line at offsets 4075, 4095, 4096, and 4200
+    //    (including split right across the 4096-byte chunk boundary!).
+    for offset in [4075usize, 4095, 4096, 4200] {
+        let mut payload = vec![b'a'; offset];
+        payload.extend_from_slice(b"Encryption is not available.");
+        payload.extend_from_slice(&[b'b'; 200]);
+        payload.push(b'\n');
+        let failed = AtomicBool::new(false);
+        let reached_eof = scan_manual_stderr_stream(payload.as_slice(), &failed);
+        assert!(reached_eof, "same-line offset={offset}: clean stream should reach EOF");
+        assert!(
+            failed.load(Ordering::SeqCst),
+            "same-line offset={offset}: must catch Encryption is not available on the same line"
+        );
+    }
+
+    // 3. Phrase split across arbitrary small reads (13-byte chunks).
+    struct SmallChunkReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        step: usize,
+    }
+    impl std::io::Read for SmallChunkReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let take = (self.data.len() - self.pos).min(self.step).min(buf.len());
+            buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+            self.pos += take;
+            Ok(take)
+        }
+    }
+    let mut split_payload = vec![b'z'; 4090];
+    split_payload.extend_from_slice(b"Encryption is not available\n");
+    let failed_split = AtomicBool::new(false);
+    assert!(scan_manual_stderr_stream(SmallChunkReader { data: &split_payload, pos: 0, step: 13 }, &failed_split));
+    assert!(failed_split.load(Ordering::SeqCst), "small-chunk boundary split must still match");
+
+    // 4. Subsystem at byte 10 + failure word at byte 5000 on the SAME line -> caught!
+    let mut same_line_pair = vec![b' '; 10];
+    same_line_pair.extend_from_slice(b"os_crypt");
+    same_line_pair.resize(5000, b'x');
+    same_line_pair.extend_from_slice(b" failed\n");
+    let failed_pair = AtomicBool::new(false);
+    assert!(scan_manual_stderr_stream(same_line_pair.as_slice(), &failed_pair));
+    assert!(
+        failed_pair.load(Ordering::SeqCst),
+        "subsystem at byte 10 + failure word at byte 5000 on same line must match"
+    );
+
+    // 5. Subsystem on line 1 + unrelated failure word on line 2 -> per-line flags reset on '\n'.
+    let cross_line = b"initialized os_crypt ok\nnetwork request failed\n";
+    let failed_cross = AtomicBool::new(false);
+    assert!(scan_manual_stderr_stream(cross_line.as_slice(), &failed_cross));
+    assert!(!failed_cross.load(Ordering::SeqCst), "per-line flags must reset at newline");
+
+    // 6. I/O error mid-stream must report reached_eof = false so ManualBrowserSession fails closed.
+    struct FailingReader;
+    impl std::io::Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("simulated broken stderr pipe"))
+        }
+    }
+    let failed_io = AtomicBool::new(false);
+    assert!(!scan_manual_stderr_stream(FailingReader, &failed_io));
+
+    // 7. Fail-closed contract on ManualBrowserSession::credential_store_failed().
+    assert!(!ManualBrowserSession::for_scan_state_test(false, false, true).credential_store_failed());
+    assert!(ManualBrowserSession::for_scan_state_test(true, false, true).credential_store_failed());
+    assert!(ManualBrowserSession::for_scan_state_test(false, true, true).credential_store_failed());
+    assert!(ManualBrowserSession::for_scan_state_test(false, false, false).credential_store_failed());
+}
+
 // ---------------------------------------------------------------------------
 // Unix-only integration tests (pipes, symlinks, Unix sockets, real subprocesses)
 // ---------------------------------------------------------------------------
@@ -6333,6 +6606,9 @@ export default {{ chromium }};
             .collect();
         let disp_opts = calls.iter().find(|c| c["op"] == "launch").expect("disposable launch recorded");
         assert_eq!(disp_opts["opts"]["chromiumSandbox"], true);
+        assert_eq!(disp_opts["opts"]["handleSIGINT"], false);
+        assert_eq!(disp_opts["opts"]["handleSIGTERM"], false);
+        assert_eq!(disp_opts["opts"]["handleSIGHUP"], false);
         let disp_args: Vec<&str> =
             disp_opts["opts"]["args"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
         let disp_ignore: Vec<&str> =
@@ -6350,6 +6626,9 @@ export default {{ chromium }};
         let ctrl_opts =
             calls.iter().find(|c| c["op"] == "launchPersistentContext").expect("controlledPersistent launch recorded");
         assert_eq!(ctrl_opts["opts"]["chromiumSandbox"], true);
+        assert_eq!(ctrl_opts["opts"]["handleSIGINT"], false);
+        assert_eq!(ctrl_opts["opts"]["handleSIGTERM"], false);
+        assert_eq!(ctrl_opts["opts"]["handleSIGHUP"], false);
         let ctrl_args: Vec<&str> =
             ctrl_opts["opts"]["args"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
         let ctrl_ignore: Vec<&str> =
@@ -6764,28 +7043,6 @@ export default {{ chromium }};
 
     #[test]
     fn manual_browser_stderr_credential_store_failure_refuses_resume_with_browser_storage_unavailable() {
-        use crate::browser::playwright::stderr_line_indicates_credential_store_failure;
-
-        // Pattern matcher precision: catches known Chromium credential-store failures, spares benign lines.
-        for bad in [
-            "[123:456:ERROR:os_crypt_mac.mm(100)] Encryption is not available.",
-            "ERROR: Keychain Not Found while opening login keychain",
-            "Failed to connect to Secret Service (org.freedesktop.secrets)",
-            "gnome-keyring error: unable to unlock default keyring",
-            "KWallet error: could not open wallet",
-            "password-store failed to initialize",
-            "DPAPI CryptProtectData failed with error 5",
-        ] {
-            assert!(stderr_line_indicates_credential_store_failure(bad), "expected failure match: {bad}");
-        }
-        for benign in [
-            "DevTools listening on ws://127.0.0.1:9222",
-            "INFO: Using kwallet5 backend",
-            "INFO: os_crypt initialized successfully",
-        ] {
-            assert!(!stderr_line_indicates_credential_store_failure(benign), "unexpected false positive: {benign}");
-        }
-
         let tmp = tempfile::tempdir().unwrap();
         let browser_root = tmp.path().join("browser");
         let identity = test_identity("macos");
@@ -7240,98 +7497,6 @@ fs.writeFileSync(
     }
 
     #[test]
-    fn manual_stderr_stream_catches_os_crypt_after_overlong_lines_and_fails_closed_on_incomplete_scan() {
-        use crate::browser::playwright::{scan_manual_stderr_stream, ManualBrowserSession};
-
-        // 1. Overlong line followed by failure on the next line.
-        for prefix_len in [4095usize, 4096, 4200] {
-            let mut payload = vec![b'x'; prefix_len];
-            payload.push(b'\n');
-            payload.extend_from_slice(b"[1:2:ERROR:os_crypt_mac.mm(100)] Encryption is not available.\n");
-            let failed = AtomicBool::new(false);
-            let reached_eof = scan_manual_stderr_stream(payload.as_slice(), &failed);
-            assert!(reached_eof, "prefix_len={prefix_len}: clean stream should reach EOF");
-            assert!(
-                failed.load(Ordering::SeqCst),
-                "prefix_len={prefix_len}: must catch Encryption is not available after overlong line"
-            );
-        }
-
-        // 2. Failure phrase on the SAME overlong line at offsets 4075, 4095, 4096, and 4200
-        //    (including split right across the 4096-byte chunk boundary!).
-        for offset in [4075usize, 4095, 4096, 4200] {
-            let mut payload = vec![b'a'; offset];
-            payload.extend_from_slice(b"Encryption is not available.");
-            payload.extend_from_slice(&[b'b'; 200]);
-            payload.push(b'\n');
-            let failed = AtomicBool::new(false);
-            let reached_eof = scan_manual_stderr_stream(payload.as_slice(), &failed);
-            assert!(reached_eof, "same-line offset={offset}: clean stream should reach EOF");
-            assert!(
-                failed.load(Ordering::SeqCst),
-                "same-line offset={offset}: must catch Encryption is not available on the same line"
-            );
-        }
-
-        // 3. Phrase split across arbitrary small reads (13-byte chunks).
-        struct SmallChunkReader<'a> {
-            data: &'a [u8],
-            pos: usize,
-            step: usize,
-        }
-        impl std::io::Read for SmallChunkReader<'_> {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                if self.pos >= self.data.len() {
-                    return Ok(0);
-                }
-                let take = (self.data.len() - self.pos).min(self.step).min(buf.len());
-                buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
-                self.pos += take;
-                Ok(take)
-            }
-        }
-        let mut split_payload = vec![b'z'; 4090];
-        split_payload.extend_from_slice(b"Encryption is not available\n");
-        let failed_split = AtomicBool::new(false);
-        assert!(scan_manual_stderr_stream(SmallChunkReader { data: &split_payload, pos: 0, step: 13 }, &failed_split));
-        assert!(failed_split.load(Ordering::SeqCst), "small-chunk boundary split must still match");
-
-        // 4. Subsystem at byte 10 + failure word at byte 5000 on the SAME line -> caught!
-        let mut same_line_pair = vec![b' '; 10];
-        same_line_pair.extend_from_slice(b"os_crypt");
-        same_line_pair.resize(5000, b'x');
-        same_line_pair.extend_from_slice(b" failed\n");
-        let failed_pair = AtomicBool::new(false);
-        assert!(scan_manual_stderr_stream(same_line_pair.as_slice(), &failed_pair));
-        assert!(
-            failed_pair.load(Ordering::SeqCst),
-            "subsystem at byte 10 + failure word at byte 5000 on same line must match"
-        );
-
-        // 5. Subsystem on line 1 + unrelated failure word on line 2 -> per-line flags reset on '\n'.
-        let cross_line = b"initialized os_crypt ok\nnetwork request failed\n";
-        let failed_cross = AtomicBool::new(false);
-        assert!(scan_manual_stderr_stream(cross_line.as_slice(), &failed_cross));
-        assert!(!failed_cross.load(Ordering::SeqCst), "per-line flags must reset at newline");
-
-        // 6. I/O error mid-stream must report reached_eof = false so ManualBrowserSession fails closed.
-        struct FailingReader;
-        impl std::io::Read for FailingReader {
-            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::other("simulated broken stderr pipe"))
-            }
-        }
-        let failed_io = AtomicBool::new(false);
-        assert!(!scan_manual_stderr_stream(FailingReader, &failed_io));
-
-        // 7. Fail-closed contract on ManualBrowserSession::credential_store_failed().
-        assert!(!ManualBrowserSession::for_scan_state_test(false, false, true).credential_store_failed());
-        assert!(ManualBrowserSession::for_scan_state_test(true, false, true).credential_store_failed());
-        assert!(ManualBrowserSession::for_scan_state_test(false, true, true).credential_store_failed());
-        assert!(ManualBrowserSession::for_scan_state_test(false, false, false).credential_store_failed());
-    }
-
-    #[test]
     fn real_engine_manual_signin_empty_profile_refuses_resume_and_retry_stays_stopped() {
         use std::os::unix::fs::symlink;
 
@@ -7500,138 +7665,9 @@ fs.writeFileSync(
         use cf_proto::PersistentBrowserKind;
 
         use crate::browser::playwright::{
-            classify_linux_vendor_elf_path, has_existing_profile_state, parse_macos_codesign_output,
-            parse_windows_authenticode_output, verify_profile_binding_available, verify_vendor_signed_browser,
-            VerifiedVendorBrowser, BROWSER_BINDING_FILE, CFT_PERSISTENT_LABEL, CFT_PERSISTENT_NOTICE,
+            has_existing_profile_state, verify_profile_binding_available, verify_vendor_signed_browser,
+            BROWSER_BINDING_FILE, CFT_PERSISTENT_LABEL, CFT_PERSISTENT_NOTICE,
         };
-
-        // 1. macOS codesign provenance parser: requires exact paired (TeamIdentifier, Identifier).
-        for (team, ident, expected_label) in [
-            ("EQHXZ8M8AV", "com.google.Chrome", "Google Chrome"),
-            ("UBF8T346G9", "com.microsoft.edgemac", "Microsoft Edge"),
-            ("KL8N8XSYF4", "com.brave.Browser", "Brave Browser"),
-        ] {
-            let valid_cs = format!(
-                "Identifier={ident}\nAuthority=Developer ID Application: Vendor ({team})\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTeamIdentifier={team}\n"
-            );
-            assert_eq!(
-                parse_macos_codesign_output(&valid_cs),
-                Some(VerifiedVendorBrowser { label: expected_label }),
-                "valid ({team}, {ident}) must return exact browser label"
-            );
-        }
-        // Signed Microsoft Teams MUST be rejected (never VendorSigned / "Google Chrome")!
-        assert_eq!(
-            parse_macos_codesign_output(
-                "Identifier=com.microsoft.teams2\nAuthority=Developer ID Application: Microsoft Corporation (UBF8T346G9)\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTeamIdentifier=UBF8T346G9\n"
-            ),
-            None,
-            "signed Microsoft Teams must be rejected"
-        );
-        // Missing Identifier, cross-paired team/identifier, adhoc, wrong team, or missing root CA must fail!
-        assert_eq!(
-            parse_macos_codesign_output(
-                "Authority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTeamIdentifier=EQHXZ8M8AV\n"
-            ),
-            None
-        );
-        assert_eq!(
-            parse_macos_codesign_output(
-                "Identifier=com.microsoft.edgemac\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTeamIdentifier=EQHXZ8M8AV\n"
-            ),
-            None
-        );
-        assert_eq!(
-            parse_macos_codesign_output(
-                "Identifier=com.google.Chrome\nSignature=adhoc\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTeamIdentifier=EQHXZ8M8AV\n"
-            ),
-            None
-        );
-        assert_eq!(
-            parse_macos_codesign_output(
-                "Identifier=com.google.Chrome\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTeamIdentifier=WRONGTEAM1\n"
-            ),
-            None
-        );
-        assert_eq!(
-            parse_macos_codesign_output(
-                "Identifier=com.google.Chrome\nAuthority=Developer ID Certification Authority\nTeamIdentifier=EQHXZ8M8AV\n"
-            ),
-            None
-        );
-
-        // 2. Windows Authenticode + VersionInfo parser: requires Valid + exact allowlisted (CN, OriginalFilename, ProductName).
-        assert_eq!(
-            parse_windows_authenticode_output(
-                "Status=Valid\nSubject=CN=Google LLC, O=Google LLC, L=Mountain View, C=US\nOriginalFilename=chrome.exe\nProductName=Google Chrome\n"
-            ),
-            Some(VerifiedVendorBrowser { label: "Google Chrome" })
-        );
-        assert_eq!(
-            parse_windows_authenticode_output(
-                "Status=Valid\nSubject=CN=Microsoft Corporation, O=Microsoft Corporation, C=US\nOriginalFilename=msedge.exe\nProductName=Microsoft Edge\n"
-            ),
-            Some(VerifiedVendorBrowser { label: "Microsoft Edge" })
-        );
-        assert_eq!(
-            parse_windows_authenticode_output(
-                "Status=Valid\nSubject=CN=\"Brave Software, Inc.\", O=\"Brave Software, Inc.\"\nOriginalFilename=brave.exe\nProductName=Brave\n"
-            ),
-            Some(VerifiedVendorBrowser { label: "Brave Browser" })
-        );
-        // Signed non-browsers, CfT, WebView2 Runtime, spoofed CN substrings, and renamed binaries MUST be rejected!
-        for rejected_win in [
-            "Status=Valid\nSubject=CN=Microsoft Corporation, O=Microsoft Corporation, C=US\nOriginalFilename=ms-teams.exe\nProductName=Microsoft Teams\n",
-            "Status=Valid\nSubject=CN=Microsoft Corporation, O=Microsoft Corporation, C=US\nOriginalFilename=msedge.exe\nProductName=Microsoft Teams\n",
-            "Status=Valid\nSubject=CN=Google LLC, O=Google LLC, L=Mountain View, C=US\nOriginalFilename=chrome.exe\nProductName=Google Chrome for Testing\n",
-            "Status=Valid\nSubject=CN=Microsoft Corporation, O=Microsoft Corporation, C=US\nOriginalFilename=msedge.exe\nProductName=Microsoft Edge WebView2 Runtime\n",
-            "Status=Valid\nSubject=CN=Fake Org, O=Google LLC\nOriginalFilename=chrome.exe\nProductName=Google Chrome\n",
-            "Status=NotSigned\nSubject=CN=Google LLC, O=Google LLC\nOriginalFilename=chrome.exe\nProductName=Google Chrome\n",
-            "Status=Valid\nSubject=CN=Untrusted Local Cert, O=Nobody\nOriginalFilename=chrome.exe\nProductName=Google Chrome\n",
-        ] {
-            assert_eq!(
-                parse_windows_authenticode_output(rejected_win),
-                None,
-                "Windows non-browser/CfT/WebView2/spoofed metadata must be rejected: {rejected_win}"
-            );
-        }
-
-        // 3. Linux ELF verification: binds and launches ONLY the three exact canonical vendor ELFs
-        //    (rejects arbitrary `/usr/bin/*` ELFs, `/opt/...` helpers, and shell wrapper scripts).
-        assert_eq!(
-            classify_linux_vendor_elf_path(Path::new("/opt/google/chrome/chrome")),
-            Some(VerifiedVendorBrowser { label: "Google Chrome" })
-        );
-        assert_eq!(
-            classify_linux_vendor_elf_path(Path::new("/opt/microsoft/msedge/msedge")),
-            Some(VerifiedVendorBrowser { label: "Microsoft Edge" })
-        );
-        assert_eq!(
-            classify_linux_vendor_elf_path(Path::new("/opt/brave.com/brave/brave")),
-            Some(VerifiedVendorBrowser { label: "Brave Browser" })
-        );
-        for rejected in [
-            "/usr/bin/env",
-            "/usr/bin/python3",
-            "/usr/bin/chromium",
-            "/usr/bin/teams",
-            "/usr/bin/google-chrome",
-            "/usr/bin/google-chrome-stable",
-            "/usr/bin/microsoft-edge-stable",
-            "/usr/bin/brave-browser",
-            "/opt/google/chrome/google-chrome",
-            "/opt/google/chrome/chrome_crashpad_handler",
-            "/opt/google/chrome/nacl_helper",
-            "/opt/microsoft/msedge/msedge_crashpad_handler",
-            "/opt/brave.com/brave/chrome_sandbox",
-            "/tmp/chrome",
-        ] {
-            assert_eq!(
-                classify_linux_vendor_elf_path(Path::new(rejected)),
-                None,
-                "Linux non-ELF/helper/wrapper path {rejected} must be rejected"
-            );
-        }
 
         // Real non-browser system binary (`/bin/sh`) must NEVER verify as a vendor browser.
         assert_eq!(verify_vendor_signed_browser(Path::new("/bin/sh")), None);
@@ -7967,5 +8003,217 @@ EOF
                 }
             }
         }
+    }
+
+    fn read_single_manifest_record(browser_root: &Path) -> (u32, Option<u64>, Option<u32>, PathBuf) {
+        let raw = std::fs::read_to_string(browser_root.join(OWNED_PROCESSES_FILE)).unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let records = manifest["records"].as_array().unwrap();
+        assert_eq!(records.len(), 1, "expected 1 tracked record in manifest: {manifest}");
+        let rec = &records[0];
+        let pid = u32::try_from(rec["pid"].as_u64().unwrap()).unwrap();
+        let start_unique = rec["startUnique"].as_u64();
+        let start_version = rec["startVersion"].as_u64().map(|v| u32::try_from(v).unwrap());
+        let owned_temp_root = PathBuf::from(rec["ownedTempRoot"].as_str().unwrap());
+        (pid, start_unique, start_version, owned_temp_root)
+    }
+
+    fn assert_manifest_empty(browser_root: &Path) {
+        let raw = std::fs::read_to_string(browser_root.join(OWNED_PROCESSES_FILE)).unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(
+            manifest["records"].as_array().is_some_and(Vec::is_empty),
+            "owned-processes.json must be empty after clean shutdown: {manifest}"
+        );
+    }
+
+    #[test]
+    fn pipe_browser_session_close_waits_for_orderly_eof_flush_without_sigterm_or_orphans() {
+        let tmp = tempfile::tempdir().unwrap();
+        let browser_root = tmp.path().join("browser");
+        let sigterm_marker = tmp.path().join("sigterm.marker");
+        let flushed_marker = tmp.path().join("flushed.marker");
+        let adapter = tmp.path().join("orderly-eof-adapter.sh");
+
+        std::fs::write(
+            &adapter,
+            format!(
+                r#"#!/bin/sh
+trap 'printf "SIGTERM\n" > "{sigterm}"; exit 143' TERM
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -z "$id" ] && id=1
+  case "$line" in
+    *'"method":"init"'*)
+      printf '{{"id":%s,"ok":true,"result":{{"ready":true}}}}\n' "$id"
+      ;;
+  esac
+done
+# Simulate ~150 ms Chromium cookie flush on stdin EOF before exiting 0.
+sleep 0.15 &
+wait $!
+printf 'flushed\n' > "{flushed}"
+exit 0
+"#,
+                sigterm = sigterm_marker.display(),
+                flushed = flushed_marker.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref()), ("PATH", "/usr/bin:/bin")]);
+        let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
+            env_override: Some(env.clone()),
+            browser_root_override: Some(browser_root.clone()),
+            node_override: Some(PathBuf::from("/bin/sh")),
+            adapter_script_override: Some(adapter),
+            ..PlaywrightEngineConfig::default()
+        });
+
+        let session = engine
+            .start_in_env(
+                BrowserLaunchRequest {
+                    mode: BrowserLaunchMode::Disposable,
+                    session_key: "eof-orderly-1".to_owned(),
+                    profile_dir: None,
+                    url: None,
+                },
+                &env,
+                None,
+            )
+            .unwrap();
+
+        let (pid, start_unique, start_version, owned_temp_root) = read_single_manifest_record(&browser_root);
+        assert!(owned_temp_root.is_dir(), "session temp dir must exist before close");
+
+        let state = session.close(4_000).unwrap();
+        assert_eq!(state, BrowserShutdownState::Closed);
+        assert!(flushed_marker.is_file(), "adapter must finish its ~150 ms EOF flush before exit");
+        assert!(!sigterm_marker.exists(), "orderly EOF close must NOT send SIGTERM during EOF grace window");
+        assert!(!is_same_live_process(pid, start_unique, start_version), "closed adapter must leave zero orphans");
+        assert!(!owned_temp_root.exists(), "ephemeral session temp root must be cleaned up");
+        assert_manifest_empty(&browser_root);
+    }
+
+    #[test]
+    fn pipe_browser_session_close_escalates_when_adapter_ignores_stdin_eof() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref()), ("PATH", "/usr/bin:/bin")]);
+
+        // 1. Adapter ignores stdin EOF but obeys SIGTERM -> escalates via SIGTERM and exits cleanly within deadline_ms.
+        let root_term = tmp.path().join("browser-term");
+        let term_marker = tmp.path().join("escalated-sigterm.marker");
+        let ignore_eof_adapter = tmp.path().join("ignore-eof-adapter.sh");
+        std::fs::write(
+            &ignore_eof_adapter,
+            format!(
+                r#"#!/bin/sh
+trap 'printf "SIGTERM\n" > "{marker}"; exit 0' TERM
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -z "$id" ] && id=1
+  case "$line" in
+    *'"method":"init"'*)
+      printf '{{"id":%s,"ok":true,"result":{{"ready":true}}}}\n' "$id"
+      ;;
+  esac
+done
+# Ignore stdin EOF completely until signalled.
+sleep 30 &
+wait $!
+"#,
+                marker = term_marker.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ignore_eof_adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let engine_term = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
+            env_override: Some(env.clone()),
+            browser_root_override: Some(root_term.clone()),
+            node_override: Some(PathBuf::from("/bin/sh")),
+            adapter_script_override: Some(ignore_eof_adapter),
+            ..PlaywrightEngineConfig::default()
+        });
+        let sess_term = engine_term
+            .start_in_env(
+                BrowserLaunchRequest {
+                    mode: BrowserLaunchMode::Disposable,
+                    session_key: "eof-ignore-term-1".to_owned(),
+                    profile_dir: None,
+                    url: None,
+                },
+                &env,
+                None,
+            )
+            .unwrap();
+        let (pid1, uniq1, ver1, temp1) = read_single_manifest_record(&root_term);
+        let t0 = std::time::Instant::now();
+        let state1 = sess_term.close(2_000).unwrap();
+        let elapsed1 = t0.elapsed();
+        assert_eq!(state1, BrowserShutdownState::Closed);
+        assert!(term_marker.is_file(), "stuck adapter ignoring stdin EOF must be escalated via SIGTERM");
+        assert!(
+            elapsed1 < Duration::from_millis(2_000),
+            "SIGTERM escalation must complete within deadline_ms (took {elapsed1:?})"
+        );
+        assert!(!is_same_live_process(pid1, uniq1, ver1));
+        assert!(!temp1.exists());
+        assert_manifest_empty(&root_term);
+
+        // 2. Adapter ignores BOTH stdin EOF and SIGTERM -> escalates all the way through tree::end + SIGKILL.
+        let root_kill = tmp.path().join("browser-kill");
+        let ignore_both_adapter = tmp.path().join("ignore-eof-and-term-adapter.sh");
+        std::fs::write(
+            &ignore_both_adapter,
+            r#"#!/bin/sh
+trap '' TERM
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -z "$id" ] && id=1
+  case "$line" in
+    *'"method":"init"'*)
+      printf '{"id":%s,"ok":true,"result":{"ready":true}}\n' "$id"
+      ;;
+  esac
+done
+while true; do sleep 0.2; done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&ignore_both_adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let engine_kill = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
+            env_override: Some(env.clone()),
+            browser_root_override: Some(root_kill.clone()),
+            node_override: Some(PathBuf::from("/bin/sh")),
+            adapter_script_override: Some(ignore_both_adapter),
+            ..PlaywrightEngineConfig::default()
+        });
+        let sess_kill = engine_kill
+            .start_in_env(
+                BrowserLaunchRequest {
+                    mode: BrowserLaunchMode::Disposable,
+                    session_key: "eof-ignore-kill-1".to_owned(),
+                    profile_dir: None,
+                    url: None,
+                },
+                &env,
+                None,
+            )
+            .unwrap();
+        let (pid2, uniq2, ver2, temp2) = read_single_manifest_record(&root_kill);
+        let t1 = std::time::Instant::now();
+        let state2 = sess_kill.close(2_500).unwrap();
+        let elapsed2 = t1.elapsed();
+        assert_eq!(state2, BrowserShutdownState::Closed);
+        assert!(
+            elapsed2 <= Duration::from_millis(3_000),
+            "SIGKILL escalation must complete promptly within bounded deadline (took {elapsed2:?})"
+        );
+        assert!(!is_same_live_process(pid2, uniq2, ver2));
+        assert!(!temp2.exists());
+        assert_manifest_empty(&root_kill);
     }
 }

@@ -423,6 +423,9 @@ function launchChromiumOptions(extra = {}, launchMode = mode) {
   const opts = {
     headless: true,
     chromiumSandbox: !allowNoSandbox,
+    handleSIGINT: false,
+    handleSIGTERM: false,
+    handleSIGHUP: false,
     ignoreDefaultArgs,
     args: [...baseArgs, ...extraArgs],
     ...rest,

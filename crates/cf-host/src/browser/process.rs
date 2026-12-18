@@ -356,17 +356,21 @@ pub fn unrecord_owned_process(browser_root: &Path, record_id: &str) {
 /// ephemeral `owned_temp_root`, and removes its recovery record from `owned-processes.json` ONLY
 /// when process exit, process-tree teardown, AND temp-dir removal are ALL confirmed.
 pub fn stop_tracked_child(tracked: &mut TrackedChild, graceful_first: bool, deadline_ms: u64) -> BrowserShutdownState {
-    let deadline = Instant::now() + Duration::from_millis(deadline_ms.clamp(200, 15_000));
+    let clamped_ms = deadline_ms.clamp(200, 15_000);
+    let deadline = Instant::now() + Duration::from_millis(clamped_ms);
     let mut already_exited = matches!(tracked.child.try_wait(), Ok(Some(_)));
 
-    // 1. If requested (e.g. manual browser flushing cookies/storage), send graceful TERM first.
+    // 1. If requested (e.g. manual browser flushing cookies/storage), send graceful TERM first,
+    //    reserving enough room inside `deadline` for `tree::end` + `SIGKILL` escalation.
     if !already_exited && graceful_first {
         let delivered = match &tracked.identity {
             Some(id) => send_signal_to_same_process(id, false) != cf_process::identity::Sent::NotThere,
             None => true,
         };
         if delivered {
-            let grace_end = (Instant::now() + Duration::from_millis(1200)).min(deadline);
+            let kill_reserve_ms = if cfg!(unix) && tracked.tree_root.is_some() { 1_100 } else { clamped_ms / 3 };
+            let term_grace_ms = 1200u64.min(clamped_ms.saturating_sub(kill_reserve_ms));
+            let grace_end = (Instant::now() + Duration::from_millis(term_grace_ms)).min(deadline);
             while Instant::now() < grace_end {
                 if matches!(tracked.child.try_wait(), Ok(Some(_))) {
                     already_exited = true;
