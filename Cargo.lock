@@ -245,7 +245,6 @@ dependencies = [
  "tokio",
  "uuid",
  "vt100",
- "zip",
 ]
 
 [[package]]

@@ -310,16 +310,6 @@ pub fn commands_for_capabilities(
                 cli: "cf4 spec export [<slug>] [--out <dir>]",
                 what: "Export specs as portable Markdown.",
             },
-            Command {
-                op: "spec_import_preview",
-                cli: "cf4 spec import --preview [--from <p>|--folder <p>] [--overwrite|--collision skip|overwrite] [--slug <s>]",
-                what: "Preview spec import from legacy folder or portable export.",
-            },
-            Command {
-                op: "spec_import_apply",
-                cli: "cf4 spec import --apply [--from <p>|--folder <p>] [--overwrite|--collision skip|overwrite] [--slug <s>]",
-                what: "Import validated specs (skips existing by default).",
-            },
         ]);
     }
     if !role.is_counsel() && browser_enabled {

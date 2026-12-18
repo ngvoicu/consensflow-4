@@ -923,8 +923,6 @@ fn scope_reply_non_diagnostic(reply: BoardReply) -> BoardReply {
         BoardReply::NativeSpecs { specs } => BoardReply::NativeSpecs { specs },
         BoardReply::NativeSpec { spec } => BoardReply::NativeSpec { spec },
         BoardReply::NativeSpecExport { bundle } => BoardReply::NativeSpecExport { bundle },
-        BoardReply::NativeSpecImportPreview { preview } => BoardReply::NativeSpecImportPreview { preview },
-        BoardReply::NativeSpecImportApply { result } => BoardReply::NativeSpecImportApply { result },
     }
 }
 

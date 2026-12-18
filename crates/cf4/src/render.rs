@@ -2197,8 +2197,6 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
         BoardReply::NativeSpecs { specs } => crate::specs_cmd::render_specs_list(specs),
         BoardReply::NativeSpec { spec } => crate::specs_cmd::render_spec_view(spec),
         BoardReply::NativeSpecExport { bundle } => crate::specs_cmd::render_spec_export(bundle),
-        BoardReply::NativeSpecImportPreview { preview } => crate::specs_cmd::render_spec_import_preview(preview),
-        BoardReply::NativeSpecImportApply { result } => crate::specs_cmd::render_spec_import_apply(result),
     }
 }
 

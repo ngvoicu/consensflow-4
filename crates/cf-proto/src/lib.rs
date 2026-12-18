@@ -30,8 +30,8 @@ pub use desktop::{
 pub use host::{
     negotiate_protocol, FsEntry, FsRoot, HostErrorCode, HostEvent, HostRequest, HostResponse, PaneSummary, SessionMode,
     UpdateBlocker, BROWSER_USE_CAPABILITY, COMPUTER_USE_CAPABILITY, HOST_CAPABILITIES_CAPABILITY, MAX_FRAME_BYTES,
-    MIN_PROTOCOL_VERSION, NATIVE_SPECS_CAPABILITY, NATIVE_SPECS_IMPORT_CAPABILITY, PROJECT_MEMORY_CAPABILITY,
-    PROTOCOL_VERSION, REPLAY_CHUNK_BYTES, TASK_CHECKS_CAPABILITY,
+    MIN_PROTOCOL_VERSION, NATIVE_SPECS_CAPABILITY, PROJECT_MEMORY_CAPABILITY, PROTOCOL_VERSION, REPLAY_CHUNK_BYTES,
+    TASK_CHECKS_CAPABILITY,
 };
 pub use lease::{DesktopLeaseHolder, DesktopLeaseSnapshot, DesktopLeaseState, DesktopLeaseWaiter};
 pub use memory::{
@@ -48,8 +48,7 @@ pub use rules::{
 pub use specs::{
     check_native_spec_slug, check_specs_folder, AppSpecs, BundledSpecVariant, BundledSpecmint, EffectiveSpecs,
     NativeSpecPriority, NativeSpecStatus, NativeSpecSummary, NativeSpecView, SpecCriterionInput, SpecCriterionView,
-    SpecEntry, SpecExportBundle, SpecExportFile, SpecImportCollisionPolicy, SpecImportItemPreview, SpecImportPreview,
-    SpecImportResult, SpecImportSource, SpecImportUnsupportedFile, SpecLinkedMemoryView, SpecLinkedTaskView,
-    SpecMilestoneView, SpecProgressView, SpecVariant, SpecsFileView, SpecsOverride, SpecsSettingsView, SpecsTreeView,
+    SpecEntry, SpecExportBundle, SpecExportFile, SpecLinkedMemoryView, SpecLinkedTaskView, SpecMilestoneView,
+    SpecProgressView, SpecVariant, SpecsFileView, SpecsOverride, SpecsSettingsView, SpecsTreeView,
     DEFAULT_SPECS_FOLDER, MAX_NATIVE_SPEC_SLUG_LEN,
 };

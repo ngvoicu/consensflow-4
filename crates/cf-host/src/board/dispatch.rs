@@ -67,7 +67,6 @@ fn is_incarnation_scoped_receipt(call: &BoardCall) -> bool {
             | BoardCall::NativeSpecUnlinkTask { .. }
             | BoardCall::NativeSpecLinkMemory { .. }
             | BoardCall::NativeSpecUnlinkMemory { .. }
-            | BoardCall::NativeSpecImportApply { .. }
     )
 }
 
@@ -531,8 +530,6 @@ impl BoardRuntime {
             | BoardCall::DesktopDone
             | BoardCall::NativeSpecList { .. }
             | BoardCall::NativeSpecExport { .. }
-            | BoardCall::NativeSpecImportPreview { .. }
-            | BoardCall::NativeSpecImportApply { .. }
             | BoardCall::NativeSpecCreate { .. }
             | BoardCall::NativeSpecUpdate { .. }
             | BoardCall::NativeSpecSetStatus { .. }
@@ -1339,8 +1336,8 @@ impl BoardRuntime {
                     let app = self.board.app_specs(&caller)?;
                     Ok(BoardReply::SpecsSettings { settings: self.specs_settings_view(app) })
                 }
-                // Kept for legacy callers: the saved setting names the folder legacy specs are
-                // read and imported from. No role brief or launch reads it (`[NS-05]`).
+                // Kept for legacy callers: the saved setting names the folder the specs viewer reads
+                // legacy specs from. No role brief or launch reads it (`[NS-05]`).
                 BoardCall::SpecsSet { on, folder, variant } => {
                     let before_app = self.board.app_specs(&caller)?;
                     let projects = self.board.ledger().projects()?;
@@ -3656,8 +3653,6 @@ impl BoardRuntime {
             call @ (BoardCall::NativeSpecList { .. }
             | BoardCall::NativeSpecGet { .. }
             | BoardCall::NativeSpecExport { .. }
-            | BoardCall::NativeSpecImportPreview { .. }
-            | BoardCall::NativeSpecImportApply { .. }
             | BoardCall::NativeSpecCreate { .. }
             | BoardCall::NativeSpecUpdate { .. }
             | BoardCall::NativeSpecSetStatus { .. }

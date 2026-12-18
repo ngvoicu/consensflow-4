@@ -95,10 +95,13 @@ use crate::osc7501::Osc7501Record;
 // control requests (`DesktopLeaseStatus`, `DesktopLeaseForceStop` -> `DesktopStopAck`,
 // `DesktopSuperviseArm`, `DesktopSuperviseRenew`); added `desktop` wire types, optional
 // `HostCapabilitiesView::computer_runtime`, agent `BoardCall::DesktopRun` / `DesktopStatus` /
-// `DesktopDone` (`"computer-use"` capability), and `SpecImport*` +
-// `BoardCall::NativeSpecImportPreview` / `NativeSpecImportApply` (`"native-specs-import"` capability).
-pub const PROTOCOL_VERSION: u32 = 25;
-pub const MIN_PROTOCOL_VERSION: u32 = 25;
+// `DesktopDone` (`"computer-use"` capability), and the previewed Native Specs import board calls
+// with their wire types and capability.
+// 26: `v4.0.0-alpha.38` removed Native Specs import: its preview and apply board calls and replies,
+// their six wire types, and the capability that gated them. Export and every other Native Specs
+// call stay as they were.
+pub const PROTOCOL_VERSION: u32 = 26;
+pub const MIN_PROTOCOL_VERSION: u32 = 26;
 /// Only send `MemberMcpBind` and `MemberMcpReady` to a host advertising this capability.
 pub const MEMBER_MCP_CAPABILITY: &str = "member-mcp";
 /// Only send `BoardCall::ProjectArchive` and `BoardCall::ProjectRestore` to a host advertising
@@ -122,9 +125,6 @@ pub const NATIVE_SPECS_CAPABILITY: &str = "native-specs";
 /// Only send `BoardCall::DesktopRun` / `DesktopStatus` / `DesktopDone` or person-only desktop
 /// supervision/control requests to a host advertising this capability (`BCU-09`, Protocol 25).
 pub const COMPUTER_USE_CAPABILITY: &str = "computer-use";
-/// Only send `BoardCall::NativeSpecImportPreview` / `NativeSpecImportApply` to a host advertising
-/// this capability (`NS-05`, Protocol 25).
-pub const NATIVE_SPECS_IMPORT_CAPABILITY: &str = "native-specs-import";
 /// Hard ceiling on a single client request or chunked replay wire frame (1 MiB, `RM-01`/`RM-02`).
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Maximum raw byte payload inside a single `PaneAttached` / `PaneReplayChunk` replay frame (256 KiB).
@@ -780,15 +780,15 @@ mod tests {
     fn member_mcp_wire_round_trips() {
         use serde_json::{from_value, json, to_value};
 
-        // A v25 Hello that names no capabilities negotiates, but grants no member MCP capability.
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (25, 25));
+        // A v26 Hello that names no capabilities negotiates, but grants no member MCP capability.
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (26, 26));
         assert_eq!(MEMBER_MCP_CAPABILITY, "member-mcp");
-        let hello = json!({"kind":"hello", "protocol_version":25, "host_version":"4", "host_pid":1});
+        let hello = json!({"kind":"hello", "protocol_version":26, "host_version":"4", "host_pid":1});
         assert!(matches!(
             from_value::<HostResponse>(hello).unwrap(),
             HostResponse::Hello { min_protocol, max_protocol, capabilities, .. }
                 if capabilities.is_empty()
-                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(25)
+                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(26)
         ));
 
         let empty = HostRequest::MemberMcpBind { member: None, role: None, prior: None };
@@ -874,7 +874,7 @@ mod tests {
     fn alpha35_capabilities_browser_and_native_specs_wire_round_trips() {
         use super::{
             HostEvent, BROWSER_USE_CAPABILITY, COMPUTER_USE_CAPABILITY, HOST_CAPABILITIES_CAPABILITY,
-            NATIVE_SPECS_CAPABILITY, NATIVE_SPECS_IMPORT_CAPABILITY,
+            NATIVE_SPECS_CAPABILITY,
         };
         use crate::capabilities::{
             BrowserAuthSessionView, BrowserAuthState, BrowserRuntimeState, BrowserRuntimeStatusView,
@@ -884,12 +884,11 @@ mod tests {
         use crate::desktop::DesktopReadinessView;
         use crate::lease::{DesktopLeaseSnapshot, DesktopLeaseState};
 
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (25, 25));
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (26, 26));
         assert_eq!(HOST_CAPABILITIES_CAPABILITY, "host-capabilities");
         assert_eq!(BROWSER_USE_CAPABILITY, "browser-use");
         assert_eq!(NATIVE_SPECS_CAPABILITY, "native-specs");
         assert_eq!(COMPUTER_USE_CAPABILITY, "computer-use");
-        assert_eq!(NATIVE_SPECS_IMPORT_CAPABILITY, "native-specs-import");
 
         // Legacy unauthenticated DesktopLeaseAcquire / Renew / Release and DesktopLeaseGranted are retired.
         for retired in [

@@ -44,7 +44,7 @@ pub fn utc_ymd(ms: u64) -> (i64, i64, i64) {
 }
 
 /// "2026-12-02T10:01:09Z", with its milliseconds (".250") only where it has some: how a portable
-/// spec writes its times, read back whole by [`utc_ms`].
+/// spec writes its times.
 pub fn utc_iso(ms: u64) -> String {
     let secs = ms / 1000;
     let (hour, minute, second) = ((secs % 86_400) / 3600, (secs % 3600) / 60, secs % 60);
@@ -54,82 +54,6 @@ pub fn utc_iso(ms: u64) -> String {
         millis => format!(".{millis:03}"),
     };
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}{fraction}Z")
-}
-
-const DAY_MS: i64 = 86_400_000;
-
-/// The milliseconds since the epoch of a date (`2026-12-05`, its midnight in UTC) or an RFC 3339
-/// time (`2026-12-05T14:30:00Z`, a fraction of a second and an offset like `+02:00` allowed; a
-/// fraction past the milliseconds is cut). `None` for anything else, or a time before the epoch.
-pub fn utc_ms(text: &str) -> Option<u64> {
-    let text = text.trim();
-    let (date, time) = match text.find(['T', 't', ' ']) {
-        Some(at) => (&text[..at], Some(&text[at + 1..])),
-        None => (text, None),
-    };
-    let mut parts = date.split('-');
-    let (year, month, day) = (digits(parts.next()?, 4)?, digits(parts.next()?, 2)?, digits(parts.next()?, 2)?);
-    if parts.next().is_some() || !(1..=12).contains(&month) || day < 1 || day > days_in(year, month) {
-        return None;
-    }
-    let of_day = time.map_or(Some(0), ms_of_day)?;
-    u64::try_from(days_from_civil(year, month, day) * DAY_MS + of_day).ok()
-}
-
-/// `HH:MM:SS[.fff]` and `Z` or an offset, as milliseconds into its day in UTC.
-fn ms_of_day(time: &str) -> Option<i64> {
-    let (clock, offset_ms) = match time.strip_suffix(['Z', 'z']) {
-        Some(clock) => (clock, 0),
-        None => {
-            let (clock, offset) = time.split_at(time.rfind(['+', '-'])?);
-            let (hours, minutes) = offset[1..].split_once(':')?;
-            let (hours, minutes) = (digits(hours, 2)?, digits(minutes, 2)?);
-            if hours > 23 || minutes > 59 {
-                return None;
-            }
-            let sign = if offset.starts_with('-') { -1 } else { 1 };
-            (clock, sign * (hours * 60 + minutes) * 60_000)
-        }
-    };
-    let (whole, fraction) = clock.split_once('.').map_or((clock, None), |(whole, fraction)| (whole, Some(fraction)));
-    let mut parts = whole.split(':');
-    let (hour, minute, second) = (digits(parts.next()?, 2)?, digits(parts.next()?, 2)?, digits(parts.next()?, 2)?);
-    if parts.next().is_some() || hour > 23 || minute > 59 || second > 59 {
-        return None;
-    }
-    let millis = match fraction {
-        None => 0,
-        // The first three digits are the milliseconds; more are cut.
-        Some(fraction) if !fraction.is_empty() && fraction.bytes().all(|b| b.is_ascii_digit()) => {
-            fraction.bytes().chain(*b"00").take(3).fold(0, |millis, digit| millis * 10 + i64::from(digit - b'0'))
-        }
-        Some(_) => return None,
-    };
-    Some(((hour * 60 + minute) * 60 + second) * 1000 + millis - offset_ms)
-}
-
-/// `text` read as a number when it is exactly `count` ASCII digits.
-fn digits(text: &str, count: usize) -> Option<i64> {
-    (text.len() == count && text.bytes().all(|b| b.is_ascii_digit())).then(|| text.parse().ok())?
-}
-
-/// How many days `month` (from 1) of `year` has.
-fn days_in(year: i64, month: i64) -> i64 {
-    match month {
-        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
-}
-
-/// The days from the epoch to a day of the calendar (Howard Hinnant's `days_from_civil`).
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let of_era = year - era * 400;
-    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
 }
 
 /// One conversation as it is told: its heading, and what was said in it, oldest first,
@@ -292,39 +216,11 @@ mod tests {
     }
 
     #[test]
-    fn a_spec_time_is_written_in_rfc_3339_and_read_back_whole() {
+    fn a_spec_time_is_written_in_rfc_3339() {
+        assert_eq!(utc_iso(0), "1970-01-01T00:00:00Z");
         assert_eq!(utc_iso(1_764_672_069_000), "2025-12-02T10:41:09Z");
         assert_eq!(utc_iso(1_764_672_069_007), "2025-12-02T10:41:09.007Z");
-        for ms in [0, 951_782_400_000, 1_764_672_069_000, 1_764_672_069_250, 1_797_000_000_123] {
-            assert_eq!(utc_ms(&utc_iso(ms)), Some(ms), "{ms}");
-        }
-        // A date is its midnight in UTC; a time may take a fraction, an offset, or a space.
-        assert_eq!(utc_ms("2000-02-29"), Some(951_782_400_000));
-        assert_eq!(utc_ms(" 2025-12-02 "), Some(1_764_633_600_000));
-        assert_eq!(utc_ms("2025-12-02t10:41:09.25z"), Some(1_764_672_069_250));
-        assert_eq!(utc_ms("2025-12-02 10:41:09.123456Z"), Some(1_764_672_069_123));
-        assert_eq!(utc_ms("2025-12-02T12:41:09+02:00"), Some(1_764_672_069_000));
-        assert_eq!(utc_ms("2025-12-02T05:41:09-05:00"), Some(1_764_672_069_000));
-        for not_a_time in [
-            "",
-            "2025-12",
-            "2025-12-2",
-            "25-12-02",
-            "2025-13-01",
-            "2025-02-29",
-            "2025-12-02T10:41Z",
-            "2025-12-02T10:41:09",
-            "2025-12-02T24:00:00Z",
-            "2025-12-02T10:41:60Z",
-            "2025-12-02T10:41:09.Z",
-            "2025-12-02T10:41:09.a€Z",
-            "2025-12-02T10:41:09+2:00",
-            "2025-12-02T10:41:09Z junk",
-            "1970-01-01T00:00:00+01:00",
-            "yesterday",
-        ] {
-            assert_eq!(utc_ms(not_a_time), None, "{not_a_time:?}");
-        }
+        assert_eq!(utc_iso(1_764_672_069_250), "2025-12-02T10:41:09.250Z");
     }
 
     #[test]

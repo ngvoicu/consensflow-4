@@ -300,16 +300,6 @@ pub const OPERATIONS: &[Operation] = &[
         visibility: Visibility::Coordinators,
     },
     Operation { mcp_name: "spec_export", cli_verb: &["spec", "export"], visibility: Visibility::Coordinators },
-    Operation {
-        mcp_name: "spec_import_preview",
-        cli_verb: &["spec", "import", "--preview"],
-        visibility: Visibility::Coordinators,
-    },
-    Operation {
-        mcp_name: "spec_import_apply",
-        cli_verb: &["spec", "import", "--apply"],
-        visibility: Visibility::Coordinators,
-    },
     // Single ConsensFlow Browser interface (`BCU-08`): exposed ONLY when `CF4_BROWSER_USE=consensflow`
     // and never to Counsel. Its schema, strict no-echo decoder, and rendering are `browser_cmd`'s.
     Operation { mcp_name: "browser", cli_verb: &["browser"], visibility: Visibility::NotCounsel },
@@ -2116,35 +2106,6 @@ mod tests {
                 vec!["browser", "diagnose", "trace-metrics"],
                 json!({ "action": "diagnose", "diagnosticKind": "internalTraceMetrics" }),
             ),
-            (
-                "spec_import_preview",
-                MemberRole::Chief,
-                vec![
-                    "spec",
-                    "import",
-                    "--preview",
-                    "--folder",
-                    ".specs",
-                    "--collision",
-                    "overwrite",
-                    "--slug",
-                    "alpha",
-                ],
-                json!({ "folder": ".specs", "collision": "overwrite", "slugs": ["alpha"] }),
-            ),
-            (
-                "spec_import_apply",
-                MemberRole::Lead,
-                vec!["spec", "import", "--apply", "--folder", ".specs", "--collision", "skip", "--slug", "alpha"],
-                json!({ "folder": ".specs", "collision": "skip", "slugs": ["alpha"] }),
-            ),
-            // `--overwrite` is the command line's word for `collision: overwriteExisting`.
-            (
-                "spec_import_apply",
-                MemberRole::Chief,
-                vec!["spec", "import", "--apply", "--overwrite"],
-                json!({ "collision": "overwriteExisting" }),
-            ),
             ("desktop", MemberRole::Worker, vec!["desktop", "list-apps"], json!({ "op": "listApps" })),
             (
                 "desktop",
@@ -2420,7 +2381,7 @@ mod tests {
     /// Every member reads specs on demand; only the Chief and leads keep them (`[NS-02]`).
     #[test]
     fn every_member_reads_specs_and_only_coordinators_keep_them() {
-        const KEEP: [&str; 13] = [
+        const KEEP: [&str; 11] = [
             "spec_create",
             "spec_update",
             "spec_pause",
@@ -2432,8 +2393,6 @@ mod tests {
             "spec_link_memory",
             "spec_unlink_memory",
             "spec_export",
-            "spec_import_preview",
-            "spec_import_apply",
         ];
         let roles = [MemberRole::Chief, MemberRole::Lead, MemberRole::Counsel].into_iter().chain(MemberRole::TAKING);
         for role in roles {

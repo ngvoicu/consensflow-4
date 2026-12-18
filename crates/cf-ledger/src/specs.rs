@@ -91,26 +91,7 @@ pub struct NewProjectSpec<'a> {
     pub body_md: &'a str,
     pub milestones_json: &'a str,
     pub criteria: &'a [SpecCriterionInputRow],
-    /// When the spec was created, as an import's source says; `None` for now.
-    pub created_at_ms: Option<u64>,
-    /// When the spec was last changed, as an import's source says; `None` for now.
-    pub updated_at_ms: Option<u64>,
     pub now_ms: u64,
-}
-
-impl NewProjectSpec<'_> {
-    /// The spec's created and updated times: each as given, else the other one given, else now.
-    /// A replaced spec keeps its `kept_created` unless `created` is given, moved back to the
-    /// updated time should that come before it. Never updated before created.
-    fn times(&self, kept_created: Option<u64>) -> (u64, u64) {
-        let updated = self.updated_at_ms.or(self.created_at_ms).unwrap_or(self.now_ms);
-        let created = match (self.created_at_ms, kept_created) {
-            (Some(created), _) => created,
-            (None, Some(kept)) => kept.min(updated),
-            (None, None) => updated,
-        };
-        (created, updated.max(created))
-    }
 }
 
 /// Patch input for [`Ledger::spec_update`].
@@ -212,7 +193,7 @@ impl Ledger {
             if slug_exists {
                 return Err(LedgerError::SpecSlugExists);
             }
-            let (created, updated) = new.times(None);
+            let now = ms(new.now_ms);
             let insert_res = conn
                 .prepare_cached(
                     "INSERT INTO project_specs (
@@ -229,8 +210,8 @@ impl Ledger {
                     new.objective,
                     new.body_md,
                     new.milestones_json,
-                    ms(created),
-                    ms(updated),
+                    now,
+                    now,
                 ]);
             if let Err(err) = insert_res {
                 if let rusqlite::Error::SqliteFailure(sqlite_err, _) = err {
@@ -242,49 +223,9 @@ impl Ledger {
             }
             let spec_id = conn.last_insert_rowid();
             drop(conn);
-            self.insert_neutral_criteria(spec_id, new.criteria, ms(new.now_ms))?;
+            self.insert_neutral_criteria(spec_id, new.criteria, now)?;
             self.spec_get(new.project_id, spec_id)?
                 .ok_or_else(|| LedgerError::Unknown(format!("spec {spec_id} vanished immediately after insert")))
-        })
-    }
-
-    /// Replaces every field of `(new.project_id, spec_id)` but its slug in place, for an import
-    /// over an existing spec (`[NS-05]`): status and times included (see
-    /// [`NewProjectSpec::times`]), and its criteria rewritten as `new` gives them, none accepted
-    /// and none to recheck. The row keeps its `id`, so its links to Board tasks and CF4 Memory
-    /// stay as they were.
-    pub fn spec_replace_for_import(
-        &self,
-        spec_id: i64,
-        new: &NewProjectSpec<'_>,
-    ) -> Result<Option<ProjectSpec>, LedgerError> {
-        self.atomic(|| {
-            let Some(existing) = self.spec_get(new.project_id, spec_id)? else {
-                return Ok(None);
-            };
-            let (created, updated) = new.times(Some(existing.created_at_ms));
-            self.conn()
-                .prepare_cached(
-                    "UPDATE project_specs
-                     SET title = ?3, status = ?4, priority = ?5, objective = ?6, body_md = ?7,
-                         milestones_json = ?8, created_at_ms = ?9, updated_at_ms = ?10
-                     WHERE project_id = ?1 AND id = ?2",
-                )?
-                .execute(params![
-                    new.project_id,
-                    spec_id,
-                    new.title,
-                    new.status.word(),
-                    new.priority.word(),
-                    new.objective,
-                    new.body_md,
-                    new.milestones_json,
-                    ms(created),
-                    ms(updated),
-                ])?;
-            self.exec("DELETE FROM spec_criteria WHERE spec_id = ?1", [spec_id])?;
-            self.insert_neutral_criteria(spec_id, new.criteria, ms(new.now_ms))?;
-            self.spec_get(new.project_id, spec_id)
         })
     }
 

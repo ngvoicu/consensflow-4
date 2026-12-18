@@ -113,7 +113,6 @@ const DURABLE_BOARD_MUTATIONS = new Set([
   "nativeSpecUnlinkTask",
   "nativeSpecLinkMemory",
   "nativeSpecUnlinkMemory",
-  "nativeSpecImportApply",
 ]);
 
 /**
@@ -140,7 +139,6 @@ function requiresStrictHostId(call: BoardCall): boolean {
     case "nativeSpecUnlinkTask":
     case "nativeSpecLinkMemory":
     case "nativeSpecUnlinkMemory":
-    case "nativeSpecImportApply":
       return true;
     case "taskNew":
       return call.checks !== undefined || call.blind === true;
@@ -235,19 +233,6 @@ const NATIVE_SPECS_WRITE: Need = {
   refused: "This host does not support native specs. Nothing was sent.",
   refusedAgain:
     "The reconnected host does not support native specs. It was not sent again; we could not confirm whether the spec change was saved.",
-};
-
-const NATIVE_SPECS_IMPORT_READ: Need = {
-  capability: "native-specs-import",
-  refused: "This host does not support native specs import. Nothing was sent.",
-  refusedAgain: "The reconnected host does not support native specs import.",
-};
-
-const NATIVE_SPECS_IMPORT_WRITE: Need = {
-  capability: "native-specs-import",
-  refused: "This host does not support native specs import. Nothing was sent.",
-  refusedAgain:
-    "The reconnected host does not support native specs import. It was not sent again; we could not confirm whether the import was applied.",
 };
 
 const BROWSER_USE_NEED: Need = {
@@ -357,10 +342,6 @@ function needsOf(call: BoardCall): Need[] {
     case "nativeSpecLinkMemory":
     case "nativeSpecUnlinkMemory":
       return [NATIVE_SPECS_WRITE];
-    case "nativeSpecImportPreview":
-      return [NATIVE_SPECS_IMPORT_READ];
-    case "nativeSpecImportApply":
-      return [NATIVE_SPECS_IMPORT_WRITE];
     case "browserRun":
     case "browserDiagnose":
       return [BROWSER_USE_NEED];

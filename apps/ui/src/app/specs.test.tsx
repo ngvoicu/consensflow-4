@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // Specmint settings retirement (`[NS-05]`): App Settings, Project Settings, and New Project have
-// no Specmint On/Off, folder, or variant controls; SpecsDialog keeps Native Specs, Import specs…,
-// and read-only Legacy `.specs/` browsing intact without Specmint status badges or setup CTAs.
+// no Specmint On/Off, folder, or variant controls; SpecsDialog keeps Native Specs and read-only
+// Legacy `.specs/` browsing intact without Specmint status badges or setup CTAs.
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -145,7 +145,7 @@ describe("Retired Specmint settings controls ([NS-05])", () => {
 });
 
 describe("SpecsDialog", () => {
-  it("renders Native Specs, offers Import specs…, and browses Legacy .specs/ read-only without Specmint badges or CTAs", async () => {
+  it("renders Native Specs and browses Legacy .specs/ read-only without Specmint badges or CTAs", async () => {
     const nativeSummary: NativeSpecSummary = {
       slug: "auth-flow",
       title: "Auth Flow",
@@ -179,34 +179,15 @@ describe("SpecsDialog", () => {
       truncated: false,
       entries: [{ name: "registry.md", path: "registry.md", kind: "file", size: 42, entries: [] }],
     };
-    const calls: BoardCall[] = [];
     const bridge: Bridge = {
       onEvent: () => () => undefined,
       request: async (req): Promise<HostResponse> => {
         if (req.op !== "board") return { kind: "ok" };
-        calls.push(req.call);
         if (req.call.call === "nativeSpecList") {
           return { kind: "board", reply: { reply: "nativeSpecs", specs: [nativeSummary] } };
         }
         if (req.call.call === "nativeSpecGet") {
           return { kind: "board", reply: { reply: "nativeSpec", spec: nativeDetail } };
-        }
-        if (req.call.call === "nativeSpecImportPreview") {
-          return {
-            kind: "board",
-            reply: {
-              reply: "nativeSpecImportPreview",
-              preview: {
-                sourceLabel: ".specs",
-                specs: [],
-                unsupportedFiles: [],
-                warnings: [],
-                skippedPrivateHistory: true,
-                totalFilesScanned: 1,
-                valid: true,
-              },
-            },
-          };
         }
         if (req.call.call === "specsTree") {
           return { kind: "board", reply: { reply: "specsTree", tree } };
@@ -228,12 +209,12 @@ describe("SpecsDialog", () => {
       <SpecsDialog bridge={bridge} projectSlug="p" projectName="Proj" onClose={() => undefined} />,
     );
 
-    // Native Specs tab renders with Import specs…
+    // Native Specs tab renders
     expect(page.querySelector(".ns-detail-title")?.textContent).toBe("Auth Flow");
     const nativeActions = [...page.querySelectorAll<HTMLButtonElement>(".specs-viewer-actions button")].map((b) => b.textContent);
-    expect(nativeActions).toEqual(["Import specs…", "Export all", "Refresh", "Close"]);
+    expect(nativeActions).toEqual(["Export all", "Refresh", "Close"]);
 
-    // Switch to Legacy .specs/ tab: read-only badge + Import specs…, no Specmint On/Off/variant or Project specs… CTA
+    // Switch to Legacy .specs/ tab: read-only badge, no Specmint On/Off/variant or Project specs… CTA
     const legacyTab = [...page.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((t) =>
       t.textContent?.includes("Legacy .specs/"),
     );
@@ -250,41 +231,7 @@ describe("SpecsDialog", () => {
     expect(page.textContent).toContain("Legacy Registry");
 
     const legacyActions = [...page.querySelectorAll<HTMLButtonElement>(".specs-viewer-actions button")].map((b) => b.textContent);
-    expect(legacyActions).toEqual(["Import specs…", "Refresh", "Close"]);
-
-    // Clicking Import specs… from the Legacy .specs/ tab opens the import preview modal directly
-    const importBtn = page.querySelector<HTMLButtonElement>(".specs-viewer-actions button.ns-import-trigger");
-    await act(async () => {
-      importBtn?.click();
-    });
-    await flush();
-    expect(page.querySelector(".ns-import-modal")).not.toBeNull();
-    expect(calls).toContainEqual({
-      call: "nativeSpecImportPreview",
-      source: { kind: "legacyFolder", folder: ".specs" },
-      collision: "skipExisting",
-    });
-
-    // Archived projects hide Import specs… on both tabs
-    act(() => root?.unmount());
-    root = null;
-    document.body.replaceChildren();
-    const archivedPage = await mount(
-      <SpecsDialog bridge={bridge} projectSlug="p" projectName="Proj" archived onClose={() => undefined} />,
-    );
-    expect(archivedPage.querySelector(".ns-import-trigger")).toBeNull();
-    const archivedLegacyTab = [...archivedPage.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((t) =>
-      t.textContent?.includes("Legacy .specs/"),
-    );
-    await act(async () => {
-      archivedLegacyTab?.click();
-    });
-    await flush();
-    expect(archivedPage.querySelector(".ns-import-trigger")).toBeNull();
-    expect([...archivedPage.querySelectorAll<HTMLButtonElement>(".specs-viewer-actions button")].map((b) => b.textContent)).toEqual([
-      "Refresh",
-      "Close",
-    ]);
+    expect(legacyActions).toEqual(["Refresh", "Close"]);
   });
 
   it("auto-selects registry.md and switches to sandboxed iframe for SPEC.html in read-only legacy viewer", async () => {
@@ -391,7 +338,7 @@ describe("SpecsDialog", () => {
     expect(page.querySelector(".specs-status-badge")?.textContent).toBe("Read-only");
     expect(page.querySelector(".specs-empty")?.textContent).toContain("Native Specs are always available");
     expect(page.querySelector(".specs-empty")?.textContent).toContain("no setup required");
-    expect(page.querySelector(".specs-empty")?.textContent).toContain("Import specs…");
+    expect(page.textContent).not.toContain("Import specs");
     expect(page.textContent).not.toContain("Specmint");
     expect(page.textContent).not.toContain("Turn it on in Project specs");
     expect(page.textContent).not.toContain("Specs defaults");

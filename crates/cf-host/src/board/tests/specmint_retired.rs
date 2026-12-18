@@ -2,12 +2,12 @@
 //! folder and variant of its own, at the host's level and the project's, opens again as it was.
 //! No launch of any of the six harnesses is given a Specmint skill, folder or brief section, and
 //! nothing is placed under `<cf_home>/integrations`. The legacy folder is still read, read-only,
-//! by the specs viewer and by an import that names no folder.
+//! by the specs viewer.
 
 use std::sync::Mutex;
 
 use cf_harness::capabilities::LaunchCapabilities;
-use cf_proto::{AppSpecs, SpecImportCollisionPolicy, SpecImportSource, SpecVariant};
+use cf_proto::{AppSpecs, SpecVariant};
 
 use super::recovery::disk_runtime_with;
 use super::*;
@@ -122,7 +122,7 @@ async fn no_harness_launch_is_given_specmint_with_legacy_specs_on() {
 }
 
 #[tokio::test]
-async fn a_legacy_specs_folder_is_still_read_and_imported_read_only() {
+async fn the_specs_viewer_still_reads_a_legacy_folder_and_leaves_it_as_it_was() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = legacy_store_opened_again(tmp.path(), "mock", || Arc::new(MockHarness("mock")));
     let p = rt.board.ledger().projects().unwrap().remove(0);
@@ -159,17 +159,6 @@ async fn a_legacy_specs_folder_is_still_read_and_imported_read_only() {
         panic!("expected SpecsFile")
     };
     assert_eq!(file.content, spec);
-
-    // An import that names no folder reads this one.
-    let source = || SpecImportSource::LegacyFolder { folder: None };
-    let collision = SpecImportCollisionPolicy::SkipExisting;
-    let preview = BoardCall::NativeSpecImportPreview { source: source(), collision, slugs: Vec::new() };
-    let BoardReply::NativeSpecImportPreview { preview } = person(preview) else { panic!("expected a preview") };
-    assert_eq!(preview.source_label, format!("legacy folder {FOLDER}"));
-    assert_eq!(preview.specs.iter().map(|spec| spec.slug.as_str()).collect::<Vec<_>>(), ["auth"]);
-    let apply = BoardCall::NativeSpecImportApply { source: source(), collision, slugs: Vec::new() };
-    let BoardReply::NativeSpecImportApply { result } = person(apply) else { panic!("expected an import") };
-    assert_eq!(result.imported_slugs, ["auth"]);
 
     let after: Vec<_> = ["registry.md", "auth/SPEC.md"].map(|file| std::fs::read(folder.join(file)).unwrap()).into();
     assert_eq!(after, before, "the legacy folder is left as it was");

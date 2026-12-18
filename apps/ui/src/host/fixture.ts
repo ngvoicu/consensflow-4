@@ -326,7 +326,6 @@ class FixtureLink implements Link {
         "browser-use",
         "computer-use",
         "native-specs",
-        "native-specs-import",
       ],
     },
   };
@@ -690,24 +689,6 @@ class FixtureLink implements Link {
                 bundle: { projectSlug: request.project ?? "pantry", exportedAtMs: Date.now(), specCount: 0, files: [] },
               },
             };
-          case "nativeSpecImportPreview":
-            return {
-              kind: "board",
-              reply: {
-                reply: "nativeSpecImportPreview",
-                preview: {
-                  sourceLabel: request.call.source.kind === "legacyFolder" ? (request.call.source.folder ?? ".specs") : "bundle",
-                  specs: [],
-                  unsupportedFiles: [],
-                  warnings: [],
-                  skippedPrivateHistory: true,
-                  totalFilesScanned: 0,
-                  valid: true,
-                },
-              },
-            };
-          case "nativeSpecImportApply":
-            return { kind: "error", code: "made-up", message: "this is a preview with made-up data: nothing is changed" };
           default:
             return { kind: "error", code: "made-up", message: "this is a preview with made-up data: nothing is changed" };
         }

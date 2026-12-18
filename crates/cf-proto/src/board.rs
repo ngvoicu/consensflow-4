@@ -17,8 +17,7 @@ use crate::osc7501::Osc7501Record;
 use crate::rules::{GlobalRulesView, RoleRules};
 use crate::specs::{
     EffectiveSpecs, NativeSpecPriority, NativeSpecStatus, NativeSpecSummary, NativeSpecView, SpecCriterionInput,
-    SpecExportBundle, SpecImportCollisionPolicy, SpecImportPreview, SpecImportResult, SpecImportSource,
-    SpecMilestoneView, SpecVariant, SpecsFileView, SpecsOverride, SpecsSettingsView, SpecsTreeView,
+    SpecExportBundle, SpecMilestoneView, SpecVariant, SpecsFileView, SpecsOverride, SpecsSettingsView, SpecsTreeView,
 };
 
 /// The name a message carries when it comes from, or goes to, the person.
@@ -1797,25 +1796,6 @@ pub enum BoardCall {
         #[ts(optional)]
         slug: Option<String>,
     },
-    /// Previews and validates importing Native Specs from an untouched legacy `.specs/` folder or
-    /// a portable Markdown export bundle (`[NS-05]`). Read-only.
-    NativeSpecImportPreview {
-        source: SpecImportSource,
-        #[serde(default)]
-        collision: SpecImportCollisionPolicy,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        #[ts(as = "Option<Vec<String>>", optional)]
-        slugs: Vec<String>,
-    },
-    /// Applies a validated Native Specs import into this project (`[NS-05]`). Durable mutation.
-    NativeSpecImportApply {
-        source: SpecImportSource,
-        #[serde(default)]
-        collision: SpecImportCollisionPolicy,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        #[ts(as = "Option<Vec<String>>", optional)]
-        slugs: Vec<String>,
-    },
     /// Creates one host-stored Native Spec (`[NS-01]`). Durable mutation.
     NativeSpecCreate {
         slug: String,
@@ -1947,8 +1927,7 @@ impl BoardCall {
             | Self::NativeSpecLinkTask { .. }
             | Self::NativeSpecUnlinkTask { .. }
             | Self::NativeSpecLinkMemory { .. }
-            | Self::NativeSpecUnlinkMemory { .. }
-            | Self::NativeSpecImportApply { .. } => true,
+            | Self::NativeSpecUnlinkMemory { .. } => true,
             // Change the board, yet keep no receipt: each leaves the board as it finds it when
             // sent again (a stopped member stays stopped, a started one started, a flushed team
             // notice has nothing left to send, and an already-executed pending switch is gone),
@@ -1985,8 +1964,7 @@ impl BoardCall {
             | Self::DesktopStatus
             | Self::NativeSpecList { .. }
             | Self::NativeSpecGet { .. }
-            | Self::NativeSpecExport { .. }
-            | Self::NativeSpecImportPreview { .. } => false,
+            | Self::NativeSpecExport { .. } => false,
         }
     }
 
@@ -2017,8 +1995,7 @@ impl BoardCall {
             | Self::DesktopStatus
             | Self::NativeSpecList { .. }
             | Self::NativeSpecGet { .. }
-            | Self::NativeSpecExport { .. }
-            | Self::NativeSpecImportPreview { .. } => true,
+            | Self::NativeSpecExport { .. } => true,
             Self::ProjectStart { .. }
             | Self::ProjectClose
             | Self::ProjectResume
@@ -2066,7 +2043,6 @@ impl BoardCall {
             | Self::BrowserDiagnose { .. }
             | Self::DesktopRun { .. }
             | Self::DesktopDone
-            | Self::NativeSpecImportApply { .. }
             | Self::NativeSpecCreate { .. }
             | Self::NativeSpecUpdate { .. }
             | Self::NativeSpecSetStatus { .. }
@@ -2409,14 +2385,6 @@ pub enum BoardReply {
     NativeSpecExport {
         bundle: SpecExportBundle,
     },
-    /// Reply from `BoardCall::NativeSpecImportPreview` (`[NS-05]`).
-    NativeSpecImportPreview {
-        preview: SpecImportPreview,
-    },
-    /// Reply from `BoardCall::NativeSpecImportApply` (`[NS-05]`).
-    NativeSpecImportApply {
-        result: SpecImportResult,
-    },
 }
 
 /// `T-<n>` for a task's number.
@@ -2676,16 +2644,6 @@ mod tests {
             BoardCall::NativeSpecList { status: None },
             BoardCall::NativeSpecGet { slug: s() },
             BoardCall::NativeSpecExport { slug: None },
-            BoardCall::NativeSpecImportPreview {
-                source: SpecImportSource::LegacyFolder { folder: None },
-                collision: SpecImportCollisionPolicy::SkipExisting,
-                slugs: Vec::new(),
-            },
-            BoardCall::NativeSpecImportApply {
-                source: SpecImportSource::LegacyFolder { folder: None },
-                collision: SpecImportCollisionPolicy::SkipExisting,
-                slugs: Vec::new(),
-            },
             BoardCall::NativeSpecCreate {
                 slug: s(),
                 title: s(),
@@ -2855,7 +2813,7 @@ mod tests {
                 "desktopDone",
             ]
         );
-        assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 23);
+        assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 22);
     }
 
     #[test]
@@ -3918,15 +3876,12 @@ mod tests {
     }
 
     #[test]
-    fn alpha36_desktop_and_spec_import_board_calls_round_trip() {
+    fn alpha36_desktop_board_calls_round_trip() {
         use serde_json::{from_value, to_value};
         use ts_rs::TS;
 
         use crate::desktop::{DesktopActionDisposition, DesktopOp, DesktopReply, DesktopTextMode};
         use crate::lease::DesktopLeaseSnapshot;
-        use crate::specs::{
-            SpecExportFile, SpecImportCollisionPolicy, SpecImportPreview, SpecImportResult, SpecImportSource,
-        };
 
         let run = BoardCall::DesktopRun {
             op: DesktopOp::SetText {
@@ -3946,24 +3901,6 @@ mod tests {
         assert!(!done.is_read_only() && !done.is_durable_mutation());
         assert_eq!(from_value::<BoardCall>(to_value(&done).unwrap()).unwrap(), done);
 
-        let preview_call = BoardCall::NativeSpecImportPreview {
-            source: SpecImportSource::LegacyFolder { folder: None },
-            collision: SpecImportCollisionPolicy::SkipExisting,
-            slugs: vec!["auth".into()],
-        };
-        assert!(preview_call.is_read_only() && !preview_call.is_durable_mutation());
-        assert_eq!(from_value::<BoardCall>(to_value(&preview_call).unwrap()).unwrap(), preview_call);
-
-        let apply_call = BoardCall::NativeSpecImportApply {
-            source: SpecImportSource::PortableBundle {
-                files: vec![SpecExportFile { path: "auth/SPEC.md".into(), content: "# Auth".into() }],
-            },
-            collision: SpecImportCollisionPolicy::OverwriteExisting,
-            slugs: Vec::new(),
-        };
-        assert!(!apply_call.is_read_only() && apply_call.is_durable_mutation());
-        assert_eq!(from_value::<BoardCall>(to_value(&apply_call).unwrap()).unwrap(), apply_call);
-
         let replies = [
             BoardReply::DesktopRun {
                 result: DesktopReply {
@@ -3981,26 +3918,6 @@ mod tests {
             },
             BoardReply::DesktopStatus { snapshot: DesktopLeaseSnapshot::default() },
             BoardReply::DesktopDone { snapshot: DesktopLeaseSnapshot::default() },
-            BoardReply::NativeSpecImportPreview {
-                preview: SpecImportPreview {
-                    source_label: ".specs".into(),
-                    specs: Vec::new(),
-                    unsupported_files: Vec::new(),
-                    warnings: Vec::new(),
-                    skipped_private_history: true,
-                    total_files_scanned: 0,
-                    valid: true,
-                },
-            },
-            BoardReply::NativeSpecImportApply {
-                result: SpecImportResult {
-                    imported_slugs: vec!["auth".into()],
-                    skipped_slugs: Vec::new(),
-                    overwritten_slugs: Vec::new(),
-                    warnings: Vec::new(),
-                    unsupported_files: Vec::new(),
-                },
-            },
         ];
         for reply in replies {
             let val = to_value(&reply).unwrap();
@@ -4009,9 +3926,7 @@ mod tests {
 
         let config = ts_rs::Config::new();
         let call_ts = BoardCall::decl(&config);
-        for variant in
-            ["desktopRun", "desktopStatus", "desktopDone", "nativeSpecImportPreview", "nativeSpecImportApply"]
-        {
+        for variant in ["desktopRun", "desktopStatus", "desktopDone"] {
             assert!(call_ts.contains(&format!("\"call\": \"{variant}\"")), "missing {variant} in {call_ts}");
         }
     }

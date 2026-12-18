@@ -8,8 +8,7 @@ use base64::Engine;
 use cf_panes::{PaneConfig, PaneEvent, PaneHandle};
 use cf_proto::host::{
     BROWSER_USE_CAPABILITY, COMPUTER_USE_CAPABILITY, HOST_CAPABILITIES_CAPABILITY, MEMBER_MCP_CAPABILITY,
-    NATIVE_SPECS_CAPABILITY, NATIVE_SPECS_IMPORT_CAPABILITY, PROJECT_ARCHIVE_CAPABILITY, PROJECT_MEMORY_CAPABILITY,
-    TASK_CHECKS_CAPABILITY,
+    NATIVE_SPECS_CAPABILITY, PROJECT_ARCHIVE_CAPABILITY, PROJECT_MEMORY_CAPABILITY, TASK_CHECKS_CAPABILITY,
 };
 use cf_proto::{
     negotiate_protocol, BoardCall, HostErrorCode, HostEvent, HostRequest, HostResponse, SessionMode, MAX_FRAME_BYTES,
@@ -130,7 +129,6 @@ impl HostIdentity {
             BROWSER_USE_CAPABILITY.to_owned(),
             COMPUTER_USE_CAPABILITY.to_owned(),
             NATIVE_SPECS_CAPABILITY.to_owned(),
-            NATIVE_SPECS_IMPORT_CAPABILITY.to_owned(),
         ];
         Self {
             host_id,

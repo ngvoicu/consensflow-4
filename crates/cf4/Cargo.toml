@@ -27,7 +27,6 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 uuid.workspace = true
 vt100.workspace = true
-zip.workspace = true
 
 [build-dependencies]
 tauri-winres.workspace = true

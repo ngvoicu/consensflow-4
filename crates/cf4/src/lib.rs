@@ -341,14 +341,6 @@ fn needs_of(call: &BoardCall) -> Vec<Need> {
         refused_again: "it was reached again, but no longer supports CF4 computer use: nothing was sent again. \
                         Update ConsensFlow and restart its host before trying again",
     };
-    let native_specs_import = || Need {
-        capability: cf_proto::NATIVE_SPECS_IMPORT_CAPABILITY,
-        refused: "this host does not support native specs import (it is of a ConsensFlow from before specs import): \
-                  nothing was sent. Update ConsensFlow and restart its host, then try again",
-        refused_again: "it was reached again, but no longer supports native specs import: nothing was sent again, \
-                        and whether the first try was done is not known. Update ConsensFlow and restart its host \
-                        before trying again",
-    };
     match call {
         BoardCall::ProjectArchive | BoardCall::ProjectRestore => needs.push(Need {
             capability: cf_proto::host::PROJECT_ARCHIVE_CAPABILITY,
@@ -398,9 +390,6 @@ fn needs_of(call: &BoardCall) -> Vec<Need> {
         | BoardCall::NativeSpecUnlinkMemory { .. } => {
             needs.push(native_specs());
         }
-        BoardCall::NativeSpecImportPreview { .. } | BoardCall::NativeSpecImportApply { .. } => {
-            needs.push(native_specs_import());
-        }
         BoardCall::BrowserRun { .. } | BoardCall::BrowserDiagnose { .. } => {
             needs.push(browser_use());
         }
@@ -445,10 +434,9 @@ fn check_host_identity_retry(
         | BoardCall::TaskNew { checks: Some(_), .. }
         | BoardCall::TaskNew { blind: true, .. }
         | BoardCall::TaskEdit { checks: Some(_), .. } => Kind::W2bWrite,
-        BoardCall::NativeSpecList { .. }
-        | BoardCall::NativeSpecGet { .. }
-        | BoardCall::NativeSpecExport { .. }
-        | BoardCall::NativeSpecImportPreview { .. } => Kind::NativeSpecRead,
+        BoardCall::NativeSpecList { .. } | BoardCall::NativeSpecGet { .. } | BoardCall::NativeSpecExport { .. } => {
+            Kind::NativeSpecRead
+        }
         BoardCall::NativeSpecCreate { .. }
         | BoardCall::NativeSpecUpdate { .. }
         | BoardCall::NativeSpecSetStatus { .. }
@@ -456,8 +444,7 @@ fn check_host_identity_retry(
         | BoardCall::NativeSpecLinkTask { .. }
         | BoardCall::NativeSpecUnlinkTask { .. }
         | BoardCall::NativeSpecLinkMemory { .. }
-        | BoardCall::NativeSpecUnlinkMemory { .. }
-        | BoardCall::NativeSpecImportApply { .. } => Kind::NativeSpecWrite,
+        | BoardCall::NativeSpecUnlinkMemory { .. } => Kind::NativeSpecWrite,
         _ => return Ok(()),
     };
     let why = match (host_id(original), host_id(fresh)) {
@@ -1683,53 +1670,6 @@ pub fn run(
                 Ok(reply) => {
                     let _ = write!(err, "{}", show(&call, &reply));
                     1
-                }
-                Err(why) => {
-                    let _ = write!(err, "{}", failed(&why));
-                    1
-                }
-            }
-        }
-        // The bundle is read here, never changed; each file of it the host is not sent is said with
-        // the host's reply, as text and as `--json` alike.
-        Command::SpecImport { apply, ref from, collision, ref slugs } => {
-            let specs_cmd::LoadedImportSource { source, local_unsupported, local_warnings } =
-                match specs_cmd::read_import_source(cwd, from) {
-                    Ok(loaded) => loaded,
-                    Err(why) => {
-                        let invalid = catalog::CatalogError::new(catalog::CatalogError::INVALID_ARGUMENT, why);
-                        let _ =
-                            write!(err, "{}", render::call_failed(&invalid, caller_role.is_some(), invocation.json));
-                        return 1;
-                    }
-                };
-            let call = if apply {
-                BoardCall::NativeSpecImportApply { source, collision, slugs: slugs.clone() }
-            } else {
-                BoardCall::NativeSpecImportPreview { source, collision, slugs: slugs.clone() }
-            };
-            // Portable bundles travel in one JSON IPC frame (legacy `.specs/` folders are scanned
-            // directly by the host on disk and are not bound by the wire frame limit).
-            let max_call_bytes = cf_proto::MAX_FRAME_BYTES.saturating_sub(16 * 1024);
-            if serde_json::to_vec(&call).is_ok_and(|encoded| encoded.len() > max_call_bytes) {
-                let invalid = catalog::CatalogError::new(
-                    catalog::CatalogError::INVALID_ARGUMENT,
-                    "the import bundle given to --from exceeds the host's 1 MiB IPC frame limit: import smaller \
-                     batches or import directly from the project's local .specs folder instead. Nothing was imported.",
-                );
-                let _ = write!(err, "{}", render::call_failed(&invalid, caller_role.is_some(), invocation.json));
-                return 1;
-            }
-            let answered = ask(call.clone(), None)
-                .map(|reply| specs_cmd::with_local_findings(reply, local_unsupported, local_warnings));
-            match answered {
-                Ok(reply) if not_done(&reply) => {
-                    let _ = write!(err, "{}", show(&call, &reply));
-                    1
-                }
-                Ok(reply) => {
-                    let _ = write!(out, "{}", show(&call, &reply));
-                    0
                 }
                 Err(why) => {
                     let _ = write!(err, "{}", failed(&why));
@@ -3916,9 +3856,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn alpha36_desktop_and_spec_import_capability_gates_and_op_id_policy() {
+    async fn alpha36_desktop_capability_gate_and_op_id_policy() {
         const CU: &[&str] = &[cf_proto::COMPUTER_USE_CAPABILITY];
-        const IMPORT: &[&str] = &[cf_proto::NATIVE_SPECS_IMPORT_CAPABILITY];
 
         let desktop_calls = [
             BoardCall::DesktopRun { op: cf_proto::DesktopOp::ListApps },
@@ -3947,32 +3886,6 @@ mod tests {
             assert!(within_typed(&line, call.clone()).await.is_err(), "{call:?} must not replay after drop");
             assert_eq!(all(&mut heard).len(), 1, "{call:?} must only be sent once");
         }
-
-        // Spec import preview & apply require `native-specs-import`; only apply carries an `op_id`.
-        let preview = BoardCall::NativeSpecImportPreview {
-            source: cf_proto::SpecImportSource::LegacyFolder { folder: Some(".specs".into()) },
-            collision: cf_proto::SpecImportCollisionPolicy::SkipExisting,
-            slugs: Vec::new(),
-        };
-        let apply = BoardCall::NativeSpecImportApply {
-            source: cf_proto::SpecImportSource::LegacyFolder { folder: Some(".specs".into()) },
-            collision: cf_proto::SpecImportCollisionPolicy::OverwriteExisting,
-            slugs: vec!["auth".into()],
-        };
-        let (line, _, mut heard) = line_advertising((Does::Answers, &[]), (Does::Answers, &[])).await;
-        for call in [&preview, &apply] {
-            let err = within_typed(&line, call.clone()).await.unwrap_err();
-            assert_eq!(err.code(), "HOST_UNSUPPORTED", "{call:?}");
-        }
-        assert!(all(&mut heard).is_empty());
-
-        let (line, _, mut heard) = line_advertising((Does::Answers, IMPORT), (Does::Answers, IMPORT)).await;
-        assert_eq!(within(&line, preview.clone()).await, Ok(BoardReply::Heard));
-        let sent = all(&mut heard);
-        assert!(matches!(&sent[..], [HostRequest::Board { op_id: None, .. }]));
-        assert_eq!(within(&line, apply.clone()).await, Ok(BoardReply::Heard));
-        let sent = all(&mut heard);
-        assert!(matches!(&sent[..], [HostRequest::Board { op_id: Some(_), .. }]));
     }
 
     #[test]

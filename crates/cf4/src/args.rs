@@ -4,8 +4,7 @@ use std::path::{Path, PathBuf};
 
 use cf_proto::{
     BoardCall, BoardTaskFilter, BrowserAction, BrowserTarget, DesktopOp, MemberRole, MemoryAttempt, MemoryBasis,
-    MemoryContribution, MemoryKind, MemoryLimitation, MemoryTopic, MemoryVerdict, NativeSpecStatus,
-    SpecImportCollisionPolicy, SpecImportSource, TaskOutcome, Tier,
+    MemoryContribution, MemoryKind, MemoryLimitation, MemoryTopic, MemoryVerdict, NativeSpecStatus, TaskOutcome, Tier,
 };
 
 use crate::{browser_cmd, desktop_cmd, specs_cmd};
@@ -216,15 +215,6 @@ For the Chief, a lead, and for you
                                       written under <dir> once every path in it is checked;
                                       never over a file or through a link already there, so
                                       export again into a fresh folder
-  cf4 spec import --preview [--from <dir|zip> | --folder <path>] [--overwrite | --collision skip|overwrite]
-                  [--slug <slug> ...]
-  cf4 spec import --apply   [--from <dir|zip> | --folder <path>] [--overwrite | --collision skip|overwrite]
-                  [--slug <slug> ...]
-                                      preview and validate, or apply, importing specs from an untouched
-                                      legacy .specs folder, or from a portable Markdown export: its folder
-                                      or its .zip, read and never changed. Skips specs that exist unless
-                                      --overwrite; says every file it leaves out; never imports private
-                                      Board or CF4 Memory history
 
 For the Chief, and for you
   cf4 task check <T-n> [--outcome success|partial|blocked]
@@ -454,15 +444,6 @@ pub enum Command {
         slug: Option<String>,
         dir: PathBuf,
     },
-    /// `cf4 spec import (--preview|--apply) --from <dir|zip>`: reads the portable bundle from disk
-    /// (relative to `cwd`) without modifying source files, then sends `NativeSpecImportPreview` or
-    /// `NativeSpecImportApply`.
-    SpecImport {
-        apply: bool,
-        from: PathBuf,
-        collision: SpecImportCollisionPolicy,
-        slugs: Vec<String>,
-    },
     /// `cf4 spec accept|link-task|unlink-task|link-memory|unlink-memory <slug> <a,b,...>` with two
     /// or more items: one call each, sent in turn, stopping at the first that fails.
     SpecBatch {
@@ -604,7 +585,6 @@ const SPEC_COMMANDS: &[&str] = &[
     "spec link-memory",
     "spec unlink-memory",
     "spec export",
-    "spec import",
 ];
 
 /// What `cf4 spec <command>` takes. Named back as written only when it is one of
@@ -635,12 +615,6 @@ fn spec_shape(verb: &[&str]) -> Shape {
         },
         "spec accept" => Shape { switches: &["--undo", "--unaccept"], ..Shape::default() },
         "spec export" => Shape { values: &["--out"], ..Shape::default() },
-        "spec import" => Shape {
-            values: &["--from", "--folder", "--collision", "--slug"],
-            repeatable: &["--slug"],
-            switches: &["--preview", "--apply", "--overwrite"],
-            ..Shape::default()
-        },
         _ => Shape::default(),
     };
     Shape { said_as: Some(said_as), ..shape }
@@ -2171,48 +2145,6 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 Some(dir) if dir.trim().is_empty() => return Err("--out needs a folder".to_owned()),
                 Some(dir) => Command::SpecExport { slug, dir: PathBuf::from(dir) },
                 None => Command::Call(BoardCall::NativeSpecExport { slug }),
-            }
-        }
-        ["spec", "import"] => {
-            no_more_of_a_spec(&all, 2, &written)?;
-            let preview = line.switch("--preview");
-            let apply = line.switch("--apply");
-            if preview == apply {
-                return Err("cf4 spec import requires exactly one of --preview or --apply".to_owned());
-            }
-            let from = line.option("--from");
-            let folder = line.option("--folder").map(|raw| specs_cmd::legacy_folder_of(&raw)).transpose()?;
-            if from.is_some() && folder.is_some() {
-                return Err("pass either --from <dir|zip> or --folder <path>, not both".to_owned());
-            }
-            // `--overwrite` is `--collision overwrite`; with `--collision skip`, it is refused.
-            let overwrite = line.switch("--overwrite");
-            let collision = match line.option("--collision").map(|raw| specs_cmd::collision_of(&raw)).transpose()? {
-                Some(SpecImportCollisionPolicy::SkipExisting) if overwrite => {
-                    return Err("--overwrite and --collision skip say opposite things: pass one of them".to_owned())
-                }
-                Some(collision) => collision,
-                None if overwrite => SpecImportCollisionPolicy::OverwriteExisting,
-                None => SpecImportCollisionPolicy::SkipExisting,
-            };
-            let mut slugs = Vec::new();
-            for raw in line.every("--slug") {
-                let slug = specs_cmd::slug_of(&raw)?;
-                if !slugs.contains(&slug) {
-                    slugs.push(slug);
-                }
-            }
-            match from {
-                Some(path) if path.trim().is_empty() => return Err("--from needs a folder or .zip path".to_owned()),
-                Some(path) => Command::SpecImport { apply, from: PathBuf::from(path), collision, slugs },
-                None => {
-                    let source = SpecImportSource::LegacyFolder { folder };
-                    if apply {
-                        Command::Call(BoardCall::NativeSpecImportApply { source, collision, slugs })
-                    } else {
-                        Command::Call(BoardCall::NativeSpecImportPreview { source, collision, slugs })
-                    }
-                }
             }
         }
         ["spec", _] => return Err(format!("cf4 spec has no such command. It takes one of: {}", spec_commands())),
@@ -4094,54 +4026,6 @@ mod tests {
         ] {
             let why = parsed(line).unwrap_err();
             assert!(why.contains(says) && !why.contains("PRIVATE_CANARY"), "{line:?}: {why}");
-        }
-    }
-
-    /// `[NS-05]`: `--overwrite` is `--collision overwrite`, from a legacy folder or `--from` alike;
-    /// beside `--collision skip` it is refused, and no refusal repeats what was written.
-    #[test]
-    fn spec_import_reads_overwrite_as_its_collision_policy() {
-        use SpecImportCollisionPolicy::{OverwriteExisting, SkipExisting};
-        let legacy = |collision| BoardCall::NativeSpecImportPreview {
-            source: SpecImportSource::LegacyFolder { folder: Some("docs/specs".into()) },
-            collision,
-            slugs: vec!["alpha".into()],
-        };
-        let preview = ["spec", "import", "--preview", "--folder", "docs/specs", "--slug", "alpha"];
-        assert_eq!(call(&preview), legacy(SkipExisting));
-        for extra in
-            [&["--overwrite"][..], &["--collision", "overwrite", "--overwrite"], &["--collision", "overwriteExisting"]]
-        {
-            assert_eq!(call(&[&preview[..], extra].concat()), legacy(OverwriteExisting), "{extra:?}");
-        }
-        let from = |extra: &[&str]| {
-            parsed(&[&["spec", "import", "--apply", "--from", "bundle.zip"][..], extra].concat()).unwrap().command
-        };
-        let import = |collision, slugs: &[&str]| Command::SpecImport {
-            apply: true,
-            from: PathBuf::from("bundle.zip"),
-            collision,
-            slugs: slugs.iter().map(|slug| (*slug).to_owned()).collect(),
-        };
-        assert_eq!(from(&[]), import(SkipExisting, &[]));
-        assert_eq!(from(&["--overwrite", "--slug", "beta", "--slug", "beta"]), import(OverwriteExisting, &["beta"]));
-        assert_eq!(from(&["--collision", "skip"]), import(SkipExisting, &[]));
-
-        const CANARY: &str = "PRIVATE_CANARY";
-        for (line, says) in [
-            (&["spec", "import", "--apply", "--from", CANARY, "--overwrite", "--collision", "skip"][..], "opposite"),
-            (&["spec", "import", "--preview", "--overwrite", "--collision", "skipExisting"], "opposite"),
-            (&["spec", "import", "--preview", "--collision", "skip-existing", "--overwrite"], "opposite"),
-            (&["spec", "import", "--preview", "--overwrite=PRIVATE_CANARY"], "--overwrite takes no value"),
-            (&["spec", "import", "--overwrite"], "exactly one of --preview or --apply"),
-            (&["spec", "import", "--preview", "--apply"], "exactly one of --preview or --apply"),
-            (&["spec", "import", "--preview", "--collision", CANARY], "skipExisting (skip) or overwriteExisting"),
-            (&["spec", "import", "--preview", "--from", CANARY, "--folder", ".specs"], "not both"),
-            (&["spec", "import", "--preview", "--from", " "], "--from needs a folder or .zip path"),
-        ] {
-            let why = parsed(line).unwrap_err();
-            assert!(why.contains(says), "{line:?}: {why}");
-            assert!(!why.contains(CANARY), "{line:?} repeats what was written: {why}");
         }
     }
 

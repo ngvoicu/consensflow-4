@@ -801,8 +801,6 @@ mod tests {
                 "spec_link_memory",
                 "spec_unlink_memory",
                 "spec_export",
-                "spec_import_preview",
-                "spec_import_apply",
             ]
         );
         // The Chief holds no task: it is not offered a way to finish one.
@@ -866,8 +864,6 @@ mod tests {
                 "spec_link_memory",
                 "spec_unlink_memory",
                 "spec_export",
-                "spec_import_preview",
-                "spec_import_apply",
             ]
         );
         assert_eq!(lead[1]["result"]["isError"], true);

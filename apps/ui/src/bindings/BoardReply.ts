@@ -22,8 +22,6 @@ import type { NativeSpecView } from "./NativeSpecView";
 import type { NotStarted } from "./NotStarted";
 import type { ProjectView } from "./ProjectView";
 import type { SpecExportBundle } from "./SpecExportBundle";
-import type { SpecImportPreview } from "./SpecImportPreview";
-import type { SpecImportResult } from "./SpecImportResult";
 import type { SpecsFileView } from "./SpecsFileView";
 import type { SpecsSettingsView } from "./SpecsSettingsView";
 import type { SpecsTreeView } from "./SpecsTreeView";
@@ -110,4 +108,4 @@ already_cancelled?: boolean, } | { "reply": "roleBrief", brief: string, revision
 /**
  * Each standing member told to read its role brief again (`<project-slug>/@<member>`).
  */
-notified?: Array<string>, } | { "reply": "screen", member: string, task?: string, text: string, } | { "reply": "memorySearch", hits: Array<MemorySearchHit>, total_matched: number, truncated: boolean, } | { "reply": "memorySaved", saved: MemorySavedAck, } | { "reply": "memoryWithdrawn", withdrawn: MemoryWithdrawnAck, } | { "reply": "browserAction", result: BrowserActionResult, } | { "reply": "browserDiagnostic", result: BrowserDiagnosticResult, } | { "reply": "desktopRun", result: DesktopReply, } | { "reply": "desktopStatus", snapshot: DesktopLeaseSnapshot, } | { "reply": "desktopDone", snapshot: DesktopLeaseSnapshot, } | { "reply": "nativeSpecs", specs: Array<NativeSpecSummary>, } | { "reply": "nativeSpec", spec: NativeSpecView, } | { "reply": "nativeSpecExport", bundle: SpecExportBundle, } | { "reply": "nativeSpecImportPreview", preview: SpecImportPreview, } | { "reply": "nativeSpecImportApply", result: SpecImportResult, };
+notified?: Array<string>, } | { "reply": "screen", member: string, task?: string, text: string, } | { "reply": "memorySearch", hits: Array<MemorySearchHit>, total_matched: number, truncated: boolean, } | { "reply": "memorySaved", saved: MemorySavedAck, } | { "reply": "memoryWithdrawn", withdrawn: MemoryWithdrawnAck, } | { "reply": "browserAction", result: BrowserActionResult, } | { "reply": "browserDiagnostic", result: BrowserDiagnosticResult, } | { "reply": "desktopRun", result: DesktopReply, } | { "reply": "desktopStatus", snapshot: DesktopLeaseSnapshot, } | { "reply": "desktopDone", snapshot: DesktopLeaseSnapshot, } | { "reply": "nativeSpecs", specs: Array<NativeSpecSummary>, } | { "reply": "nativeSpec", spec: NativeSpecView, } | { "reply": "nativeSpecExport", bundle: SpecExportBundle, };

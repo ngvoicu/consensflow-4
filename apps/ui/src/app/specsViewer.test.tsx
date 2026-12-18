@@ -597,23 +597,6 @@ describe("Native Specs & Legacy .specs/ transition coexistence", () => {
             },
           };
         }
-        if (req.op === "board" && req.call.call === "nativeSpecImportPreview") {
-          return {
-            kind: "board",
-            reply: {
-              reply: "nativeSpecImportPreview",
-              preview: {
-                sourceLabel: ".specs",
-                specs: [],
-                unsupportedFiles: [],
-                warnings: [],
-                skippedPrivateHistory: true,
-                totalFilesScanned: 1,
-                valid: true,
-              },
-            },
-          };
-        }
         return legacy.bridge.request(req);
       },
     };
@@ -627,12 +610,11 @@ describe("Native Specs & Legacy .specs/ transition coexistence", () => {
       />,
     );
 
-    // Defaults to Native Specs with Import specs…
+    // Defaults to Native Specs
     expect(page.querySelector(".ns-detail-title")?.textContent).toBe("Host-Stored Spec");
     expect(page.textContent).toContain("Native details body.");
-    expect(page.querySelector(".ns-import-trigger")?.textContent).toBe("Import specs…");
 
-    // Switches cleanly to Legacy .specs/, shows Read-only badge + Import specs… (no Specmint badge or Project specs…)
+    // Switches cleanly to Legacy .specs/, shows Read-only badge (no Specmint badge or Project specs…)
     const legacyTab = [...page.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((t) =>
       t.textContent?.includes("Legacy .specs/"),
     );
@@ -645,15 +627,8 @@ describe("Native Specs & Legacy .specs/ transition coexistence", () => {
     expect(page.querySelector(".specs-status-badge")?.textContent).toBe("Read-only");
     expect(page.textContent).not.toContain("On · core");
     expect([...page.querySelectorAll<HTMLButtonElement>(".specs-viewer-actions button")].map((b) => b.textContent)).toEqual([
-      "Import specs…",
       "Refresh",
       "Close",
     ]);
-
-    await act(async () => {
-      page.querySelector<HTMLButtonElement>(".ns-import-trigger")?.click();
-    });
-    await flush();
-    expect(page.querySelector(".ns-import-modal")).not.toBeNull();
   });
 });
