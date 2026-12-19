@@ -462,6 +462,39 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_popup_reads_are_refused_before_command_preparation() {
+        let all = HelperFeatures::from_manifest(
+            Some(2),
+            &ALL_REVIEWED_FEATURES.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+        );
+        let avail = derive_availability(&mac_preflight(Some(true), Some(true)), true, &all, false);
+        assert_eq!(avail.surfaces, [DesktopSurface::Window, DesktopSurface::Menubar]);
+        for op in [
+            DesktopOp::InspectWindow {
+                window_handle: "fixture".into(),
+                root_handle: None,
+                surface: Some(DesktopSurface::Menu),
+                max_depth: None,
+                max_nodes: None,
+            },
+            DesktopOp::Find {
+                window_handle: "fixture".into(),
+                root_handle: None,
+                surface: Some(DesktopSurface::Menu),
+                role: Some("menuitem".into()),
+                name: None,
+                exact: None,
+                limit: None,
+            },
+        ] {
+            assert!(avail.supports_op(op.kind()));
+            let denied = validate_op_against_availability(&avail, &op).unwrap_err();
+            assert_eq!(denied.code, DesktopErrorCode::Unsupported);
+            assert_eq!(denied.disposition, DesktopActionDisposition::NotDelivered);
+        }
+    }
+
+    #[test]
     fn standalone_key_evidence_does_not_authorize_hotkeys() {
         let all = HelperFeatures::from_manifest(
             Some(2),

@@ -110,7 +110,12 @@ impl Fixture {
         let app = cf_process::while_starting(|| command.spawn()).unwrap();
         let mut fixture = Self { app, log, svc, controls, worker, window: String::new(), _tmp: tmp };
         until("AppKit ready", || fixture.events().lines().any(|e| e.starts_with("ready "))).await;
-        let number = fixture.events().lines().find_map(|s| s.strip_prefix("ready ")?.parse::<u32>().ok()).unwrap();
+        let events = fixture.events();
+        assert!(
+            events.lines().all(|e| e.starts_with("ready ") || matches!(e, "unfocused-secure" | "decoy")),
+            "unrelated input before the fixture was ready, discard this trial"
+        );
+        let number = events.lines().find_map(|s| s.strip_prefix("ready ")?.parse::<u32>().ok()).unwrap();
         fixture.controls.window.set((fixture.app.id(), format!("w-{number}"))).unwrap();
         fixture.arm();
         fixture.list().await;
@@ -285,9 +290,41 @@ async fn live_deep_projection_find_and_root() {
 #[ignore = "requires an idle disposable macOS session, explicit fixture focus and private menu"]
 async fn live_menu_and_semantic_invoke() {
     let fixture = Fixture::open(true).await;
+    let search = |surface| DesktopOp::Find {
+        window_handle: fixture.window.clone(),
+        root_handle: None,
+        surface: Some(surface),
+        role: Some("menuitem".into()),
+        name: None,
+        exact: None,
+        limit: Some(50),
+    };
+    *fixture.worker.lock().unwrap() = None;
+    for op in [
+        search(DesktopSurface::Menu),
+        DesktopOp::InspectWindow {
+            window_handle: fixture.window.clone(),
+            surface: Some(DesktopSurface::Menu),
+            root_handle: None,
+            max_depth: None,
+            max_nodes: None,
+        },
+    ] {
+        let reply = fixture.svc.execute_desktop_run(context(), op).await.unwrap();
+        assert_eq!(reply.error_code, Some(DesktopErrorCode::Unsupported));
+        assert!(fixture.worker.lock().unwrap().is_none());
+    }
     let menu = fixture.tree(Some(DesktopSurface::Menubar), None).await;
     assert!(node(&menu, "Apple").is_none());
-    let demo = node(&menu, "Quota Demo").unwrap();
+    assert!(node(&menu, "Fixture").unwrap().handle.is_empty());
+    assert!(node(&menu, "Deschise recent").is_none());
+    assert!(!node(&menu, "Quota Demo").unwrap().handle.is_empty());
+    let matches = fixture.run(search(DesktopSurface::Menubar)).await.matches.unwrap();
+    assert!(!matches
+        .iter()
+        .any(|m| matches!(m.label.as_str(), "Apple" | "Fixture" | "Deschise recent" | "Nested data")));
+    let demo = matches.iter().find(|m| m.label == "Quota Demo").unwrap();
+    assert!(!demo.handle.is_empty());
     fixture.run(DesktopOp::InvokeControl { element_handle: demo.handle.clone() }).await;
     until("menu receipt", || fixture.events().lines().any(|e| e == "menu")).await;
     let tree = fixture.tree(None, None).await;

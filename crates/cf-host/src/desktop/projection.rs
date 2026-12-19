@@ -99,6 +99,17 @@ fn boundary(node: &Value) -> bool {
             .is_some_and(|n| n > node.get("children").and_then(Value::as_array).map_or(0, |c| c.len() as u64))
 }
 
+// AppKit exposes menubar → title → menu → item. Only complete leaf
+// items on that path may be invoked. A flat find needs explicit proof
+// from the helper that it checked the entire path before selection.
+fn menu_leaf(node: &Value) -> bool {
+    node.get("role").and_then(Value::as_str) == Some("menuitem")
+        && !is_unproven(node)
+        && !boundary(node)
+        && node.get("children_count").is_none_or(|v| v.as_u64() == Some(0))
+        && node.get("children").is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+}
+
 fn snapshot_identity(
     root: &Value,
     payload: &Value,
@@ -405,7 +416,12 @@ pub fn parse_find_matches(
             continue;
         }
         let raw_label = str_field(item, &["label", "name", "title"]).unwrap_or_default();
-        if surface != DesktopSurface::Window && is_excluded_menu_item(&raw_label, item) {
+        if surface != DesktopSurface::Window
+            && (surface != DesktopSurface::Menubar
+                || item.get("cf4_menu_leaf").and_then(Value::as_bool) != Some(true)
+                || !menu_leaf(item)
+                || is_excluded_menu_item(&raw_label, item))
+        {
             continue;
         }
         if contains_private_path(&raw_label) {
@@ -530,10 +546,7 @@ fn project_node(
 
     // A container which opens another menu needs separate visible-input evidence.
     let can_invoke = ctx.surface == DesktopSurface::Window
-        || ((ctx.surface != DesktopSurface::Menubar || raw_depth >= 2)
-            && is_pressable_menu_item(&role, &actions)
-            && node.get("children").and_then(Value::as_array).is_none_or(Vec::is_empty)
-            && !boundary(node));
+        || (ctx.surface == DesktopSurface::Menubar && raw_depth == 3 && is_pressable_menu_item(&role, &actions));
     let raw_ref = if can_invoke && !disabled(node) && ctx.allow_action_handles {
         match extract_validated_element_ref(node)? {
             Some(tok) => {
@@ -554,10 +567,14 @@ fn project_node(
     let mut children = Vec::new();
     if let Some(raw_children) = node.get("children").and_then(Value::as_array) {
         if !raw_children.is_empty() {
-            // The first top-level item in a native macOS menubar belongs to the system,
-            // regardless of the localized label. Never skip the first item of a submenu.
+            // The first actual title is the system menu in every locale.
+            // Non-menu siblings can precede it and have no trusted ancestry.
             let visible = if ctx.surface == DesktopSurface::Menubar && raw_depth == 0 {
-                &raw_children[1..]
+                let apple = raw_children
+                    .iter()
+                    .position(|node| node.get("role").and_then(Value::as_str) == Some("menuitem"))
+                    .ok_or_else(invalid_observation)?;
+                &raw_children[apple + 1..]
             } else {
                 raw_children
             };
@@ -582,16 +599,17 @@ fn project_children(
     for child in raw_children {
         if ctx.surface != DesktopSurface::Window {
             let child_label = str_field(child, &["label", "name", "title"]).unwrap_or_default();
-            // AppKit represents each top-level menu as menuitem → menu → leaves.
-            // Further submenus may contain localized Services or recent document names.
-            // Avoid reading their labels or granting a handle on the submenu opener.
-            let leaf_depth = if ctx.surface == DesktopSurface::Menubar { 3 } else { 1 };
-            if is_excluded_menu_item(&child_label, child)
-                || raw_depth > leaf_depth
-                || raw_depth == leaf_depth
-                    && (boundary(child)
-                        || child.get("children").and_then(Value::as_array).is_some_and(|c| !c.is_empty()))
-            {
+            // Do not flatten unknown wrappers in menus. A malformed branch,
+            // status extra, or submenu can contain localized private labels.
+            let role = child.get("role").and_then(Value::as_str);
+            let expected = ctx.surface == DesktopSurface::Menubar
+                && match raw_depth {
+                    1 => role == Some("menuitem"),
+                    2 => role == Some("menu"),
+                    3 => menu_leaf(child),
+                    _ => false,
+                };
+            if !expected || is_unproven(child) || is_excluded_menu_item(&child_label, child) {
                 *ctx.truncated = true;
                 ctx.reason.get_or_insert_with(|| "Only verified application menu items are shown.".to_owned());
                 continue;
@@ -1006,10 +1024,10 @@ mod tests {
                     {
                         "role": "menuitem",
                         "name": "Fixture",
-                        "children": [
+                        "children": [{ "role": "menu", "children": [
                             { "ref_id": "@sm1:e4", "role": "menuitem", "name": "Quota Demo", "available_actions": ["press"] },
                             { "ref_id": "@sm1:e5", "role": "menuitem", "name": "/Users/alice/secret.txt" }
-                        ]
+                        ] }]
                     }
                 ]
             }
@@ -1027,9 +1045,10 @@ mod tests {
         .unwrap();
         assert_eq!(root.children.len(), 1);
         assert_eq!(root.children[0].label, "Fixture");
-        assert_eq!(root.children[0].children[0].label, "Quota Demo");
-        assert!(HandleStore::looks_like_opaque_handle(&root.children[0].children[0].handle));
-        assert_eq!(root.children[0].children[1].label, PROTECTED_PLACEHOLDER);
+        let items = &root.children[0].children[0].children;
+        assert_eq!(items[0].label, "Quota Demo");
+        assert!(HandleStore::looks_like_opaque_handle(&items[0].handle));
+        assert_eq!(items[1].label, PROTECTED_PLACEHOLDER);
     }
 
     #[test]
@@ -1040,7 +1059,14 @@ mod tests {
         let bound = handles.resolve(&scope, HandleKind::Window, &token).unwrap();
         let payload = serde_json::json!({"snapshot_id":"s","app":"Fixture","tree":{
         "role":"menu","children":[
-            {"role":"menuitem","name":"Sistem privat","ref_id":"@s:e1"},
+            {"role":"group","name":"Leading non-menu","children":[
+                {"role":"menu","children":[{"role":"menuitem","name":"Leading secret","ref_id":"@s:e6"}]}]},
+            {"role":"menuitem","name":"Sistem privat","ref_id":"@s:e1","children":[
+                {"role":"menu","children":[{"role":"menuitem","name":"Localized system secret","ref_id":"@s:e7","available_actions":["Click"]}]}]},
+            {"role":"group","name":"Ambiguous title","children":[
+                {"role":"menu","children":[{"role":"menuitem","name":"Untrusted secret","ref_id":"@s:e8","available_actions":["Click"]}]}]},
+            {"role":"menuitem","name":"Ambiguous parent","children":[
+                {"role":"group","children":[{"role":"menuitem","name":"Nested secret","ref_id":"@s:e9","available_actions":["Click"]}]}]},
             {"role":"menuitem","name":"Fixture","ref_id":"@s:e2","available_actions":["Click"],"children":[
                 {"role":"menu","children":[
                     {"role":"menuitem","name":"Quota Demo","ref_id":"@s:e3","available_actions":["Click"]},
@@ -1057,7 +1083,11 @@ mod tests {
         assert!(
             !wire.contains("Sistem privat") && !wire.contains("Deschise recent") && !wire.contains("Private document")
         );
-        assert!(menu.children[0].handle.is_empty());
+        assert!(!wire.contains("Leading") && !wire.contains("secret"));
+        assert!(menu.children.iter().all(|title| title.handle.is_empty()));
+        let mut no_title = payload.clone();
+        no_title["tree"]["children"] = serde_json::json!([{"role":"group"}]);
+        assert!(parse(&no_title).is_err());
         assert_eq!(handles.len(), 2);
         let mut no_owner = payload.clone();
         no_owner.as_object_mut().unwrap().remove("app");
@@ -1065,6 +1095,38 @@ mod tests {
         let mut hidden = payload;
         hidden["tree"]["hidden"] = true.into();
         assert!(parse(&hidden).is_err());
+        assert_eq!(handles.len(), 2);
+    }
+
+    #[test]
+    fn menubar_find_requires_proven_leaf_in_addition_to_press_and_safe_match() {
+        let handles = HandleStore::new();
+        let scope = test_scope();
+        let token = handles.mint_window(&scope, "42:100".into(), "w-1".into(), "Fixture".into(), None);
+        let bound = handles.resolve(&scope, HandleKind::Window, &token).unwrap();
+        let hit = |name: &str, id: u8| {
+            serde_json::json!({
+                "role":"menuitem", "ref_id":format!("@sf:e{id}"), "name":name,
+                "cf4_safe":true, "interactive":true, "available_actions":["press"]
+            })
+        };
+        let title = hit("Fixture", 1);
+        let mut opener = hit("Deschise recent", 2);
+        opener["cf4_menu_leaf"] = false.into();
+        let mut incomplete = hit("Unverified submenu", 3);
+        incomplete["cf4_menu_leaf"] = true.into();
+        incomplete["children_count"] = 1.into();
+        let mut leaf = hit("Quota Demo", 4);
+        leaf["cf4_menu_leaf"] = true.into();
+        let payload = serde_json::json!({
+            "snapshot_id":"sf", "app":"Fixture", "matches":[title, opener, incomplete, leaf]
+        });
+        let (matches, _, _) =
+            parse_find_matches(&handles, &scope, Some(&bound), DesktopSurface::Menubar, &payload, &payload, None)
+                .unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].label, "Quota Demo");
+        assert!(HandleStore::looks_like_opaque_handle(&matches[0].handle));
         assert_eq!(handles.len(), 2);
     }
 

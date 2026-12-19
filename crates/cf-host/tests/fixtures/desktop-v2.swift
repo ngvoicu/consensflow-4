@@ -75,6 +75,10 @@ final class Fixture: NSObject, NSApplicationDelegate {
             if title == "Fixture" {
                 let demo = sub.addItem(withTitle: "Quota Demo", action: #selector(menuAction), keyEquivalent: "1")
                 demo.target = self
+                let opener = sub.addItem(withTitle: "Deschise recent", action: nil, keyEquivalent: "")
+                let nested = NSMenu(title: opener.title)
+                nested.addItem(withTitle: "Nested data", action: #selector(menuAction), keyEquivalent: "").target = self
+                opener.submenu = nested
             }
             item.submenu = sub
             bar.addItem(item)

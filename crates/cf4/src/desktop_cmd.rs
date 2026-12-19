@@ -1045,7 +1045,7 @@ mod tests {
             }
         }
         let whole = schema.to_string();
-        for word in ["enum", "cf4 ", "--", "menubar", "rightClick", "cmd", "pageUp", "the person"] {
+        for word in ["enum", "cf4 ", "--", "menu", "rightClick", "cmd", "pageUp", "the person"] {
             assert!(!whole.contains(word), "schema says {word}: {whole}");
         }
         for kind in DesktopOpKind::ALL {
@@ -1578,6 +1578,17 @@ mod tests {
             assert!(mcp.contains(signature), "{signature}{mcp}");
         }
         assert!(!mcp.contains("--") && !mcp.contains("cf4"), "{mcp}");
+
+        // A verified menubar does not imply support for open popup menus.
+        let menu_bar = DesktopAvailability {
+            operations: vec![DesktopOpKind::InspectWindow, DesktopOpKind::Find],
+            surfaces: vec![DesktopSurface::Window, DesktopSurface::Menubar],
+            ..Default::default()
+        };
+        for channel in [Channel::Cli, Channel::Mcp] {
+            let said = render_availability(channel, &menu_bar, MAX_STATUS_BYTES);
+            assert!(said.contains("Surfaces: window, menubar\n"), "{said}");
+        }
 
         // What the host does not offer is not said: no root, surface, key, hotkey or gesture.
         let legacy = DesktopAvailability {
