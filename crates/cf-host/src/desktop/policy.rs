@@ -97,7 +97,9 @@ pub fn allowed_hotkeys(session_class: &str) -> Vec<DesktopChord> {
 // No runtime or manifest override can enable an unverified route.
 const VERIFIED_SCREENSHOT: bool = false;
 const VERIFIED_GESTURES: &[DesktopGesture] = &[];
-const VERIFIED_KEYS: bool = false;
+// All 12 keys and 11 chords exercised on AppKit. Tab and Shift+Tab
+// are additionally interrupted post-down by Stop and worker SIGKILL.
+const VERIFIED_KEYS: bool = true;
 
 /// Derives live [`DesktopAvailability`] by intersecting reviewed helper features, OS/session
 /// backend, zero-prompt permissions, and browser-auth isolation (`T-1929` §4.1).
@@ -154,7 +156,9 @@ pub(super) fn derive_with_evidence(
     let mut surfaces = vec![DesktopSurface::Window];
     let extended = is_macos && features.patch_revision == Some(2) && features.target_verify;
     if extended {
-        surfaces.extend([DesktopSurface::Menubar, DesktopSurface::Menu]);
+        // This build proves application menubar ancestry only. Popup menu roots
+        // cannot be tied to the supplied window reliably.
+        surfaces.push(DesktopSurface::Menubar);
         if features.safe_find_stdin {
             operations.push(DesktopOpKind::Find);
         }
@@ -423,6 +427,7 @@ mod tests {
         assert!(semantic.supports_op(DesktopOpKind::Find));
         assert!(semantic.supports_op(DesktopOpKind::FocusWindow));
         assert!(semantic.supports_surface(DesktopSurface::Menubar));
+        assert!(!semantic.supports_surface(DesktopSurface::Menu));
         assert_eq!(semantic.supports_op(DesktopOpKind::Hotkey), VERIFIED_KEYS);
         assert!(!semantic.supports_op(DesktopOpKind::Screenshot));
         assert!(!semantic.supports_op(DesktopOpKind::Pointer));

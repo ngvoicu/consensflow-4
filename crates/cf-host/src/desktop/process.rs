@@ -4161,7 +4161,7 @@ sleep 60
             state_root: state_root.clone(),
             state_dir: state_dir.clone(),
             ad_home: ad_home.clone(),
-            session_lock_path: None,
+            session_lock_path: Some(tmp.path().join("test-session.lock")),
             spawn_gate: None,
             use_release_guard: true,
         })
@@ -4198,7 +4198,7 @@ sleep 60
             state_root: state_root.clone(),
             state_dir,
             ad_home,
-            session_lock_path: None,
+            session_lock_path: Some(tmp.path().join("test-session.lock")),
             spawn_gate: None,
             use_release_guard: true,
         })
@@ -4214,8 +4214,12 @@ sleep 60
             "unconfirmed release guard must fail closed into CleanupPending"
         );
         let env = isolated_env(tmp.path());
-        for _ in 0..2 {
-            let err = reconcile_owned_leftovers(&env, &state_root).unwrap_err();
+        // The pending receipt fences an unrelated home even after the
+        // emitter and guard have exited and the OS lock itself is free.
+        let peer = tmp.path().join("peer-state");
+        ensure_private_dir(&peer).unwrap();
+        for home in [&peer, &state_root, &peer] {
+            let err = reconcile_owned_leftovers(&env, home).unwrap_err();
             assert!(err.contains("input release could not be verified"), "{err}");
         }
     }

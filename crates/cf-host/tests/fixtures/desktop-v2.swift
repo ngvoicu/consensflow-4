@@ -8,11 +8,45 @@ func record(_ marker: String) {
     FileHandle.standardOutput.write(Data((marker + "\n").utf8))
 }
 
+// Independently check the two button states, Tab and shortcut modifiers.
+func checkReleased() {
+    for source in [CGEventSourceStateID.hidSystemState, .combinedSessionState] {
+        if CGEventSource.buttonState(source, button: .left) ||
+            CGEventSource.buttonState(source, button: .right) ||
+            CGEventSource.keyState(source, key: 48) ||
+            !CGEventSource.flagsState(source).intersection([.maskShift, .maskCommand]).isEmpty {
+            return
+        }
+    }
+    record("released")
+}
+
 final class Pad: NSView {
-    override func mouseDown(with event: NSEvent) { record("down") }
-    override func mouseUp(with event: NSEvent) { record("up") }
-    override func rightMouseDown(with event: NSEvent) { record("right-down") }
-    override func rightMouseUp(with event: NSEvent) { record("right-up") }
+    func checkCursor(_ event: NSEvent) {
+        guard let window = window else { return }
+        let visible = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+        let point = event.locationInWindow
+        if bounds.contains(convert(visible, from: nil)) && hypot(point.x - visible.x, point.y - visible.y) <= 2 {
+            record("visible-pointer")
+        }
+    }
+    override func mouseDown(with event: NSEvent) {
+        checkCursor(event)
+        record("down")
+        if event.clickCount == 2 { record("double") }
+    }
+    override func mouseUp(with event: NSEvent) {
+        record("up")
+        checkReleased()
+    }
+    override func rightMouseDown(with event: NSEvent) {
+        checkCursor(event)
+        record("right-down")
+    }
+    override func rightMouseUp(with event: NSEvent) {
+        record("right-up")
+        checkReleased()
+    }
     override func mouseDragged(with event: NSEvent) { record("drag") }
     override func draw(_ dirtyRect: NSRect) {
         NSColor.systemTeal.setFill()
@@ -25,6 +59,7 @@ final class Fixture: NSObject, NSApplicationDelegate {
                        styleMask: [.titled, .closable], backing: .buffered, defer: false)
     let status = NSTextField(labelWithString: "Active account A")
     var monitor: Any?
+    var decoy: NSWindow?
 
     @objc func quota() {
         record("quota")
@@ -65,16 +100,28 @@ final class Fixture: NSObject, NSApplicationDelegate {
         sibling.frame = NSRect(x: 16, y: 144, width: 150, height: 26)
         sibling.isEnabled = false
         content.addSubview(sibling)
+        if CommandLine.arguments.contains("--protected") {
+            let secure = NSSecureTextField(frame: NSRect(x: 175, y: 144, width: 150, height: 26))
+            secure.isEditable = false
+            secure.isSelectable = false
+            secure.stringValue = "synthetic-canary"
+            content.addSubview(secure)
+            guard !secure.acceptsFirstResponder else { exit(3) }
+            record("unfocused-secure")
+        }
         let pad = Pad(frame: NSRect(x: 15, y: 10, width: 328, height: 120))
         pad.setAccessibilityElement(true)
         pad.setAccessibilityLabel("Fixture pad")
         pad.setAccessibilityRole(.group)
         content.addSubview(pad)
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { event in
-            if event.type == .keyDown { record("key-down") }
-            if event.type == .keyUp { record("key-up") }
-            if event.type == .flagsChanged {
-                record(event.modifierFlags.contains(.command) ? "command-down" : "command-up")
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { event in
+            if event.type == .keyDown {
+                record(event.modifierFlags.contains(.shift) ? "shifted" : "plain")
+                record("key-down")
+            }
+            if event.type == .keyUp {
+                record("key-up")
+                checkReleased()
             }
             return event
         }
@@ -87,6 +134,20 @@ final class Fixture: NSObject, NSApplicationDelegate {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
             guard !interactive || (self.win.isKeyWindow && NSApp.isActive) else { exit(2) }
+            if CommandLine.arguments.contains("--decoy") {
+                let other = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 250, height: 180),
+                                     styleMask: [.titled], backing: .buffered, defer: false)
+                self.decoy = other
+                other.title = self.win.title
+                other.center()
+                other.makeKeyAndOrderFront(nil)
+                guard other.isKeyWindow else { exit(4) }
+                record("decoy")
+                _ = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification,
+                                                           object: self.win, queue: .main) { _ in
+                    record("original")
+                }
+            }
             record("ready \(self.win.windowNumber)")
         }
         // Never leave an unattended window if the test parent exits abruptly.

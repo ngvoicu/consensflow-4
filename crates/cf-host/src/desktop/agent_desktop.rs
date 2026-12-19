@@ -608,19 +608,15 @@ impl Desktop for AgentDesktopEngine {
                     cx.browser_auth_active,
                     true,
                     true,
-                    &[
-                        DesktopGesture::Click,
-                        DesktopGesture::RightClick,
-                        DesktopGesture::DoubleClick,
-                        DesktopGesture::Drag,
-                    ],
+                    &[DesktopGesture::Click, DesktopGesture::RightClick, DesktopGesture::DoubleClick],
                 )
             } else {
                 availability
             };
             policy::validate_op_against_availability(&availability, &op)?;
 
-            let prepared = prepare_command(&self.handles, &scope, &op, verified_bin.features.target_verify)?;
+            let target_checks = preflight.session_class == "macos-aqua" && verified_bin.features.target_verify;
+            let prepared = prepare_command(&self.handles, &scope, &op, target_checks)?;
 
             // 4. Final pre-spawn cancellation & deadline fence.
             if *cx.cancel.borrow() {
@@ -1907,6 +1903,8 @@ fn prepare_command(
             args.push(OsString::from("--stdin"));
             // Send `text` STRICTLY via async child stdin, NEVER in argv!
             stdin_payload = Some(text.as_bytes().to_vec());
+            // The helper may fall back to targeted typing if AX replacement fails.
+            use_release_guard = target_checks;
             bound_target = Some(bound);
         }
         DesktopOp::Scroll { element_handle, direction, amount } => {
@@ -1970,82 +1968,56 @@ fn prepare_command(
                 ));
             };
             let (sx, sy) = policy::frame_pixel_to_screen_point(frame_meta, *x, *y)?;
-            let dest = match gesture {
-                DesktopGesture::Drag => {
-                    let (Some(tx), Some(ty)) = (to_x, to_y) else {
-                        return Err(DesktopEngineError::new(
-                            DesktopErrorCode::InvalidRequest,
-                            DesktopActionDisposition::NotDelivered,
-                            "Pointer drag requires destination coordinates toX and toY.",
-                        ));
-                    };
-                    Some(policy::frame_pixel_to_screen_point(frame_meta, *tx, *ty)?)
-                }
-                _ => {
-                    if to_x.is_some() || to_y.is_some() {
-                        return Err(DesktopEngineError::new(
-                            DesktopErrorCode::InvalidRequest,
-                            DesktopActionDisposition::NotDelivered,
-                            "Destination coordinates toX/toY are only valid for drag gestures.",
-                        ));
-                    }
-                    None
-                }
-            };
+            if !target_checks {
+                return Err(DesktopEngineError::new(
+                    DesktopErrorCode::Unsupported,
+                    DesktopActionDisposition::NotDelivered,
+                    "No verified route for the requested pointer gesture.",
+                ));
+            }
+            if to_x.is_some() || to_y.is_some() {
+                return Err(DesktopEngineError::new(
+                    DesktopErrorCode::InvalidRequest,
+                    DesktopActionDisposition::NotDelivered,
+                    "Destination coordinates are only valid for drag gestures.",
+                ));
+            }
             let mut target = expected_target(&bound, true)?;
             target["point"] = serde_json::json!({"x":sx, "y":sy});
-            if let Some((x, y)) = dest {
-                target["toPoint"] = serde_json::json!({"x":x,"y":y});
-            }
             extra_env.push((EXPECTED_TARGET_ENV.into(), target.to_string().into()));
             args.push(OsString::from("--headed"));
             match gesture {
-                DesktopGesture::Click => {
-                    args.push(OsString::from("mouse-click"));
-                    args.push(OsString::from(format!("--xy={sx:.2},{sy:.2}")));
-                    args.push(OsString::from("--button"));
-                    args.push(OsString::from("left"));
-                    args.push(OsString::from("--count"));
-                    args.push(OsString::from("1"));
+                DesktopGesture::Click | DesktopGesture::RightClick | DesktopGesture::DoubleClick => {
+                    // Only the window-relative route can deliver a guarded PID click.
+                    // Absolute coordinates remain private to the helper's hit test.
+                    let x = sx - frame_meta.window_x;
+                    let y = sy - frame_meta.window_y;
+                    let button = if *gesture == DesktopGesture::RightClick { "right" } else { "left" };
+                    let count = if *gesture == DesktopGesture::DoubleClick { "2" } else { "1" };
+                    args.extend([
+                        "mouse-click".into(),
+                        "--window-id".into(),
+                        bound.window_id.clone().into(),
+                        format!("--window-xy={x},{y}").into(),
+                        "--button".into(),
+                        button.into(),
+                        "--count".into(),
+                        count.into(),
+                    ]);
                     use_release_guard = true;
                 }
-                DesktopGesture::RightClick => {
-                    args.push(OsString::from("mouse-click"));
-                    args.push(OsString::from(format!("--xy={sx:.2},{sy:.2}")));
-                    args.push(OsString::from("--button"));
-                    args.push(OsString::from("right"));
-                    args.push(OsString::from("--count"));
-                    args.push(OsString::from("1"));
-                    use_release_guard = true;
-                }
-                DesktopGesture::DoubleClick => {
-                    args.push(OsString::from("mouse-click"));
-                    args.push(OsString::from(format!("--xy={sx:.2},{sy:.2}")));
-                    args.push(OsString::from("--button"));
-                    args.push(OsString::from("left"));
-                    args.push(OsString::from("--count"));
-                    args.push(OsString::from("2"));
-                    use_release_guard = true;
-                }
-                DesktopGesture::Hover => {
-                    args.push(OsString::from("hover"));
-                    args.push(OsString::from(format!("--xy={sx:.2},{sy:.2}")));
-                }
-                DesktopGesture::Move => {
-                    args.push(OsString::from("mouse-move"));
-                    args.push(OsString::from(format!("--xy={sx:.2},{sy:.2}")));
+                DesktopGesture::Hover | DesktopGesture::Move => {
+                    let command = if *gesture == DesktopGesture::Hover { "hover" } else { "mouse-move" };
+                    args.push(OsString::from(command));
+                    args.push(OsString::from(format!("--xy={sx},{sy}")));
                 }
                 DesktopGesture::Drag => {
-                    let (dx, dy) = dest.unwrap_or((sx, sy));
-                    args.push(OsString::from("drag"));
-                    args.push(OsString::from(format!("--from-xy={sx:.2},{sy:.2}")));
-                    args.push(OsString::from(format!("--to-xy={dx:.2},{dy:.2}")));
-                    // `T-1929` §3.2: drag duration <= 500 ms total.
-                    args.push(OsString::from("--duration"));
-                    args.push(OsString::from("250"));
-                    args.push(OsString::from("--drop-delay"));
-                    args.push(OsString::from("100"));
-                    use_release_guard = true;
+                    // The pinned helper can only emit a system-wide drag.
+                    return Err(DesktopEngineError::new(
+                        DesktopErrorCode::Unsupported,
+                        DesktopActionDisposition::NotDelivered,
+                        "No guarded drag route is available.",
+                    ));
                 }
             }
             bound_target = Some(bound);
@@ -2385,6 +2357,9 @@ fn parse_worker_reply(
             }
         }
         _ => {
+            if matches!(op, DesktopOp::FocusWindow { .. }) {
+                verify_focus_receipt(bound_target, payload, positive_disposition)?;
+            }
             let disposition = require_positive_mutation_disposition(positive_disposition)?;
             let message = match op {
                 DesktopOp::InvokeControl { .. } => "Invoked desktop control.".to_owned(),
@@ -2554,6 +2529,35 @@ fn reject_negative_read_disposition(
         )),
         _ => Ok(()),
     }
+}
+
+/// The pinned helper reports an already-focused window with a verified
+/// identity and a no-op disposition. Never relabel a no-op as delivered.
+fn verify_focus_receipt(
+    target: Option<&BoundHandle>,
+    payload: &Value,
+    disposition: Option<DesktopActionDisposition>,
+) -> Result<(), DesktopEngineError> {
+    let verified = target.zip(payload.get("focused")).is_some_and(|(target, window)| {
+        window.get("is_focused").and_then(Value::as_bool) == Some(true)
+            && window.get("id").and_then(Value::as_str) == Some(&target.window_id)
+            && require_real_pid_birth_tag(window).is_ok_and(|tag| tag == target.pid_birth_tag)
+    });
+    if !verified {
+        return Err(DesktopEngineError::new(
+            DesktopErrorCode::StaleTarget,
+            DesktopActionDisposition::Unknown,
+            "The helper did not confirm focus on the requested window.",
+        ));
+    }
+    if disposition == Some(DesktopActionDisposition::NotDelivered) {
+        return Err(DesktopEngineError::new(
+            DesktopErrorCode::InvalidRequest,
+            DesktopActionDisposition::NotDelivered,
+            "The requested window was already focused. No action was sent.",
+        ));
+    }
+    Ok(())
 }
 
 /// Requires an explicit positive delivery disposition (`DeliveredVerified` or `DeliveredUnverified`)
@@ -3179,6 +3183,107 @@ pub(super) fn clamp_chars(raw: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_receipt_requires_same_process_and_exact_key_window() {
+        let handles = HandleStore::new();
+        let scope = HandleScope { host_id: "h".into(), boot_id: "b".into(), lease_generation: 1, controller_epoch: 1 };
+        let handle = handles.mint_window(&scope, "42:birth".into(), "w-2".into(), "Demo".into(), None);
+        let target = handles.resolve(&scope, HandleKind::Window, &handle).unwrap();
+        let payload = serde_json::json!({"focused": {
+            "id": "w-2", "pid": 42, "process_instance": "birth", "is_focused": true
+        }});
+        let delivered = Some(DesktopActionDisposition::DeliveredVerified);
+        verify_focus_receipt(Some(&target), &payload, delivered).unwrap();
+        let noop =
+            verify_focus_receipt(Some(&target), &payload, Some(DesktopActionDisposition::NotDelivered)).unwrap_err();
+        assert_eq!(noop.disposition, DesktopActionDisposition::NotDelivered);
+        for (field, bad) in [
+            ("id", Value::from("w-1")),
+            ("pid", Value::from(43)),
+            ("process_instance", Value::from("other")),
+            ("is_focused", Value::from(false)),
+        ] {
+            let mut other = payload.clone();
+            other["focused"][field] = bad;
+            assert_eq!(
+                verify_focus_receipt(Some(&target), &other, delivered).unwrap_err().disposition,
+                DesktopActionDisposition::Unknown
+            );
+        }
+    }
+
+    #[test]
+    fn guarded_click_uses_window_coordinates_and_consumes_only_its_frame() {
+        let handles = HandleStore::new();
+        let scope = HandleScope { host_id: "h".into(), boot_id: "b".into(), lease_generation: 1, controller_epoch: 1 };
+        let geometry = WindowGeometry { bounds: [-120., 60., 100., 80.], scale: 2. };
+        let window_handle = handles.mint_window(
+            &scope,
+            "10:macos-proc-v1:200:100".into(),
+            "w-7".into(),
+            "Fixture".into(),
+            Some(geometry),
+        );
+        let window = handles.resolve(&scope, HandleKind::Window, &window_handle).unwrap();
+        for (gesture, button, count) in [
+            (DesktopGesture::Click, "left", "1"),
+            (DesktopGesture::RightClick, "right", "1"),
+            (DesktopGesture::DoubleClick, "left", "2"),
+        ] {
+            let (generation, _) = handles.begin_window_observation(&scope, &window.pid_birth_tag, "w-7", None).unwrap();
+            let frame_handle = handles.mint_frame(
+                &scope,
+                &window,
+                generation,
+                super::super::handles::BoundFrameMeta {
+                    width: 200,
+                    height: 160,
+                    window_x: -120.,
+                    window_y: 60.,
+                    window_width: 100.,
+                    window_height: 80.,
+                    scale_factor: 2.,
+                    consumed: false,
+                },
+            );
+            let op = DesktopOp::Pointer {
+                window_handle: window_handle.clone(),
+                frame_handle,
+                gesture,
+                x: 100,
+                y: 80,
+                to_x: None,
+                to_y: None,
+            };
+            let prepared = prepare_command(&handles, &scope, &op, true).unwrap();
+            assert!(prepared.use_release_guard);
+            assert_eq!(
+                prepared.args,
+                [
+                    "--headed",
+                    "mouse-click",
+                    "--window-id",
+                    "w-7",
+                    "--window-xy=50.25,40.25",
+                    "--button",
+                    button,
+                    "--count",
+                    count,
+                ]
+            );
+            assert_eq!(prepared.extra_env.len(), 1);
+            let (name, value) = &prepared.extra_env[0];
+            assert_eq!(name, EXPECTED_TARGET_ENV);
+            let target: Value = serde_json::from_str(value.to_str().unwrap()).unwrap();
+            assert_eq!(target["pid"], 10);
+            assert_eq!(target["processInstance"], "macos-proc-v1:200:100");
+            assert_eq!(target["requireFrontmost"], true);
+            assert_eq!(target["windowId"], "w-7");
+            assert_eq!(target["point"], serde_json::json!({"x": -69.75, "y":100.25}));
+            assert!(prepare_command(&handles, &scope, &op, true).is_err());
+        }
+    }
 
     #[test]
     fn clean_child_env_strips_cf4_secrets_and_proxies_and_sets_ad_home_and_dnt() {
