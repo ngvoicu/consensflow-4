@@ -623,7 +623,9 @@ impl Desktop for AgentDesktopEngine {
             let availability =
                 policy::derive_availability(&preflight, true, &verified_bin.features, cx.browser_auth_active);
             #[cfg(all(test, target_os = "macos"))]
-            let availability = if self.fixture.is_some() {
+            let availability = if self.fixture.is_some() && matches!(op, DesktopOp::Pointer { .. }) {
+                // Only unverified clicks need a fixture-only route. All other
+                // live trials exercise production policy.
                 policy::derive_with_evidence(
                     &preflight,
                     true,
@@ -631,9 +633,8 @@ impl Desktop for AgentDesktopEngine {
                     cx.browser_auth_active,
                     policy::VerifiedRoutes {
                         screenshot: true,
-                        keys: true,
-                        hotkeys: true,
                         gestures: &[DesktopGesture::Click, DesktopGesture::RightClick, DesktopGesture::DoubleClick],
+                        ..Default::default()
                     },
                 )
             } else {

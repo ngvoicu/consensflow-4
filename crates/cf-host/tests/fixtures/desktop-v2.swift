@@ -8,12 +8,13 @@ func record(_ marker: String) {
     FileHandle.standardOutput.write(Data((marker + "\n").utf8))
 }
 
-// Independently check the two button states, Tab and shortcut modifiers.
-func checkReleased() {
+// Independently check the buttons, released key and shortcut flags.
+// The key code is used in memory only and never written to the event file.
+func checkReleased(key: CGKeyCode? = nil) {
     for source in [CGEventSourceStateID.hidSystemState, .combinedSessionState] {
         if CGEventSource.buttonState(source, button: .left) ||
             CGEventSource.buttonState(source, button: .right) ||
-            CGEventSource.keyState(source, key: 48) ||
+            key.map({ CGEventSource.keyState(source, key: $0) }) == true ||
             !CGEventSource.flagsState(source).intersection([.maskShift, .maskCommand]).isEmpty {
             return
         }
@@ -60,6 +61,15 @@ final class Fixture: NSObject, NSApplicationDelegate {
     let status = NSTextField(labelWithString: "Active account A")
     var monitor: Any?
     var decoy: NSWindow?
+    var pendingKey: CGKeyCode?
+
+    func applicationDidResignActive(_ note: Notification) {
+        if CommandLine.arguments.contains("--move-on-deactivate") {
+            let origin = win.frame.origin
+            win.setFrameOrigin(NSPoint(x: origin.x + 16, y: origin.y))
+            if win.frame.origin != origin { record("moved") }
+        }
+    }
 
     @objc func quota() {
         record("quota")
@@ -120,12 +130,21 @@ final class Fixture: NSObject, NSApplicationDelegate {
         content.addSubview(pad)
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { event in
             if event.type == .keyDown {
-                record(event.modifierFlags.contains(.shift) ? "shifted" : "plain")
+                if self.pendingKey != nil { record("unexpected") }
+                self.pendingKey = event.keyCode
+                switch event.modifierFlags.intersection([.shift, .command, .control, .option]) {
+                case []: record("plain")
+                case [.shift]: record("shifted")
+                case [.command]: record("commanded")
+                default: record("unexpected")
+                }
                 record("key-down")
             }
             if event.type == .keyUp {
+                if self.pendingKey != event.keyCode { record("unexpected") }
+                self.pendingKey = nil
                 record("key-up")
-                checkReleased()
+                checkReleased(key: event.keyCode)
             }
             return event
         }

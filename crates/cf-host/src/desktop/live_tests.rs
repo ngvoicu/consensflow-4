@@ -197,7 +197,18 @@ impl Fixture {
             DesktopOp::Pointer { gesture: DesktopGesture::RightClick, .. } => ("right-down", "right-up"),
             _ => ("down", "up"),
         };
-        let before = self.events().len();
+        let flag = match &op {
+            DesktopOp::PressKey { .. } => Some("plain"),
+            DesktopOp::Hotkey { modifiers, .. } if modifiers == &[DesktopModifier::Shift] => Some("shifted"),
+            DesktopOp::Hotkey { modifiers, .. } if modifiers == &[DesktopModifier::Cmd] => Some("commanded"),
+            DesktopOp::Hotkey { .. } => panic!("unsupported fixture chord"),
+            _ => None,
+        };
+        let initial = self.events();
+        if flag.is_some() {
+            assert!(initial.lines().all(|e| e.starts_with("ready ")), "discard trial with unrelated input");
+        }
+        let before = initial.len();
         self.controls.pause.store(true, Ordering::SeqCst);
         *self.worker.lock().unwrap() = None;
         let call = tokio::spawn(async move { svc.execute_desktop_run(context(), op).await.unwrap() });
@@ -222,6 +233,9 @@ impl Fixture {
             capture_pid = Some(child);
         } else {
             until("fixture-local down", || self.events()[before..].lines().any(|e| e == down)).await;
+            if let Some(expected) = flag {
+                assert!(self.events()[before..].lines().eq([expected, down]), "unexpected down or flags");
+            }
         }
         assert!(!call.is_finished());
         if stop {
@@ -247,7 +261,12 @@ impl Fixture {
             let events = self.events();
             assert_eq!(events[before..].lines().filter(|e| *e == up).count(), 1);
             assert_eq!(events[before..].lines().filter(|e| *e == down).count(), 1);
-            if down != "key-down" {
+            if let Some(expected) = flag {
+                assert!(
+                    events[before..].lines().eq([expected, down, up, "released"]),
+                    "unexpected input during release"
+                );
+            } else {
                 assert!(events[before..].lines().any(|e| e == "visible-pointer"));
             }
         }
@@ -314,16 +333,19 @@ async fn live_menu_and_semantic_invoke() {
         assert_eq!(reply.error_code, Some(DesktopErrorCode::Unsupported));
         assert!(fixture.worker.lock().unwrap().is_none());
     }
-    let menu = fixture.tree(Some(DesktopSurface::Menubar), None).await;
-    assert!(node(&menu, "Apple").is_none());
-    assert!(node(&menu, "Fixture").unwrap().handle.is_empty());
-    assert!(node(&menu, "Deschise recent").is_none());
-    assert!(!node(&menu, "Quota Demo").unwrap().handle.is_empty());
     let matches = fixture.run(search(DesktopSurface::Menubar)).await.matches.unwrap();
     assert!(!matches
         .iter()
         .any(|m| matches!(m.label.as_str(), "Apple" | "Fixture" | "Deschise recent" | "Nested data")));
-    let demo = matches.iter().find(|m| m.label == "Quota Demo").unwrap();
+    let found = matches.iter().find(|m| m.label == "Quota Demo").unwrap();
+    assert!(found.actions.is_empty() && found.handle.is_empty());
+
+    // Only the fresh inspection reports the same leaf's press action.
+    let menu = fixture.tree(Some(DesktopSurface::Menubar), None).await;
+    assert!(node(&menu, "Apple").is_none());
+    assert!(node(&menu, "Fixture").unwrap().handle.is_empty());
+    assert!(node(&menu, "Deschise recent").is_none());
+    let demo = node(&menu, "Quota Demo").unwrap();
     assert!(!demo.handle.is_empty());
     fixture.run(DesktopOp::InvokeControl { element_handle: demo.handle.clone() }).await;
     until("menu receipt", || fixture.events().lines().any(|e| e == "menu")).await;
@@ -400,13 +422,40 @@ async fn live_focus_with_same_title_decoy() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires two isolated disposable AppKit processes in an idle macOS session"]
+async fn live_failed_focus_never_redirects_input_to_another_process() {
+    // When the second fixture activates, the first deliberately moves its
+    // window. The stale geometry makes focus refusal deterministic.
+    let target = Fixture::open_mode(true, Some("--move-on-deactivate")).await;
+    let decoy = Fixture::open(true).await;
+    decoy.stop().await;
+    assert_ne!(target.app.id(), decoy.app.id());
+    until("original process deactivated and moved", || target.events().lines().any(|e| e == "moved")).await;
+    for op in [
+        DesktopOp::FocusWindow { window_handle: target.window.clone() },
+        DesktopOp::PressKey { window_handle: target.window.clone(), key: DesktopKey::Tab },
+    ] {
+        let reply = target.svc.execute_desktop_run(context(), op).await.unwrap();
+        assert!(!reply.ok && reply.disposition == DesktopActionDisposition::NotDelivered);
+        assert_eq!(reply.error_code, Some(DesktopErrorCode::StaleTarget));
+    }
+    target.stop().await;
+    for fixture in [&target, &decoy] {
+        assert!(fixture.events().lines().all(|e| e.starts_with("ready ") || e == "moved"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires an idle disposable macOS session and guarded key input"]
 async fn live_allowlisted_keys() {
     let fixture = Fixture::open(true).await;
     for key in DesktopKey::STANDALONE {
         fixture.run(DesktopOp::PressKey { window_handle: fixture.window.clone(), key }).await;
     }
+    // Successful receipts do not verify UI effects. Command-1 has a
+    // separately observable synthetic application menu action.
     for chord in crate::desktop::policy::allowed_hotkeys("macos-aqua") {
+        let before = fixture.events().len();
         fixture
             .run(DesktopOp::Hotkey {
                 window_handle: fixture.window.clone(),
@@ -414,53 +463,38 @@ async fn live_allowlisted_keys() {
                 key: chord.key,
             })
             .await;
+        if chord.key == DesktopKey::Digit1 {
+            until("fixture menu action", || fixture.events()[before..].lines().any(|e| e == "menu")).await;
+        }
     }
     fixture.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires an idle disposable macOS session, targeted Tab and Command-1"]
+#[ignore = "requires an idle disposable macOS session and guarded keyboard input"]
 async fn live_shortcuts_stop_and_sigkill() {
-    for stop in [true, false] {
-        let fixture = Fixture::open(true).await;
-        fixture
-            .run(DesktopOp::Hotkey {
-                window_handle: fixture.window.clone(),
-                modifiers: vec![DesktopModifier::Cmd],
-                key: DesktopKey::Digit1,
-            })
-            .await;
-        until("shortcut receipt", || fixture.events().lines().any(|e| e == "menu")).await;
-        fixture
-            .interrupt(DesktopOp::PressKey { window_handle: fixture.window.clone(), key: DesktopKey::Tab }, stop)
-            .await;
-        if !stop {
-            fixture.stop().await;
-        }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires an idle disposable macOS session and targeted Shift+Tab"]
-async fn live_shifted_tab_stop_and_sigkill() {
-    for stop in [true, false] {
-        let fixture = Fixture::open(true).await;
-        fixture
-            .interrupt(
-                DesktopOp::Hotkey {
-                    window_handle: fixture.window.clone(),
-                    modifiers: vec![DesktopModifier::Shift],
-                    key: DesktopKey::Tab,
+    // Neutral modifiers are flags on the guarded down, with no separate
+    // modifier key to release. Command-2 has no fixture menu binding.
+    for modifier in [None, Some(DesktopModifier::Shift), Some(DesktopModifier::Cmd)] {
+        for stop in [true, false] {
+            let fixture = Fixture::open(true).await;
+            let window_handle = fixture.window.clone();
+            let op = match modifier {
+                None => DesktopOp::PressKey { window_handle, key: DesktopKey::Tab },
+                Some(flag) => DesktopOp::Hotkey {
+                    window_handle,
+                    modifiers: vec![flag],
+                    key: if flag == DesktopModifier::Shift { DesktopKey::Tab } else { DesktopKey::Digit2 },
                 },
-                stop,
-            )
-            .await;
-        assert!(fixture.events().lines().any(|e| e == "shifted"));
-        if !stop {
-            let before = fixture.events().len();
-            fixture.run(DesktopOp::PressKey { window_handle: fixture.window.clone(), key: DesktopKey::Tab }).await;
-            until("plain key after release", || fixture.events()[before..].lines().any(|e| e == "plain")).await;
-            fixture.stop().await;
+            };
+            fixture.interrupt(op, stop).await;
+            if !stop {
+                let before = fixture.events().len();
+                fixture.run(DesktopOp::PressKey { window_handle: fixture.window.clone(), key: DesktopKey::Tab }).await;
+                until("plain key after release", || fixture.events()[before..].lines().any(|e| e == "released")).await;
+                assert!(fixture.events()[before..].lines().eq(["plain", "key-down", "key-up", "released"]));
+                fixture.stop().await;
+            }
         }
     }
 }

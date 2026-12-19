@@ -604,7 +604,12 @@ fn project_children(
             let role = child.get("role").and_then(Value::as_str);
             let expected = ctx.surface == DesktopSurface::Menubar
                 && match raw_depth {
-                    1 => role == Some("menuitem"),
+                    1 => {
+                        role == Some("menuitem")
+                            && !boundary(child)
+                            && matches!(child.get("children").and_then(Value::as_array).map(Vec::as_slice),
+                            Some([menu]) if menu.get("role").and_then(Value::as_str) == Some("menu"))
+                    }
                     2 => role == Some("menu"),
                     3 => menu_leaf(child),
                     _ => false,
@@ -1067,6 +1072,11 @@ mod tests {
                 {"role":"menu","children":[{"role":"menuitem","name":"Untrusted secret","ref_id":"@s:e8","available_actions":["Click"]}]}]},
             {"role":"menuitem","name":"Ambiguous parent","children":[
                 {"role":"group","children":[{"role":"menuitem","name":"Nested secret","ref_id":"@s:e9","available_actions":["Click"]}]}]},
+            {"role":"menuitem","name":"Two menus","children":[
+                {"role":"menu","children":[{"role":"menuitem","name":"Wrong secret","ref_id":"@s:e10","available_actions":["Click"]}]},
+                {"role":"menu","children":[]}]},
+            {"role":"menuitem","name":"Unread children","children_count":2,"children":[
+                {"role":"menu","children":[{"role":"menuitem","name":"Partial secret","ref_id":"@s:e11","available_actions":["Click"]}]}]},
             {"role":"menuitem","name":"Fixture","ref_id":"@s:e2","available_actions":["Click"],"children":[
                 {"role":"menu","children":[
                     {"role":"menuitem","name":"Quota Demo","ref_id":"@s:e3","available_actions":["Click"]},
@@ -1118,15 +1128,23 @@ mod tests {
         incomplete["children_count"] = 1.into();
         let mut leaf = hit("Quota Demo", 4);
         leaf["cf4_menu_leaf"] = true.into();
+        // The pinned LocatorMatchData has no action list. An interactive
+        // leaf with a real ref still requires a fresh inspection to press.
+        let display_only = serde_json::json!({
+            "ref_id":"@sf:e5", "role":"menuitem", "name":"Information", "states":["enabled"],
+            "interactive":true, "cf4_safe":true, "cf4_menu_leaf":true
+        });
         let payload = serde_json::json!({
-            "snapshot_id":"sf", "app":"Fixture", "matches":[title, opener, incomplete, leaf]
+            "snapshot_id":"sf", "app":"Fixture", "matches":[title, opener, incomplete, leaf, display_only]
         });
         let (matches, _, _) =
             parse_find_matches(&handles, &scope, Some(&bound), DesktopSurface::Menubar, &payload, &payload, None)
                 .unwrap();
-        assert_eq!(matches.len(), 1);
+        assert_eq!(matches.len(), 2);
         assert_eq!(matches[0].label, "Quota Demo");
         assert!(HandleStore::looks_like_opaque_handle(&matches[0].handle));
+        assert_eq!(matches[1].label, "Information");
+        assert!(matches[1].handle.is_empty() && matches[1].actions.is_empty());
         assert_eq!(handles.len(), 2);
     }
 

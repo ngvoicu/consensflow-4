@@ -103,13 +103,14 @@ pub(super) struct VerifiedRoutes {
 }
 
 const VERIFIED: VerifiedRoutes = VerifiedRoutes {
-    screenshot: false,
+    // Scoped AppKit captures passed positive, protected-field and
+    // suspended-capture Stop/SIGKILL trials. Click delivery is unproven.
+    screenshot: true,
     gestures: &[],
-    // All 12 standalone keys exercised on AppKit, with Tab interrupted
-    // post-down by Stop and worker SIGKILL.
+    // Tab, Shift+Tab and Command+2 passed post-down Stop and SIGKILL
+    // trials with the expected event flags and matched releases.
     keys: true,
-    // Modifier cleanup must be proven independently of standalone keys.
-    hotkeys: false,
+    hotkeys: true,
 };
 
 /// Derives live [`DesktopAvailability`] by intersecting reviewed helper features, OS/session
