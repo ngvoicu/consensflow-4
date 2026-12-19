@@ -383,8 +383,8 @@ pub trait BrowserEngine: Send + Sync {
     /// Launches one owned browser session evaluated strictly against `env` and an optional display
     /// override (e.g. headless Linux `Xvnc` `DISPLAY`). Defaults to [`BrowserEngine::start`] so
     /// minimal/mock engines need only implement `start`. For ManualOnly,
-    /// Unavailable and Refused attest no spawn. An error after a spawn
-    /// attempt must preserve the recovery fence (ManualLaunchUnconfirmed).
+    /// Unavailable and Refused attest no spawn. Once a child has started
+    /// or its launch is uncertain, preserve the fence (ManualLaunchUnconfirmed).
     fn start_in_env(
         &self,
         launch: BrowserLaunchRequest,

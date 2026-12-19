@@ -45,7 +45,7 @@ pub use super::discovery::{
 };
 use super::process::{
     check_tracked_child_clean_exit, ensure_private_dir, remove_owned_temp_dir, resolve_browser_root, spawn_tracked,
-    stop_tracked_child, stop_tracked_child_until, write_private_file_atomic, OwnedProcessKind, SpawnStdio,
+    stop_tracked_child, stop_tracked_child_until, write_private_file_atomic, OwnedProcessKind, SpawnError, SpawnStdio,
     TrackedChild, TrackedSpawn,
 };
 use super::provision::provision_runtime_and_browser;
@@ -1736,7 +1736,7 @@ impl ManualBrowserSession {
         }
     }
 
-    fn spawn(
+    pub(super) fn spawn(
         executable: &Path,
         profile_dir: &Path,
         launch: &BrowserLaunchRequest,
@@ -1788,7 +1788,10 @@ impl ManualBrowserSession {
             },
             record_id,
         )
-        .map_err(|_| BrowserEngineError::ManualLaunchUnconfirmed)?;
+        .map_err(|err| match err {
+            SpawnError::NotStarted(_) => BrowserEngineError::Unavailable("failed to launch CF4 manual browser".into()),
+            SpawnError::AfterStart(_) => BrowserEngineError::ManualLaunchUnconfirmed,
+        })?;
 
         let credential_store_failed = Arc::new(AtomicBool::new(false));
         let scan_incomplete = Arc::new(AtomicBool::new(false));

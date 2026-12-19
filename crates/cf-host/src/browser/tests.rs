@@ -783,13 +783,20 @@ impl BrowserService {
         let (mock, state) = MockEngine::new();
         state.close_pending_count.store(pending, Ordering::SeqCst);
         *state.start_hook.lock().unwrap() = Some(Arc::new(move |_| on_start()));
+        Self::desktop_test_browser_with_engine(home, lock, Arc::new(mock))
+    }
+
+    fn desktop_test_browser_with_engine(
+        home: &Path,
+        lock: &Path,
+        engine: Arc<dyn BrowserEngine>,
+    ) -> (Arc<Self>, impl Fn(HostRequest) -> HostResponse + Send + 'static) {
         let env = Env::from_pairs([
             ("HOME", home.to_string_lossy().as_ref()),
             ("TERM_PROGRAM", "iTerm.app"),
             (crate::desktop::session_lock::DESKTOP_LOCK_PATH_ENV, lock.to_string_lossy().as_ref()),
         ]);
-        let svc =
-            Arc::new(Self::with_engine(Arc::new(mock)).with_env(env.clone()).with_browser_root(home.join("browser")));
+        let svc = Arc::new(Self::with_engine(engine).with_env(env.clone()).with_browser_root(home.join("browser")));
         (Arc::clone(&svc), move |request| svc.handle_host_request(request, &test_identity("macos"), &env, None))
     }
 }
@@ -971,14 +978,7 @@ fn manual_error_keeps_shared_marker_unless_no_spawn_is_confirmed() {
     let (peer, _request) = BrowserService::desktop_test_browser_in_session(&tmp.path().join("b"), &lock, || {});
     let (mock, state) = MockEngine::new();
     let home = tmp.path().join("a");
-    let env = Env::from_pairs([
-        ("HOME", home.to_string_lossy().as_ref()),
-        ("TERM_PROGRAM", "iTerm.app"),
-        (crate::desktop::session_lock::DESKTOP_LOCK_PATH_ENV, lock.to_string_lossy().as_ref()),
-    ]);
-    let owner =
-        BrowserService::with_engine(Arc::new(mock)).with_env(env.clone()).with_browser_root(home.join("browser"));
-    let send = |req| owner.handle_host_request(req, &test_identity("macos"), &env, None);
+    let (owner, send) = BrowserService::desktop_test_browser_with_engine(&home, &lock, Arc::new(mock));
     state.fail_next_start.store(true, Ordering::SeqCst);
     assert!(matches!(send(HostRequest::BrowserAuthOpen { url: None }), HostResponse::Error { .. }));
     assert!(!state.fail_next_start.load(Ordering::SeqCst));
@@ -992,6 +992,113 @@ fn manual_error_keeps_shared_marker_unless_no_spawn_is_confirmed() {
     owner.reconcile_orphans(&home);
     assert!(matches!(send(HostRequest::BrowserAuthOpen { url: None }), HostResponse::Error { .. }));
     assert!(!peer.desktop_allowed() && peer.try_desktop_worker().is_none());
+}
+
+#[test]
+fn manual_missing_executable_rolls_back_only_the_matching_reservation() {
+    use super::playwright::ManualBrowserSession;
+    use crate::desktop::session_lock::ManualLaunch;
+
+    // Model an executable disappearing after discovery. Exercise the real
+    // ManualOnly spawn on the first attempt and a harmless mock on retry.
+    struct MissingExecutable {
+        fallback: MockEngine,
+        first: AtomicBool,
+        marker: PathBuf,
+        replacement: Option<String>,
+    }
+    impl BrowserEngine for MissingExecutable {
+        fn probe(&self) -> BrowserEngineProbe {
+            self.fallback.probe()
+        }
+
+        fn start(&self, launch: BrowserLaunchRequest) -> Result<Box<dyn OwnedBrowserSession>, BrowserEngineError> {
+            if !self.first.swap(false, Ordering::SeqCst) {
+                return self.fallback.start(launch);
+            }
+            assert_eq!(launch.mode, BrowserLaunchMode::ManualOnly);
+            let mut reserved: ManualLaunch = serde_json::from_slice(&std::fs::read(&self.marker).unwrap()).unwrap();
+            assert_eq!(reserved.record_id, launch.session_key);
+            let profile = launch.profile_dir.as_deref().unwrap();
+            let root = profile.parent().unwrap();
+            let error = ManualBrowserSession::spawn(
+                &root.join("missing-browser.exe"),
+                profile,
+                &launch,
+                root,
+                &Env::default(),
+                None,
+                false,
+            )
+            .err()
+            .expect("the fixture has no executable");
+            assert!(matches!(error, BrowserEngineError::Unavailable(_)));
+            if let Some(other) = &self.replacement {
+                reserved.record_id.clone_from(other);
+                std::fs::write(&self.marker, serde_json::to_vec(&reserved).unwrap()).unwrap();
+            }
+            Err(error)
+        }
+    }
+
+    for replace in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = tmp.path().join("session.lock");
+        let marker = tmp.path().join("session.lock.sign-in.pending");
+        let (peer, _request) = BrowserService::desktop_test_browser_in_session(&tmp.path().join("b"), &lock, || {});
+        let home = tmp.path().join("a");
+        let replacement = replace.then(|| format!("manual-{}", uuid::Uuid::new_v4().simple()));
+        let engine = Arc::new(MissingExecutable {
+            fallback: MockEngine::new().0,
+            first: AtomicBool::new(true),
+            marker: marker.clone(),
+            replacement: replacement.clone(),
+        });
+        let (_owner, send) = BrowserService::desktop_test_browser_with_engine(&home, &lock, engine.clone());
+        assert!(
+            matches!(send(HostRequest::BrowserAuthOpen { url: None }), HostResponse::Error { code, .. } if code == "browser-unavailable")
+        );
+        assert!(!engine.first.load(Ordering::SeqCst));
+        assert!(!home.join("browser").join(process::OWNED_PROCESSES_FILE).exists());
+        if let Some(other) = replacement {
+            let retained: ManualLaunch = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+            assert_eq!(retained.record_id, other);
+            assert!(!peer.desktop_allowed() && peer.try_desktop_worker().is_none());
+        } else {
+            assert!(!marker.exists());
+            assert!(peer.desktop_allowed() && peer.try_desktop_worker().is_some());
+            assert!(matches!(send(HostRequest::BrowserAuthOpen { url: None }), HostResponse::BrowserAuth { .. }));
+            assert!(!peer.desktop_allowed() && peer.try_desktop_worker().is_none());
+            assert!(matches!(send(HostRequest::BrowserAuthStop), HostResponse::BrowserAuth { .. }));
+            assert!(peer.desktop_allowed() && peer.try_desktop_worker().is_some());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn manual_record_failure_after_spawn_requires_recovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    // Force the manifest rename to fail after a harmless process has started.
+    std::fs::create_dir(root.join(process::OWNED_PROCESSES_FILE)).unwrap();
+    let profile = root.join("host-profile");
+    let launch = BrowserLaunchRequest {
+        mode: BrowserLaunchMode::ManualOnly,
+        session_key: format!("manual-{}", uuid::Uuid::new_v4().simple()),
+        profile_dir: Some(profile.clone()),
+        url: None,
+    };
+    let result = super::playwright::ManualBrowserSession::spawn(
+        Path::new("/bin/echo"),
+        &profile,
+        &launch,
+        root,
+        &Env::default(),
+        None,
+        false,
+    );
+    assert!(matches!(result, Err(BrowserEngineError::ManualLaunchUnconfirmed)));
 }
 
 #[test]

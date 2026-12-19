@@ -211,7 +211,17 @@ pub struct TrackedChild {
 /// `cf_process::tree::known`), and atomically records non-secret recovery metadata in
 /// `<browser_root>/owned-processes.json`.
 pub fn spawn_tracked(spec: TrackedSpawn) -> std::io::Result<TrackedChild> {
-    spawn_recorded(spec, format!("bp-{}", uuid::Uuid::new_v4().simple()))
+    spawn_recorded(spec, format!("bp-{}", uuid::Uuid::new_v4().simple())).map_err(|error| match error {
+        SpawnError::NotStarted(err) | SpawnError::AfterStart(err) => err,
+    })
+}
+
+/// Only a failure returned by the OS spawn call proves no browser started.
+/// Once we own a child, even a failed record write must retain the fence.
+#[derive(Debug)]
+pub(super) enum SpawnError {
+    NotStarted(std::io::Error),
+    AfterStart(std::io::Error),
 }
 
 /// Manual sign-in reserves the record ID before spawn. A host crash in the
@@ -220,7 +230,7 @@ pub fn spawn_tracked(spec: TrackedSpawn) -> std::io::Result<TrackedChild> {
     clippy::disallowed_methods,
     reason = "single browser subprocess spawner requiring process_group(0), null stdio, and PID identity tracking under cf_process::while_starting"
 )]
-pub(super) fn spawn_recorded(spec: TrackedSpawn, record_id: String) -> std::io::Result<TrackedChild> {
+pub(super) fn spawn_recorded(spec: TrackedSpawn, record_id: String) -> Result<TrackedChild, SpawnError> {
     let mut cmd = std::process::Command::new(&spec.program);
     cmd.args(&spec.args);
     if let Some(dir) = &spec.cwd {
@@ -266,7 +276,11 @@ pub(super) fn spawn_recorded(spec: TrackedSpawn, record_id: String) -> std::io::
         cmd.creation_flags(flags);
     }
 
-    let mut child = cf_process::while_starting(|| cmd.spawn())?;
+    let child = cf_process::while_starting(|| cmd.spawn()).map_err(SpawnError::NotStarted)?;
+    record_child(child, spec, record_id).map_err(SpawnError::AfterStart)
+}
+
+fn record_child(mut child: Child, spec: TrackedSpawn, record_id: String) -> std::io::Result<TrackedChild> {
     #[cfg(all(test, unix))]
     if spec.kind == OwnedProcessKind::ManualBrowser {
         super::tests::manual_spawn_barrier();
