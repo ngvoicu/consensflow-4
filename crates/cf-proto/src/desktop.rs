@@ -835,7 +835,7 @@ pub struct DesktopReadinessView {
     pub input_supported: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub availability: Option<DesktopAvailability>,
+    pub availability: Option<Box<DesktopAvailability>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub accessibility_granted: Option<bool>,
@@ -1136,7 +1136,7 @@ mod tests {
             semantic_supported: true,
             image_supported: false,
             input_supported: true,
-            availability: Some(availability),
+            availability: Some(Box::new(availability)),
             accessibility_granted: Some(false),
             screen_recording_granted: Some(false),
             responsible_app: Some("ConsensFlow".into()),

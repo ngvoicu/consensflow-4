@@ -12,7 +12,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
-use cf_proto::{DesktopActionDisposition, DesktopErrorCode};
+use cf_proto::{DesktopActionDisposition, DesktopErrorCode, DesktopSurface};
 
 use super::DesktopEngineError;
 
@@ -36,6 +36,7 @@ pub enum HandleKind {
     App,
     Window,
     Element,
+    Frame,
 }
 
 impl HandleKind {
@@ -44,8 +45,38 @@ impl HandleKind {
             Self::App => "cfapp",
             Self::Window => "cfwin",
             Self::Element => "cfel",
+            Self::Frame => "cffr",
         }
     }
+}
+
+/// Private element metadata bound alongside an opaque element handle (`T-1929` §3.1).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BoundElementMeta {
+    pub surface: DesktopSurface,
+    pub role: String,
+    pub actions: Vec<String>,
+    pub protected: bool,
+}
+
+/// Native geometry at inventory time. Never accepted from a desktop caller.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct WindowGeometry {
+    pub bounds: [f64; 4],
+    pub scale: f64,
+}
+
+/// Private window-frame geometry bound to a single-use screenshot frame handle (`T-1929` §3.2, §3.4).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundFrameMeta {
+    pub width: u16,
+    pub height: u16,
+    pub window_x: f64,
+    pub window_y: f64,
+    pub window_width: f64,
+    pub window_height: f64,
+    pub scale_factor: f64,
+    pub consumed: bool,
 }
 
 /// Authority scope keying the active handle table. Changing any field clears prior handles and
@@ -59,7 +90,7 @@ pub struct HandleScope {
 }
 
 /// Private binding metadata for one minted opaque handle.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BoundHandle {
     pub kind: HandleKind,
     pub host_id: String,
@@ -71,10 +102,15 @@ pub struct BoundHandle {
     pub app_or_window: String,
     /// Helper-returned non-empty `snapshotId` bound end-to-end and forwarded verbatim via `--snapshot`.
     pub snapshot_id: Option<String>,
-    /// Controller-allocated monotonic snapshot generation ensuring a subsequent `InspectWindow`
-    /// invalidates earlier element handles even if a helper reuses the same `snapshotId` string.
+    /// Controller-allocated monotonic snapshot generation ensuring a subsequent observation
+    /// invalidates earlier element & frame handles even if a helper reuses the same `snapshotId`.
     pub snapshot_gen: Option<u64>,
     pub raw_ref: String,
+    /// Optional private element metadata (`surface`, `role`, `actions`, `protected`).
+    pub element_meta: Option<BoundElementMeta>,
+    pub(super) geometry: Option<WindowGeometry>,
+    /// Optional private single-use frame geometry metadata (for `HandleKind::Frame`).
+    pub frame_meta: Option<BoundFrameMeta>,
 }
 
 #[derive(Default)]
@@ -82,9 +118,9 @@ struct StoreInner {
     active_scope: Option<HandleScope>,
     entries: HashMap<String, BoundHandle>,
     order: VecDeque<String>,
-    /// Per-window active `(monotonic_snapshot_gen, helper_snapshot_id)` keyed by
+    /// Per-window active `(monotonic_observation_gen, optional_helper_snapshot_id)` keyed by
     /// `(pid_birth_tag, window_id)` strictly inside `active_scope`.
-    active_window_snapshots: HashMap<(String, String), (u64, String)>,
+    active_window_snapshots: HashMap<(String, String), (u64, Option<String>)>,
     seq: u64,
     snapshot_seq: u64,
 }
@@ -158,7 +194,10 @@ impl HandleStore {
 
     /// Returns `true` when `token` uses one of ConsensFlow's minted opaque handle prefixes.
     pub fn looks_like_opaque_handle(token: &str) -> bool {
-        token.starts_with("cfapp_") || token.starts_with("cfwin_") || token.starts_with("cfel_")
+        token.starts_with("cfapp_")
+            || token.starts_with("cfwin_")
+            || token.starts_with("cfel_")
+            || token.starts_with("cffr_")
     }
 
     /// Clears every bound handle and active window snapshot (invoked on teardown, cancellation,
@@ -177,9 +216,9 @@ impl HandleStore {
     }
 
     /// Binds the helper's returned non-empty `helper_snapshot_id` alongside a fresh controller
-    /// monotonic snapshot generation for `(pid_birth_tag, window_id)` inside `scope`, and
-    /// IMMEDIATELY invalidates all element handles from any prior snapshot of that window
-    /// (`[BCU-09]`, Blocker #12).
+    /// monotonic observation generation for `(pid_birth_tag, window_id)` inside `scope`, and
+    /// IMMEDIATELY invalidates all element and frame handles from any prior observation of that
+    /// window (`[BCU-09]`, Blocker #12, `T-1929` §3.1.6).
     pub fn begin_window_snapshot(
         &self,
         scope: &HandleScope,
@@ -187,35 +226,77 @@ impl HandleStore {
         window_id: &str,
         helper_snapshot_id: &str,
     ) -> Result<(u64, String), DesktopEngineError> {
+        if !is_safe_target_field(helper_snapshot_id) {
+            return Err(stale_target_error());
+        }
+        let (gen, snap) = self.begin_window_observation(scope, pid_birth_tag, window_id, Some(helper_snapshot_id))?;
+        Ok((gen, snap.ok_or_else(stale_target_error)?))
+    }
+
+    /// Replaces the active observation for `(pid_birth_tag, window_id)` atomically (`T-1929` §3.1.6),
+    /// invalidating ALL prior element and frame handles of that window even when a `Find` result
+    /// has zero matches or no `snapshotId`, or when a fresh `Screenshot` replaces an older frame.
+    pub fn begin_window_observation(
+        &self,
+        scope: &HandleScope,
+        pid_birth_tag: &str,
+        window_id: &str,
+        helper_snapshot_id: Option<&str>,
+    ) -> Result<(u64, Option<String>), DesktopEngineError> {
         if scope.host_id.trim().is_empty()
             || scope.boot_id.trim().is_empty()
             || !is_valid_pid_birth_tag(pid_birth_tag)
             || !is_safe_target_field(window_id)
-            || !is_safe_target_field(helper_snapshot_id)
         {
             return Err(stale_target_error());
+        }
+        if let Some(id) = helper_snapshot_id {
+            if !is_safe_target_field(id) {
+                return Err(stale_target_error());
+            }
         }
 
         let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.sync_scope(scope);
 
         guard.snapshot_seq = guard.snapshot_seq.saturating_add(1).max(1);
-        let snapshot_gen = guard.snapshot_seq;
-        let bound_snapshot = (snapshot_gen, helper_snapshot_id.to_owned());
+        let obs_gen = guard.snapshot_seq;
+        let bound_obs = (obs_gen, helper_snapshot_id.map(str::to_owned));
         let win_key = (pid_birth_tag.to_owned(), window_id.to_owned());
-        guard.active_window_snapshots.insert(win_key, bound_snapshot.clone());
+        guard.active_window_snapshots.insert(win_key, bound_obs.clone());
 
-        // Purge every element handle from earlier snapshots of this exact window so reused refs
-        // like `@e1` can never redirect a stale element handle to a newly inspected control.
+        // Purge every element and frame handle from earlier observations of this exact window.
         guard.entries.retain(|_, h| {
-            !(h.kind == HandleKind::Element && h.pid_birth_tag == pid_birth_tag && h.window_id == window_id)
+            !(matches!(h.kind, HandleKind::Element | HandleKind::Frame)
+                && h.pid_birth_tag == pid_birth_tag
+                && h.window_id == window_id)
         });
         let entries = &guard.entries;
         let retained_order: VecDeque<String> =
             guard.order.iter().filter(|tok| entries.contains_key(tok.as_str())).cloned().collect();
         guard.order = retained_order;
 
-        Ok(bound_snapshot)
+        Ok(bound_obs)
+    }
+
+    /// Retires all element and frame handles bound to `(pid_birth_tag, window_id)` after a
+    /// mutating desktop operation or uncertain delivery (`T-1929` §3.1.6), while keeping the
+    /// window handle itself intact so the agent can immediately re-inspect.
+    pub fn invalidate_window_observations(&self, scope: &HandleScope, pid_birth_tag: &str, window_id: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.active_scope.as_ref() != Some(scope) {
+            return;
+        }
+        guard.active_window_snapshots.remove(&(pid_birth_tag.to_owned(), window_id.to_owned()));
+        guard.entries.retain(|_, h| {
+            !(matches!(h.kind, HandleKind::Element | HandleKind::Frame)
+                && h.pid_birth_tag == pid_birth_tag
+                && h.window_id == window_id)
+        });
+        let entries = &guard.entries;
+        let retained_order: VecDeque<String> =
+            guard.order.iter().filter(|tok| entries.contains_key(tok.as_str())).cloned().collect();
+        guard.order = retained_order;
     }
 
     /// Mints a new opaque handle bound to `scope` and qualified target metadata, returning ONLY
@@ -231,6 +312,98 @@ impl HandleStore {
         snapshot: Option<(u64, String)>,
         raw_ref: String,
     ) -> String {
+        let mut target = BoundHandle {
+            kind,
+            host_id: scope.host_id.clone(),
+            boot_id: scope.boot_id.clone(),
+            lease_generation: scope.lease_generation,
+            controller_epoch: scope.controller_epoch,
+            pid_birth_tag,
+            window_id,
+            app_or_window,
+            snapshot_id: None,
+            snapshot_gen: None,
+            raw_ref,
+            element_meta: None,
+            geometry: None,
+            frame_meta: None,
+        };
+        if let Some((generation, id)) = snapshot {
+            target.snapshot_id = Some(id);
+            target.snapshot_gen = Some(generation);
+        }
+        self.insert(scope, target)
+    }
+
+    pub(super) fn mint_window(
+        &self,
+        scope: &HandleScope,
+        pid_birth_tag: String,
+        window_id: String,
+        app_or_window: String,
+        geometry: Option<WindowGeometry>,
+    ) -> String {
+        self.insert(
+            scope,
+            BoundHandle {
+                kind: HandleKind::Window,
+                host_id: scope.host_id.clone(),
+                boot_id: scope.boot_id.clone(),
+                lease_generation: scope.lease_generation,
+                controller_epoch: scope.controller_epoch,
+                pid_birth_tag,
+                raw_ref: window_id.clone(),
+                window_id,
+                app_or_window,
+                geometry,
+                snapshot_id: None,
+                snapshot_gen: None,
+                element_meta: None,
+                frame_meta: None,
+            },
+        )
+    }
+
+    pub(super) fn mint_element(
+        &self,
+        scope: &HandleScope,
+        window: &BoundHandle,
+        snapshot: (u64, String),
+        raw_ref: String,
+        meta: BoundElementMeta,
+    ) -> String {
+        self.insert(
+            scope,
+            BoundHandle {
+                kind: HandleKind::Element,
+                raw_ref,
+                snapshot_id: Some(snapshot.1),
+                snapshot_gen: Some(snapshot.0),
+                element_meta: Some(meta),
+                ..window.clone()
+            },
+        )
+    }
+
+    pub(super) fn mint_frame(
+        &self,
+        scope: &HandleScope,
+        window: &BoundHandle,
+        obs_gen: u64,
+        meta: BoundFrameMeta,
+    ) -> String {
+        self.insert(
+            scope,
+            BoundHandle {
+                kind: HandleKind::Frame,
+                snapshot_gen: Some(obs_gen),
+                frame_meta: Some(meta),
+                ..window.clone()
+            },
+        )
+    }
+
+    fn insert(&self, scope: &HandleScope, bound: BoundHandle) -> String {
         let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.sync_scope(scope);
 
@@ -244,28 +417,61 @@ impl HandleStore {
 
         guard.seq = guard.seq.wrapping_add(1).max(1);
         let nonce = uuid::Uuid::new_v4().simple().to_string();
-        let token = format!("{}_{:x}_{}", kind.prefix(), guard.seq, &nonce[..8]);
-        let (snapshot_gen, snapshot_id) = match snapshot {
-            Some((gen, id)) => (Some(gen), Some(id)),
-            None => (None, None),
-        };
-
-        let bound = BoundHandle {
-            kind,
-            host_id: scope.host_id.clone(),
-            boot_id: scope.boot_id.clone(),
-            lease_generation: scope.lease_generation,
-            controller_epoch: scope.controller_epoch,
-            pid_birth_tag,
-            window_id,
-            app_or_window,
-            snapshot_id,
-            snapshot_gen,
-            raw_ref,
-        };
+        let token = format!("{}_{:x}_{nonce}", bound.kind.prefix(), guard.seq);
         guard.entries.insert(token.clone(), bound);
         guard.order.push_back(token.clone());
         token
+    }
+
+    /// Resolves and atomically consumes a single-use `HandleKind::Frame` handle bound to the exact
+    /// `(scope, expected_pid_birth_tag, expected_window_id)` and current observation generation
+    /// (`T-1929` §3.2). A second use of the same frame handle fails closed with `StaleTarget`.
+    pub fn consume_frame(
+        &self,
+        scope: &HandleScope,
+        opaque_frame: &str,
+        expected_pid_birth_tag: &str,
+        expected_window_id: &str,
+    ) -> Result<BoundHandle, DesktopEngineError> {
+        let trimmed = opaque_frame.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_OPAQUE_HANDLE_LEN
+            || scope.host_id.trim().is_empty()
+            || scope.boot_id.trim().is_empty()
+        {
+            return Err(stale_target_error());
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.active_scope.as_ref() != Some(scope) {
+            guard.sync_scope(scope);
+            return Err(stale_target_error());
+        }
+        let active_gen = guard
+            .active_window_snapshots
+            .get(&(expected_pid_birth_tag.to_owned(), expected_window_id.to_owned()))
+            .map(|(gen, _)| *gen);
+        let Some(bound) = guard.entries.get_mut(trimmed) else {
+            return Err(stale_target_error());
+        };
+        if bound.kind != HandleKind::Frame
+            || bound.host_id != scope.host_id
+            || bound.boot_id != scope.boot_id
+            || bound.lease_generation != scope.lease_generation
+            || bound.controller_epoch != scope.controller_epoch
+            || bound.pid_birth_tag != expected_pid_birth_tag
+            || bound.window_id != expected_window_id
+            || active_gen.is_none_or(|g| bound.snapshot_gen != Some(g))
+        {
+            return Err(stale_target_error());
+        }
+        let Some(meta) = bound.frame_meta.as_mut() else {
+            return Err(stale_target_error());
+        };
+        if meta.consumed {
+            return Err(stale_target_error());
+        }
+        meta.consumed = true;
+        Ok(bound.clone())
     }
 
     /// Resolves an opaque handle strictly within `scope` and `expected_kind`, validating ALL
@@ -332,7 +538,25 @@ impl HandleStore {
                 };
                 let active_snap =
                     guard.active_window_snapshots.get(&(bound.pid_birth_tag.clone(), bound.window_id.clone()));
-                if !active_snap.is_some_and(|(active_gen, active_id)| *active_gen == snap_gen && active_id == snap_id) {
+                if !active_snap.is_some_and(|(active_gen, active_id)| {
+                    *active_gen == snap_gen && active_id.as_deref() == Some(snap_id)
+                }) {
+                    return Err(stale_target_error());
+                }
+            }
+            HandleKind::Frame => {
+                if !is_valid_pid_birth_tag(&bound.pid_birth_tag) || !is_safe_target_field(&bound.window_id) {
+                    return Err(stale_target_error());
+                }
+                let Some(obs_gen) = bound.snapshot_gen else {
+                    return Err(stale_target_error());
+                };
+                if bound.frame_meta.as_ref().is_none_or(|m| m.consumed) {
+                    return Err(stale_target_error());
+                }
+                let active_snap =
+                    guard.active_window_snapshots.get(&(bound.pid_birth_tag.clone(), bound.window_id.clone()));
+                if active_snap.is_none_or(|(active_gen, _)| *active_gen != obs_gen) {
                     return Err(stale_target_error());
                 }
             }

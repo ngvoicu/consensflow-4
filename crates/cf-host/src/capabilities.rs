@@ -4073,15 +4073,46 @@ exit 1
             "replaced binary must drop from Working back to Enabled until re-verified"
         );
 
-        // Re-verify succeeds again, then revoking Accessibility permission invalidates cache -> `permissionMissing`!
-        let re_verified = view_from(handle_request_with_desktop(
-            HostRequest::HostCapabilitiesVerify,
-            Some(&board),
-            board.browser(),
-            Some(desktop.as_ref()),
-            &identity,
-            &env,
-        ));
+        // A changed binary can still have a matching digest. A new upstream release has
+        // not passed our review and cannot inherit the prior binary's verification.
+        let verify = || {
+            view_from(handle_request_with_desktop(
+                HostRequest::HostCapabilitiesVerify,
+                Some(&board),
+                board.browser(),
+                Some(desktop.as_ref()),
+                &identity,
+                &env,
+            ))
+        };
+        let unreviewed = verify();
+        assert_eq!(
+            row_of(&unreviewed, "claude", CapabilityKind::ComputerUse).state,
+            HarnessCapabilityState::Unverified
+        );
+        assert!(!board.verified_capabilities_get().unwrap().computer_self_test_passed);
+
+        // A rebuilt, pinned helper also has to agree with the feature set sealed at packaging.
+        let helper = std::fs::read_to_string(&ad_bin).unwrap().replace("1.4.2", "1.4.1");
+        let features = serde_json::json!(["safe-find-stdin", "target-verify", "contained-screenshot", "guarded-input"]);
+        let rebuilt = helper.replace(
+            r#""version":"1.4.1""#,
+            &format!(r#""version":"1.4.1","cf4PatchRevision":2,"cf4Features":{features}"#),
+        );
+        write_executable(&runtime_dir, "agent-desktop", &rebuilt);
+        let manifest_path = write_reviewed_manifest(&ad_bin);
+        let mismatch = verify();
+        assert_eq!(row_of(&mismatch, "claude", CapabilityKind::ComputerUse).state, HarnessCapabilityState::Unverified);
+        let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["cf4PatchRevision"] = serde_json::json!(2);
+        manifest["features"] = features;
+        std::fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let re_verified = verify();
+        assert!(re_verified
+            .computer_runtime
+            .as_ref()
+            .and_then(|runtime| runtime.availability.as_ref())
+            .is_some_and(|available| available.rooted && available.supports_op(cf_proto::DesktopOpKind::Find)));
         assert_eq!(row_of(&re_verified, "claude", CapabilityKind::ComputerUse).state, HarnessCapabilityState::Working);
 
         let mut denied_ov = PreflightOverride::ready_for("macos");

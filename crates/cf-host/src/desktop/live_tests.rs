@@ -1,0 +1,330 @@
+//! Opt-in macOS tests. Compile tests/fixtures/desktop-v2.swift to CF4Fixture beside the
+//! patched standalone agent-desktop and its manifest. Set CF4_TEST_DESKTOP_V2_DIR to
+//! that absolute directory. Run a single ignored test at a time in a disposable session.
+
+use super::*;
+use crate::desktop::agent_desktop::FixtureControls;
+use cf_proto::{DesktopGesture, DesktopKey, DesktopModifier, DesktopSurface};
+use std::process::{Child, Command, Stdio};
+
+struct Fixture {
+    app: Child,
+    log: PathBuf,
+    svc: Arc<DesktopService>,
+    controls: Arc<FixtureControls>,
+    worker: Arc<Mutex<Option<OwnedDesktopProcessRecord>>>,
+    window: String,
+    _tmp: tempfile::TempDir,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = self.app.kill();
+        let _ = self.app.wait();
+    }
+}
+
+async fn until(what: &str, check: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(4);
+    while !check() {
+        assert!(Instant::now() < end, "did not observe {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn node<'a>(tree: &'a DesktopNodeView, label: &str) -> Option<&'a DesktopNodeView> {
+    if tree.label == label {
+        Some(tree)
+    } else {
+        tree.children.iter().find_map(|child| node(child, label))
+    }
+}
+
+fn context() -> DesktopCallContext {
+    make_ctx(1, "fixture", 10, "w1", 1, 0)
+}
+
+impl Fixture {
+    async fn open(interactive: bool) -> Self {
+        let dir =
+            Env::from_process().path("CF4_TEST_DESKTOP_V2_DIR").expect("specify the disposable fixture directory");
+        assert!(dir.is_absolute());
+        let tmp = tempfile::tempdir().unwrap();
+        let lock_path = tmp.path().join("test.lock");
+        let log = tmp.path().join("events");
+        let env = Env::from_pairs([
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CONSENSFLOW4_HOME", tmp.path().to_str().unwrap()),
+            ("PATH", "/usr/bin:/bin"),
+            (DESKTOP_LOCK_PATH_ENV, lock_path.to_str().unwrap()),
+            (AGENT_DESKTOP_BIN_ENV, dir.join("agent-desktop").to_str().unwrap()),
+        ]);
+        let worker = Arc::new(Mutex::new(None));
+        let capture = Arc::clone(&worker);
+        let controls = Arc::new(FixtureControls::default());
+        let mut engine = AgentDesktopEngine::with_config(AgentDesktopConfig {
+            pre_gate_hook: Some(Arc::new(move |rec| *capture.lock().unwrap() = Some(rec.clone()))),
+            ..Default::default()
+        });
+        engine.fixture = Some(Arc::clone(&controls));
+        let svc = build_service(ServiceSpec {
+            tmp: &tmp,
+            adapter: Arc::new(engine),
+            env: &env,
+            lock_path: &lock_path,
+            state_subdir: "state",
+            host_id: "fixture",
+            boot_id: "fixture-boot",
+            host_label: "Mac",
+            op_timeout: Duration::from_secs(15),
+            teardown_timeout: Duration::from_secs(2),
+        });
+        let ready = svc.self_test_in_env(&env, "fixture", "Mac").unwrap();
+        assert_eq!(ready.accessibility_granted, Some(true));
+        assert!(ready.availability.unwrap().rooted);
+        if interactive {
+            assert_eq!(ready.screen_recording_granted, Some(true));
+        }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "fixture requires an empty environment and private event file, under cf_process::while_starting"
+        )]
+        let mut command = Command::new(dir.join("CF4Fixture"));
+        command
+            .env_clear()
+            .env("HOME", tmp.path())
+            .env("TMPDIR", tmp.path())
+            .stdin(Stdio::null())
+            .stdout(std::fs::File::create(&log).unwrap());
+        if interactive {
+            command.arg("--interactive");
+        }
+        cf_process::hold_only_the_streams(&mut command);
+        let app = cf_process::while_starting(|| command.spawn()).unwrap();
+        let mut fixture = Self { app, log, svc, controls, worker, window: String::new(), _tmp: tmp };
+        until("AppKit ready", || fixture.events().lines().any(|e| e.starts_with("ready "))).await;
+        let number = fixture.events().lines().find_map(|s| s.strip_prefix("ready ")?.parse::<u32>().ok()).unwrap();
+        fixture.controls.window.set((fixture.app.id(), format!("w-{number}"))).unwrap();
+        fixture.arm();
+        fixture.list().await;
+        fixture
+    }
+
+    fn events(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap()
+    }
+
+    fn arm(&self) {
+        self.svc.controller().supervise_arm(1, Some("fixture"), Some("fixture-boot"), Some(30_000)).unwrap();
+    }
+
+    async fn list(&mut self) {
+        let wins = self.run(DesktopOp::ListWindows { app: Some("CF4Fixture".into()) }).await;
+        let pid = format!("{}:", self.app.id());
+        let mut ours =
+            wins.windows.iter().filter(|w| w.pid_birth_tag.starts_with(&pid) && w.title == "CF4 disposable quota");
+        self.window.clone_from(&ours.next().expect("fixture PID and title").handle);
+        assert!(ours.next().is_none());
+    }
+
+    async fn run(&self, op: DesktopOp) -> DesktopReply {
+        let kind = op.kind();
+        let reply = self.svc.execute_desktop_run(context(), op).await.unwrap();
+        assert!(reply.ok, "{kind:?} failed {:?} {}", reply.error_code, reply.message);
+        reply
+    }
+
+    async fn tree(&self, surface: Option<DesktopSurface>, root_handle: Option<String>) -> DesktopNodeView {
+        self.run(DesktopOp::InspectWindow {
+            window_handle: self.window.clone(),
+            max_depth: None,
+            max_nodes: None,
+            surface,
+            root_handle,
+        })
+        .await
+        .root
+        .unwrap()
+    }
+
+    async fn stop(&self) {
+        let (_, complete, _) =
+            self.svc.controller().force_stop_async(Some("fixture"), Some("fixture-boot")).await.unwrap();
+        assert!(complete);
+        assert!(!self.svc.controller().is_cleanup_pending());
+    }
+
+    fn screenshot(&self) -> DesktopOp {
+        DesktopOp::Screenshot { window_handle: self.window.clone() }
+    }
+
+    async fn click(&self) -> DesktopOp {
+        let snap = self.run(self.screenshot()).await;
+        let frame = snap.frame.unwrap();
+        assert!(snap.image.is_some());
+        DesktopOp::Pointer {
+            window_handle: self.window.clone(),
+            frame_handle: frame.handle,
+            gesture: DesktopGesture::Click,
+            x: frame.width / 2,
+            y: frame.height * 3 / 4,
+            to_x: None,
+            to_y: None,
+        }
+    }
+
+    // Stop only after the actual backend has posted down or suspended its capture child.
+    async fn interrupt(&self, op: DesktopOp, stop: bool) {
+        let svc = Arc::clone(&self.svc);
+        let capture = matches!(op, DesktopOp::Screenshot { .. });
+        let key = matches!(op, DesktopOp::PressKey { .. });
+        let before = self.events().len();
+        self.controls.pause.store(true, Ordering::SeqCst);
+        *self.worker.lock().unwrap() = None;
+        let call = tokio::spawn(async move { svc.execute_desktop_run(context(), op).await.unwrap() });
+        until("recorded worker", || self.worker.lock().unwrap().is_some()).await;
+        let worker = self.worker.lock().unwrap().clone().unwrap();
+        let tmp = worker.ad_home.unwrap().join("tmp");
+        let marker = tmp.join("capture-paused");
+        let mut capture_pid = None;
+        if capture {
+            until("suspended capture", || marker.exists()).await;
+            let child: u32 = std::fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+            let ps = cf_process::Program::new("/bin/ps")
+                .args(["-p", &child.to_string(), "-o", "ppid=,pgid=,state=,comm="])
+                .output()
+                .unwrap();
+            let line = String::from_utf8(ps.stdout).unwrap();
+            let fields: Vec<_> = line.split_whitespace().collect();
+            assert_eq!(fields[0], worker.pid.to_string());
+            assert_eq!(fields[1], worker.pgid.to_string());
+            assert!(fields[2].starts_with('T'));
+            assert_eq!(fields[3], "/usr/sbin/screencapture");
+            capture_pid = Some(child);
+        } else {
+            let down = if key { "key-down" } else { "down" };
+            until("fixture-local down", || self.events()[before..].lines().any(|e| e == down)).await;
+        }
+        assert!(!call.is_finished());
+        if stop {
+            self.stop().await;
+        } else {
+            let id = cf_process::identity::of(worker.pid).unwrap();
+            assert_eq!(Some(id.unique), worker.start_unique);
+            let pid = rustix::process::Pid::from_raw(i32::try_from(worker.pid).unwrap()).unwrap();
+            rustix::process::kill_process(pid, rustix::process::Signal::KILL).unwrap();
+        }
+        let reply = call.await.unwrap();
+        assert!(!reply.ok && reply.image.is_none() && reply.frame.is_none());
+        assert!(!self.svc.controller().is_cleanup_pending());
+        assert!(cf_process::identity::of(worker.pid).is_none());
+        if let Some(pid) = capture_pid {
+            assert!(cf_process::identity::of(pid).is_none());
+            assert!(!tmp.exists());
+        } else {
+            let up = if key { "key-up" } else { "up" };
+            until("fixture-local release", || self.events()[before..].lines().any(|e| e == up)).await;
+            let events = self.events();
+            assert_eq!(events[before..].lines().filter(|e| *e == up).count(), 1);
+        }
+        self.controls.pause.store(false, Ordering::SeqCst);
+    }
+}
+
+const BUTTON: &str = "Usage Model Quota";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "opt-in macOS disposable AppKit fixture and reviewed v2 helper"]
+async fn live_deep_projection_find_and_root() {
+    let fixture = Fixture::open(false).await;
+    let tree = fixture.tree(None, None).await;
+    let button = node(&tree, BUTTON).expect("24 groups must flatten at default depth");
+    assert!(!button.handle.is_empty());
+    let found = fixture
+        .run(DesktopOp::Find {
+            window_handle: fixture.window.clone(),
+            root_handle: None,
+            surface: None,
+            name: Some(BUTTON.into()),
+            role: Some("button".into()),
+            exact: Some(true),
+            limit: None,
+        })
+        .await
+        .matches
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].label, BUTTON);
+    assert!(!found[0].handle.is_empty());
+    let root = fixture.tree(None, Some(found[0].handle.clone())).await;
+    assert_eq!(root.label, BUTTON);
+    assert!(root.children.is_empty());
+    fixture.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an idle disposable macOS session, explicit fixture focus and private menu"]
+async fn live_menu_and_semantic_invoke() {
+    let fixture = Fixture::open(true).await;
+    let menu = fixture.tree(Some(DesktopSurface::Menubar), None).await;
+    assert!(node(&menu, "Apple").is_none());
+    let demo = node(&menu, "Quota Demo").unwrap();
+    fixture.run(DesktopOp::InvokeControl { element_handle: demo.handle.clone() }).await;
+    until("menu receipt", || fixture.events().lines().any(|e| e == "menu")).await;
+    let tree = fixture.tree(None, None).await;
+    fixture.run(DesktopOp::InvokeControl { element_handle: node(&tree, BUTTON).unwrap().handle.clone() }).await;
+    until("quota receipt", || fixture.events().lines().any(|e| e == "quota")).await;
+    let tree = fixture.tree(None, None).await;
+    assert!(node(&tree, "Fixture A available 73%").is_some());
+    fixture.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an idle disposable macOS session and exact-window Screen Recording"]
+async fn live_capture_stop_and_sigkill() {
+    for stop in [true, false] {
+        let fixture = Fixture::open(true).await;
+        let reply = fixture.run(fixture.screenshot()).await;
+        assert!(reply.image.is_some() && reply.frame.is_some());
+        fixture.interrupt(fixture.screenshot(), stop).await;
+        if !stop {
+            fixture.stop().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an idle disposable macOS session, targeted Tab and Command-1"]
+async fn live_shortcuts_stop_and_sigkill() {
+    for stop in [true, false] {
+        let fixture = Fixture::open(true).await;
+        fixture
+            .run(DesktopOp::Hotkey {
+                window_handle: fixture.window.clone(),
+                modifiers: vec![DesktopModifier::Cmd],
+                key: DesktopKey::Digit1,
+            })
+            .await;
+        until("shortcut receipt", || fixture.events().lines().any(|e| e == "menu")).await;
+        fixture
+            .interrupt(DesktopOp::PressKey { window_handle: fixture.window.clone(), key: DesktopKey::Tab }, stop)
+            .await;
+        if !stop {
+            fixture.stop().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an idle disposable macOS session and guarded left click on fixture pad"]
+async fn live_pointer_stop_and_sigkill() {
+    for stop in [true, false] {
+        let fixture = Fixture::open(true).await;
+        fixture.run(fixture.click().await).await;
+        until("visible pad receipt", || fixture.events().lines().any(|e| e == "up")).await;
+        fixture.interrupt(fixture.click().await, stop).await;
+        if !stop {
+            fixture.stop().await;
+        }
+    }
+}

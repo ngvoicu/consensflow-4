@@ -12,6 +12,10 @@
 //!    zero-stray-events, oversized tree replies, unconfirmable teardown failures, and real
 //!    `SIGKILL` forced host death via independent Unix EOF watchdog).
 
+#[cfg(target_os = "macos")]
+#[path = "live_tests.rs"]
+mod live_tests;
+
 use std::future::Future as _;
 use std::path::Path;
 #[cfg(unix)]
@@ -200,8 +204,7 @@ impl Desktop for FakeDesktopAdapter {
                 | DesktopOp::FocusControl { element_handle }
                 | DesktopOp::SetText { element_handle, .. }
                 | DesktopOp::Scroll { element_handle, .. } => {
-                    self.handles.resolve(&scope, HandleKind::Element, element_handle)?;
-                    None
+                    Some(self.handles.resolve(&scope, HandleKind::Element, element_handle)?)
                 }
                 DesktopOp::Find { window_handle, .. }
                 | DesktopOp::FocusWindow { window_handle }
@@ -252,6 +255,12 @@ impl Desktop for FakeDesktopAdapter {
                 }
             }
             let _active = ActiveGuard(&self.active_calls);
+
+            if mutating {
+                if let Some(target) = bound_win.as_ref() {
+                    self.handles.invalidate_window_observations(&scope, &target.pid_birth_tag, &target.window_id);
+                }
+            }
 
             match mode {
                 FakeMode::Blocking { started, unreapable } => {
@@ -1251,7 +1260,7 @@ impl ContractBackend for MockAgentDesktopBackend {
         assert!(!argv_got.contains(expected_secret), "SetText payload MUST NEVER appear in argv: {argv_got}");
         assert!(argv_got.contains("snapshot --window-id w-101"), "snapshot --window-id arg missing: {argv_got}");
         assert!(
-            argv_got.contains("set-value @helper-snap-1:e2 --stdin"),
+            argv_got.contains("set-value @helper-snap-2:e2 --stdin"),
             "qualified set-value --stdin arg missing: {argv_got}"
         );
         let env_got = std::fs::read_to_string(&self.env_log).unwrap();
@@ -1424,7 +1433,7 @@ async fn run_shared_desktop_contract_suite(backend: &dyn ContractBackend) {
     backend.set_normal();
     svc.controller().supervise_arm(1, Some("host-a"), Some("boot-a"), Some(15_000)).unwrap();
 
-    let (win_h, btn_h, text_h, scroll_h) = discover_handles(&svc, || make_ctx(1, "alpha", 10, "w1", 1, 0)).await;
+    let (win_h, btn_h, old_text, _) = discover_handles(&svc, || make_ctx(1, "alpha", 10, "w1", 1, 0)).await;
 
     let inv = svc
         .execute_desktop_run(
@@ -1435,6 +1444,17 @@ async fn run_shared_desktop_contract_suite(backend: &dyn ContractBackend) {
         .unwrap();
     assert!(inv.ok && inv.disposition == DesktopActionDisposition::DeliveredVerified);
 
+    let after_invoke = backend.total_invocations();
+    let stale = svc
+        .execute_desktop_run(
+            make_ctx(1, "alpha", 10, "w1", 1, 0),
+            DesktopOp::SetText { element_handle: old_text, text: "stale".into(), mode: DesktopTextMode::Replace },
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale.error_code, Some(DesktopErrorCode::StaleTarget));
+    assert_eq!(backend.total_invocations(), after_invoke);
+    let (_, _, text_h, _) = discover_handles(&svc, || make_ctx(1, "alpha", 10, "w1", 1, 0)).await;
     let typed = svc
         .execute_desktop_run(
             make_ctx(1, "alpha", 10, "w1", 1, 0),
@@ -1451,6 +1471,7 @@ async fn run_shared_desktop_contract_suite(backend: &dyn ContractBackend) {
     assert!(!typed_json.contains(SECRET_SETTEXT_CANARY), "SetText secret must never echo into reply");
     backend.assert_stdin_set_text_and_no_argv_secret(SECRET_SETTEXT_CANARY);
 
+    let (_, _, _, scroll_h) = discover_handles(&svc, || make_ctx(1, "alpha", 10, "w1", 1, 0)).await;
     let scrolled = svc
         .execute_desktop_run(
             make_ctx(1, "alpha", 10, "w1", 1, 0),
@@ -1463,6 +1484,7 @@ async fn run_shared_desktop_contract_suite(backend: &dyn ContractBackend) {
     // Blocker #12: a SECOND `InspectWindow` on the SAME window within the SAME lease reusing `@e1`
     // MUST immediately invalidate the prior snapshot's `btn_h` (`StaleTarget`, `NotDelivered`,
     // zero worker spawn!) while the fresh snapshot's handle succeeds!
+    let (_, btn_h, _, _) = discover_handles(&svc, || make_ctx(1, "alpha", 10, "w1", 1, 0)).await;
     let snap2 = svc
         .execute_desktop_run(
             make_ctx(1, "alpha", 10, "w1", 1, 0),
@@ -2224,6 +2246,7 @@ printf '%s %s\n' "$$" "$GRAND_PID" > '{}'
         ad_home,
         session_lock_path: None,
         spawn_gate: None,
+        use_release_guard: false,
     })
     .unwrap();
 
@@ -2373,6 +2396,7 @@ printf '%s %s\n' "$$" "$GRAND_PID" > '{}'
         ad_home: ad_home.clone(),
         session_lock_path: None,
         spawn_gate: None,
+        use_release_guard: false,
     })
     .unwrap();
 
@@ -2419,6 +2443,7 @@ printf '%s %s\n' "$$" "$GRAND_PID" > '{}'
     super::process::record_owned_process(
         &state_root,
         &OwnedDesktopProcessRecord {
+            release_pending: false,
             record_id: "dw-unrelated".into(),
             pid: unrelated_pid,
             pgid: unrelated_pid,

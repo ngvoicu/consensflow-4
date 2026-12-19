@@ -282,6 +282,115 @@ mod tests {
     }
 
     #[test]
+    fn desktop_launch_budget_with_capability_overrides_and_member_link() {
+        use cf_engine::text::{self, Channel};
+        use cf_harness::capabilities::{
+            plan_harness_capabilities, DesktopSessionKind, EngineReadiness, HarnessConfigScan, MachineFacts,
+        };
+        use cf_harness::{argv_bytes, Claude, Codex, Harness, ARGV_SAFE_BOUND};
+        use cf_proto::{
+            CapabilityMode::{ConsensFlow, Native},
+            HarnessEffectiveIntegration, HostCapabilitiesSettings, MemberRole,
+        };
+
+        let machine = MachineFacts {
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            machine_label: "Local Mac".into(),
+            desktop: DesktopSessionKind::Interactive,
+            harness_installed: true,
+            launch_dir_has_percent: false,
+        };
+        for harness in [&Codex as &dyn Harness, &Claude as &dyn Harness] {
+            for (browser_use, computer_use) in
+                [(Native, Native), (ConsensFlow, Native), (Native, ConsensFlow), (ConsensFlow, ConsensFlow)]
+            {
+                let plan = plan_harness_capabilities(
+                    harness.id(),
+                    HostCapabilitiesSettings { browser_use, computer_use, revision: 1 },
+                    &HarnessConfigScan::empty(harness.id()),
+                    &machine,
+                    &EngineReadiness::all_verified(),
+                    None,
+                );
+                let mut longest = 0;
+                let mut fallbacks = 0;
+                for (kind, rules) in rules_kinds() {
+                    for role in MemberRole::ALL {
+                        for channel in [Channel::Cli, Channel::Mcp] {
+                            for (blind, custom) in [(false, false), (true, false), (false, true)] {
+                                let browser = !role.is_counsel()
+                                    && plan.launch.browser_effective == HarnessEffectiveIntegration::ConsensFlow;
+                                let desktop = !role.is_counsel()
+                                    && !blind
+                                    && plan.launch.computer_effective == HarnessEffectiveIntegration::ConsensFlow;
+                                let (mut server, mut env) = board_server();
+                                server.args.push("member".into());
+                                for (enabled, key) in [(browser, "CF4_BROWSER_USE"), (desktop, "CF4_COMPUTER_USE")] {
+                                    if enabled {
+                                        env.push((key.into(), "consensflow".into()));
+                                        server.env.push((key.into(), "consensflow".into()));
+                                    }
+                                }
+                                let brief = text::role_brief_for_capabilities(
+                                    role.word(),
+                                    role,
+                                    &MemberRole::ALL,
+                                    channel,
+                                    browser,
+                                    desktop,
+                                );
+                                assert_eq!(brief.contains("Host desktop only."), desktop);
+                                let full = text::with_global_rules(brief, role, &rules, &rules);
+                                if custom {
+                                    server.command = format!(
+                                        "/Users/example/Applications/{}/Contents/MacOS/cf4",
+                                        "A long path ".repeat(9)
+                                    );
+                                }
+                                let options = if harness.id() == "codex" {
+                                    vec!["-c".to_owned(), "model_reasoning_summary=\"detailed\"".to_owned()]
+                                } else {
+                                    vec!["--verbose".to_owned()]
+                                };
+                                let mut launch = member_launch(role, &full, &server, &env);
+                                if custom {
+                                    launch.cf4 = Path::new(&server.command);
+                                    launch.args = &options;
+                                }
+                                let spec = harness.launch_with_capabilities(&launch, &plan.launch);
+                                let bytes = argv_bytes(&spec.program, &spec.args);
+                                let at = format!("{} {kind} {role:?} {channel:?} {browser_use:?} {computer_use:?} blind={blind} custom={custom}: {bytes}", harness.id());
+                                assert!(bytes <= ARGV_SAFE_BOUND, "{at}");
+                                longest = longest.max(bytes);
+                                if !spec.briefed {
+                                    assert_eq!(harness.id(), "codex", "{at}");
+                                    // Suppression overrides alone can defer an already long brief.
+                                    // Reject a new fallback against the identical pre-v2 launch.
+                                    let previous = full.replace("Host desktop only. See status for actions. Use done to release.",
+                                        "Control the host's interactive desktop session under the host desktop lease (never redirects remotely).")
+                                        .replace("cf4 desktop status", "cf4 desktop <list-apps|list-windows|inspect-window|invoke-control|set-text|scroll|status|done> ...");
+                                    launch.role_brief = &previous;
+                                    assert!(!harness.launch_with_capabilities(&launch, &plan.launch).briefed, "{at}");
+                                    assert!(
+                                        !spec.args.iter().any(|arg| arg.starts_with("developer_instructions=")),
+                                        "{at}"
+                                    );
+                                    fallbacks += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                eprintln!(
+                    "{} browser={browser_use:?} desktop={computer_use:?} max={longest} fallbacks={fallbacks}",
+                    harness.id()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn every_roles_rule_file_stays_within_what_agy_reads_whole() {
         // agy cuts a rule's body past 24,000 bytes (`[GR-01]`); the role's rule is written
         // unescaped, so with both blocks of global rules full every role keeps ~10 KB of room,

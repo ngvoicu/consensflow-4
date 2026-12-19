@@ -386,6 +386,7 @@ dependencies = [
  "cf-process",
  "cf-proto",
  "flate2",
+ "png",
  "reqwest 0.12.28",
  "ring",
  "rustix",
