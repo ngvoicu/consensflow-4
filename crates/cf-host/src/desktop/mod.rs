@@ -1998,9 +1998,10 @@ mod tests {
         HangForever {
             started_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
         },
-        /// Returns `CleanupPending` error when cancelled.
-        ReturnCleanupPending {
+        /// Cancellation leaves native cleanup unconfirmed, with or without a reply.
+        UnconfirmedCleanup {
             started_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            panic_on_cancel: bool,
         },
     }
 
@@ -2153,13 +2154,14 @@ mod tests {
                         std::future::pending::<()>().await;
                         unreachable!()
                     }
-                    FakeBehavior::ReturnCleanupPending { started_tx } => {
+                    FakeBehavior::UnconfirmedCleanup { started_tx, panic_on_cancel } => {
                         if let Some(tx) = started_tx.lock().unwrap().take() {
                             let _ = tx.send(());
                         }
                         if !*cx.cancel.borrow() {
                             let _ = cx.cancel.changed().await;
                         }
+                        assert!(!panic_on_cancel, "synthetic adapter panic before cleanup confirmation");
                         Err(DesktopEngineError::new(
                             DesktopErrorCode::CleanupPending,
                             DesktopActionDisposition::Unknown,
@@ -2355,15 +2357,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sign_in_cannot_start_after_unconfirmed_desktop_cleanup_until_reconciled() {
+    async fn sign_in_and_retry_wait_for_reconciliation_after_cleanup_pending() {
+        check_unconfirmed_cleanup_blocks_sign_in(false).await;
+    }
+
+    #[tokio::test]
+    async fn sign_in_and_retry_wait_for_reconciliation_after_worker_panic() {
+        check_unconfirmed_cleanup_blocks_sign_in(true).await;
+    }
+
+    async fn check_unconfirmed_cleanup_blocks_sign_in(panic_on_cancel: bool) {
         use cf_proto::{HostRequest, HostResponse};
+
+        async fn assert_open_blocked<F: Fn(HostRequest) -> HostResponse + Send + 'static>(request: F) -> F {
+            tokio::task::spawn_blocking(move || {
+                let reply = request(HostRequest::BrowserAuthOpen { url: None });
+                assert!(matches!(reply, HostResponse::Error { code, .. } if code == "browser-cleanup-pending"));
+                request
+            })
+            .await
+            .unwrap()
+        }
+
         let tmp = tempfile::tempdir().unwrap();
         let (tx, rx) = oneshot::channel();
-        let fake = Arc::new(FakeAdapter::new(FakeBehavior::ReturnCleanupPending {
+        let fake = Arc::new(FakeAdapter::new(FakeBehavior::UnconfirmedCleanup {
             started_tx: Arc::new(Mutex::new(Some(tx))),
+            panic_on_cancel,
         }));
-        let service = make_service(&tmp, fake, Duration::from_secs(1));
-        let (browser, request) = crate::browser::BrowserService::desktop_test_browser(tmp.path(), || {});
+        let service = make_service(&tmp, fake.clone(), Duration::from_secs(1));
+        let launches = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&launches);
+        let (browser, request) = crate::browser::BrowserService::desktop_test_browser(tmp.path(), move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
         service.set_browser(&browser);
         service.controller().supervise_arm(1, Some("host-a"), Some("boot-1"), Some(5_000)).unwrap();
         let worker = Arc::clone(&service);
@@ -2371,17 +2398,25 @@ mod tests {
             worker.execute_desktop_run(call_ctx(1, "alpha", 10, "w1", 1), DesktopOp::ListApps).await
         });
         rx.await.unwrap();
-        let request = tokio::task::spawn_blocking(move || {
-            let reply = request(HostRequest::BrowserAuthOpen { url: None });
-            assert!(matches!(reply, HostResponse::Error { code, .. } if code == "browser-cleanup-pending"));
-            request
-        })
-        .await
-        .unwrap();
+        let request = assert_open_blocked(request).await;
         assert_eq!(running.await.unwrap().unwrap().error_code, Some(DesktopErrorCode::CleanupPending));
+        assert_eq!(fake.active_calls.load(Ordering::SeqCst), 0);
+        assert!(service.controller().is_cleanup_pending());
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+
+        // A second open after the task has exited must still fail if the
+        // reconciler could not prove that the native worker is gone.
+        service.set_reconciler(Arc::new(|_| Err("still pending".into())));
+        assert!(!service.reconcile_on_open(&Env::default()));
+        let request = assert_open_blocked(request).await;
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+
+        service.set_reconciler(Arc::new(|_| Ok(())));
         assert!(service.reconcile_on_open(&Env::default()));
         assert!(matches!(request(HostRequest::BrowserAuthOpen { url: None }), HostResponse::BrowserAuth { .. }));
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
         assert!(matches!(request(HostRequest::BrowserAuthStop), HostResponse::BrowserAuth { .. }));
+        assert!(browser.desktop_allowed());
     }
 
     #[tokio::test]
@@ -2484,8 +2519,9 @@ mod tests {
     async fn cleanup_pending_and_hanging_child_block_rearm_until_reconcile_on_open() {
         let tmp = tempfile::tempdir().unwrap();
         let (tx1, rx1) = oneshot::channel();
-        let fake = Arc::new(FakeAdapter::new(FakeBehavior::ReturnCleanupPending {
+        let fake = Arc::new(FakeAdapter::new(FakeBehavior::UnconfirmedCleanup {
             started_tx: Arc::new(Mutex::new(Some(tx1))),
+            panic_on_cancel: false,
         }));
         let svc = make_service(&tmp, Arc::clone(&fake) as Arc<dyn Desktop>, Duration::from_millis(120));
         svc.controller().supervise_arm(1, Some("host-a"), Some("boot-1"), Some(5_000)).unwrap();
