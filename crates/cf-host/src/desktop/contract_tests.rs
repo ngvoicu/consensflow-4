@@ -132,6 +132,7 @@ impl Desktop for FakeDesktopAdapter {
                 semantic_supported: true,
                 image_supported: false,
                 input_supported: true,
+                availability: None,
                 accessibility_granted: Some(true),
                 screen_recording_granted: Some(false),
                 responsible_app: Some("ConsensFlow".to_owned()),
@@ -196,10 +197,19 @@ impl Desktop for FakeDesktopAdapter {
                     Some(self.handles.resolve(&scope, HandleKind::Window, window_handle)?)
                 }
                 DesktopOp::InvokeControl { element_handle }
+                | DesktopOp::FocusControl { element_handle }
                 | DesktopOp::SetText { element_handle, .. }
                 | DesktopOp::Scroll { element_handle, .. } => {
                     self.handles.resolve(&scope, HandleKind::Element, element_handle)?;
                     None
+                }
+                DesktopOp::Find { window_handle, .. }
+                | DesktopOp::FocusWindow { window_handle }
+                | DesktopOp::PressKey { window_handle, .. }
+                | DesktopOp::Hotkey { window_handle, .. }
+                | DesktopOp::Screenshot { window_handle }
+                | DesktopOp::Pointer { window_handle, .. } => {
+                    Some(self.handles.resolve(&scope, HandleKind::Window, window_handle)?)
                 }
             };
 
@@ -335,6 +345,9 @@ impl Desktop for FakeDesktopAdapter {
                         }],
                         windows: Vec::new(),
                         root: None,
+                        matches: None,
+                        frame: None,
+                        image: None,
                         truncated: false,
                         incomplete_reason: None,
                         message: "Listed apps.".into(),
@@ -366,6 +379,9 @@ impl Desktop for FakeDesktopAdapter {
                             minimized: false,
                         }],
                         root: None,
+                        matches: None,
+                        frame: None,
+                        image: None,
                         truncated: false,
                         incomplete_reason: None,
                         message: "Listed windows.".into(),
@@ -424,6 +440,9 @@ impl Desktop for FakeDesktopAdapter {
                                 children,
                             }),
                             truncated: false,
+                            matches: None,
+                            frame: None,
+                            image: None,
                             incomplete_reason: None,
                             message: "Inspected oversized window.".into(),
                             error_code: None,
@@ -494,6 +513,9 @@ impl Desktop for FakeDesktopAdapter {
                             ],
                         }),
                         truncated: false,
+                        matches: None,
+                        frame: None,
+                        image: None,
                         incomplete_reason: None,
                         message: "Inspected window.".into(),
                         error_code: None,
@@ -508,6 +530,9 @@ impl Desktop for FakeDesktopAdapter {
                         apps: Vec::new(),
                         windows: Vec::new(),
                         root: None,
+                        matches: None,
+                        frame: None,
+                        image: None,
                         truncated: false,
                         incomplete_reason: None,
                         message: "Invoked control.".into(),
@@ -528,6 +553,9 @@ impl Desktop for FakeDesktopAdapter {
                         apps: Vec::new(),
                         windows: Vec::new(),
                         root: None,
+                        matches: None,
+                        frame: None,
+                        image: None,
                         truncated: false,
                         incomplete_reason: None,
                         message: "Updated text.".into(),
@@ -546,12 +574,22 @@ impl Desktop for FakeDesktopAdapter {
                         apps: Vec::new(),
                         windows: Vec::new(),
                         root: None,
+                        matches: None,
+                        frame: None,
+                        image: None,
                         truncated: false,
                         incomplete_reason: None,
                         message: "Scrolled.".into(),
                         error_code: None,
                     })
                 }
+                DesktopOp::Find { .. }
+                | DesktopOp::FocusControl { .. }
+                | DesktopOp::FocusWindow { .. }
+                | DesktopOp::PressKey { .. }
+                | DesktopOp::Hotkey { .. }
+                | DesktopOp::Screenshot { .. }
+                | DesktopOp::Pointer { .. } => Err(DesktopEngineError::unsupported("unsupported in fake")),
             }
         })
     }
@@ -1314,7 +1352,13 @@ async fn discover_handles(
     let tree = svc
         .execute_desktop_run(
             ctx_maker(),
-            DesktopOp::InspectWindow { window_handle: win_handle.clone(), max_depth: Some(6), max_nodes: Some(64) },
+            DesktopOp::InspectWindow {
+                window_handle: win_handle.clone(),
+                max_depth: Some(6),
+                max_nodes: Some(64),
+                root_handle: None,
+                surface: None,
+            },
         )
         .await
         .unwrap();
@@ -1422,7 +1466,13 @@ async fn run_shared_desktop_contract_suite(backend: &dyn ContractBackend) {
     let snap2 = svc
         .execute_desktop_run(
             make_ctx(1, "alpha", 10, "w1", 1, 0),
-            DesktopOp::InspectWindow { window_handle: win_h.clone(), max_depth: Some(6), max_nodes: Some(64) },
+            DesktopOp::InspectWindow {
+                window_handle: win_h.clone(),
+                max_depth: Some(6),
+                max_nodes: Some(64),
+                root_handle: None,
+                surface: None,
+            },
         )
         .await
         .unwrap();
@@ -1462,7 +1512,13 @@ async fn run_shared_desktop_contract_suite(backend: &dyn ContractBackend) {
         DesktopOp::InvokeControl { element_handle: "@e1".into() },
         DesktopOp::InvokeControl { element_handle: "cfel_9999_deadbeef".into() },
         DesktopOp::InvokeControl { element_handle: win_h.clone() },
-        DesktopOp::InspectWindow { window_handle: btn_h_snap2.clone(), max_depth: None, max_nodes: None },
+        DesktopOp::InspectWindow {
+            window_handle: btn_h_snap2.clone(),
+            max_depth: None,
+            max_nodes: None,
+            root_handle: None,
+            surface: None,
+        },
     ] {
         let bad = svc.execute_desktop_run(make_ctx(1, "alpha", 10, "w1", 1, 0), bad_op).await.unwrap();
         assert!(!bad.ok);
@@ -1476,7 +1532,13 @@ async fn run_shared_desktop_contract_suite(backend: &dyn ContractBackend) {
     let big = svc
         .execute_desktop_run(
             make_ctx(1, "alpha", 10, "w1", 1, 0),
-            DesktopOp::InspectWindow { window_handle: win_h.clone(), max_depth: Some(8), max_nodes: Some(500) },
+            DesktopOp::InspectWindow {
+                window_handle: win_h.clone(),
+                max_depth: Some(8),
+                max_nodes: Some(500),
+                root_handle: None,
+                surface: None,
+            },
         )
         .await
         .unwrap();
@@ -2585,7 +2647,13 @@ async fn idle_expiry_on_demand_recovery_rejects_stale_handles_and_requires_fresh
     let stale_win_reply = svc
         .execute_desktop_run(
             make_ctx(1, "alpha", 10, "w1", 1, 0),
-            DesktopOp::InspectWindow { window_handle: stale_win, max_depth: None, max_nodes: None },
+            DesktopOp::InspectWindow {
+                window_handle: stale_win,
+                max_depth: None,
+                max_nodes: None,
+                root_handle: None,
+                surface: None,
+            },
         )
         .await
         .unwrap();

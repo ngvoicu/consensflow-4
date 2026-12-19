@@ -2308,7 +2308,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             let max_depth = line.option("--max-depth").map(|w| desktop_cmd::max_depth_of(&w)).transpose()?;
             let max_nodes = line.option("--max-nodes").map(|w| desktop_cmd::max_nodes_of(&w)).transpose()?;
             Command::Call(BoardCall::DesktopRun {
-                op: DesktopOp::InspectWindow { window_handle, max_depth, max_nodes },
+                op: DesktopOp::InspectWindow { window_handle, max_depth, max_nodes, root_handle: None, surface: None },
             })
         }
         ["desktop", "invoke-control"] => {
@@ -4453,6 +4453,8 @@ mod tests {
             window_handle: "win-1".to_owned(),
             max_depth: Some(4),
             max_nodes: Some(50),
+            root_handle: None,
+            surface: None,
         });
         let invoke = run(DesktopOp::InvokeControl { element_handle: "el-2".to_owned() });
         for (line, expected) in [

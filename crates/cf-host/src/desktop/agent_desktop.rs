@@ -210,6 +210,7 @@ impl AgentDesktopEngine {
             semantic_supported,
             image_supported: false,
             input_supported,
+            availability: None,
             accessibility_granted: preflight.accessibility_granted,
             screen_recording_granted: preflight.screen_recording_granted,
             responsible_app: preflight.responsible_app,
@@ -464,6 +465,7 @@ impl Desktop for AgentDesktopEngine {
                 semantic_supported: true,
                 image_supported: false,
                 input_supported: true,
+                availability: None,
                 accessibility_granted: preflight.accessibility_granted,
                 screen_recording_granted: preflight.screen_recording_granted,
                 responsible_app: preflight.responsible_app,
@@ -1515,10 +1517,23 @@ fn expected_op_command(op: &DesktopOp) -> &'static str {
         DesktopOp::ListApps => "list-apps",
         DesktopOp::ListWindows { .. } => "list-windows",
         DesktopOp::InspectWindow { .. } => "snapshot",
+        DesktopOp::Find { .. } => "find",
         DesktopOp::InvokeControl { .. } => "click",
+        DesktopOp::FocusControl { .. } => "focus",
         DesktopOp::SetText { mode: cf_proto::DesktopTextMode::Replace, .. } => "set-value",
         DesktopOp::SetText { mode: cf_proto::DesktopTextMode::Insert, .. } => "type",
         DesktopOp::Scroll { .. } => "scroll",
+        DesktopOp::FocusWindow { .. } => "focus-window",
+        DesktopOp::PressKey { .. } | DesktopOp::Hotkey { .. } => "press",
+        DesktopOp::Screenshot { .. } => "screenshot",
+        DesktopOp::Pointer { gesture, .. } => match gesture {
+            cf_proto::DesktopGesture::Click
+            | cf_proto::DesktopGesture::RightClick
+            | cf_proto::DesktopGesture::DoubleClick => "mouse-click",
+            cf_proto::DesktopGesture::Hover => "hover",
+            cf_proto::DesktopGesture::Move => "mouse-move",
+            cf_proto::DesktopGesture::Drag => "drag",
+        },
     }
 }
 
@@ -1606,6 +1621,18 @@ fn prepare_command(
                 args.push(OsString::from((*amt).clamp(1, 100).to_string()));
             }
             bound_target = Some(bound);
+        }
+        DesktopOp::Find { .. }
+        | DesktopOp::FocusControl { .. }
+        | DesktopOp::FocusWindow { .. }
+        | DesktopOp::PressKey { .. }
+        | DesktopOp::Hotkey { .. }
+        | DesktopOp::Screenshot { .. }
+        | DesktopOp::Pointer { .. } => {
+            return Err(DesktopEngineError::unsupported(format!(
+                "Desktop operation '{}' is not enabled on this host yet.",
+                op.action_name()
+            )));
         }
     }
 
@@ -1771,6 +1798,9 @@ fn parse_worker_reply(
                 apps,
                 windows: Vec::new(),
                 root: None,
+                matches: None,
+                frame: None,
+                image: None,
                 truncated,
                 incomplete_reason,
                 message: "Listed desktop applications.".to_owned(),
@@ -1787,6 +1817,9 @@ fn parse_worker_reply(
                 apps: Vec::new(),
                 windows,
                 root: None,
+                matches: None,
+                frame: None,
+                image: None,
                 truncated,
                 incomplete_reason,
                 message: "Listed desktop windows.".to_owned(),
@@ -1806,6 +1839,9 @@ fn parse_worker_reply(
                 apps: Vec::new(),
                 windows: Vec::new(),
                 root: Some(root),
+                matches: None,
+                frame: None,
+                image: None,
                 truncated,
                 incomplete_reason,
                 message: "Inspected desktop window.".to_owned(),
@@ -1821,6 +1857,9 @@ fn parse_worker_reply(
                 apps: Vec::new(),
                 windows: Vec::new(),
                 root: None,
+                matches: None,
+                frame: None,
+                image: None,
                 truncated: false,
                 incomplete_reason: None,
                 message: "Invoked desktop control.".to_owned(),
@@ -1837,6 +1876,9 @@ fn parse_worker_reply(
                 apps: Vec::new(),
                 windows: Vec::new(),
                 root: None,
+                matches: None,
+                frame: None,
+                image: None,
                 truncated: false,
                 incomplete_reason: None,
                 message: "Updated text control.".to_owned(),
@@ -1852,11 +1894,26 @@ fn parse_worker_reply(
                 apps: Vec::new(),
                 windows: Vec::new(),
                 root: None,
+                matches: None,
+                frame: None,
+                image: None,
                 truncated: false,
                 incomplete_reason: None,
                 message: "Scrolled desktop control.".to_owned(),
                 error_code: None,
             }
+        }
+        DesktopOp::Find { .. }
+        | DesktopOp::FocusControl { .. }
+        | DesktopOp::FocusWindow { .. }
+        | DesktopOp::PressKey { .. }
+        | DesktopOp::Hotkey { .. }
+        | DesktopOp::Screenshot { .. }
+        | DesktopOp::Pointer { .. } => {
+            return Err(DesktopEngineError::unsupported(format!(
+                "Desktop operation '{}' is not enabled on this host yet.",
+                op.action_name()
+            )));
         }
     };
 
@@ -3095,7 +3152,13 @@ mod tests {
         for read_op in [
             DesktopOp::ListApps,
             DesktopOp::ListWindows { app: None },
-            DesktopOp::InspectWindow { window_handle: "cfwin_1_a".into(), max_depth: None, max_nodes: None },
+            DesktopOp::InspectWindow {
+                window_handle: "cfwin_1_a".into(),
+                max_depth: None,
+                max_nodes: None,
+                root_handle: None,
+                surface: None,
+            },
         ] {
             for payload in [b"{}".as_slice(), br#"{"ok":true,"data":{}}"#.as_slice()] {
                 let err = parse_worker_reply(
@@ -3403,7 +3466,13 @@ mod tests {
             serde_json::json!({"ok":true,"data":{"snapshotId":"s".repeat(300),"root":{"ref":"@root","role":"window"}}}),
         ] {
             assert!(run_parse(
-                &DesktopOp::InspectWindow { window_handle: win_handle.clone(), max_depth: None, max_nodes: None },
+                &DesktopOp::InspectWindow {
+                    window_handle: win_handle.clone(),
+                    max_depth: None,
+                    max_nodes: None,
+                    root_handle: None,
+                    surface: None,
+                },
                 Some(&bound_win),
                 bad_snap,
             )
@@ -3412,13 +3481,25 @@ mod tests {
 
         // 7. `InspectWindow`: bare `pid` without `pidBirthTag` or mismatched `pidBirthTag` -> REFUSED!
         assert!(run_parse(
-            &DesktopOp::InspectWindow { window_handle: win_handle.clone(), max_depth: None, max_nodes: None },
+            &DesktopOp::InspectWindow {
+                window_handle: win_handle.clone(),
+                max_depth: None,
+                max_nodes: None,
+                root_handle: None,
+                surface: None,
+            },
             Some(&bound_win),
             serde_json::json!({"ok":true,"data":{"snapshotId":"s-1","pid":42,"root":{"ref":"@root","role":"window"}}}),
         )
         .is_err());
         assert!(run_parse(
-            &DesktopOp::InspectWindow { window_handle: win_handle.clone(), max_depth: None, max_nodes: None },
+            &DesktopOp::InspectWindow {
+                window_handle: win_handle.clone(),
+                max_depth: None,
+                max_nodes: None,
+                root_handle: None,
+                surface: None,
+            },
             Some(&bound_win),
             serde_json::json!({"ok":true,"data":{"snapshotId":"s-1","pidBirthTag":"42:999","root":{"ref":"@root","role":"window"}}}),
         )
@@ -3426,7 +3507,13 @@ mod tests {
 
         // 8. `InspectWindow`: valid snapshot binds EXACT helper `snapshotId` `"helper-snap-xyz"`!
         let snap_ok = run_parse(
-            &DesktopOp::InspectWindow { window_handle: win_handle.clone(), max_depth: None, max_nodes: None },
+            &DesktopOp::InspectWindow {
+                window_handle: win_handle.clone(),
+                max_depth: None,
+                max_nodes: None,
+                root_handle: None,
+                surface: None,
+            },
             Some(&bound_win),
             serde_json::json!({"ok":true,"command":"snapshot","data":{"snapshotId":"helper-snap-xyz","pidBirthTag":"42:100","root":{
                 "ref":"@root","role":"window","children":[
@@ -3500,7 +3587,13 @@ mod tests {
         // 9. `InspectWindow`: duplicate raw element ref (`@e1` twice) AND over-long ref -> REFUSED
         //    atomically without corrupting the valid prior snapshot handle!
         let dup_err = run_parse(
-            &DesktopOp::InspectWindow { window_handle: win_handle.clone(), max_depth: None, max_nodes: None },
+            &DesktopOp::InspectWindow {
+                window_handle: win_handle.clone(),
+                max_depth: None,
+                max_nodes: None,
+                root_handle: None,
+                surface: None,
+            },
             Some(&bound_win),
             serde_json::json!({"ok":true,"command":"snapshot","data":{"snapshotId":"helper-snap-dup","root":{
                 "ref":"@root","role":"window","children":[
@@ -3516,7 +3609,13 @@ mod tests {
 
         let long_ref = format!("@e{}", "a".repeat(300));
         assert!(run_parse(
-            &DesktopOp::InspectWindow { window_handle: win_handle.clone(), max_depth: None, max_nodes: None },
+            &DesktopOp::InspectWindow {
+                window_handle: win_handle.clone(),
+                max_depth: None,
+                max_nodes: None,
+                root_handle: None,
+                surface: None,
+            },
             Some(&bound_win),
             serde_json::json!({"ok":true,"command":"snapshot","data":{"snapshotId":"helper-snap-long","root":{
                 "ref":"@root","role":"window","children":[{"ref":long_ref,"role":"button"}]
@@ -3527,7 +3626,13 @@ mod tests {
         // 10. Second valid `InspectWindow` returning a different helper `snapshotId` (or even the
         //     same one!) immediately invalidates `el_handle` (`StaleTarget`)!
         let _snap2 = run_parse(
-            &DesktopOp::InspectWindow { window_handle: win_handle, max_depth: None, max_nodes: None },
+            &DesktopOp::InspectWindow {
+                window_handle: win_handle,
+                max_depth: None,
+                max_nodes: None,
+                root_handle: None,
+                surface: None,
+            },
             Some(&bound_win),
             serde_json::json!({"ok":true,"command":"snapshot","data":{"snapshotId":"helper-snap-new","root":{
                 "ref":"@root","role":"window","children":[{"ref":"@e1","role":"button","label":"OK"}]
@@ -3793,7 +3898,13 @@ mod tests {
             let err = parse_worker_reply(
                 &handles,
                 &scope,
-                &DesktopOp::InspectWindow { window_handle: win_h.clone(), max_depth, max_nodes },
+                &DesktopOp::InspectWindow {
+                    window_handle: win_h.clone(),
+                    max_depth,
+                    max_nodes,
+                    root_handle: None,
+                    surface: None,
+                },
                 Some(&bound_win),
                 "Desktop · Local".into(),
                 WorkerIoResult {
@@ -3837,7 +3948,13 @@ mod tests {
         let deep_err = parse_worker_reply(
             &handles,
             &scope,
-            &DesktopOp::InspectWindow { window_handle: win_h.clone(), max_depth: Some(1), max_nodes: Some(10) },
+            &DesktopOp::InspectWindow {
+                window_handle: win_h.clone(),
+                max_depth: Some(1),
+                max_nodes: Some(10),
+                root_handle: None,
+                surface: None,
+            },
             Some(&bound_win),
             "Desktop · Local".into(),
             WorkerIoResult {
@@ -3868,7 +3985,13 @@ mod tests {
         let alias_err = parse_worker_reply(
             &handles,
             &scope,
-            &DesktopOp::InspectWindow { window_handle: win_h, max_depth: Some(4), max_nodes: Some(10) },
+            &DesktopOp::InspectWindow {
+                window_handle: win_h,
+                max_depth: Some(4),
+                max_nodes: Some(10),
+                root_handle: None,
+                surface: None,
+            },
             Some(&bound_win),
             "Desktop · Local".into(),
             WorkerIoResult {
@@ -4133,7 +4256,13 @@ mod tests {
         let snap_cmd = prepare_command(
             &handles,
             &scope,
-            &DesktopOp::InspectWindow { window_handle: win_h.clone(), max_depth: Some(5), max_nodes: Some(40) },
+            &DesktopOp::InspectWindow {
+                window_handle: win_h.clone(),
+                max_depth: Some(5),
+                max_nodes: Some(40),
+                root_handle: None,
+                surface: None,
+            },
         )
         .unwrap();
         let snap_argv: Vec<String> = snap_cmd.args.iter().map(|s| s.to_string_lossy().into_owned()).collect();
@@ -4142,7 +4271,13 @@ mod tests {
         let snap = parse_worker_reply(
             &handles,
             &scope,
-            &DesktopOp::InspectWindow { window_handle: win_h.clone(), max_depth: Some(5), max_nodes: Some(40) },
+            &DesktopOp::InspectWindow {
+                window_handle: win_h.clone(),
+                max_depth: Some(5),
+                max_nodes: Some(40),
+                root_handle: None,
+                surface: None,
+            },
             Some(&bound_win),
             "Desktop · Local".into(),
             WorkerIoResult {
@@ -4477,6 +4612,8 @@ mod tests {
                         window_handle: target_win.handle.clone(),
                         max_depth: Some(8),
                         max_nodes: Some(200),
+                        root_handle: None,
+                        surface: None,
                     },
                 )
                 .await

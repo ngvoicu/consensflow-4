@@ -344,6 +344,8 @@ pub(crate) fn call_for(given: &Value) -> Result<BoardCall, CatalogError> {
                 window_handle: args.req_parsed("windowHandle", |s| handle_of(s, "a window handle"))?,
                 max_depth: args.opt_u8("maxDepth")?,
                 max_nodes: args.opt_u16("maxNodes")?,
+                root_handle: None,
+                surface: None,
             },
         }),
         "invokeControl" => Ok(BoardCall::DesktopRun {
@@ -584,6 +586,8 @@ mod tests {
                     window_handle: "win-1".into(),
                     max_depth: Some(4),
                     max_nodes: Some(200),
+                    root_handle: None,
+                    surface: None,
                 },
             }
         );

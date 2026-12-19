@@ -2365,9 +2365,12 @@ pub enum BoardReply {
     DesktopRun {
         result: DesktopReply,
     },
-    /// Reply from `BoardCall::DesktopStatus` (`BCU-09`).
+    /// Reply from `BoardCall::DesktopStatus` (`BCU-09`, `T-1929`).
     DesktopStatus {
         snapshot: DesktopLeaseSnapshot,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        availability: Option<crate::desktop::DesktopAvailability>,
     },
     /// Reply from `BoardCall::DesktopDone` (`BCU-09`).
     DesktopDone {
@@ -3910,13 +3913,16 @@ mod tests {
                     apps: Vec::new(),
                     windows: Vec::new(),
                     root: None,
+                    matches: None,
+                    frame: None,
+                    image: None,
                     truncated: false,
                     incomplete_reason: None,
                     message: "ok".into(),
                     error_code: None,
                 },
             },
-            BoardReply::DesktopStatus { snapshot: DesktopLeaseSnapshot::default() },
+            BoardReply::DesktopStatus { snapshot: DesktopLeaseSnapshot::default(), availability: None },
             BoardReply::DesktopDone { snapshot: DesktopLeaseSnapshot::default() },
         ];
         for reply in replies {

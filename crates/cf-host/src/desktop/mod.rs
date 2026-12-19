@@ -156,6 +156,7 @@ impl UnavailableDesktopAdapter {
             semantic_supported: false,
             image_supported: false,
             input_supported: false,
+            availability: None,
             accessibility_granted: None,
             screen_recording_granted: None,
             responsible_app: None,
@@ -264,20 +265,13 @@ pub fn format_target_label(host_label: &str, session_label: Option<&str>) -> Str
     }
 }
 
-/// Returns `true` for operations that may mutate external desktop/application state (`eval-bcu-05`).
+/// Returns `true` for operations that may mutate external desktop/application state (`eval-bcu-05`, `T-1929`).
 pub(crate) const fn is_mutating_op(op: &DesktopOp) -> bool {
-    matches!(op, DesktopOp::InvokeControl { .. } | DesktopOp::SetText { .. } | DesktopOp::Scroll { .. })
+    op.is_mutating()
 }
 
 pub(crate) const fn op_action_name(op: &DesktopOp) -> &'static str {
-    match op {
-        DesktopOp::ListApps => "listApps",
-        DesktopOp::ListWindows { .. } => "listWindows",
-        DesktopOp::InspectWindow { .. } => "inspectWindow",
-        DesktopOp::InvokeControl { .. } => "invokeControl",
-        DesktopOp::SetText { .. } => "setText",
-        DesktopOp::Scroll { .. } => "scroll",
-    }
+    op.action_name()
 }
 
 /// Single host-wide controller coordinating person supervision, immediate human Stop, cross-project
@@ -1039,7 +1033,10 @@ impl DesktopService {
         match call {
             BoardCall::DesktopStatus => {
                 run_revalidate(&ctx.revalidate, &mut conn_closed).await?;
-                Ok(DesktopCallOutcome { reply: BoardReply::DesktopStatus { snapshot: self.snapshot() }, hold: None })
+                Ok(DesktopCallOutcome {
+                    reply: BoardReply::DesktopStatus { snapshot: self.snapshot(), availability: None },
+                    hold: None,
+                })
             }
             BoardCall::DesktopDone => {
                 run_revalidate(&ctx.revalidate, &mut conn_closed).await?;
@@ -1619,6 +1616,9 @@ fn error_reply(
         apps: Vec::new(),
         windows: Vec::new(),
         root: None,
+        matches: None,
+        frame: None,
+        image: None,
         truncated: false,
         incomplete_reason: None,
         message: sanitize_message(&message.into()),
@@ -1806,6 +1806,7 @@ fn unavailable_readiness_from_error(cx: &ProbeContext, err: DesktopEngineError) 
         semantic_supported: false,
         image_supported: false,
         input_supported: false,
+        availability: None,
         accessibility_granted: None,
         screen_recording_granted: None,
         responsible_app: None,
@@ -1905,6 +1906,7 @@ mod tests {
                     semantic_supported: accessibility_granted != Some(false),
                     image_supported: false,
                     input_supported: accessibility_granted != Some(false),
+                    availability: None,
                     accessibility_granted,
                     screen_recording_granted: None,
                     responsible_app: None,
@@ -1952,6 +1954,9 @@ mod tests {
                         apps: Vec::new(),
                         windows: Vec::new(),
                         root: None,
+                        matches: None,
+                        frame: None,
+                        image: None,
                         truncated: false,
                         incomplete_reason: None,
                         message: "ok".to_owned(),
@@ -1990,6 +1995,9 @@ mod tests {
                             apps: Vec::new(),
                             windows: Vec::new(),
                             root: None,
+                            matches: None,
+                            frame: None,
+                            image: None,
                             truncated: false,
                             incomplete_reason: None,
                             message: "ok".to_owned(),
@@ -2134,6 +2142,9 @@ mod tests {
                 value: None,
                 children,
             }),
+            matches: None,
+            frame: None,
+            image: None,
             truncated: false,
             incomplete_reason: None,
             message: "ok".into(),
