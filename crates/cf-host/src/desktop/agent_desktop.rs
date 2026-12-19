@@ -290,7 +290,7 @@ impl AgentDesktopEngine {
 
     /// Lightweight session-only preflight helper (delegates to [`Self::probe_eligibility_sync`],
     /// calling ONLY `probe_os_preflight` with ZERO helper discovery and ZERO SHA-256 hashing).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn probe_session_only_sync(&self, cx: &ProbeContext) -> (String, Option<String>) {
         let elig = self.probe_eligibility_sync(cx);
         (elig.session_class, elig.reason)
@@ -1098,7 +1098,7 @@ fn normalize_expected_arch(raw: &str) -> String {
 /// Requires exit status 0 AND the exact `agent-desktop v1.4.1` envelope:
 /// `{ "ok": true, "command": "version", "data": { "version": "<semver>", "os": "<os>", "target": "<arch>" } }`.
 /// Any inert `echo ok` / `exit 0` / `{}` / `{"ok": true}` / wrong-platform script fails closed!
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn validate_self_test_output(
     io: &WorkerIoResult,
     expected_os: &str,

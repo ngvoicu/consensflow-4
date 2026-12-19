@@ -2034,6 +2034,7 @@ mod tests {
             *self.session_class.lock().unwrap() = session_class.to_owned();
         }
 
+        #[cfg(unix)]
         fn set_accessibility_granted(&self, granted: Option<bool>) {
             *self.accessibility_granted.lock().unwrap() = granted;
         }

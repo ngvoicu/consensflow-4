@@ -382,6 +382,7 @@ fn stage_handoff(ledger: &Ledger, task_id: i64, from_member: i64, to_member: i64
         .unwrap();
 }
 
+#[cfg(unix)]
 fn discard_handoff(ledger: &Ledger, task_id: i64) {
     let stage = ledger.pending_handoff_get(task_id).unwrap().unwrap().stage_id;
     ledger.pending_handoff_discard(task_id, stage).unwrap();

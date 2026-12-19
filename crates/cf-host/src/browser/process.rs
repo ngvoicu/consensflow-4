@@ -720,17 +720,22 @@ fn windows_walk_top_level_windows(pid: u32, focus_instead_of_close: bool) -> boo
     }
 
     unsafe extern "system" fn callback(hwnd: Hwnd, lparam: Lparam) -> Bool {
-        let ctx = &mut *(lparam as *mut WalkCtx);
-        let mut win_pid: u32 = 0;
-        let _ = GetWindowThreadProcessId(hwnd, &mut win_pid);
-        if win_pid == ctx.target_pid && IsWindowVisible(hwnd) != 0 {
-            if ctx.focus_instead_of_close {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = SetForegroundWindow(hwnd);
-                ctx.matched = true;
-                return 0; // stop after focusing first visible top-level window
-            } else if PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0 {
-                ctx.matched = true;
+        // SAFETY: EnumWindows calls us synchronously with a window handle and
+        // the unique pointer to the live WalkCtx below. The PID out-parameter
+        // is local to this callback. No pointer is retained by a window.
+        unsafe {
+            let ctx = &mut *(lparam as *mut WalkCtx);
+            let mut win_pid: u32 = 0;
+            let _ = GetWindowThreadProcessId(hwnd, &mut win_pid);
+            if win_pid == ctx.target_pid && IsWindowVisible(hwnd) != 0 {
+                if ctx.focus_instead_of_close {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                    ctx.matched = true;
+                    return 0; // stop after focusing first visible top-level window
+                } else if PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0 {
+                    ctx.matched = true;
+                }
             }
         }
         1
@@ -949,7 +954,7 @@ pub(super) fn reconcile_with_sign_in(data_dir: &Path, interlock: Option<&mut Sig
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn reconcile_orphans_with_linux_inspector<F>(data_dir: &Path, inspect_linux_leader: F) -> usize
 where
     F: FnMut(u32, u32, u64, u32, bool) -> cf_process::identity::LinuxRecordedLeaderState,
