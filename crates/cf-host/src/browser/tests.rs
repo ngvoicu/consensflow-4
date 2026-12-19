@@ -14279,6 +14279,7 @@ mod login_handover_tests {
                     ("HOME", tmp.path().to_string_lossy().as_ref()),
                     ("CF4_BROWSER_ROOT", browser_root.to_string_lossy().as_ref()),
                     ("TERM_PROGRAM", "iTerm.app"),
+                    ("DISPLAY", ":99"),
                 ]);
                 let (mock, _) = MockEngine::new();
                 let browser = Arc::new(
@@ -14289,7 +14290,20 @@ mod login_handover_tests {
                 let proj = test_project(1, "alpha");
                 let worker = test_worker(10, proj.id, "w1", Some(1));
 
-                let server = Arc::new(crate::HostServer::new(&sock).with_browser(Arc::clone(&browser)));
+                // Both the agent and the two IPC clients use the same mock interactive
+                // desktop. Headless Linux has its own Xvnc test.
+                let config = BoardConfig {
+                    ledger_path: tmp.path().join("board.sqlite3"),
+                    launches_root: tmp.path().join("launches"),
+                    cf4: "/usr/bin/true".into(),
+                    env: env.clone(),
+                    harnesses: Vec::new(),
+                    leftovers: Leftovers::default(),
+                    #[cfg(feature = "fault-inject")]
+                    crash_at: None,
+                };
+                let server =
+                    Arc::new(crate::HostServer::new(&sock).with_browser(Arc::clone(&browser)).with_board(config));
                 let shutdown = server.shutdown_handle();
                 let run_srv = Arc::clone(&server);
                 let srv_task = tokio::spawn(async move { run_srv.run().await });

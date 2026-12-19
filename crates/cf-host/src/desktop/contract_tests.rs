@@ -1484,6 +1484,7 @@ async fn run_shared_desktop_contract_suite(backend: &dyn ContractBackend) {
     backend.assert_stdin_set_text_and_no_argv_secret(SECRET_SETTEXT_CANARY);
 
     let (_, _, _, scroll_h) = discover_handles(&svc, || make_ctx(1, "alpha", 10, "w1", 1, 0)).await;
+    let before_scroll = backend.total_invocations();
     let scrolled = svc
         .execute_desktop_run(
             make_ctx(1, "alpha", 10, "w1", 1, 0),
@@ -1491,7 +1492,14 @@ async fn run_shared_desktop_contract_suite(backend: &dyn ContractBackend) {
         )
         .await
         .unwrap();
-    assert!(scrolled.ok && scrolled.disposition == DesktopActionDisposition::DeliveredVerified);
+    if matches!(readiness.session_class.as_str(), "linux-x11" | "linux-wayland") {
+        assert!(!scrolled.ok);
+        assert_eq!(scrolled.error_code, Some(DesktopErrorCode::Unsupported));
+        assert_eq!(scrolled.disposition, DesktopActionDisposition::NotDelivered);
+        assert_eq!(backend.total_invocations(), before_scroll, "unsupported scroll started a helper");
+    } else {
+        assert!(scrolled.ok && scrolled.disposition == DesktopActionDisposition::DeliveredVerified);
+    }
 
     // Blocker #12: a SECOND `InspectWindow` on the SAME window within the SAME lease reusing `@e1`
     // MUST immediately invalidate the prior snapshot's `btn_h` (`StaleTarget`, `NotDelivered`,
