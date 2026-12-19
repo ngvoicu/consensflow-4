@@ -74,15 +74,14 @@ impl BoardRuntime {
     /// stays read.
     pub(super) fn standing_success(&self, id: i64) -> Result<(), BoardError> {
         let ledger = self.board.ledger();
-        if let Some(f) = ledger.refusal(id, None)? {
-            let tried = self.slots().get(&PaneKey::own(id)).is_some_and(|s| s.tried_swapped);
-            if matches!(f.coverage, Coverage::Held(_)) && (!protects_runs(&f) || tried) {
-                ledger.refusal_end(id, None)?;
-            }
+        // Starting another process alone says nothing about recovery. A clean
+        // turn closes a hold. A neutral Swapped marker continues to protect
+        // the original route even if the backup completes a handover turn.
+        if ledger.refusal(id, None)?.is_some_and(|f| matches!(f.coverage, Coverage::Held(_))) {
+            ledger.refusal_end(id, None)?;
         }
         let answered = self.slots().get_mut(&PaneKey::own(id)).and_then(|slot| {
             slot.refused_through = None;
-            slot.tried_swapped = false;
             let open = slot.open_attention.take()?;
             let same_runs = slot.live.as_ref().is_some_and(|live| OpenAttention::runs_of(live) == open.runs);
             same_runs.then_some(open.message_id)
@@ -90,18 +89,6 @@ impl BoardRuntime {
         if let Some(message_id) = answered {
             if self.board.note_coordinator_later_turn(id, message_id)? {
                 self.announce(id);
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn seat_started_by_person(&self, id: i64) -> Result<(), BoardError> {
-        let ledger = self.board.ledger();
-        if let Some(f) = ledger.refusal(id, None)? {
-            if f.coverage == Coverage::Held(HeldWhy::AlreadySwapped) {
-                self.slots().entry(PaneKey::own(id)).or_default().tried_swapped = true;
-            } else if matches!(f.coverage, Coverage::Held(_)) {
-                ledger.refusal_end(id, None)?;
             }
         }
         Ok(())

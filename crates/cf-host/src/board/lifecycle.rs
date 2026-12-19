@@ -1898,7 +1898,6 @@ impl BoardRuntime {
             slot.swap_by = None;
             slot.exchange = None;
             slot.person_switch = None;
-            slot.tried_swapped = false;
             slot.refused_through = None;
             if !switch.swap && (slot.link_incident.is_some() || slot.parked_incident.is_some()) {
                 // Only a committed Switch changes which incident applies. A plain
@@ -2909,6 +2908,9 @@ impl BoardRuntime {
         };
         let ledger = self.board.ledger();
         let keys: Vec<PaneKey> = match call {
+            BoardCall::ProjectRetryQuota if matches!(caller, Caller::Person) => {
+                self.project_quota_retries(&proj).unwrap_or_default().into_iter().map(|(_, key)| key).collect()
+            }
             BoardCall::ProjectResume => ledger
                 .members(proj.id)
                 .unwrap_or_default()

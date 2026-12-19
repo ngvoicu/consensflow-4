@@ -46,6 +46,7 @@ export interface BoardActions {
   approvals?: ApprovalReviews | undefined;
   /** The acts on projects that the window runs, shared with the cards on its left. The board's own where it is drawn alone. */
   projectActs?: ProjectActs | undefined;
+  canRetryQuota?: boolean;
   logins?: LoginRequests | undefined;
 }
 
@@ -791,6 +792,35 @@ function readFoldedGroups(project: string, roles: readonly GroupRole[]): Set<Gro
 type TasksById = ReadonlyMap<string, TaskView>;
 type CardData = { byId: TasksById; members: readonly MemberView[]; nowMs: number };
 
+function RetryQuota({ bridge, slug, actions }: { bridge: Bridge; slug: string; actions: BoardActions }) {
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const retry = async () => {
+    setBusy(true);
+    setProblem(null);
+    const result = await ask(bridge, slug, { call: "projectRetryQuota" });
+    setBusy(false);
+    if (!result.ok) {
+      setProblem(result.why);
+      return;
+    }
+    if (result.reply.reply === "quotaRetries") {
+      const count = result.reply.requested;
+      actions.onSaid?.(count === 0 ? "No quota holds are ready to retry." :
+        count === 1 ? "One retry requested." : `${count} retries requested.`);
+    }
+    actions.onChanged();
+  };
+  return (
+    <div className="quota-retry">
+      <button className="quiet-button" type="button" disabled={busy} onClick={() => void retry()}>
+        {busy ? "Requesting retries…" : "Try all quota holds again"}
+      </button>
+      {problem ? <span role="alert">{problem}</span> : null}
+    </div>
+  );
+}
+
 function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; actions: BoardActions }) {
   const byId = useMemo(() => new Map(board.tasks.map((task) => [task.id, task])), [board.tasks]);
   const lanes = lanesOf(board);
@@ -819,6 +849,10 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
   return (
     <>
       <Cooldowns board={board} nowMs={nowMs} announce />
+      {actions.canRetryQuota && !board.project.paused && !board.project.archived && board.members.some(({ limit, stopped }) =>
+        !stopped && (limit?.kind === "usage" || limit?.kind === "credit") && limit.coverage?.state === "held" &&
+        limit.coverage.why.reason !== "moveNotCommitted"
+      ) ? <RetryQuota key={board.project.slug} bridge={bridge} slug={board.project.slug} actions={actions} /> : null}
       <table className="kanban">
         <thead>
           <tr>

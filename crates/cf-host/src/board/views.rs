@@ -270,6 +270,21 @@ impl BoardRuntime {
             Some(cf_proto::Off::Ended)
         };
         // Last: what `off` says above is read from the terminal's own reason alone.
+        let held = if viewer == Viewer::Member
+            && !member.stopped
+            && !self.is_paused(member.project_id)
+            && matches!(
+                limit.as_ref().and_then(|l| l.coverage.as_ref()),
+                Some(cf_proto::Coverage::Held { why: cf_proto::board::HeldWhy::AlreadySwapped })
+            )
+            && self.slots().get(&own_key).is_some_and(|s| s.refused_through.is_some())
+        {
+            // The coordinator receives this state even when the owner-only
+            // provider details are removed from the reply.
+            Some("Blocked · both routes tried".into())
+        } else {
+            held
+        };
         let held = link_first(first.task.map(cf_proto::board::task_label).as_deref(), held, pane_id.is_some());
         let effective_role = member.role.effective();
         let stored_role = (member.role != effective_role).then_some(member.role);
@@ -868,6 +883,7 @@ fn scope_reply_non_diagnostic(reply: BoardReply) -> BoardReply {
         BoardReply::ProjectStarted { project, chief_failed, not_started } => {
             BoardReply::ProjectStarted { project, chief_failed, not_started }
         }
+        BoardReply::QuotaRetries { requested } => BoardReply::QuotaRetries { requested },
         BoardReply::ProjectResumed { project, started, not_started } => {
             BoardReply::ProjectResumed { project, started, not_started }
         }

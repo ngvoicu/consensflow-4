@@ -1259,6 +1259,7 @@ export function App({
                           onSaid: setSaid,
                           approvals,
                           projectActs,
+                          canRetryQuota: hostCanNow("project-retry-quota"),
                           logins: {
                             pending: browserAuth?.pendingLoginRequests ?? [],
                             hostLabel: activeMachineLabel,

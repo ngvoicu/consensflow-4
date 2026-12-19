@@ -1872,6 +1872,8 @@ pub enum BoardCall {
         slug: String,
         handle: String,
     },
+    /// Try eligible usage and credit holds in this project once. Owner only.
+    ProjectRetryQuota,
 }
 
 impl BoardCall {
@@ -1884,6 +1886,7 @@ impl BoardCall {
             Self::ProjectStart { .. }
             | Self::ProjectClose
             | Self::ProjectResume
+            | Self::ProjectRetryQuota
             | Self::ProjectArchive
             | Self::ProjectRestore
             | Self::ProjectRename { .. }
@@ -1999,6 +2002,7 @@ impl BoardCall {
             Self::ProjectStart { .. }
             | Self::ProjectClose
             | Self::ProjectResume
+            | Self::ProjectRetryQuota
             | Self::ProjectArchive
             | Self::ProjectRestore
             | Self::ProjectRename { .. }
@@ -2385,6 +2389,10 @@ pub enum BoardReply {
     NativeSpecExport {
         bundle: SpecExportBundle,
     },
+    /// Number of eligible retries requested, before the provider responds.
+    QuotaRetries {
+        requested: u32,
+    },
 }
 
 /// `T-<n>` for a task's number.
@@ -2495,6 +2503,7 @@ mod tests {
             BoardCall::ProjectLookup { dir: s() },
             BoardCall::ProjectList,
             BoardCall::ProjectResume,
+            BoardCall::ProjectRetryQuota,
             BoardCall::ProjectClose,
             BoardCall::ProjectArchive,
             BoardCall::ProjectRestore,

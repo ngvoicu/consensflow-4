@@ -1346,6 +1346,7 @@ async fn m6074_new_backup_respects_unconfirmed_pause_spec_cancel_one_backup_and_
         e.rt.board
             .native_spec_set_status(&Caller::Person, &e.project, "hold-spec", cf_proto::NativeSpecStatus::Paused)
             .unwrap();
+        assert_eq!(e.call(BoardCall::ProjectRetryQuota).unwrap(), BoardReply::QuotaRetries { requested: 0 });
         ask(&e, None, Some("B-spec"), add_backup_call("seat", "seat-b", "stand", vec![])).unwrap();
         let ledger = e.rt.board.ledger();
         assert_eq!(ledger.task(task_id).unwrap().unwrap().assignee, Some(e.seat));
@@ -1682,4 +1683,187 @@ async fn m6074_new_backup_joined_transfer_abort_settles_stage_without_stranding(
     let _w4 = target(&e);
     let moved = ask(&e, None, Some("A-recover"), assign(&e, "w4")).unwrap();
     assert_eq!(view(&moved).assignee.as_deref(), Some("w4"));
+}
+
+#[tokio::test]
+async fn m6309_chief_swap_cannot_bounce_a_refused_lead_or_duplicate_its_notes() {
+    for now in [true, false] {
+        let e = Ends::new(MemberRole::Lead);
+        let ledger = e.rt.board.ledger();
+        let first = e.pane(e.key);
+        let waiting = e.queue(e.key, "keep this instruction");
+        fail(&e, &first, spent());
+        let original = ledger.unread_for_member(chief(&e)).unwrap()[0].id;
+        let diagnostic = ledger.unread_for_person(e.project.id).unwrap()[0].id;
+        ledger.mark_read(&[original], NOW).unwrap();
+        // Direct fixture setup keeps the hold intact until the Chief switches.
+        let backup =
+            member_on(&e.rt, &e.project, "reserve", MemberRole::Lead, "stand", Some("reserve-model"), Some(e.seat));
+        let pass = pass_of(&e, chief(&e));
+        let exchange = || ask(&e, Some(&pass), None, BoardCall::MemberToBackup { name: "seat".into(), now });
+        exchange().unwrap();
+        if !now {
+            e.rt.switch_when_at_rest(e.seat);
+        }
+        first.assert_ended();
+        assert_eq!(e.member().model, backup.model);
+        let fact = ledger.refusal(e.seat, None).unwrap().unwrap();
+        assert_eq!(fact.coverage, RefusalCoverage::Swapped);
+        assert!(fact.told);
+        let second = e.pane(e.key);
+        fail(&e, &second, cf_harness::record::Refusal { said: "owner-private".into(), ..spent() });
+        second.assert_runs();
+        assert_eq!(e.member().model, backup.model);
+        assert_eq!(
+            ledger.refusal(e.seat, None).unwrap().unwrap().coverage,
+            RefusalCoverage::Held(HeldWhy::AlreadySwapped)
+        );
+        assert!(exchange().is_err());
+        let shown = e.rt.member_view(&e.member(), Viewer::Member).unwrap();
+        assert!(shown.held.as_deref().unwrap().contains("Blocked"));
+        assert!(ledger.unread_for_member(chief(&e)).unwrap().is_empty());
+        let note = ledger.message(original).unwrap().unwrap();
+        assert!(note.read_at_ms.is_some());
+        assert!(note.body.contains("Blocked") && note.body.contains("one message"), "{note:?}");
+        assert!(!note.body.contains("owner-private") && !note.body.contains("quota"));
+        let owner = ledger.unread_for_person(e.project.id).unwrap();
+        assert_eq!(owner.len(), 1);
+        assert_eq!(owner[0].id, diagnostic);
+        assert!(owner[0].body.contains("Blocked"));
+        assert!(ledger.message(waiting).unwrap().unwrap().read_at_ms.is_none());
+    }
+}
+
+#[tokio::test]
+async fn m6309_project_retry_recovers_only_current_holds_once() {
+    let e = Ends::new(MemberRole::Worker);
+    let ledger = e.rt.board.ledger();
+    let seat = PaneKey::own(chief(&e));
+    let lead = PaneKey::own(e.owner);
+    let sibling = e.task();
+    let healthy = e.pane(sibling);
+    let worker = e.pane(e.key);
+    let chief_pane = e.pane(seat);
+    let lead_pane = e.pane(lead);
+    let unread = [seat, lead, e.key].map(|key| e.queue(key, "continue here"));
+    let start = std::sync::Barrier::new(3);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            fail(&e, &chief_pane, spent());
+        });
+        scope.spawn(|| {
+            start.wait();
+            fail(&e, &lead_pane, refusal(cf_harness::record::Refused::Credits));
+        });
+        start.wait();
+        fail(&e, &worker, spent());
+    });
+    worker.assert_ended();
+    let retry = |op| ask(&e, None, Some(op), BoardCall::ProjectRetryQuota);
+    assert!(ask(&e, Some(&chief_pane.pass), None, BoardCall::ProjectRetryQuota).is_err());
+    e.rt.set_paused(e.project.id, true);
+    assert!(retry("paused").is_err());
+    e.rt.set_paused(e.project.id, false);
+    assert!(e.launches().is_empty());
+    // Two windows race. Replaying either receipt must return its original count.
+    let click = std::sync::Barrier::new(2);
+    let request = |op| {
+        click.wait();
+        let reply = retry(op).unwrap();
+        assert_eq!(retry(op).unwrap(), reply);
+        let BoardReply::QuotaRetries { requested } = reply else { panic!("unexpected retry reply") };
+        requested
+    };
+    let mut counts = std::thread::scope(|scope| {
+        let first = scope.spawn(|| request("one"));
+        [request("two"), first.join().unwrap()]
+    });
+    counts.sort();
+    assert_eq!(counts, [0, 3]);
+    e.until(|e| [seat, lead, e.key].iter().all(|key| e.slot(*key, |s| s.live.is_some()))).await;
+    chief_pane.assert_ended();
+    lead_pane.assert_ended();
+    healthy.assert_runs();
+    assert_eq!(e.launches().len(), 3);
+    for id in unread {
+        assert!(ledger.message(id).unwrap().unwrap().read_at_ms.is_none());
+    }
+    assert!(ledger.refusal(e.seat, e.key.task).unwrap().is_none());
+    for key in [lead, seat] {
+        assert!(ledger.refusal(key.member, None).unwrap().is_some());
+        let next = e.started(key);
+        e.rt.record_report(key, &next.id, Some((ProgramState::Working, None)));
+        let end = e.rt.record_report(key, &next.id, Some((ProgramState::Done, None))).unwrap();
+        e.rt.turn_ended_as_known(end, None, None, None);
+        assert!(ledger.refusal(key.member, None).unwrap().is_none());
+    }
+    assert_eq!(retry("three").unwrap(), BoardReply::QuotaRetries { requested: 0 });
+    assert_eq!(e.launches().len(), 3);
+}
+
+#[tokio::test]
+async fn m6309_retry_skips_stopped_transferred_closed_and_unproven_work() {
+    for case in ["stop", "transfer", "cancel", "done", "unproven", "cooldown"] {
+        let e = Ends::new(MemberRole::Worker);
+        let ledger = e.rt.board.ledger();
+        let task = e.key.task.unwrap();
+        let pane = e.pane(e.key);
+        if case == "unproven" {
+            inject_unconfirmed(&e.rt, &pane.id, pane.run_gen);
+        }
+        fail(&e, &pane, spent());
+        pane.assert_ended();
+        match case {
+            "stop" => ledger.member_set_stopped(e.seat, true).unwrap(),
+            "transfer" => ledger.task_set_assignee(task, Some(target(&e).id), NOW).unwrap(),
+            "cancel" => ledger.task_set_state(task, cf_proto::TaskState::Cancelled, NOW).unwrap(),
+            "done" => ledger.task_set_state(task, cf_proto::TaskState::Done, NOW).unwrap(),
+            "cooldown" => ledger.member_cooldown_set(e.seat, NOW + 100_000, "repeated harness errors").unwrap(),
+            "unproven" => assert!(ledger.stop_unproven(e.seat, Some(task)).unwrap()),
+            _ => unreachable!(),
+        }
+        let before = ledger.refusal(e.seat, Some(task)).unwrap();
+        assert_eq!(e.call(BoardCall::ProjectRetryQuota).unwrap(), BoardReply::QuotaRetries { requested: 0 }, "{case}");
+        assert_eq!(ledger.refusal(e.seat, Some(task)).unwrap(), before);
+        assert!(e.launches().is_empty(), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn m6309_one_wake_for_a_lead_with_an_interrupted_feature_and_empty_inbox() {
+    let e = Ends::new(MemberRole::Lead);
+    let task = routed_task_on(&e.rt, &e.project, &e.member()).task;
+    let ledger = e.rt.board.ledger();
+    let first = e.pane(e.key);
+    fail(&e, &first, spent());
+    assert!(ledger.unread_for_member(e.seat).unwrap().is_empty());
+    assert_eq!(e.call(BoardCall::ProjectRetryQuota).unwrap(), BoardReply::QuotaRetries { requested: 1 });
+    e.until(|e| e.slot(e.key, |s| s.live.as_ref().is_some_and(|l| l.pane_id != first.id))).await;
+    first.assert_ended();
+    let _turn = e.rt.turn.lock().unwrap();
+    let inbox = ledger.unread_for_member(e.seat).unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].task_id, task);
+    assert_eq!(inbox[0].kind, cf_proto::MessageKind::Nudge);
+    assert!(!e.rt.board.wake_retried_seat(&e.member()).unwrap());
+    assert_eq!(e.launches().len(), 1);
+}
+
+#[tokio::test]
+async fn m6309_lead_retry_does_not_follow_a_replacement_feature_during_stop() {
+    let e = Ends::new(MemberRole::Lead);
+    let task = routed_task_on(&e.rt, &e.project, &e.member()).task.unwrap();
+    let first = e.pane(e.key);
+    fail(&e, &first, spent());
+    let member = e.member();
+    let run = e.rt.take_seat_retry(&member, Some(e.key)).unwrap().unwrap();
+    let ledger = e.rt.board.ledger();
+    ledger.task_set_state(task, cf_proto::TaskState::Cancelled, NOW).unwrap();
+    let replacement = routed_task_on(&e.rt, &e.project, &member);
+    e.rt.retry_taken_seat(&member, e.key, &run, Some(task));
+    first.assert_ended();
+    assert!(e.launches().is_empty());
+    assert!(ledger.unread_for_member(e.seat).unwrap().is_empty());
+    assert_ne!(replacement.task, Some(task));
 }

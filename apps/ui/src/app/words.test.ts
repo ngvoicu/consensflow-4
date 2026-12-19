@@ -411,7 +411,7 @@ describe("the window's words", () => {
     expect(plain(swapped.line)).toBe("Usage limit reached · refused 14:02 · provider gave no reset time");
     // A later refusal of the swapped seat is a hold of its own: that one can be tried again.
     expect(said({ ...seat, coverage: { state: "held", why: { reason: "alreadySwapped" } } }, "lead1")).toMatchObject({
-      retry: "Try @lead1 again now", onHold: true, coverage: "Its work on hold · already swapped",
+      retry: "Try @lead1 again now", onHold: true, coverage: "Blocked · both routes tried",
     });
     // What the other facts offer is as it was: a blocked seat, and the board's own pause.
     expect(said({ ...seat, coverage: { state: "blocked", to: "lead1-b" } }, "lead1")?.retry).toBe("Try @lead1 again now");

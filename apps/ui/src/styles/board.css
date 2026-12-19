@@ -116,8 +116,9 @@
   .board-rail-report { min-width: 0; }
 }
 
-/* The same list of limits appears above the role bands and in Project settings: a row for
-   each member with one of its own. Neutral; amber only where a task or a seat is on hold. */
+.quota-retry { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 10px; }
+.quota-retry [role="alert"] { color: var(--amber); overflow-wrap: anywhere; }
+/* The Board and Project Settings share one list of limits. */
 .board-cooldowns {
   container-type: inline-size;
   margin: 0;

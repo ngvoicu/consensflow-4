@@ -231,6 +231,7 @@ fn coverage_words(coverage: &Coverage, task: Option<&str>, reader: Reader) -> St
         Coverage::Blocked { to } => {
             format!("Move of {what} to {} blocked: its terminal did not confirm its stop", at_member(to))
         }
+        Coverage::Held { why: HeldWhy::AlreadySwapped } if task.is_none() => "Blocked · both routes tried".to_owned(),
         Coverage::Held { why } => format!("{what} on hold · {}", held_why_words(why)),
         Coverage::Swapped { runs_on } => {
             format!("Seat now runs its backup's model; the refused runs are on {}", at_member(runs_on))
@@ -1760,6 +1761,7 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             }
             out
         }
+        BoardReply::QuotaRetries { requested } => format!("Quota retries requested: {requested}"),
         BoardReply::ProjectResumed { project, started, not_started } => {
             let mut out = match started.as_slice() {
                 [] => format!("{} is resumed. No team member had anything to be started for.\n", project.name),

@@ -69,6 +69,7 @@ const DURABLE_BOARD_MUTATIONS = new Set([
   "projectStart",
   "projectClose",
   "projectResume",
+  "projectRetryQuota",
   "projectArchive",
   "projectRestore",
   "projectRename",
@@ -293,6 +294,12 @@ function needsOf(call: BoardCall): Need[] {
       return [REVISED_DRAFTS];
     case "messageApprove":
       return call.reviewed === undefined ? [] : [REVISED_DRAFTS];
+    case "projectRetryQuota":
+      return [{
+        capability: "project-retry-quota",
+        refused: "Update this host to retry all quota holds together.",
+        refusedAgain: "This host cannot confirm whether the retries were requested.",
+      }];
     case "projectArchive":
       return [archivingProjects("archived")];
     case "projectRestore":

@@ -698,7 +698,7 @@ describe("Project settings: Leadership & team slots", () => {
     expect(retries(page)).toEqual([]);
     // A later refusal of the swapped seat is a hold of its own: that one is tried again.
     await act(async () => root?.render(settings(team({ limit: seatLimit({ state: "held", why: { reason: "alreadySwapped" } }) }))));
-    expect(limits(slot(page, "lead1"))).toEqual([["hold", "Usage limit reached · refused 14:02 · provider gave no reset time Its work on hold · already swapped"]]);
+    expect(limits(slot(page, "lead1"))).toEqual([["hold", "Usage limit reached · refused 14:02 · provider gave no reset time Blocked · both routes tried"]]);
     expect(retries(page)).toEqual(["Try @lead1 again now"]);
     expect(calls.some((call) => call.call === "memberStart")).toBe(false);
   });

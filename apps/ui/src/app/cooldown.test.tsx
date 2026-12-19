@@ -125,6 +125,7 @@ const bridge: Bridge = {
       return { kind: "ok" };
     }
     calls.push(request.call);
+    if (request.call.call === "projectRetryQuota") return { kind: "board", reply: { reply: "quotaRetries", requested: 2 } };
     if (request.call.call === "logPage") return { kind: "board", reply: { reply: "logPage", messages: [], has_more: false } };
     return { kind: "board", reply: { reply: "memberStarted", member: member("w1"), failed: null } };
   },
@@ -328,6 +329,28 @@ describe("a member's limit on the board", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("requests one project retry for simultaneous holds, keeping individual controls", async () => {
+    const onSaid = vi.fn();
+    const handlers = { ...actions(), canRetryQuota: true, onSaid };
+    const credit = heldLimit({ kind: "credit", heading: "Out of credit" });
+    delete credit.task;
+    const members = [member("chief", { role: "chief", tier: null, limit: credit }), held(), rateLimited()];
+    const page = drawn(board(members, false, [heldTask()]), handlers);
+    const button = () => page.querySelector<HTMLButtonElement>(".quota-retry button");
+    expect(button()?.textContent).toBe("Try all quota holds again");
+    expect(tryAgain(page, "w3")).toBeDefined();
+    await act(async () => button()?.click());
+    expect(calls).toEqual([{ call: "projectRetryQuota" }]);
+    expect(onSaid).toHaveBeenCalledWith("2 retries requested.");
+    expect(changed).toBe(1);
+    for (const shown of [board(members, true), board([held("w3", { stopped: true }), rateLimited(), fable()])]) {
+      act(() => root?.render(<BoardPage bridge={bridge} board={shown} actions={handlers} />));
+      expect(button()).toBeNull();
+    }
+    act(() => root?.render(<BoardPage bridge={bridge} board={board(members)} actions={actions()} />));
+    expect(button()).toBeNull();
+  });
+
   it("shows a Lead's swapped seat as a fact and offers no Try again for it, running or not; a later hold already swapped keeps its retry", () => {
     const swapped = heldLimit({ coverage: { state: "swapped", runsOn: "lead1-b" }, next: { kind: "notRunning" } });
     delete swapped.task;
@@ -353,7 +376,7 @@ describe("a member's limit on the board", () => {
     expect(tools(page)).toEqual(["Start"]);
     // A later refusal of the swapped seat is a hold of its own: that one is tried again.
     act(() => root?.render(<BoardPage bridge={bridge} board={shown({ off: "ended", limit: again }, 3)} actions={actions()} />));
-    expect(limitIn(row(page, "lead1"))).toEqual({ ...fact, tone: "hold", coverage: "Its work on hold · already swapped" });
+    expect(limitIn(row(page, "lead1"))).toEqual({ ...fact, tone: "hold", coverage: "Blocked · both routes tried" });
     expect(tools(page)).toEqual(["Try @lead1 again now"]);
     // In a paused project neither is offered.
     act(() => root?.render(<BoardPage bridge={bridge} board={{ ...shown({ off: "ended", limit: again }, 4), project: { ...board([]).project, paused: true } }} actions={actions()} />));
@@ -376,7 +399,7 @@ describe("a member's limit on the board", () => {
     act(() => root?.unmount());
     document.body.replaceChildren();
     const held = card(member("lead1", { role: "lead", tier: null, off: "ended", limit: again }));
-    expect(limitIn(held)).toMatchObject({ tone: "hold", coverage: "Its work on hold · already swapped" });
+    expect(limitIn(held)).toMatchObject({ tone: "hold", coverage: "Blocked · both routes tried" });
     expect(retry(held)).toEqual(["Try @lead1 again now"]);
   });
 

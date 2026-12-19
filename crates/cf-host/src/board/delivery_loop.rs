@@ -567,7 +567,12 @@ impl BoardRuntime {
             .filter(|slot| slot.live.is_none())
             .map(|slot| slot.start_error.clone().unwrap_or_else(|| "terminal failed to start".to_owned()));
         if failed.is_none() {
-            warn_err("started_again", self.board.started_again(member.id, key.task));
+            let notified = if member.standing() {
+                self.board.wake_retried_seat(member)
+            } else {
+                self.board.started_again(member.id, key.task)
+            };
+            warn_err("started_again", notified);
         }
         failed
     }
@@ -589,26 +594,43 @@ impl BoardRuntime {
         if !self.fresh_for_seat(key) || self.start_blocked(key).is_some() {
             return true;
         }
-        match self.take_seat_retry(&member, Some(key)) {
-            Ok(Some(run)) => {
-                let me = Arc::clone(self);
-                self.rt.spawn_blocking(move || me.retry_taken_seat(&member, key, &run));
-                true
-            }
-            Ok(None) => false,
-            Err(_) => true,
-        }
+        self.schedule_seat_retry(&member, key).unwrap_or(true)
     }
 
-    /// Off the turn, holding nothing: the run a new message's retry took
+    /// A fresh message and the project action share the same one-shot
+    /// teardown. Pin the Lead's feature before the board turn is released.
+    pub(super) fn schedule_seat_retry(self: &Arc<Self>, member: &Member, key: PaneKey) -> Result<bool, BoardError> {
+        let feature =
+            if member.role == MemberRole::Lead { self.board.held_task(member)?.map(|task| task.id) } else { None };
+        let Some(run) = self.take_seat_retry(member, Some(key))? else { return Ok(false) };
+        let me = Arc::clone(self);
+        let member = member.clone();
+        self.rt.spawn_blocking(move || me.retry_taken_seat(&member, key, &run, feature));
+        Ok(true)
+    }
+
+    /// Off the turn, holding nothing: the run a retry took
     /// ([`Self::take_seat_retry`]) ended, that run alone, and the retry finished with the turn
     /// again ([`Self::finish_seat_retry`]).
-    pub(super) fn retry_taken_seat(self: &Arc<Self>, member: &Member, key: PaneKey, run: &cf_ledger::StopRun) {
+    pub(super) fn retry_taken_seat(
+        self: &Arc<Self>,
+        member: &Member,
+        key: PaneKey,
+        run: &cf_ledger::StopRun,
+        feature: Option<i64>,
+    ) {
         let gone = self.end_protected_run(run);
         let pre_conv = lifecycle::ConvCheck::from(gone.then(|| self.check_conversation_off_turn(key)).flatten());
         let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let failed = match self.finish_seat_retry(member, run, gone) {
             Err(why) => Some(why.to_string()),
+            Ok(())
+                if member.role == MemberRole::Lead
+                    && (!self.seat_work_current(member).unwrap_or(false)
+                        || !self.board.held_task(member).is_ok_and(|task| task.map(|t| t.id) == feature)) =>
+            {
+                Some("its feature changed during retry".into())
+            }
             Ok(()) => {
                 // Explicit quota retry on a fresh message after a confirmed stop (`SPEC.md`
                 // Decisions #2): clear any standing reminder row so the restarted Codex terminal
@@ -626,7 +648,7 @@ impl BoardRuntime {
         };
         if let Some(why) = failed {
             // The message keeps its receipt and its place; its terminal shows why.
-            tracing::warn!(member_id = key.member, task_id = key.task, %why, "retry on a new message");
+            tracing::warn!(member_id = key.member, task_id = key.task, %why, "terminal retry failed");
         }
         self.announce(key.member);
         self.wake.notify_one();

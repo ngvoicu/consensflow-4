@@ -372,6 +372,7 @@ mod qm04 {
         assert!(ledger.unread_for_member(chief.id).unwrap().is_empty());
         assert!(ledger.unread_for_person(e.project.id).unwrap().is_empty());
         let next = e.pane(e.key);
+        // A handover turn on the backup says nothing about the original route.
         e.rt.record_report(e.key, &next.id, Some((ProgramState::Working, None)));
         let end = e.rt.record_report(e.key, &next.id, Some((ProgramState::Done, None))).unwrap();
         e.rt.turn_ended_as_known(end, None, None, None);
@@ -384,16 +385,13 @@ mod qm04 {
         assert_eq!(ledger.member_cooldown_raw(e.seat).unwrap(), None);
         next.assert_runs();
         assert_eq!(ledger.unread_for_member(chief.id).unwrap().len(), 1);
-        let cause =
-            Cause::ProviderRefusal { kind: RefusalCause::Usage, detail: "quota reached", said: None, backup_why: None };
-        assert_eq!(
-            ledger.unread_for_member(chief.id).unwrap()[0].body,
-            text::coordinator_attention_body(MemberRole::Lead, "seat", &cause, false, text::Reader::Chief)
-        );
+        let note = &ledger.unread_for_member(chief.id).unwrap()[0].body;
+        assert!(note.contains("Blocked") && note.contains("one message") && !note.contains("quota"), "{note}");
         assert_eq!(e.member().model, b.model);
         manual(&e, true).unwrap();
         next.assert_ended();
         assert_eq!(e.member().model, None);
+        // An explicit owner override after both routes were tried is still available.
         assert!(ledger.refusal(e.seat, None).unwrap().is_none());
     }
 
@@ -494,7 +492,7 @@ mod qm04 {
         assert_eq!(e.start().unwrap(), None);
         next.assert_ended();
         assert_eq!(e.launches().len(), 2);
-        assert!(ledger.refusal(e.seat, None).unwrap().is_none());
+        assert_eq!(ledger.refusal(e.seat, None).unwrap().unwrap(), incident);
         assert_eq!(queued(&e), ids);
     }
 
@@ -4211,9 +4209,15 @@ mod qm06_live {
             assert_eq!((now.assignee, now.state), (task.assignee, task.state), "{case}");
             assert!(ledger.member_refusals(e.seat).unwrap().is_empty(), "{case}");
         }
-        // A seat's incident ends with the person's Start that started it, and with nothing else.
-        let kept = if by == By::Start && outcome == Outcome::Started { None } else { fact };
-        assert_eq!(ledger.refusal(e.seat, None).unwrap(), kept, "{case}");
+        // Launch alone does not confirm the provider has recovered.
+        assert_eq!(ledger.refusal(e.seat, None).unwrap(), fact, "{case}");
+        if fact.is_some() && outcome == Outcome::Started {
+            let next = e.started(e.key);
+            e.rt.record_report(e.key, &next.id, Some((ProgramState::Working, None)));
+            let end = e.rt.record_report(e.key, &next.id, Some((ProgramState::Done, None))).unwrap();
+            e.rt.turn_ended_as_known(end, None, None, None);
+            assert!(ledger.refusal(e.seat, None).unwrap().is_none(), "{case}");
+        }
     }
 
     /// `QM-06`, `QM-05` (T-987): a worker's retry on a new message has taken its terminal in
@@ -4240,7 +4244,7 @@ mod qm06_live {
         let proof = ledger.latest_stop(e.seat, e.key.task).unwrap().unwrap();
         assert!(proof.proven_at_ms.is_some() && proof.run == run && e.rt.panes.get(&pane.id).is_none());
         assert!(e.slot(e.key, |s| s.stop_guard.is_none() && s.live.is_none()));
-        e.rt.retry_taken_seat(&member, e.key, &run);
+        e.rt.retry_taken_seat(&member, e.key, &run, None);
         assert_eq!(e.slot(e.key, |s| s.start_error.clone()), None);
         let next = e.started(e.key);
         assert_ne!(next.run_gen, pane.run_gen);

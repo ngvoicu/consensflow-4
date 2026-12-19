@@ -250,6 +250,7 @@ export function coverageWords(coverage: Coverage, task: string | null, short = f
   const first = task ?? "Its work";
   switch (coverage.state) {
     case "held":
+      if (task === null && coverage.why.reason === "alreadySwapped") return "Blocked · both routes tried";
       return `${short ? "On hold" : `${first} on hold`} · ${heldWhyWords(coverage.why)}`;
     case "moving":
       return short ? `Moving to ${at(coverage.to)}` : `Moving ${what} to ${at(coverage.to)}`;

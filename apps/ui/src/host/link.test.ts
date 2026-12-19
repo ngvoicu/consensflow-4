@@ -572,6 +572,15 @@ describe("a board change cut off by a dropped connection", () => {
     link.dispose();
   });
 
+  it("keeps project retries off hosts without project-retry-quota", async () => {
+    const fake = machine(["mac-a"]);
+    const link = new ShellLink(fake.calls, 5);
+    await settle();
+    await expect(link.request(board({ call: "projectRetryQuota" }))).rejects.toThrow(/Update this host/);
+    expect(fake.sent).toEqual([]);
+    link.dispose();
+  });
+
   // A project archived or restored goes only to a host that advertises project-archive: an older
   // one does not know either call.
   it.each([{ call: "projectArchive" }, { call: "projectRestore" }] as const)("never sends $call to a host without project-archive", async (call) => {

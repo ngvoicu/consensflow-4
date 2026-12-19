@@ -15,6 +15,7 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
         call,
         BoardCall::ProjectRename { .. }
             | BoardCall::ProjectDescribe { .. }
+            | BoardCall::ProjectRetryQuota
             | BoardCall::ProjectArchive
             | BoardCall::ProjectRestore
             | BoardCall::SpecsSet { .. }
@@ -239,14 +240,15 @@ struct Changes {
     /// turn whose outgoing terminal is stopped and synced off-turn before committing (`SW-01`).
     person_switch: Option<Box<lifecycle::TakenPersonSwitch>>,
     /// A pending `!swap` person Switch committed by `MemberStart` when `slot.live.is_none()`,
-    /// with its `refused_seat` flag (`BLKR-2`).
-    start_person_switch: Option<(Box<lifecycle::TakenPersonSwitch>, bool)>,
+    /// completed off the board turn.
+    start_person_switch: Option<Box<lifecycle::TakenPersonSwitch>>,
     /// A worker's `use-backup` whose terminals it took are ended off the turn (`QM-05`).
     manual: Option<super::manual::ManualMoves>,
     /// Runs that waiting manual moves are bound to, which a Stop, a removal or a Close took
     /// under the turn: ended off it, each alone, and settled with the turn again (`QM-05`).
     bound: super::manual::BoundEnds,
     seat_retry: Option<(Member, cf_ledger::StopRun)>,
+    quota_retries: Vec<(Member, PaneKey)>,
     /// A `task assign` of a task held for a usage or credit limit, given on through the hold's
     /// own stop (`QM-05`): one that waits for that stop is finished with the turn again.
     held: Option<super::held_assignment::HeldAsk>,
@@ -497,6 +499,7 @@ impl BoardRuntime {
             | BoardCall::ProjectDescribe { .. }
             | BoardCall::ProjectRemove
             | BoardCall::ProjectResume
+            | BoardCall::ProjectRetryQuota
             | BoardCall::ProjectClose
             | BoardCall::ProjectArchive
             | BoardCall::ProjectRestore
@@ -1373,6 +1376,7 @@ impl BoardRuntime {
                     let starting = matches!(
                         other,
                         BoardCall::MemberStart { .. }
+                            | BoardCall::ProjectRetryQuota
                             | BoardCall::MemberSwitch { .. }
                             | BoardCall::MemberSwitchNow { .. }
                             | BoardCall::MemberToBackup { .. }
@@ -1528,7 +1532,7 @@ impl BoardRuntime {
                     start,
                 });
             }
-            if let Some((taken, refused_seat)) = changes.start_person_switch.take() {
+            if let Some(taken) = changes.start_person_switch.take() {
                 // `MemberStart` with a pending `!swap` Switch and `slot.live.is_none()` (`BLKR-2`):
                 // reap leftovers, sync transcript and specs off-turn, commit to the new harness,
                 // and start the new harness directly — never launching the old outgoing harness.
@@ -1557,9 +1561,6 @@ impl BoardRuntime {
                         }
                     }
                 };
-                if failed.is_none() && refused_seat && self.slots().get(&key).is_some_and(|slot| slot.live.is_some()) {
-                    self.seat_started_by_person(member_id)?;
-                }
                 let current = self
                     .board
                     .ledger()
@@ -1612,9 +1613,6 @@ impl BoardRuntime {
                         lifecycle::StartRequest::MemberStart,
                     )?,
                 };
-                if failed.is_none() {
-                    self.seat_started_by_person(member.id)?;
-                }
                 let current = self.board.ledger().member(member.id)?.ok_or_else(|| refused("seat removed"))?;
                 result = Ok(BoardReply::MemberStarted { member: self.member_view(&current, Viewer::Person)?, failed });
             }
@@ -1683,6 +1681,27 @@ impl BoardRuntime {
             if let Some(taken) = self.wake_held(wake) {
                 // Its run taken back, its hold not ended: ended off the turn, that run alone, and
                 // settled with the turn again. The reply stays the message's.
+                let gone = self.off_turn(&mut _turn, || self.end_held_taken(&taken));
+                self.held_taken_ended(&taken, gone);
+            }
+        }
+        // The receipt is saved. Take all selected terminals before releasing
+        // the turn, so another request cannot take the same run.
+        if !changes.quota_retries.is_empty() {
+            for (member, key) in changes.quota_retries {
+                let check = lifecycle::ConvCheck::from(pre_convs.get(&key).cloned());
+                if let Err(why) = self.retry_quota(&member, key, check) {
+                    tracing::warn!(member_id = key.member, task_id = key.task, %why, "quota retry failed");
+                    // Only a failed worker relaunch can have taken back its
+                    // new run. Standing stops belong to retry_taken_seat.
+                    if key.task.is_some() {
+                        changes.held_taken.extend(self.held_taken_back(key));
+                    }
+                }
+                self.announce(member.id);
+            }
+            self.wake.notify_one();
+            for taken in changes.held_taken {
                 let gone = self.off_turn(&mut _turn, || self.end_held_taken(&taken));
                 self.held_taken_ended(&taken, gone);
             }
@@ -2149,7 +2168,6 @@ impl BoardRuntime {
                             board.ledger().refusal_end(seat, None)?;
                             if let Some(slot) = self.slots().get_mut(&PaneKey::own(seat)) {
                                 slot.refused_through = None;
-                                slot.tried_swapped = false;
                             }
                         }
                     }
@@ -2632,6 +2650,12 @@ impl BoardRuntime {
                 let member = board.member_to_stop_or_start(caller, project, &name, "stop a team member")?;
                 Ok(BoardReply::MemberStopped { member: self.member_view(&member, Viewer::Person)?, all_ended })
             }
+            BoardCall::ProjectRetryQuota => {
+                Board::may_resume_or_close(caller, "retry quota holds")?;
+                changes.quota_retries = self.project_quota_retries(project)?;
+                let requested = u32::try_from(changes.quota_retries.len()).unwrap_or(u32::MAX);
+                Ok(BoardReply::QuotaRetries { requested })
+            }
             BoardCall::ProjectResume => {
                 Board::may_resume_or_close(caller, "resume a project")?;
                 // Archived, it stays closed: only a Restore brings it back, to closed.
@@ -2822,7 +2846,7 @@ impl BoardRuntime {
                         let pre_conv = lifecycle::ConvCheck::from(pre_convs.get(&key).cloned());
                         match self.take_person_switch(&member, saved, false, pre_conv, false) {
                             Ok(lifecycle::TakePersonSwitch::Taken(taken)) => {
-                                changes.start_person_switch = Some((taken, refused_seat));
+                                changes.start_person_switch = Some(taken);
                             }
                             Ok(lifecycle::TakePersonSwitch::Contended) => {
                                 failures.push("the terminal is receiving input".to_owned());
@@ -2850,14 +2874,6 @@ impl BoardRuntime {
                     }
                 }
                 let failed = (!failures.is_empty()).then(|| failures.join("; "));
-                if failed.is_none()
-                    && refused_seat
-                    && changes.seat_retry.is_none()
-                    && changes.start_person_switch.is_none()
-                    && self.slots().get(&PaneKey::own(member.id)).is_some_and(|s| s.live.is_some())
-                {
-                    self.seat_started_by_person(member.id)?;
-                }
                 self.wake.notify_one();
                 Ok(BoardReply::MemberStarted { member: self.member_view(&member, Viewer::Person)?, failed })
             }

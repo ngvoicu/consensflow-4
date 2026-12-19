@@ -66,6 +66,103 @@ pub(super) struct HeldTaken {
 }
 
 impl BoardRuntime {
+    /// Only current usage or credit holds in this project. A member can
+    /// have several unrelated terminals, including healthy siblings. Never
+    /// use a blanket MemberStart here: it can undo Stop and start lined work.
+    pub(super) fn project_quota_retries(&self, project: &Project) -> Result<Vec<(Member, PaneKey)>, BoardError> {
+        if project.archived || self.is_paused(project.id) || self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(refused("Resume the project before retrying quota holds."));
+        }
+        let ledger = self.board.ledger();
+        let mut retries = Vec::new();
+        for member in ledger.members(project.id)? {
+            if member.left
+                || member.stopped
+                || ledger.switch_of(member.id)?.is_some()
+                || self.board.active_cooldown(member.id)?.is_some()
+            {
+                continue;
+            }
+            for fact in ledger.member_refusals(member.id)? {
+                let RefusalCoverage::Held(why) = fact.coverage else { continue };
+                let key = PaneKey { member: member.id, task: fact.task_id };
+                if why == HeldWhy::MoveNotCommitted
+                    || self.start_blocked(key).is_some()
+                    || ledger.stop_unproven(key.member, key.task)?
+                    || self.slots().get(&key).is_some_and(|s| {
+                        s.ends_unconfirmed
+                            || s.link_incident.is_some()
+                            || s.link_restart.is_some()
+                            || s.exchange.is_some()
+                            || s.person_switch.is_some()
+                            || s.launching_dir.is_some()
+                            || s.moving
+                            || s.move_to_backup_at_rest.is_some()
+                            || s.change_at_rest
+                            || s.start_as_new
+                            || s.rate_limited
+                    })
+                {
+                    continue;
+                }
+                if let Some(task) = key.task {
+                    if !ledger.project_task_blocked_by_paused_spec(project.id, task)?.is_empty()
+                        || self.held_restart(key, Relaunch::Start).is_none()
+                    {
+                        continue;
+                    }
+                } else if !member.standing()
+                    || !self.seat_work_current(&member)?
+                    || self.slots().get(&key).is_none_or(|s| {
+                        s.refused_through.is_none()
+                            || s.live.as_ref().is_some_and(|live| {
+                                live.telling.in_turn()
+                                    || live.command_running()
+                                    || live.refusal_check
+                                    || live.error_check
+                                    || live.early_read.is_some()
+                            })
+                    })
+                {
+                    continue;
+                }
+                retries.push((member.clone(), key));
+            }
+        }
+        Ok(retries)
+    }
+
+    /// A Lead can lose its feature while a stop is being confirmed. Inbox
+    /// work may also exist independently of any assigned feature.
+    pub(super) fn seat_work_current(&self, member: &Member) -> Result<bool, BoardError> {
+        if member.role != MemberRole::Lead {
+            return Ok(true);
+        }
+        let ledger = self.board.ledger();
+        let Some(task) = ledger.open_task_of(member.id)? else {
+            return Ok(self.board.next_unread(member.id, None)?.is_some());
+        };
+        Ok(matches!(task.state, TaskState::Queued | TaskState::Working | TaskState::Waiting)
+            && ledger.project_task_blocked_by_paused_spec(member.project_id, task.id)?.is_empty())
+    }
+
+    /// The same protected stop, relaunch and inbox paths used by Try again.
+    /// No process starts until the project request and its receipt commit.
+    pub(super) fn retry_quota(
+        self: &Arc<Self>,
+        member: &Member,
+        key: PaneKey,
+        check: ConvCheck,
+    ) -> Result<(), BoardError> {
+        if key.task.is_none() && self.schedule_seat_retry(member, key)? {
+            return Ok(());
+        }
+        if let Some(why) = self.start_by_the_person(member, key, check, lifecycle::StartRequest::MemberStart)? {
+            return Err(refused(why));
+        }
+        Ok(())
+    }
+
     /// The store's evidence that `key`'s task may start again on its member for `by`: the task
     /// given out to that member, its own fact on it, and its run's end proven with no run of that
     /// terminal's unproven. Never an absent, an unconfirmed or a mismatched proof, and never a

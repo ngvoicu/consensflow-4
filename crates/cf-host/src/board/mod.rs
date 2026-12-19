@@ -1286,8 +1286,6 @@ struct TerminalSlot {
     /// Highest unread ID at refusal (or reopen). Only a newer arrival
     /// retries this seat. The durable fact outlives that retry.
     refused_through: Option<i64>,
-    /// A successful turn after the person's retry can end AlreadySwapped.
-    tried_swapped: bool,
     /// Why a manual worker backup move (`MemberToBackup { now: false }`) waits for this
     /// terminal's turn to end: what holds its other work back meanwhile. The ledger's request
     /// (`pending_handoffs.after_turn`) alone decides the move (`QM-05`).

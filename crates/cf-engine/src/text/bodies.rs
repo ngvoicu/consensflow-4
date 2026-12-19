@@ -237,6 +237,27 @@ pub fn lead_silent_escalation_body(lead: &str, features: &[String]) -> String {
     )
 }
 
+/// Shared opening of the board's own quota notices, for in-place updates.
+const LEAD_HOLD: &str = "Lead on hold: ";
+
+/// Only used for board-authored notes scoped to this seat and interruption.
+/// Keep the previous release's wording updatable across an upgrade.
+pub(crate) fn is_lead_hold_note(body: &str) -> bool {
+    body.starts_with(LEAD_HOLD)
+        || (body.starts_with("Coordinator needs attention: @")
+            && body.contains("cannot continue now. It may be available again at any time:"))
+        || (body.starts_with("Coordinator needs attention: Lead ") && body.contains(" cannot continue ("))
+}
+
+pub(crate) fn lead_blocked_action(name: &str, owner: bool) -> String {
+    let next = if owner {
+        "Use Try again after recovery or change the harness or model."
+    } else {
+        "Send one message after recovery to retry the current route, or ask the user to change the harness or model."
+    };
+    format!("Blocked: @{name} could not continue on either route. {next}")
+}
+
 /// Durable attention alert when a standing seat is blocked and cannot go on by itself: an auth
 /// prompt, a provider's quota, credit or rate refusal, or a hold no backup took (`ARCH-21`).
 ///
@@ -252,9 +273,18 @@ pub fn coordinator_attention_body(
 ) -> String {
     use crate::board::Cause;
     let who = role_subject(role, name);
+    let prefix = if role == MemberRole::Lead
+        && matches!(
+            cause,
+            Cause::ProviderRefusal { kind: crate::board::RefusalCause::Usage | crate::board::RefusalCause::Credit, .. }
+        ) {
+        LEAD_HOLD
+    } else {
+        "Coordinator needs attention: "
+    };
     if reader.reads_diagnostics() {
         let (detail, said) = cause_diagnostic(cause);
-        let head = format!("Coordinator needs attention: {who} cannot continue ({detail}).");
+        let head = format!("{prefix}{who} cannot continue ({detail}).");
         let tail = format!(
             "Inspect its terminal with: cf4 screen {name}, or switch its harness/model with: \
              cf4 team switch {name} --harness <harness> --model <model>."
@@ -284,7 +314,7 @@ pub fn coordinator_attention_body(
                 "Otherwise tell the user what you need.".to_owned()
             };
             format!(
-                "Coordinator needs attention: @{name} cannot continue now. It may be available again at any time: \
+                "{prefix}@{name} cannot continue now. It may be available again at any time: \
                  a new message to @{name} tries it again once. {middle} Keep assigning work by role and tier as usual."
             )
         }

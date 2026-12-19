@@ -473,6 +473,11 @@ impl BoardRuntime {
             });
         }
         let key = PaneKey::own(member.id);
+        if matches!(caller, Caller::Member(_)) && !self.automatic_swap_allowed(member.id) {
+            return Err(refused(format!(
+                "@{name} already tried its backup. Send one message to retry the current route or ask the user to change it."
+            )));
+        }
         if let Some(why) = self.start_blocked(key) {
             return Err(refused(format!("{}: {why}", member.name)));
         }
@@ -705,6 +710,10 @@ impl BoardRuntime {
                 }
                 if previous.coverage == RefusalCoverage::Swapped {
                     fact.to_member_id = previous.to_member_id;
+                    fact.told = previous.told;
+                    if previous.told {
+                        self.board.update_lead_blocked(id, previous.at_ms)?;
+                    }
                 }
                 ledger.refusal_end(id, None)?;
             }
@@ -715,7 +724,6 @@ impl BoardRuntime {
             }
             Ok(())
         })?;
-        self.slots().entry(PaneKey::own(id)).or_default().tried_swapped = false;
         self.mark_standing_refusal(id)
     }
 

@@ -383,7 +383,13 @@ impl Board {
                         }
                         self.ledger.member_cooldown_clear(backup.id)?;
                         fact.coverage = RefusalCoverage::Swapped;
-                        fact.told = false;
+                        // A blocked stop can already have told the person alone.
+                        // Preserve the coordinator's notice only if one was sent.
+                        fact.told = fact.told
+                            && self
+                                .lead_hold_notes(&member, fact.at_ms)?
+                                .iter()
+                                .any(|note| matches!(note.to, Party::Member(_)));
                         self.ledger.refusal_record(&fact)?;
                     }
                     SwitchCause::Failed { cause, cooldown_until_ms } => {
@@ -391,6 +397,15 @@ impl Board {
                     }
                     SwitchCause::ToBackup { .. } | SwitchCause::Person => {
                         self.ledger.member_cooldown_clear(backup.id)?;
+                        // A manual exchange while held is the same attempt at recovery
+                        // as automatic failover. Record it only once the rows exchange.
+                        if let Some(mut fact) = refusal.filter(
+                            |f| matches!(f.coverage, RefusalCoverage::Held(why) if why != HeldWhy::AlreadySwapped),
+                        ) {
+                            fact.coverage = RefusalCoverage::Swapped;
+                            fact.to_member_id = Some(backup.id);
+                            self.ledger.refusal_record(&fact)?;
+                        }
                     }
                 }
             } else {
@@ -2184,6 +2199,45 @@ impl Board {
         Ok(task.state == TaskState::Working && !(task.nudged && task.told) && self.unread_in(&member)?.is_empty())
     }
 
+    /// A standing seat may have read the last instruction before it was
+    /// interrupted. Wake it once, without replaying that instruction or
+    /// adding a second reminder alongside any unread work.
+    pub fn wake_retried_seat(&self, member: &Member) -> Result<bool, BoardError> {
+        self.ledger.atomic(|| {
+            if !member.standing()
+                || !matches!(self.ledger.refusal(member.id, None)?.map(|f| f.coverage), Some(RefusalCoverage::Held(_)))
+                || !self.unread_in(member)?.is_empty()
+            {
+                return Ok(false);
+            }
+            let task = self.held_task(member)?;
+            let (task_id, body) = match task {
+                Some(task) if task.state == TaskState::Working && !self.held_by_paused_spec(&task)? => {
+                    (Some(task.id), text::started_again_body(&task_label(task.id)))
+                }
+                None if member.role == MemberRole::Chief => (
+                    None,
+                    "Your terminal restarted. Check the board and resume any interrupted work still open.".to_owned(),
+                ),
+                _ => return Ok(false),
+            };
+            self.send(
+                &NewMessage {
+                    project_id: member.project_id,
+                    to: Party::Member(member.id),
+                    from: Party::Board,
+                    task_id,
+                    kind: MessageKind::Nudge,
+                    body: &body,
+                    reply_to: None,
+                    subject_member_id: Some(member.id),
+                },
+                self.now(),
+            )?;
+            Ok(true)
+        })
+    }
+
     /// The person is starting a worker's terminal: the one of `task` (none: its oldest). That
     /// begins a new round for that task; a terminal the host starts by itself does not come
     /// this way. While the task is under way and nothing waits to be read there, the worker is
@@ -2288,16 +2342,27 @@ impl Board {
             } else {
                 Party::Person
             };
+            let hold = self.ledger.refusal(member.id, None)?.and_then(|f| match f.coverage {
+                RefusalCoverage::Held(why) => Some(why),
+                _ => None,
+            });
             let has_backup = member.role == MemberRole::Lead
-                && !self
-                    .ledger
-                    .refusal(member.id, None)?
-                    .is_some_and(|f| matches!(f.coverage, RefusalCoverage::Held(_)))
+                && hold.is_none()
                 && self.ledger.backup_of(member.id)?.is_some_and(|b| !b.left && !b.stopped);
             let owner_reader = if to == Party::Person { text::Reader::Person } else { text::Reader::Chief };
             let make_body = |r: text::Reader<'_>| match &attention {
                 Attention::Blocked(cause) => {
-                    text::coordinator_attention_body(member.role, &member.name, cause, has_backup, r)
+                    let body = text::coordinator_attention_body(member.role, &member.name, cause, has_backup, r);
+                    if hold == Some(HeldWhy::AlreadySwapped) {
+                        let action = text::lead_blocked_action(&member.name, r == text::Reader::Person);
+                        if r == text::Reader::Person {
+                            format!("{body}\n{action}")
+                        } else {
+                            action
+                        }
+                    } else {
+                        body
+                    }
                 }
                 Attention::TurnFailed(cause) => {
                     text::coordinator_turn_failed_body(member.role, &member.name, cause, has_backup, r)
@@ -2337,6 +2402,31 @@ impl Board {
             }
             Ok(Some(sent.id))
         })
+    }
+
+    fn lead_hold_notes(&self, member: &Member, since: u64) -> Result<Vec<Message>, BoardError> {
+        Ok(self
+            .ledger
+            .seat_notes_since(member.id, since)?
+            .into_iter()
+            .filter(|note| note.project_id == member.project_id && text::is_lead_hold_note(&note.body))
+            .collect())
+    }
+
+    /// The first hold already sent both notes. Update them even if read or
+    /// the host restarted. Only board notes addressed to the original audience
+    /// are eligible. No provider text is copied into the Chief's note.
+    pub fn update_lead_blocked(&self, id: i64, since: u64) -> Result<(), BoardError> {
+        let Some(member) = self.ledger.member(id)? else { return Ok(()) };
+        let chief = Party::Member(self.chief_of(member.project_id)?.id);
+        let notes = self.lead_hold_notes(&member, since)?;
+        for to in [chief, Party::Person] {
+            let Some(note) = notes.iter().find(|note| note.to == to) else { continue };
+            let action = text::lead_blocked_action(&member.name, to == Party::Person);
+            let body = if to == Party::Person { format!("{}\n{action}", note.body) } else { action };
+            self.ledger.message_set_body(note.id, &body)?;
+        }
+        Ok(())
     }
 
     /// Adds to the attention note `message_id` about `member_id` that it later completed a turn
