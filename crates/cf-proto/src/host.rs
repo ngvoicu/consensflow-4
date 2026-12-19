@@ -468,12 +468,18 @@ pub enum HostRequest {
     /// Reads the host-shared authenticated CF4 browser handover session state (`BCU-08`).
     /// Person-only, additive on Protocol 24 (`"browser-use"`).
     BrowserAuthStatus,
-    /// Opens the host-shared CF4-managed persistent browser for manual owner sign-in (`BCU-08`).
+    /// Opens the host-shared CF4-managed persistent browser for manual owner sign-in (`BCU-08`,
+    /// `m-6131`). When `focus_if_open` is `true` (`Show browser`), brings an already-open manual
+    /// sign-in browser for the same sign-in to the front without restarting or discarding
+    /// in-progress input, and refuses to interrupt an active sign-in for a different origin.
     /// Person-only, additive on Protocol 24 (`"browser-use"`).
     BrowserAuthOpen {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         url: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        focus_if_open: bool,
     },
     /// Confirms owner sign-in completion and resumes agent access to the host-shared session (`BCU-08`).
     /// Person-only, additive on Protocol 24 (`"browser-use"`).
@@ -935,7 +941,8 @@ mod tests {
             HostRequest::HostCapabilitiesVerify,
             HostRequest::HostBrowserProvision,
             HostRequest::BrowserAuthStatus,
-            HostRequest::BrowserAuthOpen { url: Some("https://example.test".into()) },
+            HostRequest::BrowserAuthOpen { url: Some("https://example.test".into()), focus_if_open: false },
+            HostRequest::BrowserAuthOpen { url: Some("https://example.test".into()), focus_if_open: true },
             HostRequest::BrowserAuthResume,
             HostRequest::BrowserAuthStop,
             HostRequest::BrowserAuthClear,
@@ -1026,6 +1033,7 @@ mod tests {
                     viewer_token_active: false,
                     updated_at_ms: 42,
                     pending_login_requests: Vec::new(),
+                    active_login_origin: None,
                 },
             },
             HostResponse::BrowserViewer {
@@ -1088,10 +1096,23 @@ mod tests {
                 viewer_token_active: false,
                 updated_at_ms: 99,
                 pending_login_requests: Vec::new(),
+                active_login_origin: None,
             },
         };
         let auth_ev_val = serde_json::to_value(&auth_ev).unwrap();
         assert_eq!(auth_ev_val["event"], "browserAuthChanged");
         assert_eq!(serde_json::from_value::<HostEvent>(auth_ev_val).unwrap(), auth_ev);
+
+        // `BrowserAuthOpen.focus_if_open` is additive and omitted when false for wire compatibility.
+        let open_default =
+            HostRequest::BrowserAuthOpen { url: Some("https://example.test/login".into()), focus_if_open: false };
+        let open_default_val = serde_json::to_value(&open_default).unwrap();
+        assert!(open_default_val.get("focus_if_open").is_none());
+        assert_eq!(serde_json::from_value::<HostRequest>(open_default_val).unwrap(), open_default);
+        let open_focus =
+            HostRequest::BrowserAuthOpen { url: Some("https://example.test/login".into()), focus_if_open: true };
+        let open_focus_val = serde_json::to_value(&open_focus).unwrap();
+        assert_eq!(open_focus_val["focus_if_open"], true);
+        assert_eq!(serde_json::from_value::<HostRequest>(open_focus_val).unwrap(), open_focus);
     }
 }

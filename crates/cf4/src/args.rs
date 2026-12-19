@@ -91,10 +91,10 @@ For an agent on the team
   cf4 browser diagnose <lighthouse|trace-metrics> [--url <url>] [--target isolated|authenticated]
                                       control the host-managed ConsensFlow browser or run allowlisted
                                       diagnostics (when Browser Use is set to ConsensFlow; not Counsel;
-                                      default target is isolated). request-login asks the host's owner
-                                      to sign in on the authenticated browser and returns at once; a
-                                      board note follows when sign-in completes, is dismissed, or
-                                      expires (not on blind tasks)
+                                      default target is isolated). request-login opens the CF4 browser
+                                      for the host's owner to sign in and returns at once; a board note
+                                      follows when sign-in completes, is dismissed, or expires (then
+                                      verify access with open and inspect; not on blind tasks)
   cf4 desktop list-apps
   cf4 desktop list-windows [--app <name>]
   cf4 desktop inspect-window|inspect <window-handle> [--max-depth <n>] [--max-nodes <n>]

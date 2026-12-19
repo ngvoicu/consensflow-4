@@ -2161,7 +2161,8 @@ mod tests {
             <open|inspect|click|fill|fill-fields|press|wait|select-tab|close-tab|close-session|request-login|diagnose> ...";
         const BROWSER_WHAT: &str = "Control the host's CF4-managed browser (isolated by default, or authenticated \
             when opened by the user) and run allowlisted diagnostics; when a site needs the user's sign-in, request \
-            login (it returns at once; a board note follows).";
+            login (opens the CF4 browser for the user and returns at once; after the board note arrives, verify \
+            access with open and inspect before reporting success).";
 
         let held = &[MemberRole::Chief, MemberRole::Lead, MemberRole::Worker, MemberRole::Architect];
         let roles = [

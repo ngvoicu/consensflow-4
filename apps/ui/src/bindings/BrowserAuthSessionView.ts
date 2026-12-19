@@ -8,6 +8,7 @@ import type { PersistentBrowserKind } from "./PersistentBrowserKind";
  *
  * `same_user_notice` carries a plain-language boundary notice stating logins are shared across
  * projects on this host and that other same-user processes could observe the profile or display
- * (`m-4556`, `m-5229`).
+ * (`m-4556`, `m-5229`). `active_login_origin` names the canonical origin currently open for
+ * manual sign-in while `state == AwaitingLogin` (`m-6131`).
  */
-export type BrowserAuthSessionView = { state: BrowserAuthState, sameUserNotice?: string, persistentBrowserKind?: PersistentBrowserKind, persistentBrowserLabel?: string, persistentBrowserNotice?: string, interactiveViewerAvailable: boolean, viewerTokenActive: boolean, updatedAtMs: number, pendingLoginRequests?: Array<BrowserLoginRequestView>, };
+export type BrowserAuthSessionView = { state: BrowserAuthState, sameUserNotice?: string, persistentBrowserKind?: PersistentBrowserKind, persistentBrowserLabel?: string, persistentBrowserNotice?: string, interactiveViewerAvailable: boolean, viewerTokenActive: boolean, updatedAtMs: number, pendingLoginRequests?: Array<BrowserLoginRequestView>, activeLoginOrigin?: string, };

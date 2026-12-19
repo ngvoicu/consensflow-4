@@ -1627,6 +1627,7 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
                         | HostRequest::BrowserAuthResume
                         | HostRequest::BrowserAuthStop
                         | HostRequest::BrowserAuthClear
+                        | HostRequest::BrowserLoginDismiss { .. }
                         | HostRequest::BrowserViewerStart { .. }
                         | HostRequest::BrowserViewerInput { .. }
                         | HostRequest::BrowserViewerStop { .. }

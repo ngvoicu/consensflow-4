@@ -308,8 +308,6 @@
   font: 12px var(--mono);
 }
 .browser-auth-open > button { min-height: 33px; padding-inline: 14px; }
-/* What is said of the page an agent asked for, under the field it is opened from. */
-.browser-auth-open > .dialog-help { grid-column: 1 / -1; }
 .browser-auth-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 /* Clearing stands apart from stopping: not pressed for it by a slip. */
 .browser-auth-actions > .danger-button { margin-left: auto; }
@@ -379,6 +377,24 @@ dialog[open]:has(> .browser-viewer) { display: flex; flex-direction: column; }
 .browser-viewer-foot { flex: none; display: grid; gap: 3px; padding: 10px 18px 12px; }
 .browser-viewer-foot > p { margin: 0; font-size: 12px; line-height: 1.45; color: var(--muted); }
 .browser-viewer-foot kbd { padding: 0 5px; border: 1px solid var(--line); border-radius: 4px; font: 11px/1.5 var(--mono); color: var(--text); }
+
+/* Persistent host-level CF4 browser warning in `.shell-banners` (e.g. Dismiss succeeded while teardown remained pending). */
+.browser-auth-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin: 0;
+  padding: 7px 16px;
+  border-bottom: 1px solid color-mix(in srgb, var(--amber) 32%, var(--line-soft));
+  border-left: 4px solid var(--amber);
+  background: color-mix(in srgb, var(--amber) 7%, transparent);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.browser-auth-banner > span { flex: 1 1 320px; min-width: 0; }
+.browser-auth-banner > button { flex: none; padding: 3px 10px; }
 
 @media (max-width: 760px) {
   .capabilities { padding: 16px; }

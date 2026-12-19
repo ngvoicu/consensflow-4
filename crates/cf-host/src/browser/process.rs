@@ -201,6 +201,11 @@ pub struct TrackedChild {
     pub tree_root: Option<cf_process::tree::Root>,
     pub identity: Option<cf_process::identity::Identity>,
     pub browser_root: PathBuf,
+    /// Latched `true` once `child.try_wait()` observed exit status 0 so subsequent passive tree
+    /// checks (when helper descendants linger) remember the clean root exit without re-waiting.
+    pub root_exited_clean: bool,
+    /// Latched abnormal root exit detail once `child.try_wait()` observed non-zero / signal exit.
+    pub root_exit_abnormal: Option<String>,
 }
 
 /// Single centralized subprocess spawner for the `browser` module.
@@ -321,7 +326,15 @@ pub fn spawn_tracked(spec: TrackedSpawn) -> std::io::Result<TrackedChild> {
         return Err(std::io::Error::other("failed to resume Windows browser child after Job Object attachment"));
     }
 
-    Ok(TrackedChild { child, record, tree_root, identity, browser_root: spec.browser_root })
+    Ok(TrackedChild {
+        child,
+        record,
+        tree_root,
+        identity,
+        browser_root: spec.browser_root,
+        root_exited_clean: false,
+        root_exit_abnormal: None,
+    })
 }
 
 /// Appends one non-secret [`OwnedProcessRecord`] to `<browser_root>/owned-processes.json`.
@@ -504,32 +517,243 @@ pub(crate) fn stop_tracked_child_until(
 /// - If exited with status 0 -> verifies OS identity and owned descendant tree are gone, removes
 ///   the recovery manifest entry, and returns [`CleanExitStatus::CleanZero`].
 pub fn check_tracked_child_clean_exit(tracked: &mut TrackedChild, timeout_ms: u64) -> CleanExitStatus {
-    let wait_deadline = Instant::now() + Duration::from_millis(timeout_ms.min(2_000));
-    let status = loop {
-        match tracked.child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= wait_deadline {
-                    return CleanExitStatus::StillRunning;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(err) => {
-                return CleanExitStatus::Interrupted {
-                    detail: format!("failed to inspect manual browser exit status: {err}"),
-                };
-            }
-        }
-    };
+    check_tracked_child_clean_exit_with_cap(tracked, timeout_ms, 2_000)
+}
 
-    if !status.success() {
-        return CleanExitStatus::Interrupted { detail: format!("manual browser exited abnormally ({status})") };
+/// Non-destructively reports whether `tracked` (root OR helper descendants) is still running.
+pub fn is_tracked_child_running(tracked: &mut TrackedChild) -> bool {
+    if !tracked.root_exited_clean && tracked.root_exit_abnormal.is_none() {
+        match tracked.child.try_wait() {
+            Ok(None) => return true,
+            Ok(Some(st)) => {
+                if st.success() {
+                    tracked.root_exited_clean = true;
+                } else {
+                    tracked.root_exit_abnormal = Some(format!("manual browser exited abnormally ({st})"));
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    #[cfg(windows)]
+    {
+        tracked.tree_root.as_ref().and_then(cf_process::tree::active_job_processes).is_some_and(|count| count > 0)
+    }
+    #[cfg(unix)]
+    {
+        // Fail closed (`true`) when helpers are still live (`Some(false)`) OR the process tree
+        // cannot be inspected (`None`), so `Resume` never drops ownership or force-kills!
+        tracked.tree_root.as_ref().is_some_and(|root| cf_process::tree::is_empty(root) != Some(true))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+/// Requests a **graceful** close of an open manual sign-in browser (identity-verified `SIGTERM` on
+/// Unix, verified-PID `WM_CLOSE` on Windows — NEVER `SIGKILL` or `TerminateProcess`!) and waits
+/// boundedly (up to `timeout_ms.min(5_000)` ms) for positive clean exit (`CleanZero`) so Chromium
+/// flushes cookies/storage cleanly before handover (`m-6131`).
+///
+/// If the browser does not exit cleanly within the deadline, leaves it running untouched and
+/// returns [`CleanExitStatus::StillRunning`].
+pub fn graceful_close_tracked_child(tracked: &mut TrackedChild, timeout_ms: u64) -> CleanExitStatus {
+    match check_tracked_child_clean_exit_with_cap(tracked, 0, 0) {
+        CleanExitStatus::CleanZero => return CleanExitStatus::CleanZero,
+        CleanExitStatus::Interrupted { detail } => return CleanExitStatus::Interrupted { detail },
+        CleanExitStatus::StillRunning => {}
     }
 
-    // Root exited cleanly with status 0; confirm OS identity and any helper descendants are also gone.
-    // On Windows, `tracked.child.try_wait()` already reaped the clean exit and the Job Object poll
-    // below confirms 0 active processes (avoiding false negatives from a retained `Child` handle;
-    // `T-1660` #5).
+    #[cfg(unix)]
+    {
+        if let Some(id) = tracked.identity.as_ref() {
+            let _ = send_signal_to_same_process(id, false);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(id) = tracked.identity.as_ref() {
+            if let Some(live) = live_same_process(id.pid, Some(id.unique), Some(id.version)) {
+                let _ = windows_post_wm_close_for_pid(live.pid);
+            }
+        }
+    }
+
+    check_tracked_child_clean_exit_with_cap(tracked, timeout_ms, 5_000)
+}
+
+/// Best-effort brings the window of an already-running manual sign-in browser to the foreground
+/// without restarting, reloading, or interrupting the owner's in-progress sign-in (`m-6131`).
+/// Zero Accessibility/Automation TCC prompts on macOS (uses AppKit `NSRunningApplication`).
+pub fn focus_tracked_child_window(tracked: &mut TrackedChild) -> bool {
+    if !is_tracked_child_running(tracked) {
+        return false;
+    }
+    let Some(id) = tracked.identity.as_ref() else {
+        return false;
+    };
+    let Some(live) = live_same_process(id.pid, Some(id.unique), Some(id.version)) else {
+        return false;
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        macos_activate_pid(live.pid)
+    }
+    #[cfg(windows)]
+    {
+        windows_focus_pid(live.pid)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = live;
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_activate_pid(pid: u32) -> bool {
+    use std::ffi::{c_char, c_void};
+
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {}
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *const c_void;
+        fn sel_registerName(name: *const c_char) -> *const c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return false;
+    };
+    if pid_i32 <= 1 {
+        return false;
+    }
+    // SAFETY: `objc_msgSend` is transmuted to exact non-variadic ObjC method signatures (required
+    // on arm64/x86_64) inside an autorelease pool; `NSRunningApplication` is part of linked AppKit.
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let mut ok = false;
+        let cls = objc_getClass(c"NSRunningApplication".as_ptr());
+        if !cls.is_null() {
+            let sel_for_pid = sel_registerName(c"runningApplicationWithProcessIdentifier:".as_ptr());
+            let running_app_for_pid: unsafe extern "C" fn(*const c_void, *const c_void, i32) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let app = running_app_for_pid(cls, sel_for_pid, pid_i32);
+            if !app.is_null() {
+                let sel_activate = sel_registerName(c"activateWithOptions:".as_ptr());
+                let activate: unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> u8 =
+                    std::mem::transmute(objc_msgSend as *const ());
+                // `NSApplicationActivateIgnoringOtherApps` = 1 << 1
+                ok = activate(app, sel_activate, 1usize << 1) != 0;
+            }
+        }
+        objc_autoreleasePoolPop(pool);
+        ok
+    }
+}
+
+#[cfg(windows)]
+fn windows_post_wm_close_for_pid(pid: u32) -> bool {
+    windows_walk_top_level_windows(pid, false)
+}
+
+#[cfg(windows)]
+fn windows_focus_pid(pid: u32) -> bool {
+    windows_walk_top_level_windows(pid, true)
+}
+
+#[cfg(windows)]
+fn windows_walk_top_level_windows(pid: u32, focus_instead_of_close: bool) -> bool {
+    type Hwnd = *mut std::ffi::c_void;
+    type Lparam = isize;
+    type Wparam = usize;
+    type Bool = i32;
+
+    const WM_CLOSE: u32 = 0x0010;
+    const SW_RESTORE: i32 = 9;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(cb: unsafe extern "system" fn(Hwnd, Lparam) -> Bool, lparam: Lparam) -> Bool;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, process_id: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: Hwnd) -> Bool;
+        fn ShowWindow(hwnd: Hwnd, cmd_show: i32) -> Bool;
+        fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
+        fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam) -> Bool;
+    }
+
+    struct WalkCtx {
+        target_pid: u32,
+        focus_instead_of_close: bool,
+        matched: bool,
+    }
+
+    unsafe extern "system" fn callback(hwnd: Hwnd, lparam: Lparam) -> Bool {
+        let ctx = &mut *(lparam as *mut WalkCtx);
+        let mut win_pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, &mut win_pid);
+        if win_pid == ctx.target_pid && IsWindowVisible(hwnd) != 0 {
+            if ctx.focus_instead_of_close {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+                ctx.matched = true;
+                return 0; // stop after focusing first visible top-level window
+            } else if PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0 {
+                ctx.matched = true;
+            }
+        }
+        1
+    }
+
+    let mut ctx = WalkCtx { target_pid: pid, focus_instead_of_close, matched: false };
+    unsafe {
+        let _ = EnumWindows(callback, (&mut ctx as *mut WalkCtx) as Lparam);
+    }
+    ctx.matched
+}
+
+fn check_tracked_child_clean_exit_with_cap(
+    tracked: &mut TrackedChild,
+    timeout_ms: u64,
+    cap_ms: u64,
+) -> CleanExitStatus {
+    let wait_deadline = Instant::now() + Duration::from_millis(timeout_ms.min(cap_ms));
+    if let Some(detail) = tracked.root_exit_abnormal.as_ref() {
+        return CleanExitStatus::Interrupted { detail: detail.clone() };
+    }
+    if !tracked.root_exited_clean {
+        let status = loop {
+            match tracked.child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= wait_deadline {
+                        return CleanExitStatus::StillRunning;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(err) => {
+                    return CleanExitStatus::Interrupted {
+                        detail: format!("failed to inspect manual browser exit status: {err}"),
+                    };
+                }
+            }
+        };
+
+        if !status.success() {
+            let detail = format!("manual browser exited abnormally ({status})");
+            tracked.root_exit_abnormal = Some(detail.clone());
+            return CleanExitStatus::Interrupted { detail };
+        }
+        tracked.root_exited_clean = true;
+    }
+
+    // Root exited cleanly with status 0; passively confirm OS identity and ALL helper descendants
+    // have exited on their own WITHOUT sending SIGKILL / TerminateProcess (`T-1961` Blocker #2)!
     #[cfg(windows)]
     let identity_gone = true;
     #[cfg(not(windows))]
@@ -567,26 +791,39 @@ pub fn check_tracked_child_clean_exit(tracked: &mut TrackedChild, timeout_ms: u6
             }
         }
     };
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     let tree_gone = {
-        let desc_deadline = Instant::now() + Duration::from_millis(1_500);
+        let desc_deadline = wait_deadline.max(Instant::now() + Duration::from_millis(1_500));
         match &tracked.tree_root {
-            Some(root) => match cf_process::tree::end(root) {
-                cf_process::tree::Ending::Nothing => true,
-                cf_process::tree::Ending::Under(handle) => join_within(handle, desc_deadline),
-                cf_process::tree::Ending::Unknown => false,
+            Some(root) => loop {
+                match cf_process::tree::is_empty(root) {
+                    Some(true) => break true,
+                    Some(false) => {
+                        if Instant::now() >= desc_deadline {
+                            // Helper processes are still running after root exit 0: NEVER
+                            // escalate to SIGKILL on Resume/Done and NEVER falsely report CleanZero!
+                            return CleanExitStatus::StillRunning;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    None => {
+                        return CleanExitStatus::Interrupted {
+                            detail: "failed to inspect manual browser helper process tree".to_owned(),
+                        };
+                    }
+                }
             },
             None => identity_gone,
         }
     };
+    #[cfg(not(any(unix, windows)))]
+    let tree_gone = identity_gone;
 
     if identity_gone && tree_gone {
         unrecord_owned_process(&tracked.browser_root, &tracked.record.record_id);
         CleanExitStatus::CleanZero
     } else {
-        CleanExitStatus::Interrupted {
-            detail: "manual browser helper processes did not finish exiting cleanly".to_owned(),
-        }
+        CleanExitStatus::StillRunning
     }
 }
 

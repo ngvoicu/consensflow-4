@@ -275,6 +275,17 @@ const BOOT_ID = "made-up";
 type DesktopControl = Extract<HostRequest, { op: "desktopSuperviseArm" | "desktopSuperviseRenew" | "desktopLeaseForceStop" }>;
 const leaseRefused = (message: string): HostResponse => ({ kind: "error", code: "lease-failed", message });
 
+/** Canonical origin of an http(s) URL, or `undefined` when absent or invalid. */
+function originOf(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = new URL(raw);
+    return parsed.origin === "null" ? undefined : parsed.origin;
+  } catch {
+    return undefined;
+  }
+}
+
 /** How the made-up host starts where a test or a preview wants it otherwise than at rest. */
 export interface FixtureSeed {
   /** What its Desktop Lease says from the start: another host on its desktop, say. */
@@ -395,13 +406,15 @@ class FixtureLink implements Link {
     this.verifiedAtMs = seed.ready ? Date.now() : undefined;
     this.computerRuntime = seed.noDesktopEngine ? NO_DESKTOP_ENGINE : COMPUTER_RUNTIME;
     this.autoRestoreRefusal = seed.autoRestoreRefusal;
+    const firstActiveLogin = seed.loginRequests?.find((one) => !one.openError);
     this.browserAuth = {
-      state: "idle",
+      state: firstActiveLogin ? "awaitingLogin" : "idle",
       ...PERSISTENT_BROWSER,
       interactiveViewerAvailable: false,
       viewerTokenActive: false,
       updatedAtMs: Date.now(),
       ...(seed.loginRequests?.length ? { pendingLoginRequests: seed.loginRequests } : {}),
+      ...(firstActiveLogin ? { activeLoginOrigin: firstActiveLogin.origin } : {}),
     };
     const seeded = seed.desktopLease ?? {};
     this.desktopLease = {
@@ -504,10 +517,20 @@ class FixtureLink implements Link {
   }
 
   /** The CF4 browser as it becomes, said to every listener as the host says it. */
-  private browserBecomes(change: Partial<BrowserAuthSessionView>): HostResponse {
-    const { pendingLoginRequests: waiting, ...session } = { ...this.browserAuth, ...change, updatedAtMs: Date.now() };
-    // As the host tells it: no list at all where no one waits.
-    this.browserAuth = waiting?.length ? { ...session, pendingLoginRequests: waiting } : session;
+  private browserBecomes(change: Partial<Omit<BrowserAuthSessionView, "activeLoginOrigin">> & { activeLoginOrigin?: string | undefined }): HostResponse {
+    const { pendingLoginRequests: prevWaiting, activeLoginOrigin: prevOrigin, ...prev } = this.browserAuth;
+    const nextState = change.state ?? prev.state;
+    const waiting = "pendingLoginRequests" in change ? change.pendingLoginRequests : prevWaiting;
+    const nextOrigin = "activeLoginOrigin" in change ? change.activeLoginOrigin : prevOrigin;
+    const { pendingLoginRequests: _, activeLoginOrigin: __, ...restChange } = change;
+    // As the host tells it: no list at all where no one waits, and no activeLoginOrigin outside awaitingLogin.
+    this.browserAuth = {
+      ...prev,
+      ...restChange,
+      updatedAtMs: Math.max(Date.now(), this.browserAuth.updatedAtMs + 1),
+      ...(waiting?.length ? { pendingLoginRequests: waiting } : {}),
+      ...(nextState === "awaitingLogin" && nextOrigin ? { activeLoginOrigin: nextOrigin } : {}),
+    };
     const event: HostEvent = { event: "browserAuthChanged", session: this.browserAuth };
     queueMicrotask(() => {
       for (const listener of this.listeners) listener(event);
@@ -760,17 +783,59 @@ class FixtureLink implements Link {
         return { kind: "hostCapabilities", view: this.capabilitiesView() };
       case "browserAuthStatus":
         return { kind: "browserAuth", session: this.browserAuth };
-      case "browserAuthOpen":
-        return this.browserBecomes({ state: "awaitingLogin" });
-      // Resume hands the browser back and tells whoever waited for the sign-in: no one waits after it.
-      case "browserAuthResume":
-        return this.browserBecomes({ state: "authenticated", pendingLoginRequests: [] });
+      case "browserAuthOpen": {
+        const requestedOrigin = originOf(request.url);
+        if (
+          request.focus_if_open &&
+          this.browserAuth.state === "awaitingLogin" &&
+          this.browserAuth.activeLoginOrigin &&
+          requestedOrigin &&
+          this.browserAuth.activeLoginOrigin !== requestedOrigin
+        ) {
+          return {
+            kind: "error",
+            code: "browser-auth-busy",
+            message: `Another manual sign-in is already open for ${this.browserAuth.activeLoginOrigin}. Finish or dismiss it first.`,
+          };
+        }
+        const clearedPending = (this.browserAuth.pendingLoginRequests ?? []).map((one) => {
+          if (!requestedOrigin || one.origin !== requestedOrigin || one.openError === undefined) {
+            return one;
+          }
+          const { openError: _, ...rest } = one;
+          return rest;
+        });
+        const nextOrigin =
+          request.focus_if_open && this.browserAuth.state === "awaitingLogin"
+            ? (this.browserAuth.activeLoginOrigin ?? requestedOrigin)
+            : requestedOrigin;
+        return this.browserBecomes({
+          state: "awaitingLogin",
+          activeLoginOrigin: nextOrigin,
+          pendingLoginRequests: clearedPending,
+        });
+      }
+      // Resume hands the browser back and tells whoever waited for the active sign-in: no one waits for it after.
+      case "browserAuthResume": {
+        const active = this.browserAuth.activeLoginOrigin;
+        const remaining = active ? (this.browserAuth.pendingLoginRequests ?? []).filter((one) => one.origin !== active) : [];
+        return this.browserBecomes({ state: "authenticated", activeLoginOrigin: undefined, pendingLoginRequests: remaining });
+      }
       case "browserAuthStop":
-        return this.browserBecomes({ state: "stopped" });
+        return this.browserBecomes({ state: "stopped", activeLoginOrigin: undefined });
       case "browserAuthClear":
-        return this.browserBecomes({ state: "idle", pendingLoginRequests: [] });
-      case "browserLoginDismiss":
-        return this.browserBecomes({ pendingLoginRequests: (this.browserAuth.pendingLoginRequests ?? []).filter((one) => one.id !== request.request_id) });
+        return this.browserBecomes({ state: "idle", activeLoginOrigin: undefined, pendingLoginRequests: [] });
+      case "browserLoginDismiss": {
+        const pending = this.browserAuth.pendingLoginRequests ?? [];
+        const dismissed = pending.find((one) => one.id === request.request_id);
+        const remaining = pending.filter((one) => one.id !== request.request_id);
+        const openedForThis =
+          dismissed !== undefined && this.browserAuth.state === "awaitingLogin" && this.browserAuth.activeLoginOrigin === dismissed.origin;
+        return this.browserBecomes({
+          pendingLoginRequests: remaining,
+          ...(openedForThis ? { state: "stopped", activeLoginOrigin: undefined } : {}),
+        });
+      }
       case "browserViewerStart":
         return { kind: "error", code: "browser-unavailable", message: "preview mode has no live browser viewer" };
       case "browserViewerInput":

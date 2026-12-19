@@ -1,6 +1,5 @@
 // Re-exports for modular dialog components (`ARCH-27`).
 export { AppSettingsDialog, type SettingsSection } from "./dialogs/AppSettingsDialog";
-export { BrowserAuthDialog } from "./browser";
 export { CopyToCounselDialog } from "./dialogs/CopyToCounselDialog";
 export { DescribeDialog } from "./dialogs/DescribeDialog";
 export { FieldDialog } from "./dialogs/FieldDialog";

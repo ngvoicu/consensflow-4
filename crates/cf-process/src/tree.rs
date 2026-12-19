@@ -758,6 +758,21 @@ pub enum Ending {
     Unknown,
 }
 
+/// Passively checks whether `root`'s process tree has zero live (non-zombie) processes WITHOUT
+/// sending any signal (`m-6131`, `T-1961`). Returns `Some(true)` if the tree is empty,
+/// `Some(false)` if one or more processes still live, or `None` if the process list could not be
+/// inspected.
+#[cfg(unix)]
+pub fn is_empty(root: &Root) -> Option<bool> {
+    let me = std::process::id();
+    if root.pid <= 1 || root.pid == me {
+        return None;
+    }
+    let needs_tty = root.session == root.pid && (root.tty.is_some() || terminal_of(root.pid).is_some());
+    let all = if needs_tty { listed() } else { listed_without_tty() }?;
+    Some(tree_of(&all, root, me).is_empty())
+}
+
 /// Asks every process that is `root`'s to end, `root` included, and ends without asking
 /// whichever is still there after a moment. Returns at once.
 ///

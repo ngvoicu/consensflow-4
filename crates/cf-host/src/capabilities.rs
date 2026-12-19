@@ -2309,7 +2309,7 @@ esac
             HostRequest::HostCapabilitiesVerify,
             HostRequest::HostBrowserProvision,
             HostRequest::BrowserAuthStatus,
-            HostRequest::BrowserAuthOpen { url: None },
+            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
             HostRequest::BrowserAuthResume,
             HostRequest::BrowserAuthStop,
             HostRequest::BrowserAuthClear,
