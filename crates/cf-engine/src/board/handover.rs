@@ -1455,7 +1455,7 @@ impl Board {
 
     /// The board's note about `member` (on `task`) to `to`, and, where `to` is not the person,
     /// `person_body` to the person: its one technical copy. The first note's id.
-    fn note_with_person_copy(
+    pub(super) fn note_with_person_copy(
         &self,
         member: &Member,
         task: Option<i64>,

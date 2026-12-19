@@ -119,7 +119,7 @@ fn shown(block: MemberBlock) -> Shown {
 }
 
 #[test]
-fn each_former_backup_becomes_a_member_of_its_own_and_every_piece_of_work_stays() {
+fn retiring_backups_cancels_their_open_work_and_preserves_history_and_other_members() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
     a_store_of_46(&path, A_PAIRED_TEAM);
@@ -145,7 +145,7 @@ fn each_former_backup_becomes_a_member_of_its_own_and_every_piece_of_work_stays(
         assert_eq!(named, 0);
     }
 
-    // Each former backup: its own identity, runs, arguments, stopped and left as they were, with
+    // Each retired member keeps a historical identity with
     // the roles it served under (its member's, legacy advisor as architect) and its member's tier.
     let member = |id| store.member(id).unwrap().unwrap();
     let backup = member(3);
@@ -161,8 +161,8 @@ fn each_former_backup_becomes_a_member_of_its_own_and_every_piece_of_work_stays(
         (backup.role, backup.roles.clone(), backup.tier),
         (MemberRole::Worker, vec![MemberRole::Worker, MemberRole::Tester], Some(Tier::Complex))
     );
-    assert!(backup.holds(MemberRole::Worker, Some(Tier::Complex)) && !backup.standing());
-    // The Lead's: a Lead of its own, stopped as it was.
+    assert!(backup.slots().is_empty() && !backup.standing());
+    assert!(backup.left && store.member_by_name(1, "w1-backup").unwrap().is_none());
     let lead_backup = member(5);
     assert_eq!(
         (lead_backup.role, lead_backup.roles.clone(), lead_backup.tier),
@@ -174,68 +174,61 @@ fn each_former_backup_becomes_a_member_of_its_own_and_every_piece_of_work_stays(
         (advisor_backup.role, advisor_backup.roles.clone()),
         (MemberRole::Architect, vec![MemberRole::Architect])
     );
-    assert_eq!(advisor_backup.slots(), vec![(MemberRole::Architect, Some(Tier::Standard))]);
+    assert!(advisor_backup.left && advisor_backup.slots().is_empty());
     let left = member(9);
     assert!(left.left && left.roles == [MemberRole::Worker]);
     // The members it was the backup of are as they were.
     assert_eq!(member(2).roles, [MemberRole::Worker, MemberRole::Tester]);
     assert_eq!(member(6).role, MemberRole::Advisor);
     let team: Vec<_> = store.members(1).unwrap().into_iter().map(|m| m.id).collect();
-    assert_eq!(team, [1, 2, 3, 4, 5, 6, 7, 8, 11]);
+    assert_eq!(team, [1, 2, 4, 6, 8, 11]);
+    assert!(store.project(1).unwrap().unwrap().auto_quota_recovery);
 
-    // Every task with its id, state, assignee (work held on a former backup too), provenance,
+    // Cancel only the retiring members’ open tasks, preserving ids, assignees, provenance,
     // route, dependencies, checks, continuation and blind flag, as it was.
     let tasks = store.tasks(1).unwrap();
     let holders: Vec<_> = tasks.iter().map(|t| (t.id, t.state, t.assignee, t.first_given_to)).collect();
     assert_eq!(
         holders,
         [
-            (1, TaskState::Working, Some(3), Some(2)),
+            (1, TaskState::Cancelled, Some(3), Some(2)),
             (2, TaskState::Working, Some(2), Some(2)),
             (3, TaskState::Lined, None, None),
-            (4, TaskState::Queued, Some(3), Some(3)),
+            (4, TaskState::Cancelled, Some(3), Some(3)),
             (5, TaskState::Finished, Some(9), Some(8)),
             (6, TaskState::Working, Some(8), Some(8)),
             (8, TaskState::Working, Some(11), Some(2)),
         ]
     );
-    assert_eq!(store.open_task_ids_of(3).unwrap(), [1, 4]);
+    assert!(store.open_task_ids_of(3).unwrap().is_empty());
     let after = store.task(4).unwrap().unwrap();
     assert_eq!((after.continue_from_task_id, after.blind, after.given_by), (Some(1), Some(true), Some(4)));
     assert_eq!(store.task(1).unwrap().unwrap().route.map(|r| r.role), Some(MemberRole::Tester));
     assert_eq!(store.task_dependencies_in_project(1).unwrap(), [(3, 2), (4, 1)]);
     assert_eq!(store.task_checks_of(4).unwrap(), [2]);
     assert_eq!(store.tasks(2).unwrap().len(), 1);
-    // Its messages, unread ones to the former backup and its own question, and its conversations.
-    assert_eq!(store.unread_for_member(3).unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), [2]);
+    // Retired members have no live inbox, active run grants or resumable conversation.
+    assert!(store.unread_for_member(3).unwrap().is_empty());
     assert_eq!(store.message(3).unwrap().unwrap().from, Party::Member(3));
     let messages = rows_of(&store.conn()).into_iter().find(|(t, _)| t == "messages").unwrap().1;
-    assert_eq!(messages[..5], rows("messages")[..]);
-    assert_eq!(store.conversation_of(3, Some(1)).unwrap().map(|c| c.1), Some("conv-backup-t1".to_owned()));
-    assert_eq!(store.earlier_conversations(3).unwrap().len(), 1);
-    assert_eq!(store.run_grant_lookup("grant-backup").unwrap().unwrap().member_id, 3);
+    for (after, before) in messages[..5].iter().zip(rows("messages")) {
+        assert_eq!(after[..10], before[..10]);
+        assert_eq!(after[11..], before[11..]);
+    }
+    assert!(store.conversation_of(3, Some(1)).unwrap().is_none());
+    assert_eq!(store.earlier_conversations(3).unwrap().len(), 2);
+    assert!(store.run_grant_lookup("grant-backup").unwrap().unwrap().revoked_at_ms.is_some());
 
-    // Blocks, one incident a member whose exhaustion layout 46 left unresolved:
-    // - w1 as of its latest refusal, since its earlier one whose work moved to w3; its own task
-    //   held, the board's move of it to the backup not made;
-    // - the former backup as of the latest of its own two, since the first, holding both its
-    //   tasks, its retry for the earliest;
-    // - lead1's seat, refused again after its exchange (AlreadySwapped), its notice told;
-    // - the advisor's former backup, which still holds the runs the advisor's seat exchanged away;
-    // - w2, whose work moved to its backup: a message it wrote later proves no recovery.
-    // w3, which took w1's work, and the advisor, which runs healthy since its exchange, are not.
+    // Only current members retain unresolved incidents.
     let blocks: Vec<_> = store.member_blocks_in_project(1).unwrap().into_iter().map(shown).collect();
     let opus = "Opus limit reached".to_owned();
-    let backup_out = "Backup out of credit".to_owned();
     let limit = "Limit reached".to_owned();
     assert_eq!(
         blocks,
         [
             (1, 2, RefusalKind::Usage, opus, 52, 53, Some(900), Some(2), vec![(2, 53, Some(3))], false),
-            (2, 3, RefusalKind::Credit, backup_out, 57, 58, None, Some(1), vec![(1, 57, None), (4, 58, None)], false),
-            (3, 4, RefusalKind::Credit, "Out of credit".to_owned(), 54, 54, None, None, vec![], true),
-            (4, 7, RefusalKind::Usage, limit.clone(), 56, 56, None, None, vec![], false),
-            (5, 8, RefusalKind::Usage, limit, 55, 55, None, None, vec![], false),
+            (2, 4, RefusalKind::Credit, "Out of credit".to_owned(), 54, 54, None, None, vec![], true),
+            (3, 8, RefusalKind::Usage, limit, 55, 55, None, None, vec![], false),
         ]
     );
     assert!(store.member_blocks_in_project(1).unwrap().iter().all(|b| b.scheduled.is_none() && b.attempt.is_none()));
@@ -299,6 +292,38 @@ fn each_former_backup_becomes_a_member_of_its_own_and_every_piece_of_work_stays(
     for _ in 0..2 {
         drop(Ledger::open(&path).unwrap());
         assert_eq!(whole(&path), converted);
+    }
+}
+
+#[test]
+fn retiring_a_lead_cancels_only_its_unfinished_feature_tree_and_revokes_its_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    a_store_of_46(&path, A_PAIRED_TEAM);
+    Connection::open(&path).unwrap().execute_batch("
+        INSERT INTO tasks (id, project_id, title, brief, state, assignee, created_at_ms, updated_at_ms, parent_feature_id) VALUES
+          (20, 1, 'Feature', '', 'working', 5, 50, 50, NULL),
+          (21, 1, 'Child', '', 'working', 8, 51, 51, 20),
+          (22, 1, 'Accepted child', '', 'finished', 11, 52, 52, 20),
+          (23, 2, 'Unrelated', '', 'queued', 10, 53, 53, NULL);
+        INSERT INTO run_grants (token, member_id, task_id, run_gen, created_at_ms)
+          VALUES ('child-grant', 8, 21, 9, 60);
+        INSERT INTO project_memory (project_id, seq, author_name, author_role, created_at_ms, origin, scope,
+                                    source_task_id, kind, topic, summary)
+          VALUES (1, 1, 'w2', 'worker', 55, 'save', 'task', 21, 'finding', 'test', 'interrupted work');
+    ").unwrap();
+    for _ in 0..2 {
+        let store = Ledger::open(&path).unwrap();
+        let state = |id| store.task(id).unwrap().unwrap().state;
+        assert_eq!((state(20), state(21)), (TaskState::Cancelled, TaskState::Cancelled));
+        assert_eq!((state(22), state(23)), (TaskState::Finished, TaskState::Queued));
+        assert!(store.run_grant_lookup("child-grant").unwrap().unwrap().revoked_at_ms.is_some());
+        assert!(!store.member(8).unwrap().unwrap().left);
+        let cancelled: bool = store
+            .conn()
+            .query_row("SELECT source_cancelled FROM project_memory WHERE source_task_id = 21", [], |row| row.get(0))
+            .unwrap();
+        assert!(cancelled);
     }
 }
 
@@ -1169,4 +1194,25 @@ fn no_retry_is_scheduled_for_a_worker_without_work_to_try_again_on() {
     ));
     let seat = restarted.member_block(lead).unwrap().unwrap();
     assert_eq!(restarted.member_retry_claim(seat.key(), RetryTrigger::Scheduled, 70).unwrap().task_id, None);
+}
+
+#[test]
+fn disabling_recovery_cancels_only_automatic_deadlines_and_rejects_stale_claims() {
+    let (l, id, task) = blocked_worker();
+    let member = l.member(id).unwrap().unwrap();
+    let refusal = usage_refused(10, Some(500));
+    assert!(l.member_refused(&member, Some(task), &refusal, 10).unwrap());
+    let initial = l.member_block(id).unwrap().unwrap();
+    assert_eq!(initial.scheduled.unwrap().source, RetrySource::Automatic);
+    let old = initial.key();
+    l.project_auto_quota_recovery(1, false).unwrap();
+    assert!(l.member_retry_claim(old, RetryTrigger::Scheduled, 501).is_err());
+    l.project_auto_quota_recovery(1, true).unwrap();
+    // A replay after re-enabling recovery must not resurrect the cancelled deadline.
+    l.member_refused(&member, Some(task), &refusal, 11).unwrap();
+    let current = l.member_block(id).unwrap().unwrap();
+    assert!(current.scheduled.is_none());
+    l.member_retry_schedule(current.key(), RetryWhen::ProviderReset).unwrap();
+    l.project_auto_quota_recovery(1, false).unwrap();
+    assert_eq!(l.member_block(id).unwrap().unwrap().scheduled.unwrap().source, RetrySource::Provider);
 }

@@ -3221,6 +3221,7 @@ mod tests {
         let board = BoardReply::Board {
             board: BoardView {
                 project: ProjectView {
+                    auto_quota_recovery: None,
                     slug: "demo".to_owned(),
                     name: "Demo".to_owned(),
                     dir: "/work/demo".to_owned(),
@@ -3856,6 +3857,7 @@ mod tests {
     #[test]
     fn project_add_matrix_routes_lookup_refusals_and_atomic_start_without_writes() {
         let project = |slug: &str| ProjectView {
+            auto_quota_recovery: None,
             slug: slug.to_owned(),
             name: slug.to_owned(),
             dir: "/work/demo".to_owned(),

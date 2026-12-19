@@ -2229,6 +2229,7 @@ mod tests {
     #[test]
     fn a_project_list_says_how_projects_that_share_a_folder_are_told_apart() {
         let project = |slug: &str, dir: &str, description: Option<&str>| ProjectView {
+            auto_quota_recovery: None,
             slug: slug.to_owned(),
             name: slug.to_uppercase(),
             dir: dir.to_owned(),
@@ -2263,6 +2264,7 @@ mod tests {
     fn an_archived_project_says_it_is_restored_before_it_is_resumed() {
         let project = |archived: bool, paused: bool| ProjectView { archived, paused, ..a_board().project };
         let old = ProjectView {
+            auto_quota_recovery: None,
             slug: "old".to_owned(),
             name: "Old".to_owned(),
             dir: "/work/old".to_owned(),
@@ -2361,6 +2363,7 @@ mod tests {
 
         let view = |pending: Vec<MessageView>| BoardView {
             project: ProjectView {
+                auto_quota_recovery: None,
                 slug: "demo".to_owned(),
                 name: "Demo".to_owned(),
                 dir: "/work/demo".to_owned(),
@@ -2675,6 +2678,7 @@ mod tests {
         };
         let text = board(&BoardView {
             project: ProjectView {
+                auto_quota_recovery: None,
                 slug: "demo".to_owned(),
                 name: "Demo".to_owned(),
                 dir: "/work/demo".to_owned(),
@@ -2739,6 +2743,7 @@ mod tests {
         free_w.unread = 0;
         let statuses = board(&BoardView {
             project: ProjectView {
+                auto_quota_recovery: None,
                 slug: "demo".to_owned(),
                 name: "Demo".to_owned(),
                 dir: "/work/demo".to_owned(),
@@ -2802,6 +2807,7 @@ mod tests {
             vec![terminal("T-1", true, None), terminal("T-2", false, Some("its harness ended as it started"))];
         let text = board(&BoardView {
             project: ProjectView {
+                auto_quota_recovery: None,
                 slug: "demo".to_owned(),
                 name: "Demo".to_owned(),
                 dir: "/work/demo".to_owned(),
@@ -3093,6 +3099,7 @@ mod tests {
     fn a_board() -> BoardView {
         BoardView {
             project: ProjectView {
+                auto_quota_recovery: None,
                 slug: "demo".to_owned(),
                 name: "Demo".to_owned(),
                 dir: "/work/demo".to_owned(),

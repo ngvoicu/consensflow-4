@@ -163,15 +163,19 @@ impl BoardRuntime {
             Cause::ProviderRefusal { kind: refusal.refusal_cause(), detail: &detail, said: Some(&refusal.raw_said) };
         let taken = self.detach_protected(key, pane_id, |run| {
             ledger.protect_stop(run)?;
-            if let Some(attempt) = &attempt {
+            let automatic = if let Some(attempt) = &attempt {
                 ledger.member_retry_failed(attempt, Some(&evidence))?;
+                ledger.project(member.project_id)?.is_some_and(|p| p.auto_quota_recovery)
             } else {
                 let task = if member.role == MemberRole::Lead && member.standing() {
                     ledger.open_task_of(member.id)?.map(|t| t.id)
                 } else {
                     key.task
                 };
-                ledger.member_block_record(key.member, task, &evidence)?;
+                ledger.member_refused(&member, task, &evidence, now.as_u64())?
+            };
+            if automatic {
+                return Ok(None);
             }
             if member.standing() {
                 self.board.alert_coordinator(member.id, Attention::Blocked(cause))
@@ -269,6 +273,16 @@ impl BoardRuntime {
         let gone = self.end_protected_run(run);
         let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.stop_guard_end(key, &run.pane_id, run.run_gen, gone);
+        let ledger = self.board.ledger();
+        if let Ok(Some(block)) = ledger.member_block(key.member) {
+            if !self.is_closing()
+                && !self.is_paused(block.project_id)
+                && matches!(ledger.project(block.project_id), Ok(Some(p)) if p.auto_quota_recovery && !p.archived)
+            {
+                warn_err("route_after_refusal", self.board.give_project_in_line(block.project_id));
+                warn_err("quota_attention", self.board.quota_attention(key.member));
+            }
+        }
         self.announce(key.member);
         self.wake.notify_one();
     }

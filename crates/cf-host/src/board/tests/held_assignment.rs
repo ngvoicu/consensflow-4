@@ -408,8 +408,8 @@ async fn ending_hold_joins_its_one_stop_replacement_and_replay_observed() {
     assert!(l.pending_handoff_get(task).unwrap().is_none());
     let fact = l.refusal_provenance_of_task(task).unwrap().pop().unwrap();
     assert_eq!((fact.by, fact.to_member_id), (Party::Member(e.owner), Some(w4.id)));
-    // The Lead moved it itself: its one note is the hold's.
-    assert_eq!(l.unread_for_member(e.owner).unwrap().len(), 1);
+    // Automatic handling is quiet. The Lead made the move itself.
+    assert!(l.unread_for_member(e.owner).unwrap().is_empty());
     e.passes();
     e.passes();
     assert_eq!(e.launches().len(), 1);
@@ -483,7 +483,7 @@ async fn ending_hold_without_op_ids_by_the_person_observed() {
             || ask(&e, None, None, assign_to(label(&e), "w4")),
         ));
         still_held(&e);
-        assert_eq!(l.unread_for_member(e.owner).unwrap().len(), 1);
+        assert!(l.unread_for_member(e.owner).unwrap().is_empty());
     });
     match x.unwrap().recv_timeout(PATIENCE).unwrap() {
         Err(BoardError::Refused(why)) if why.contains(NO_LONGER) => {}
@@ -493,7 +493,7 @@ async fn ending_hold_without_op_ids_by_the_person_observed() {
     assert_eq!(view(&y).assignee.as_deref(), Some("w4"));
     let fact = l.refusal_provenance_of_task(task).unwrap().pop().unwrap();
     assert_eq!((fact.by, fact.to_member_id), (Party::Person, Some(w4.id)));
-    assert_eq!(l.unread_for_member(e.owner).unwrap().len(), 2);
+    assert_eq!(l.unread_for_member(e.owner).unwrap().len(), 1);
     e.passes();
     e.passes();
     assert_eq!(e.launches().len(), 1);

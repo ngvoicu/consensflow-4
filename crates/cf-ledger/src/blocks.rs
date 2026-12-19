@@ -55,6 +55,8 @@ pub struct BlockEvidence<'a> {
 /// Where a scheduled retry's time comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetrySource {
+    /// One attempt authorized by the project setting.
+    Automatic,
     /// The reset its provider stated, as recorded on the block.
     Provider,
     /// A time the person chose.
@@ -239,6 +241,7 @@ fn block_row(row: &Row<'_>) -> Raw<MemberBlock> {
         Err(e) => return Ok(Err(e)),
     };
     let scheduled = match (row.get::<_, Option<i64>>(11)?, row.get::<_, Option<String>>(12)?.as_deref()) {
+        (Some(at), Some("automatic")) => Some(RetrySchedule { at_ms: from_ms(at), source: RetrySource::Automatic }),
         (Some(at), Some("provider")) => Some(RetrySchedule { at_ms: from_ms(at), source: RetrySource::Provider }),
         (Some(at), Some("owner")) => Some(RetrySchedule { at_ms: from_ms(at), source: RetrySource::Owner }),
         (None, None) => None,
@@ -369,6 +372,32 @@ impl Ledger {
         })
     }
 
+    /// Record a refused run under the project's recovery policy. Only the first
+    /// observation of an incident can schedule a reset. Replays, cancelled
+    /// deadlines and failed attempts cannot create another automatic retry.
+    /// Returns whether the project handles recovery automatically.
+    pub fn member_refused(
+        &self,
+        member: &crate::Member,
+        task: Option<i64>,
+        evidence: &BlockEvidence<'_>,
+        now: u64,
+    ) -> Result<bool, LedgerError> {
+        self.atomic(|| {
+            let (block, began) = self.member_block_record(member.id, task, evidence)?;
+            let automatic = self.project(member.project_id)?.is_some_and(|p| p.auto_quota_recovery);
+            if automatic && began && block.kind == RefusalKind::Usage && (member.standing() || block.task_id.is_some())
+            {
+                if let Some(at) =
+                    evidence.provider_reset_ms.filter(|&at| at > now.max(block.at_ms) && i64::try_from(at).is_ok())
+                {
+                    self.schedule_retry(block.key(), at, "automatic")?;
+                }
+            }
+            Ok(automatic)
+        })
+    }
+
     /// The member's current block, if it is blocked.
     pub fn member_block(&self, member_id: i64) -> Result<Option<MemberBlock>, LedgerError> {
         self.read_snapshot(|| {
@@ -434,6 +463,23 @@ impl Ledger {
         })
     }
 
+    /// Disabling automatic recovery withdraws only unclaimed automatic attempts.
+    /// Owner schedules, including ones set explicitly for a provider reset, stand.
+    pub fn project_auto_quota_recovery(&self, project: i64, enabled: bool) -> Result<(), LedgerError> {
+        self.atomic(|| {
+            self.fenced()?;
+            self.exec("UPDATE projects SET auto_quota_recovery = ?2 WHERE id = ?1", params![project, enabled])?;
+            if !enabled {
+                self.exec(
+                    "UPDATE member_blocks SET retry_at_ms = NULL, retry_source = NULL, version = version + 1
+                     WHERE retry_source = 'automatic' AND member_id IN (SELECT id FROM members WHERE project_id = ?1)",
+                    [project],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     /// Schedules the block's one retry, or replaces the one scheduled: at its provider's stated
     /// reset ([`LedgerError::ResetUnknown`] where it stated none) or at a time the person chose,
     /// for the work it is for. Refused while an attempt is under way, whenever the block is no
@@ -451,12 +497,16 @@ impl Ledger {
                 RetryWhen::ProviderReset => (block.provider_reset_ms.ok_or(LedgerError::ResetUnknown)?, "provider"),
                 RetryWhen::At(at_ms) => (at_ms, "owner"),
             };
-            self.retry_version(
-                "UPDATE member_blocks SET retry_at_ms = ?3, retry_source = ?4, version = version + 1
-                 WHERE incident = ?1 AND version = ?2 RETURNING version",
-                params![key.incident, key.version, ms(at_ms), source],
-            )
+            self.schedule_retry(key, at_ms, source)
         })
+    }
+
+    fn schedule_retry(&self, key: RetryKey, at_ms: u64, source: &str) -> Result<i64, LedgerError> {
+        self.retry_version(
+            "UPDATE member_blocks SET retry_at_ms = ?3, retry_source = ?4, version = version + 1
+             WHERE incident = ?1 AND version = ?2 RETURNING version",
+            params![key.incident, key.version, ms(at_ms), source],
+        )
     }
 
     /// Cancels the block's scheduled retry. Its new version.

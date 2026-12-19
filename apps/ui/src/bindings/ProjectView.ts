@@ -3,6 +3,10 @@ import type { SpecsOverride } from "./SpecsOverride";
 
 export type ProjectView = { 
 /**
+ * Owner only. One automatic attempt at the next confirmed provider reset.
+ */
+autoQuotaRecovery?: boolean, 
+/**
  * The short name it was added under, by which `cf4 --project` knows it. It stays when
  * the project is renamed.
  */

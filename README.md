@@ -29,9 +29,15 @@ From left to right, the resizable, collapsible workspace contains:
 
 ### Routing and recovery
 
-Each member works independently. The Chief and Leads route work by role and, where applicable, tier (`critical`, `complex`, `standard` or `light`). Only the project owner can choose a member by name or switch a harness or model. The board picks the first eligible member in a configured group. If everyone in the group is busy or unavailable, work waits in line. If the requested tier is missing, the board chooses the nearest configured non-critical tier, using `critical` only as a last resort.
+The Chief and Leads choose a role and tier. The board assigns the first available member, regardless of harness. Busy groups queue work in order. When a requested tier is missing, the board chooses the nearest configured non-critical tier, using Critical only as a last resort.
 
-A confirmed usage or credit limit blocks that member across restarts. The interrupted task and its dependents wait while other eligible members continue working. A message does not restart the task. Select **Blocked** in the board header to filter the team, then open a task for details. Once the previous terminal has stopped, you can reassign held work without changing its ID, history or dependencies. Blind reviews retain their isolation.
+**Automatic quota recovery** is on by default in Project settings. If every member of a tier is blocked by a usage or credit limit, unstarted work can move down through Critical, Complex, Standard and Light within the same role. The board remembers the requested tier while work waits. Leads share one queue. A newly hired eligible member can take waiting work immediately.
+
+A confirmed limit blocks that member across restarts. When a provider reports a reliable future usage reset, the host schedules one retry for the affected member. Turning off automatic recovery cancels pending automatic retries and stops automatic transfers. Your own schedules stay in place.
+
+Only an unread initial assignment can move automatically after a confirmed stop. Started tasks, ongoing features and conversation continuations stay with their member. Open **Blocked** to find affected work. To move a held worker task manually, choose **Reassign** and select a destination in the task drawer. The board preserves the task ID, dependencies, progress and questions. Blind reviews keep their isolation. For an active Lead, use **Switch harness** and retry on the same seat to keep the feature and its subtasks together.
+
+**Upgrading from alpha.38** removes backup seats and cancels their unfinished work, including unfinished subtasks of cancelled features. Completed results and board history remain available. Migration leaves project files untouched.
 
 Use **Try again** for a single attempt or **Schedule retry** for one attempt at a reported reset or a time you choose. You can change or cancel the schedule. **Retry all** covers eligible interrupted work in the project. Switching configurations alone leaves the warning in place until the host confirms recovery. For a blocked task-taking member with no work to retry, **Verify access** is available on supported configurations. It sends one short, isolated request that may consume quota. Only the owner can start this check.
 

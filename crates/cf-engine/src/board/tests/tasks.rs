@@ -1904,12 +1904,13 @@ fn qm05_a_blocked_held_move_commits_only_under_a_new_stage_after_the_proof() {
 /// that waited for that one slot, in FIFO order, before the one named for w1 later. Nothing
 /// spills to the free complex worker, and the task after it keeps waiting.
 #[test]
-fn reassignment_does_not_unblock_the_sender_or_spill_work_to_another_tier() {
+fn manual_recovery_reassignment_does_not_unblock_the_sender_or_spill_other_work() {
     let (board, project, lead) = tiered(&[
         ("w1", MemberRole::Worker, Tier::Standard, "pi"),
         ("w-light", MemberRole::Worker, Tier::Light, "pi"),
         ("w-complex", MemberRole::Worker, Tier::Complex, "pi"),
     ]);
+    board.project_auto_quota_recovery(&Caller::Person, &project, false).unwrap();
     let ledger = board.ledger();
     let id = |name: &str| ledger.member_by_name(project.id, name).unwrap().unwrap().id;
     let (w1, light, complex) = (id("w1"), id("w-light"), id("w-complex"));

@@ -208,6 +208,20 @@ impl Board {
         })
     }
 
+    pub fn project_auto_quota_recovery(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        enabled: bool,
+    ) -> Result<Project, BoardError> {
+        Self::person_only(caller, "change automatic quota recovery")?;
+        self.ledger.atomic(|| {
+            self.ledger.project_auto_quota_recovery(project.id, enabled)?;
+            self.dispatch_all_free_slots(project.id)?;
+            self.project_again(project)
+        })
+    }
+
     /// Archives a project as of now: kept whole (its team, tasks, messages and history) and out
     /// of the way, and started by nothing until it is restored. One archived already stays as of
     /// when it was. That it is closed, with none of its terminals running, is the host's to see

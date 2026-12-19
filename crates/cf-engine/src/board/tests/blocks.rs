@@ -1,7 +1,7 @@
 //! Member blocks (`QM-02`, `QM-03`): the board's notices of a confirmed usage or credit refusal,
 //! timed rests, the person's Switch with a block standing, and the explicit, protected
 //! reassignment of held work with its provenance, its instructions and its questions (`QM-14`,
-//! `TEAM-7`). No member is paired with another and nothing moves work by itself.
+//! `TEAM-7`). Only unread initial assignments are eligible for automatic redistribution.
 
 use super::*;
 
@@ -528,4 +528,129 @@ fn a_held_task_of_a_paused_spec_is_moved_into_its_new_members_line_and_not_given
     let (moved, _) = board.move_held_task(&lead, &project, &run, w2, stage, None).unwrap();
     assert_eq!((moved.state, moved.assignee), (TaskState::Lined, Some(w2)));
     assert!(briefs(&board, &project, task.id, w2).is_empty());
+}
+
+#[test]
+fn quota_follows_same_role_through_light_and_hiring_another_harness_restores_the_original_tier() {
+    use MemberRole::{Reviewer, Worker};
+    use Tier::{Complex, Critical, Light, Standard};
+    let (board, project, lead) = tiered(&[
+        ("a", Worker, Critical, "codex"),
+        ("b", Worker, Critical, "codex"),
+        ("c", Worker, Critical, "codex"),
+        ("complex", Worker, Complex, "pi"),
+        ("std", Worker, Standard, "pi"),
+        ("light", Worker, Light, "pi"),
+        ("review", Reviewer, Critical, "claude"),
+    ]);
+    let l = board.ledger();
+    let give = |title| board.task_new_routed(&lead, &project, title, "", Worker, Critical).unwrap();
+    let refuse = |name| {
+        let id = l.member_by_name(project.id, name).unwrap().unwrap().id;
+        l.member_block_record(
+            id,
+            None,
+            &cf_ledger::BlockEvidence {
+                kind: cf_ledger::RefusalKind::Usage,
+                heading: "Usage limit reached",
+                at_ms: 1000,
+                provider_reset_ms: None,
+            },
+        )
+        .unwrap();
+    };
+    refuse("a");
+    refuse("b");
+    let started = give("Existing work");
+    assert_eq!(holder(&board, &started).as_deref(), Some("c"));
+    board.inbox(&board.caller(Some("p-c")).unwrap(), &project).unwrap();
+    let waiting = give("Waiting");
+    assert_eq!(waiting.state, TaskState::Lined);
+    let run = run_of(&board, started.assignee.unwrap(), started.id, "p");
+    l.protect_stop(&run).unwrap();
+    blocked(&board, &run);
+    l.record_stop_proof(&run, 1100).unwrap();
+    board.give_project_in_line(project.id).unwrap();
+    let read = |id| l.task(id).unwrap().unwrap();
+    assert_eq!(holder(&board, &read(started.id)).as_deref(), Some("c"));
+    assert_eq!(holder(&board, &read(waiting.id)).as_deref(), Some("complex"));
+    let standard = give("Next job");
+    assert_eq!(holder(&board, &standard).as_deref(), Some("std"));
+    let light = give("Smaller job");
+    assert_eq!(holder(&board, &light).as_deref(), Some("light"));
+    assert_eq!(light.route.unwrap().asked, Some(Critical));
+    let last = give("Wait until someone joins");
+    assert_eq!(last.state, TaskState::Lined);
+    board
+        .member_add_tiered(&Caller::Person, &project, "new", Worker, Some(Critical), "claude", None, &[], "p-new")
+        .unwrap();
+    assert_eq!(holder(&board, &read(last.id)).as_deref(), Some("new"));
+    assert_eq!(read(last.id).route.unwrap().tier, Some(Critical));
+    assert_eq!(holder(&board, &read(started.id)).as_deref(), Some("c"));
+}
+
+#[test]
+fn an_unread_worker_or_lead_moves_only_after_the_original_stop_is_proven() {
+    for role in [MemberRole::Worker, MemberRole::Lead] {
+        let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1000)));
+        let p = started(&board, "/work/auto", None, "p-chief");
+        for name in ["one", "two"] {
+            board.member_add(&Caller::Person, &p, name, role, "pi", None, &[], &format!("p-{name}")).unwrap();
+        }
+        let chief = board.caller(Some("p-chief")).unwrap();
+        let task = board.task_new_routed_with_needs(&chief, &p, "Build", "Read this", role, None, &[], None).unwrap();
+        let l = board.ledger();
+        let id = task.assignee.unwrap();
+        let mut run = run_of(&board, id, task.id, "original");
+        if role == MemberRole::Lead {
+            run.task_id = None;
+        }
+        l.protect_stop(&run).unwrap();
+        l.member_block_record(
+            id,
+            Some(task.id),
+            &cf_ledger::BlockEvidence {
+                kind: cf_ledger::RefusalKind::Usage,
+                heading: "Usage limit reached",
+                at_ms: 1000,
+                provider_reset_ms: None,
+            },
+        )
+        .unwrap();
+        board.give_project_in_line(p.id).unwrap();
+        assert_eq!(l.task(task.id).unwrap().unwrap().assignee, Some(id));
+        l.record_stop_proof(&run, 1100).unwrap();
+        board.give_project_in_line(p.id).unwrap();
+        let next = l.task(task.id).unwrap().unwrap();
+        assert_eq!(holder(&board, &next).as_deref(), Some("two"));
+        assert!(l.member_block(id).unwrap().unwrap().task_id.is_none());
+        assert!(l.unread_for_member(id).unwrap().is_empty());
+        assert_eq!(l.task_instructions(task.id).unwrap().len(), 1);
+        assert!(l.unread_for_member(next.assignee.unwrap()).unwrap().iter().any(|m| m.body.contains("Read this")));
+    }
+}
+
+#[test]
+fn automatic_recovery_is_an_owner_policy_and_can_disable_downgrades() {
+    let (board, p, lead) =
+        tiered(&[("a", MemberRole::Worker, Tier::Standard, "pi"), ("b", MemberRole::Worker, Tier::Light, "pi")]);
+    let l = board.ledger();
+    assert!(board.project_auto_quota_recovery(&lead, &p, false).is_err());
+    board.project_auto_quota_recovery(&Caller::Person, &p, false).unwrap();
+    let a = l.member_by_name(p.id, "a").unwrap().unwrap();
+    l.member_block_record(
+        a.id,
+        None,
+        &cf_ledger::BlockEvidence {
+            kind: cf_ledger::RefusalKind::Usage,
+            heading: "Usage limit reached",
+            at_ms: 1000,
+            provider_reset_ms: None,
+        },
+    )
+    .unwrap();
+    let task = board.task_new_routed(&lead, &p, "Build", "", MemberRole::Worker, Tier::Standard).unwrap();
+    assert_eq!(task.state, TaskState::Lined);
+    board.project_auto_quota_recovery(&Caller::Person, &p, true).unwrap();
+    assert_eq!(holder(&board, &l.task(task.id).unwrap().unwrap()).as_deref(), Some("b"));
 }

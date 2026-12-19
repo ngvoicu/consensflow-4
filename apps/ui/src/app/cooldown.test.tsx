@@ -188,7 +188,7 @@ describe("blocked members", () => {
 
   it("opens Switch on the selected worker without mutating its block", async () => {
     const page = await workspace(board([member("chief", { role: "chief" }), member("w1"), blocked("w3", { actions: ["switch"] })]));
-    await click(row(page, "w3"), "Switch");
+    await click(row(page, "w3"), "Switch harness");
     const editor = page.querySelector(".slot-open-row form.staff-add");
     expect(editor?.textContent).toContain("Edit @w3");
     expect(editor?.textContent).toContain("keeps @w3 blocked until recovery is confirmed");

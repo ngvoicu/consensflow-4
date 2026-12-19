@@ -259,7 +259,10 @@ impl Ledger {
         self.one(
             "SELECT c.until_ms FROM member_cooldowns AS c JOIN members AS m ON m.id = c.member_id
              WHERE c.until_ms > ?1
-               AND EXISTS (SELECT 1 FROM tasks AS t WHERE t.project_id = m.project_id AND t.state = 'lined')
+               AND EXISTS (SELECT 1 FROM tasks AS t WHERE t.project_id = m.project_id
+                   AND (t.state = 'lined' OR (t.state = 'queued' AND t.route_role IS NOT NULL AND EXISTS (
+                       SELECT 1 FROM member_blocks AS b JOIN projects AS p ON p.id = t.project_id
+                       WHERE b.target_task_id = t.id AND p.auto_quota_recovery = 1))))
              ORDER BY c.until_ms LIMIT 1",
             [ms(now_ms)],
             |row| row.get(0).map(|until| Ok(from_ms(until))),

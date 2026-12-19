@@ -460,6 +460,10 @@ pub struct HistoryItemView {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ProjectView {
+    /// Owner only. One automatic attempt at the next confirmed provider reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub auto_quota_recovery: Option<bool>,
     /// The short name it was added under, by which `cf4 --project` knows it. It stays when
     /// the project is renamed.
     pub slug: String,
@@ -1254,6 +1258,10 @@ pub enum BoardCall {
     ProjectDescribe {
         description: String,
     },
+    /// Owner policy for new usage limit incidents in this project.
+    ProjectAutoQuotaRecovery {
+        enabled: bool,
+    },
     /// Remove the project from ConsensFlow: ends its running terminals and deletes its board
     /// rows and launch files. Its folder and files on disk are never touched. The person's alone.
     ProjectRemove,
@@ -1931,6 +1939,7 @@ impl BoardCall {
             | Self::ProjectRestore
             | Self::ProjectRename { .. }
             | Self::ProjectDescribe { .. }
+            | Self::ProjectAutoQuotaRecovery { .. }
             | Self::ProjectRemove
             | Self::SpecsSet { .. }
             | Self::ProjectSpecsSet { .. }
@@ -2049,6 +2058,7 @@ impl BoardCall {
             | Self::ProjectRestore
             | Self::ProjectRename { .. }
             | Self::ProjectDescribe { .. }
+            | Self::ProjectAutoQuotaRecovery { .. }
             | Self::ProjectRemove
             | Self::SpecsSet { .. }
             | Self::ProjectSpecsSet { .. }
@@ -2530,6 +2540,7 @@ mod tests {
             BoardCall::ProjectStart { dir: s(), name: None, members: Vec::new(), specs: None },
             BoardCall::ProjectRename { name: s() },
             BoardCall::ProjectDescribe { description: s() },
+            BoardCall::ProjectAutoQuotaRecovery { enabled: true },
             BoardCall::ProjectRemove,
             BoardCall::Harnesses,
             BoardCall::Models { harness: s(), refresh: false },
@@ -2890,6 +2901,7 @@ mod tests {
     #[test]
     fn a_project_archived_is_additive_and_its_calls_change_the_board() {
         let project = ProjectView {
+            auto_quota_recovery: None,
             slug: "alpha".to_owned(),
             name: "Alpha".to_owned(),
             dir: "/work/alpha".to_owned(),

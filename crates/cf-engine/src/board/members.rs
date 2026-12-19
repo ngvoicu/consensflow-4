@@ -531,11 +531,14 @@ impl Board {
             let lined = |board: &Self| -> Result<usize, BoardError> {
                 Ok(board.ledger.tasks(project_id)?.iter().filter(|t| t.state == TaskState::Lined).count())
             };
+            // Re-evaluate unread holds even when there was no other work in line
+            // (a resume, a quota refusal, or a peer's cooldown ending).
+            self.release_unstarted(project_id)?;
             let before = lined(self)?;
             if before == 0 {
                 return Ok(false);
             }
-            self.dispatch_all_free_slots(project_id)?;
+            self.dispatch_waiting(project_id)?;
             Ok(lined(self)? < before)
         })
     }

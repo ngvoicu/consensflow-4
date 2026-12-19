@@ -314,6 +314,7 @@ async fn a_long_quota_reset_rests_no_one_and_keeps_the_worker_held_past_it() {
     {
         let clock = Arc::new(ManualClock::at(NOW));
         let e = teardown::Ends::by_clock(MemberRole::Worker, clock.clone());
+        e.rt.board.ledger().project_auto_quota_recovery(e.project.id, false).unwrap();
         let pane = e.pane(e.key);
         e.live(e.key, |live| {
             live.telling.status(1, Some(ProgramState::Working));
@@ -853,6 +854,7 @@ fn worker_fixture(
     model: Option<&str>,
 ) -> (teardown::Ends, teardown::ControlledPane) {
     let mut e = teardown::Ends::new(role);
+    e.rt.board.ledger().project_auto_quota_recovery(e.project.id, false).unwrap();
     let id = harness.id();
     Arc::get_mut(&mut e.rt).unwrap().harnesses.insert(id, harness);
     let ledger = e.rt.board.ledger();

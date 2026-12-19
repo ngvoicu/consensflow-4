@@ -1665,15 +1665,18 @@ fn a_first_turn_refused_before_any_call_is_read_where_the_harness_started_the_bo
     let refused = "printf 'refused\\t%s\\tUsage limit reached\\n' \"$(perl -MTime::HiRes=time -e 'printf \"%d\", time*1000')\" >> \"$STANDIN_RECORD\"";
     let error = "printf '\\033]7501;state=error:app=standin\\007' > /dev/tty";
     scene.member_tiered("w1", "worker", "standard", &[&format!("{refused}; {error}; sleep 600")]);
-    scene.member_tiered("peer", "worker", "standard", &["cf4 inbox > /dev/null && cf4 task finish 'by peer'"]);
+    let finish = "cf4 inbox > /dev/null && cf4 task finish 'by peer'";
+    scene.member_tiered("peer", "worker", "standard", &[finish, finish]);
     scene.cf4(&["task", "new", "Build", "--brief", "Build it.", "--tier", "standard", "--role", "worker"]);
-    wait(30, "the first refusal to block only w1", || {
-        matches!(member_shown(&scene, "w1").availability,
-        cf_proto::Availability::Blocked { task: Some(ref task), .. } if task == "T-1")
-    });
-    assert_eq!(scene.task("T-1").assignee.as_deref(), Some("w1"));
-    assert!(!member_shown(&scene, "peer").running);
+    // Before the process has stopped, w1 can still hold T-1. Verify the durable
+    // outcome, including that the same task reaches its peer exactly once.
+    scene.wait_task("T-1", TaskState::Done);
+    assert_eq!(scene.task("T-1").assignee.as_deref(), Some("peer"));
+    let first = member_shown(&scene, "w1");
+    assert!(!first.running);
+    assert!(matches!(first.availability, cf_proto::Availability::Blocked { task: None, .. }));
     assert!(!scene.cf4(&["messages"]).contains("STANDIN_RECORD"));
+    scene.cf4(&["task", "accept", "T-1"]);
     scene.cf4(&["task", "new", "Independent", "--tier", "standard"]);
     scene.wait_task("T-2", TaskState::Done);
     assert_eq!(scene.task("T-2").assignee.as_deref(), Some("peer"));

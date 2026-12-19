@@ -571,7 +571,7 @@ describe("Project settings: Leadership & team slots", () => {
     const show = (members: MemberView[], tasks: TaskView[]) => act(async () => root?.render(settings(members, tasks)));
     const fire = (page: HTMLElement, name: string) => button(slot(page, name), `Fire ${name}`);
     const removes = () => calls.filter((call) => call.call === "memberRemove");
-    const teamSlots = (page: HTMLElement) => [...page.querySelectorAll<HTMLElement>("fieldset.project-section")][1]!;
+    const teamSlots = (page: HTMLElement) => [...page.querySelectorAll<HTMLElement>("fieldset.project-section")].find((section) => section.querySelector("legend")?.textContent === "Team slots")!;
     /** Nothing of the old handover: no panel, no picker, and no form or select in Team slots at all. */
     const expectNoHandover = (page: HTMLElement) => {
       expect(page.querySelector(".staff-add-lead-fire, [aria-label^='Hand over work from']")).toBeNull();

@@ -145,16 +145,52 @@ mod runs {
         assert_eq!(fact.at_ms, NOW);
         assert!(ledger.pending_handoff_get(task).unwrap().is_none());
         assert!(ledger.latest_stop(e.seat, Some(task)).unwrap().unwrap().proven_at_ms.is_some());
-        assert_eq!(ledger.unread_for_member(e.owner).unwrap().len(), 1);
+        assert_eq!(fact.scheduled.unwrap().at_ms, NOW + 1_000);
+        assert!(ledger.unread_for_member(e.owner).unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn held_past_reset_observed() {
+    async fn one_automatic_attempt_at_reset_for_each_role_and_none_after_another_refusal() {
+        for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Worker] {
+            let clock = Arc::new(ManualClock::at(NOW));
+            let e = Ends::by_clock(role, clock.clone());
+            let ledger = e.rt.board.ledger();
+            if role == MemberRole::Lead {
+                routed_task_on(&e.rt, &e.project, &e.member());
+            }
+            let pane = e.pane(e.key);
+            fail(&e, &pane);
+            let block = ledger.member_block(e.seat).unwrap().unwrap();
+            assert_eq!(block.scheduled.unwrap().at_ms, NOW + 1000);
+            assert!(ledger.unread_for_person(e.project.id).unwrap().is_empty());
+            clock.advance(999);
+            e.rt.run_due_retries();
+            assert!(e.launches().is_empty());
+            clock.advance(1);
+            e.rt.run_due_retries();
+            e.rt.run_due_retries();
+            assert_eq!(e.launches().len(), 1);
+            let next = e.started(e.key);
+            e.rt.on_refusal(e.key, &next.id, &quota_at(NOW + 1001, Some(NOW + 2000)), |_| true);
+            next.assert_ended();
+            let failed = ledger.member_block(e.seat).unwrap().unwrap();
+            assert_eq!(failed.incident, block.incident);
+            assert!(failed.attempt.is_none() && failed.scheduled.is_none());
+            assert_eq!(ledger.unread_for_person(e.project.id).unwrap().len(), 1);
+            clock.advance(2000);
+            e.rt.run_due_retries();
+            assert_eq!(e.launches().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_disabled_keeps_work_held_past_reset() {
         let clock = Arc::new(ManualClock::at(NOW));
         let e = Ends::by_clock(MemberRole::Worker, clock.clone());
         let pane = e.pane(e.key);
         let task = e.key.task.unwrap();
         let ledger = e.rt.board.ledger();
+        ledger.project_auto_quota_recovery(e.project.id, false).unwrap();
         e.queue(e.key, "keep this unread");
         fail(&e, &pane);
         assert_eq!(ledger.member_block(e.seat).unwrap().unwrap().task_id, Some(task));
@@ -203,8 +239,11 @@ mod runs {
             assert!(ledger.stop_unproven(e.seat, e.key.task).unwrap());
             assert!(e.rt.start_blocked(e.key).is_some());
             assert!(e.slot(e.key, |s| s.live.is_none() && s.link_stop_since.is_none() && !s.link_start_owed));
-            inspect();
+            let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(inspect));
             release.send(()).unwrap();
+            if let Err(failure) = checked {
+                std::panic::resume_unwind(failure);
+            }
         });
         pane.assert_ended();
     }
@@ -217,7 +256,8 @@ mod runs {
         let task = e.key.task.unwrap();
         during_stop(&e, &pane, || {
             assert_eq!(ledger.member_block(e.seat).unwrap().unwrap().task_id, Some(task));
-            assert_eq!(ledger.unread_for_member(e.owner).unwrap().len(), 1);
+            assert!(ledger.unread_for_member(e.owner).unwrap().is_empty());
+            assert!(ledger.member_block(e.seat).unwrap().unwrap().scheduled.is_some());
             e.rt.board.task_cancel(&Caller::Person, &e.project, task, None).unwrap();
             e.rt.forget_slot(e.key);
             let block = ledger.member_block(e.seat).unwrap().unwrap();
@@ -444,7 +484,8 @@ mod runs {
         assert!(ledger.unread_for_member(e.owner).unwrap().is_empty());
         fail(&e, &pane);
         pane.assert_ended();
-        assert_eq!(ledger.unread_for_member(e.owner).unwrap().len(), 1);
+        assert!(ledger.unread_for_member(e.owner).unwrap().is_empty());
+        assert_eq!(ledger.member_block(e.seat).unwrap().unwrap().scheduled.unwrap().at_ms, NOW + 1000);
     }
 
     // Keep the deferred reader on this current-thread runtime until after
@@ -506,15 +547,14 @@ mod runs {
         assert_eq!(ledger.run_grant_lookup(&pane.pass).unwrap(), Some(revoked));
         let facts = ledger.member_blocks_in_project(e.project.id).unwrap();
         let notes = ledger.unread_for_member(e.owner).unwrap();
-        assert_eq!((facts.len(), notes.len(), e.launches().len()), (1, 1, 0));
+        assert_eq!((facts.len(), notes.len(), e.launches().len()), (1, 0, 0));
         assert_eq!(facts[0].task_id, key.task);
         assert_eq!(facts[0].kind, cf_ledger::RefusalKind::Usage);
         assert!(facts[0].told && facts[0].scheduled.is_none());
-        assert!(ledger.task(task).unwrap().unwrap().told);
-        assert!(notes[0].body.contains("is on hold with @seat") && !notes[0].body.contains("quota reached"));
+        assert_eq!(ledger.task(task).unwrap().unwrap().assignee, Some(e.seat));
         let person = ledger.unread_for_person(e.project.id).unwrap();
         assert_eq!(person.len(), 1);
-        assert!(person[0].body.contains("quota reached"));
+        assert!(person[0].body.contains("@seat") && person[0].body.contains("Blocked"));
         assert!(ledger.message(unread).unwrap().unwrap().read_at_ms.is_none());
         let proof = ledger.latest_stop(e.seat, key.task).unwrap().unwrap();
         assert_eq!((proof.run.pane_id, proof.run.run_gen), (pane.id, pane.run_gen));
@@ -553,7 +593,7 @@ mod runs {
         let pane = credit_at_exit(&e);
         let ledger = e.rt.board.ledger();
         let task = e.key.task.unwrap();
-        e.until(|_| ledger.latest_stop(e.seat, e.key.task).unwrap().is_some_and(|s| s.proven_at_ms.is_some())).await;
+        e.until(|_| ledger.member_block(e.seat).unwrap().is_some_and(|block| block.told)).await;
         assert_eq!(ledger.task(task).unwrap().unwrap().assignee, Some(e.seat));
         assert!(ledger.unread_for_member(spare.id).unwrap().is_empty());
         let fact = ledger.member_block(e.seat).unwrap().unwrap();
@@ -562,7 +602,8 @@ mod runs {
         let proof = ledger.latest_stop(e.seat, e.key.task).unwrap().unwrap();
         assert_eq!(proof.run.pane_id, pane.id);
         assert!(proof.proven_at_ms.is_some());
-        assert_eq!(ledger.unread_for_member(e.owner).unwrap().len(), 1);
+        assert!(ledger.unread_for_member(e.owner).unwrap().is_empty());
+        assert_eq!(ledger.unread_for_person(e.project.id).unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -634,7 +675,7 @@ mod runs {
             [e.key.task.unwrap(), later.task.unwrap()]
         );
         assert_eq!(both.at_ms, NOW + 1);
-        assert_eq!(l.unread_for_member(e.owner).unwrap().len(), 1);
+        assert!(l.unread_for_member(e.owner).unwrap().is_empty());
         assert_eq!(l.unread_for_person(e.project.id).unwrap().len(), 1);
         assert!(l.message(unread).unwrap().unwrap().read_at_ms.is_none());
         for pane in [&a, &b] {
@@ -658,7 +699,9 @@ mod runs {
         pane.assert_ended();
         let block = l.member_block(e.seat).unwrap().unwrap();
         assert_eq!(block.task_id, Some(task));
-        assert!(block.told);
+        assert!(!block.told);
+        assert_eq!(block.scheduled.unwrap().source, cf_ledger::RetrySource::Automatic);
+        assert!(l.unread_for_person(e.project.id).unwrap().is_empty());
         assert_eq!(l.task(task).unwrap().unwrap().assignee, Some(e.seat));
         assert!(l.latest_stop(e.seat, None).unwrap().unwrap().proven_at_ms.is_some());
         assert_eq!(queued(&e), before);
@@ -764,7 +807,7 @@ mod runs {
             } else {
                 assert_eq!(block.kind, cf_ledger::RefusalKind::Usage);
             }
-            assert_eq!(ledger.unread_for_member(e.owner).unwrap().len(), 1);
+            assert!(ledger.unread_for_member(e.owner).unwrap().is_empty());
             assert_eq!(ledger.unread_for_person(e.project.id).unwrap().len(), 1);
             let proof = ledger.latest_stop(e.seat, e.key.task).unwrap().unwrap();
             assert_eq!(proof.run.pane_id, pane.id);
@@ -842,11 +885,11 @@ mod runs {
             l.member_change(other.id, "stand", None, None, None, &["pick-up".into()]).unwrap();
         });
         let held = l.task(task.id).unwrap().unwrap();
-        assert_eq!((held.assignee, held.blind, held.told), (Some(e.seat), Some(true), true));
+        assert_eq!((held.assignee, held.blind, held.told), (Some(e.seat), Some(true), false));
         assert_eq!(l.member_block(e.seat).unwrap().unwrap().task_id, Some(task.id));
         assert!(l.pending_handoff_get(task.id).unwrap().is_none());
         assert!(l.latest_stop(e.seat, e.key.task).unwrap().unwrap().proven_at_ms.is_some());
-        assert_eq!(l.unread_for_member(e.owner).unwrap().len(), before + 1);
+        assert_eq!(l.unread_for_member(e.owner).unwrap().len(), before);
         assert!(l.unread_for_member(other.id).unwrap().is_empty());
         assert!(l.open_task_of(other.id).unwrap().is_none());
         assert!(e.launches().is_empty());
@@ -869,7 +912,7 @@ mod runs {
         let held = l.member_block(e.seat).unwrap().unwrap();
         let chief = l.chief(e.project.id).unwrap().unwrap();
         let notes = l.unread_for_member(chief.id).unwrap();
-        assert_eq!(notes.len(), 1);
+        assert!(notes.is_empty());
         e.rt.turn_ended_as_known(end, None, Some("late"), None);
         pane.assert_ended();
         assert_eq!(l.member_block(e.seat).unwrap().unwrap(), held);

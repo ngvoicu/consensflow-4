@@ -431,10 +431,9 @@ async fn switch_invalidates_a_standing_deadline_without_recovering_the_member() 
     assert!(rt.slots().get(&key).is_none_or(|slot| slot.live.is_none()));
 }
 
-/// Former standby Leads are ordinary on-demand members. Use the actual 46 schema
-/// and reopen twice. No startup or resume may count as their first delivery.
+/// A retired Lead stays gone across resumes. The remaining Lead still launches on demand.
 #[tokio::test]
-async fn former_backup_lead_first_launch_is_for_its_first_message_after_upgrade() {
+async fn retired_backup_lead_cannot_receive_work_after_upgrade_and_reopen() {
     let tmp = tempfile::tempdir().unwrap();
     let db = tmp.path().join("board.sqlite3");
     {
@@ -458,8 +457,8 @@ async fn former_backup_lead_first_launch_is_for_its_first_message_after_upgrade(
         let rt = recovery::disk_runtime_with(tmp.path(), NOW, starts.clone());
         let l = rt.board.ledger();
         let member = l.member(3).unwrap().unwrap();
-        assert_eq!(member.roles, [MemberRole::Lead]);
-        assert!(!member.stopped);
+        assert!(member.left);
+        assert!(l.member_by_name(1, "former").unwrap().is_none());
         assert!(l.switches().unwrap().is_empty());
         assert_eq!(l.unread_for_person(1).unwrap().len(), 1);
         assert!(rt.slots().values().all(|s| s.live.is_none()));
@@ -475,15 +474,17 @@ async fn former_backup_lead_first_launch_is_for_its_first_message_after_upgrade(
         let chief = l.chief(1).unwrap().unwrap();
         l.member_set_stopped(chief.id, false).unwrap();
         let pass = issue_grant(&rt, &chief, None, "chief");
+        assert!(matches!(rt.handle(Some(&pass), Some("p"), None, Some("retired"), send), Err(BoardError::NotFound(_))));
+        let send = BoardCall::Say { to: "lead".into(), body: "First delivery".into(), task_id: None };
         let say = |call| rt.handle(Some(&pass), Some("p"), None, Some("hello"), call);
         let reply = say(send.clone()).unwrap();
         assert_eq!(say(send).unwrap(), reply);
         rt.deliver();
         assert_eq!(starts.launch_dirs().len(), 1);
-        let key = PaneKey::own(3);
+        let key = PaneKey::own(2);
         let pass = rt.slots()[&key].live.as_ref().unwrap().grant.clone();
         let grant = l.run_grant_lookup(&pass).unwrap().unwrap();
-        assert_eq!((grant.member_id, grant.task_id), (3, None));
+        assert_eq!((grant.member_id, grant.task_id), (2, None));
         let BoardReply::Inbox { messages, .. } =
             rt.handle(Some(&pass), Some("p"), None, Some("read"), BoardCall::Inbox).unwrap()
         else {

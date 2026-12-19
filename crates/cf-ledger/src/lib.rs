@@ -162,6 +162,8 @@ pub struct Project {
     pub description: Option<String>,
     /// Per-project Specmint override (`None` when all three columns are NULL / follow app defaults).
     pub specs_on: Option<bool>,
+    /// Whether new quota incidents can schedule one recovery at a reported reset.
+    pub auto_quota_recovery: bool,
     pub specs_folder: Option<String>,
     pub specs_variant: Option<cf_proto::SpecVariant>,
     /// Archived by the person: kept whole and out of the way, and never started, until restored.

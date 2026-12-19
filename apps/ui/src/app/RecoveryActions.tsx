@@ -76,8 +76,8 @@ function Controls({ bridge, member, board, block, actions }: Props & { block: Bl
           onClick={() => show(dialog === "verify" ? null : "verify")}>Verify access</button>
       ) : null}
       {allowed.includes("switch") && (outlivesTasks(member.role) || actions.onTeamSettings) ? (
-        <button type="button" className="quiet-button" disabled={pending}
-          onClick={() => outlivesTasks(member.role) ? show("switch") : actions.onTeamSettings?.(name)}>Switch</button>
+        <button type="button" className="primary-button" disabled={pending}
+          onClick={() => outlivesTasks(member.role) ? show("switch") : actions.onTeamSettings?.(name)}>Switch harness</button>
       ) : null}
       {allowed.includes("reassign") && task ? (
         <button type="button" className="quiet-button" disabled={pending}

@@ -158,8 +158,8 @@ export function SlotGrid({
               </button>
             ) : null}
             {card.canSwitch && onSwitch ? (
-              <button type="button" className="quiet-button" aria-label={`Switch ${card.name}`} onClick={() => onSwitch(card.name)}>
-                Switch
+              <button type="button" className="primary-button" aria-label={`Switch ${card.name}`} onClick={() => onSwitch(card.name)}>
+                Switch harness
               </button>
             ) : null}
           </span>

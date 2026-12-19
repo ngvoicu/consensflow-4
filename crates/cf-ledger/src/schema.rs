@@ -64,7 +64,8 @@ CREATE TABLE projects (
     specs_on       INTEGER CHECK (specs_on IS NULL OR specs_on IN (0, 1)),
     specs_folder   TEXT,
     specs_variant  TEXT CHECK (specs_variant IS NULL OR specs_variant IN ('core', 'core-html', 'tdd', 'tdd-html')),
-    archived_at_ms INTEGER
+    archived_at_ms INTEGER,
+    auto_quota_recovery INTEGER NOT NULL DEFAULT 1 CHECK (auto_quota_recovery IN (0, 1))
 );
 CREATE INDEX projects_dir ON projects (dir);
 -- A team member: its role, the harness it runs on, and the pass its terminal is handed.
@@ -384,7 +385,7 @@ CREATE TABLE member_blocks (
     target_task_id    INTEGER,
     version           INTEGER NOT NULL DEFAULT 0,
     retry_at_ms       INTEGER,
-    retry_source      TEXT CHECK (retry_source IN ('provider', 'owner')),
+    retry_source      TEXT CHECK (retry_source IN ('provider', 'owner', 'automatic')),
     attempt_version   INTEGER,
     attempt_task_id   INTEGER,
     attempt_host_open INTEGER,
@@ -596,7 +597,7 @@ pub(crate) const NO_TASK: i64 = 0;
 pub(crate) const THE_PERSON: i64 = 0;
 
 pub(crate) const PROJECT_COLS: &str =
-    "id, slug, name, dir, description, specs_on, specs_folder, specs_variant, archived_at_ms, created_at_ms";
+    "id, slug, name, dir, description, specs_on, specs_folder, specs_variant, archived_at_ms, created_at_ms, auto_quota_recovery";
 pub(crate) const MEMBER_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped, tier, effort, \
      model_name, roles, left_at_ms";
 pub(crate) const TASK_COLS: &str =
@@ -742,6 +743,7 @@ pub(crate) fn project_row(row: &Row<'_>) -> rusqlite::Result<Project> {
         specs_variant,
         archived: row.get::<_, Option<i64>>(8)?.is_some(),
         created_at_ms: from_ms(row.get(9)?),
+        auto_quota_recovery: row.get(10)?,
     })
 }
 

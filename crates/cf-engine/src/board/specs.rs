@@ -8,19 +8,18 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use cf_ledger::{
-    decode_spec_milestones, encode_spec_milestones, LedgerError, Member, Message, NewProjectSpec, Party, Project,
-    ProjectSpec, SpecCriterion, SpecCriterionInputRow, SpecMemoryEntry, Task, UpdateProjectSpec,
+    decode_spec_milestones, encode_spec_milestones, LedgerError, Member, NewProjectSpec, Party, Project, ProjectSpec,
+    SpecCriterion, SpecCriterionInputRow, SpecMemoryEntry, Task, UpdateProjectSpec,
 };
 use cf_proto::board::{task_label, PERSON};
 use cf_proto::memory::memory_label;
 use cf_proto::{
-    check_native_spec_slug, MemberRole, MessageKind, NativeSpecPriority, NativeSpecStatus, NativeSpecSummary,
-    NativeSpecView, SpecCriterionInput, SpecCriterionView, SpecExportBundle, SpecExportFile, SpecLinkedMemoryView,
-    SpecLinkedTaskView, SpecMilestoneView, SpecProgressView, TaskState, Withheld,
+    check_native_spec_slug, MemberRole, NativeSpecPriority, NativeSpecStatus, NativeSpecSummary, NativeSpecView,
+    SpecCriterionInput, SpecCriterionView, SpecExportBundle, SpecExportFile, SpecLinkedMemoryView, SpecLinkedTaskView,
+    SpecMilestoneView, SpecProgressView, TaskState,
 };
 
 use super::{refused, Board, BoardError, Caller};
-use crate::text;
 
 #[path = "specs_markdown.rs"]
 mod markdown;
@@ -1026,25 +1025,7 @@ impl Board {
             if self.ledger.task_instructions(task.id)?.iter().any(|told| told.read_at_ms.is_some()) {
                 continue;
             }
-            let unread: Vec<Message> =
-                self.ledger.unread_for_member(holder)?.into_iter().filter(|msg| msg.task_id == Some(task.id)).collect();
-            if task.blind != Some(true) {
-                let mut brief = task.brief.clone();
-                for msg in unread.iter().filter(|msg| msg.kind == MessageKind::Note && msg.from != Party::Board) {
-                    brief = text::brief_told(&brief, &self.writer_name(msg.from)?, &msg.body);
-                }
-                if brief != task.brief {
-                    self.ledger.task_set_brief(task.id, &brief)?;
-                }
-            }
-            for msg in &unread {
-                self.ledger.message_set_withheld(msg.id, Some(Withheld::Replaced))?;
-                self.ledger.message_set_said_unreached(msg.id, false)?;
-            }
-            self.ledger.conversation_archive_one(holder, task.id, now, false)?;
-            self.ledger.reminder_clear(holder, Some(task.id))?;
-            self.new_round(task.id)?;
-            self.ledger.task_line_up_head(task.id, now)?;
+            self.park_unread_task(&task, holder, now)?;
             held_any = true;
         }
         if held_any {
@@ -1273,12 +1254,14 @@ impl Board {
 mod tests {
     use std::sync::Arc;
 
+    use crate::text;
     use cf_base::time::ManualClock;
-    use cf_ledger::{Ledger, NewMember};
+    use cf_ledger::{Ledger, Message, NewMember};
     use cf_proto::{
         MemoryAttempt, MemoryBasis, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryScope, MemoryTopic,
         MemoryVerdict, SpecMilestoneView,
     };
+    use cf_proto::{MessageKind, Withheld};
 
     use super::*;
 

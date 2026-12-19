@@ -1042,7 +1042,7 @@ impl Board {
             },
             asked => asked,
         };
-        self.route_for(project.id, role, asked)
+        self.route_for(project.id, role, asked, blind)
     }
 
     fn reassignment_route(
@@ -1705,6 +1705,30 @@ impl Board {
             return self.reread(task.id);
         }
         self.given_now(&self.reread(task.id)?, &fresh_member, caller.party())
+    }
+
+    /// Retire the unread dispatch and retain added instructions before returning it to the line.
+    pub(super) fn park_unread_task(&self, task: &Task, holder: i64, now: u64) -> Result<(), BoardError> {
+        let unread: Vec<Message> =
+            self.ledger.unread_for_member(holder)?.into_iter().filter(|msg| msg.task_id == Some(task.id)).collect();
+        if task.blind != Some(true) {
+            let mut brief = task.brief.clone();
+            for msg in unread.iter().filter(|msg| msg.kind == MessageKind::Note && msg.from != Party::Board) {
+                brief = text::brief_told(&brief, &self.writer_name(msg.from)?, &msg.body);
+            }
+            if brief != task.brief {
+                self.ledger.task_set_brief(task.id, &brief)?;
+            }
+        }
+        for msg in &unread {
+            self.ledger.message_set_withheld(msg.id, Some(Withheld::Replaced))?;
+            self.ledger.message_set_said_unreached(msg.id, false)?;
+        }
+        self.ledger.conversation_archive_one(holder, task.id, now, false)?;
+        self.ledger.reminder_clear(holder, Some(task.id))?;
+        self.new_round(task.id)?;
+        self.ledger.task_line_up_head(task.id, now)?;
+        Ok(())
     }
 
     /// A task goes to its member now: given, and written into the member's inbox, from

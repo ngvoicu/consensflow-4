@@ -89,8 +89,8 @@ fn layout_26_whole(conn: &Connection) -> Result<String, LedgerError> {
     Ok(sql)
 }
 
-/// Before layout 47 drops the pairing (`upgrades/47.sql`): each former backup becomes a member of
-/// its own with the roles it served under, its member's (a legacy `advisor` as `architect`, each
+/// Before layout 47 drops the pairing (`upgrades/47.sql`): record the historical roles of each
+/// departing backup, its member's (a legacy `advisor` as `architect`, each
 /// once, in its member's order), and its member's tier. A backup held no roles of its own, and
 /// took whatever task of its member was moved to it. Everything else of it stays as it was. A
 /// backup of a role that never had one (only leads and tiered roles did) is not guessed at: the

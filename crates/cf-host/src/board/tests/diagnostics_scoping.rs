@@ -569,6 +569,7 @@ mod unix_behavior {
         let future_reset = Some(NOW + 7_200_000);
         {
             let e = Ends::new(MemberRole::Worker);
+            e.rt.board.ledger().project_auto_quota_recovery(e.project.id, false).unwrap();
             let counsel = member_on(&e.rt, &e.project, "counsel", MemberRole::Counsel, "stand", None);
             let pane = e.pane(e.key);
             let tlabel = cf_proto::board::task_label(e.key.task.unwrap());
@@ -615,6 +616,7 @@ mod unix_behavior {
             (HarnessRefused::ModelUnavailable, 1usize),
         ] {
             let e = Ends::new(MemberRole::Worker);
+            e.rt.board.ledger().project_auto_quota_recovery(e.project.id, false).unwrap();
             let pane = e.pane(e.key);
             let tlabel = cf_proto::board::task_label(e.key.task.unwrap());
             trigger_error_stood(&e, &pane, Some(refusal_with_marker(kind, future_reset)), None);
@@ -743,6 +745,7 @@ mod unix_behavior {
     async fn blocker_1_move_held_task_never_leaks_heading_to_former_worker_history_or_owner_inbox() {
         for as_person in [false, true] {
             let e = Ends::new(MemberRole::Worker);
+            e.rt.board.ledger().project_auto_quota_recovery(e.project.id, false).unwrap();
             let w2 = member_on(&e.rt, &e.project, "w2", MemberRole::Worker, "stand", None);
             let tid = e.key.task.unwrap();
             let tlabel = cf_proto::board::task_label(tid);

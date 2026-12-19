@@ -1212,12 +1212,13 @@ fn briefs_to(board: &Board, project: &Project, task: &Task, to: i64) -> usize {
 /// complex workers are free; a later pass gives them to nobody, and the held task, its fact and
 /// what was written about it stay exactly as they were.
 #[test]
-fn qm04_a_fresh_routed_task_waits_for_the_one_slot_holding_a_held_task_and_never_spills_to_a_free_tier() {
+fn manual_recovery_waits_in_fifo_order_without_downgrading() {
     let (board, project, lead) = tiered(&[
         ("w1", MemberRole::Worker, Tier::Standard, "pi"),
         ("w-light", MemberRole::Worker, Tier::Light, "pi"),
         ("w-complex", MemberRole::Worker, Tier::Complex, "pi"),
     ]);
+    board.project_auto_quota_recovery(&Caller::Person, &project, false).unwrap();
     let id = |name: &str| board.ledger().member_by_name(project.id, name).unwrap().unwrap().id;
     let (w1, light, complex) = (id("w1"), id("w-light"), id("w-complex"));
     let routed =

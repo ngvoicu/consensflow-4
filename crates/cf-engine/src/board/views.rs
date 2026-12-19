@@ -404,6 +404,7 @@ impl Board {
     /// alone: no member is told it.
     pub fn project_view(project: &Project, caller: &Caller) -> ProjectView {
         ProjectView {
+            auto_quota_recovery: matches!(caller, Caller::Person).then_some(project.auto_quota_recovery),
             slug: project.slug.clone(),
             name: project.name.clone(),
             dir: project.dir.clone(),

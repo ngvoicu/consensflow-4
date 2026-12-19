@@ -586,7 +586,7 @@ mod held_work {
     }
 
     /// The seat's task held for spent credit: its terminal ended for real at the
-    /// hold and the stop proven, its coordinator told once. Observed.
+    /// hold and the stop proven, only the person told once. Observed.
     pub(super) fn credit_hold(e: &Ends) -> ControlledPane {
         let pane = e.pane(e.key);
         fail_credit(e, &pane);
@@ -597,8 +597,8 @@ mod held_work {
         assert_eq!((fact.kind, fact.heading.as_str()), (RefusalKind::Credit, "account out of credit"));
         assert!(l.latest_stop(e.seat, Some(task)).unwrap().unwrap().proven_at_ms.is_some());
         assert!(e.rt.start_blocked(e.key).is_none());
-        assert!(l.task(task).unwrap().unwrap().told);
-        assert_eq!(l.unread_for_member(e.owner).unwrap().len(), 1);
+        assert!(fact.told);
+        assert_eq!(notes(e), (0, 1));
         held(e, &pane);
         pane
     }
@@ -793,7 +793,7 @@ mod held_work {
         fail_credit(&e, &next);
         next.assert_ended();
         held(&e, &next);
-        assert!(l.task(e.key.task.unwrap()).unwrap().unwrap().told);
+        assert!(l.member_block(e.seat).unwrap().unwrap().told);
         assert!(l.latest_stop(e.seat, e.key.task).unwrap().unwrap().proven_at_ms.is_some());
         let after = l.member_block(e.seat).unwrap().unwrap();
         assert_eq!(after.incident, before.incident);

@@ -234,11 +234,12 @@ async fn a_failure_that_persists_or_a_switch_adds_nothing_to_the_note() {
 /// Blocking ends this run and leaves the earlier error's note intact.
 #[cfg(unix)]
 #[tokio::test]
-async fn quota_after_a_failed_turn_sends_a_separate_notice_without_updating_the_first() {
+async fn manual_recovery_after_a_failed_turn_sends_a_separate_notice_without_updating_the_first() {
     for role in [MemberRole::Lead, MemberRole::Counsel] {
         for done in [false, true] {
             let e = teardown::Ends::new(role);
             let ledger = e.rt.board.ledger();
+            ledger.project_auto_quota_recovery(e.project.id, false).unwrap();
             let pane = e.pane(e.key);
             let notes = || {
                 if role == MemberRole::Lead {

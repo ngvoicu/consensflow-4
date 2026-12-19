@@ -995,8 +995,21 @@ fn as_layout_46(
     rows
 }
 
+/// Check the departure time of the only retired fixture member separately from the fixed rows.
+fn retirement_rows(conn: &Connection) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
+    use rusqlite::types::Value;
+    let mut rows = rows_of(conn);
+    for (_, members) in rows.iter_mut().filter(|(table, _)| table == "members") {
+        for member in members.iter_mut().filter(|row| row[2] == Value::Text("w1-backup".into())) {
+            assert!(matches!(member[14], Value::Integer(ms) if ms > 0));
+            member[14] = Value::Integer(-1);
+        }
+    }
+    rows
+}
+
 /// Rows of a store before layout 47, as that layout has them (`upgrades/47.sql`): a backup is a
-/// member of its own, with its member's roles and tier, and no member names another as its own;
+/// departed member, with its member's roles and tier, and no member names another as its own;
 /// each member on the team whose exhaustion was unresolved is blocked as of its latest refusal
 /// (held, moving, blocked or moved on it; a seat exchange on the backup still that seat's), with
 /// its work still in hand; moves and exchanges are kept as provenance, and refusals are gone; the
@@ -1025,7 +1038,9 @@ fn as_layout_47(
     let tasks = table(&rows, "tasks");
     let mut refusals = table(&rows, "refusals");
     refusals.sort_by_key(|r| (int(&r[4]), int(&r[0]), int(&r[1])));
-    let on_team = |member: i64| members.iter().any(|m| int(&m[0]) == Some(member) && m[15] == Value::Null);
+    let on_team = |member: i64| {
+        members.iter().any(|m| int(&m[0]) == Some(member) && m[14] == Value::Null && m[15] == Value::Null)
+    };
     let state_of = |task: &Value, member: i64| {
         let held = tasks.iter().find(|t| t[0] == *task && int(&t[5]) == Some(member))?;
         Some(text(&held[4]))
@@ -1116,6 +1131,7 @@ fn as_layout_47(
         stages.iter().filter(|h| h[7] == Value::Null || int(&h[9]) == Some(0)).map(|h| h[0].clone()).collect();
     for (name, rows) in &mut rows {
         match name.as_str() {
+            "projects" => rows.iter_mut().for_each(|p| p.push(Value::Integer(1))),
             "members" => {
                 let primaries = rows.clone();
                 for member in rows.iter_mut() {
@@ -1123,6 +1139,10 @@ fn as_layout_47(
                         member[3] = of[3].clone();
                         member[10] = of[10].clone();
                         member[13] = of[13].clone();
+                        // A variable migration timestamp is matched by retirement_rows.
+                        if member[15] == Value::Null {
+                            member[15] = Value::Integer(-1);
+                        }
                     }
                     member.remove(14);
                 }
@@ -1207,7 +1227,7 @@ fn a_populated_store_of_layout_39_brought_up_keeps_every_row_and_lets_projects_s
         // `reminders` came with layout 41: no reminder stood before it.
         kept.push(("reminders".to_owned(), Vec::new()));
         kept.sort_by(|(one, _), (other, _)| one.cmp(other));
-        assert_eq!(rows_of(&conn), kept, "every row, its id and its every value kept");
+        assert_eq!(retirement_rows(&conn), kept, "every row, its id and its every value kept");
         assert_eq!(layout_of(&conn), layout_of(&Ledger::in_memory().unwrap().conn()));
         // Every child points at `projects`, and nothing in the store names the table it was
         // made again as.
@@ -1249,26 +1269,17 @@ fn a_populated_store_of_layout_39_brought_up_keeps_every_row_and_lets_projects_s
     assert_eq!((alpha.specs_on, alpha.specs_folder.as_deref()), (Some(true), Some("design")));
     assert_eq!(
         store.members(1).unwrap().iter().map(|m| (m.id, m.name.as_str())).collect::<Vec<_>>(),
-        [(1, "chief"), (2, "w1"), (3, "w1-backup"), (5, "counsel")]
+        [(1, "chief"), (2, "w1"), (5, "counsel")]
     );
-    // The backup is a member of its own now, a standard worker as its member is, on its own runs.
-    let former = store.member_by_pass("p-w1-backup").unwrap().unwrap();
-    assert_eq!(
-        (former.id, former.role, former.roles.as_slice(), former.tier, former.harness.as_str()),
-        (3, MemberRole::Worker, [MemberRole::Worker].as_slice(), Some(Tier::Standard), "codex")
-    );
+    assert!(store.member_by_pass("p-w1-backup").unwrap().is_none());
+    assert!(store.member(3).unwrap().unwrap().left);
     // w1's refusal holding its work blocks it; its lined task is in no one's hand, so not held.
     let block = store.member_block(2).unwrap().unwrap();
     assert_eq!((block.incident, block.kind, block.heading.as_str()), (1, RefusalKind::Usage, "Limit reached"));
     assert_eq!((block.task_id, block.provider_reset_ms, block.scheduled, block.attempt), (None, Some(90), None, None));
     assert!(block.tasks.is_empty());
-    // w1's seat exchanged its exhausted runs with its backup: they are on the backup still, and
-    // block it; the exchange is kept as provenance.
-    let exchanged = store.member_block(3).unwrap().unwrap();
-    assert_eq!(
-        (exchanged.incident, exchanged.kind, exchanged.at_ms, exchanged.told),
-        (2, RefusalKind::Credit, 84, false)
-    );
+    // The exchange remains in history, but there is no block on a departed member.
+    assert!(store.member_block(3).unwrap().is_none());
     let provenance = store.refusal_provenance_in_project(1).unwrap();
     assert_eq!(provenance.len(), 1);
     assert_eq!(
@@ -1880,10 +1891,10 @@ fn layout_31_upgrades_to_32_flattening_multi_role_members_and_archiving_task_con
     let t1 = store.task(1).unwrap().unwrap();
     assert_eq!(t1.assignee, Some(1));
     assert_eq!(t1.route.map(|r| r.role), Some(MemberRole::Reviewer));
-    // Its backup, a member of its own since layout 47, holds its member's role and tier.
+    // The historical role survives removal, without an active slot.
     let backup = store.member(2).unwrap().unwrap();
     assert_eq!(backup.roles, vec![MemberRole::Worker]);
-    assert_eq!(backup.slots(), vec![(MemberRole::Worker, Some(Tier::Standard))]);
+    assert!(backup.left && backup.slots().is_empty());
 
     // Task conversation archiving & lookup for `--after` and Worker History (`A2-04`).
     store.conversation_set(1, Some(1), "codex", "sess-t1", 100).unwrap();
@@ -3399,12 +3410,12 @@ fn a_populated_store_of_layout_42_brought_up_loses_own_hands_alone() {
     for _ in 0..2 {
         let store = Ledger::open(&path).unwrap();
         let conn = store.conn();
-        assert_eq!(rows_of(&conn), kept, "every row, its id and its every other value kept");
+        assert_eq!(retirement_rows(&conn), kept, "every row, its id and its every other value kept");
         assert_eq!(layout_of(&conn), layout_of(&Ledger::in_memory().unwrap().conn()));
         assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
         drop(conn);
         // Who is who, read as this layout reads it: the Chief whose own hands were on and the one
-        // whose were off, the worker and its former backup, each of its own now, a role each;
+        // whose were off, only the worker remains in its slot;
         // the lead that left is on neither team.
         let team = |project: i64| -> Vec<(i64, String, MemberRole, Vec<MemberRole>)> {
             let members = store.members(project).unwrap().into_iter();
@@ -3416,7 +3427,6 @@ fn a_populated_store_of_layout_42_brought_up_loses_own_hands_alone() {
             [
                 one(1, "chief", MemberRole::Chief),
                 one(2, "w1", MemberRole::Worker),
-                one(3, "w1-backup", MemberRole::Worker),
                 one(5, "counsel", MemberRole::Counsel),
             ]
         );
@@ -3456,7 +3466,7 @@ fn a_populated_store_of_layout_43_brought_up_keeps_every_row_unarchived() {
         let store = Ledger::open(&path).unwrap();
         let conn = store.conn();
         assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
-        assert_eq!(rows_of(&conn), kept, "every row, its id and its every value kept");
+        assert_eq!(retirement_rows(&conn), kept, "every row, its id and its every value kept");
         assert_eq!(layout_of(&conn), layout_of(&Ledger::in_memory().unwrap().conn()));
         assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
         drop(conn);
@@ -4283,7 +4293,7 @@ fn a_populated_store_of_layout_44_brought_up_to_45_keeps_blind_null_and_matches_
         let store = Ledger::open(&path).unwrap();
         let conn = store.conn();
         assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
-        assert_eq!(rows_of(&conn), kept, "every row kept identically across reopen");
+        assert_eq!(retirement_rows(&conn), kept, "every row kept identically across reopen");
         assert_eq!(layout_of(&conn), layout_of(&Ledger::in_memory().unwrap().conn()));
         assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
         drop(conn);
@@ -4845,7 +4855,7 @@ fn a_populated_store_of_layout_45_brought_up_to_46_matches_fresh_and_reopens_twi
         let store = Ledger::open(&path).unwrap();
         let conn = store.conn();
         assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
-        assert_eq!(rows_of(&conn), kept, "every pre-46 row preserved across reopen");
+        assert_eq!(retirement_rows(&conn), kept, "every pre-46 row preserved across reopen");
         assert_eq!(layout_of(&conn), layout_of(&Ledger::in_memory().unwrap().conn()));
         assert_eq!(conn.prepare("PRAGMA foreign_key_check").unwrap().query_map([], |_| Ok(())).unwrap().count(), 0);
         drop(conn);

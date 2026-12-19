@@ -15,6 +15,7 @@ fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
         call,
         BoardCall::ProjectRename { .. }
             | BoardCall::ProjectDescribe { .. }
+            | BoardCall::ProjectAutoQuotaRecovery { .. }
             | BoardCall::ProjectRetryQuota
             | BoardCall::MemberRetry { .. }
             | BoardCall::MemberRetrySchedule { .. }
@@ -488,6 +489,7 @@ impl BoardRuntime {
             | BoardCall::ProjectStart { .. }
             | BoardCall::ProjectRename { .. }
             | BoardCall::ProjectDescribe { .. }
+            | BoardCall::ProjectAutoQuotaRecovery { .. }
             | BoardCall::ProjectRemove
             | BoardCall::ProjectResume
             | BoardCall::ProjectRetryQuota
@@ -1438,6 +1440,7 @@ impl BoardRuntime {
                         other,
                         BoardCall::ProjectRename { .. }
                             | BoardCall::ProjectDescribe { .. }
+                            | BoardCall::ProjectAutoQuotaRecovery { .. }
                             | BoardCall::ProjectSpecsSet { .. }
                             | BoardCall::ProjectRemove
                             | BoardCall::ProjectResume
@@ -1955,6 +1958,10 @@ impl BoardRuntime {
                 project: self.project_shown(&board.project_rename(caller, project, &name)?, caller),
                 was: project.name.clone(),
             }),
+            BoardCall::ProjectAutoQuotaRecovery { enabled } => {
+                let updated = board.project_auto_quota_recovery(caller, project, enabled)?;
+                Ok(BoardReply::Project { project: self.project_shown(&updated, caller) })
+            }
             BoardCall::ProjectDescribe { description } => Ok(BoardReply::ProjectDescribed {
                 project: self.project_shown(&board.project_describe(caller, project, &description)?, caller),
             }),

@@ -213,6 +213,7 @@ impl Ledger {
             dir: dir.to_owned(),
             description: None,
             specs_on: None,
+            auto_quota_recovery: true,
             specs_folder: None,
             specs_variant: None,
             archived: false,

@@ -1,14 +1,43 @@
--- Layout 47 (alpha.39, m-6321). Every member is one of its own: no member is another's backup.
--- Before this runs, each former backup was given the roles it served under, its member's, and
--- that member's tier (`migrate::independent_members`); its id, name, pass, harness, model,
--- arguments, stopped and left are its own as they were, and so is every task it holds or held.
---
+-- Layout 47. Remove backup seats using the same departed-member records as
+-- team removal. Only historical references remain. No file in a project is touched.
+-- Cancel unfinished work held by departing members and children of cancelled
+-- features. Dependencies, completed results and unrelated projects stay intact.
+CREATE TEMP TABLE retiring AS SELECT id FROM members WHERE backup_of IS NOT NULL;
+CREATE TEMP TABLE cancelled_work AS
+WITH RECURSIVE affected(id) AS (
+    SELECT id FROM tasks WHERE assignee IN retiring AND state NOT IN ('finished', 'checked', 'cancelled')
+    UNION
+    SELECT t.id FROM tasks t JOIN affected a ON t.parent_feature_id = a.id
+    WHERE t.state NOT IN ('finished', 'checked', 'cancelled')
+) SELECT id FROM affected;
+UPDATE tasks SET state = 'cancelled', outcome = NULL, updated_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+WHERE id IN cancelled_work;
+UPDATE project_memory SET source_cancelled = 1 WHERE source_task_id IN cancelled_work;
+UPDATE messages SET read_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+WHERE read_at_ms IS NULL AND to_member IS NOT NULL AND (to_member IN retiring OR task_id IN cancelled_work);
+UPDATE run_grants SET revoked_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+WHERE revoked_at_ms IS NULL AND (member_id IN retiring OR task_id IN cancelled_work);
+DELETE FROM reminders WHERE member_id IN retiring OR task_id IN cancelled_work;
+DELETE FROM switches WHERE member_id IN retiring;
+DELETE FROM member_cooldowns WHERE member_id IN retiring;
+INSERT INTO earlier_conversations (member_id, harness, name, model, effort, began_at_ms, ended_at_ms, cut, task_id)
+SELECT c.member_id, c.harness, c.name, COALESCE(c.launched_model, m.model_name, m.model),
+       COALESCE(c.launched_effort, m.effort), c.began_at_ms, CAST(unixepoch('subsec') * 1000 AS INTEGER), 1, c.task_id
+FROM conversations c JOIN members m ON m.id = c.member_id
+WHERE c.member_id IN retiring OR c.task_id IN cancelled_work;
+DELETE FROM conversations WHERE member_id IN retiring OR task_id IN cancelled_work;
+UPDATE members SET left_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+WHERE id IN retiring AND left_at_ms IS NULL;
+-- Resolve outstanding handoffs involving a removed seat as interrupted below.
+UPDATE pending_handoffs SET guarded = 0 WHERE task_id IN cancelled_work OR from_member IN retiring OR to_member IN retiring;
+DROP TABLE cancelled_work;
+DROP TABLE retiring;
+
 -- A usage or credit refusal now blocks its member (`member_blocks`), one incident at a time,
 -- until an attempt the person allowed succeeds; no move proved a recovery. Each member on the
 -- team whose exhaustion layout 46 left unresolved is blocked as of its latest refusal, since its
 -- first: a refusal still holding its work (held, moving or blocked), a refusal whose work was
--- moved away (on the member refused, never on the one the work went to), and the exhausted runs
--- a Lead exchanged with its backup, on that backup where it still is that Lead's. Every task such
+-- moved away (on the member refused, never on the one the work went to), and no departed member. Every task such
 -- a refusal held that is still the member's and in hand is the incident's, with the member a move
 -- of it went unmade to; its retry is for the earliest not reported done. A move or an exchange is
 -- kept as provenance (`refusal_provenance`), whoever it names.
@@ -31,6 +60,7 @@
 -- opportunity, at the provider's stated reset or at a time the person chose. attempt_*: the one
 -- attempt claimed and not yet seen to end, the version it was claimed at, its work, the host
 -- generation that claimed it, when, and what claimed it.
+ALTER TABLE projects ADD COLUMN auto_quota_recovery INTEGER NOT NULL DEFAULT 1 CHECK (auto_quota_recovery IN (0, 1));
 CREATE TABLE member_blocks (
     incident          INTEGER PRIMARY KEY AUTOINCREMENT,
     member_id         INTEGER NOT NULL UNIQUE REFERENCES members(id) ON DELETE CASCADE,
@@ -43,7 +73,7 @@ CREATE TABLE member_blocks (
     target_task_id    INTEGER,
     version           INTEGER NOT NULL DEFAULT 0,
     retry_at_ms       INTEGER,
-    retry_source      TEXT CHECK (retry_source IN ('provider', 'owner')),
+    retry_source      TEXT CHECK (retry_source IN ('provider', 'owner', 'automatic')),
     attempt_version   INTEGER,
     attempt_task_id   INTEGER,
     attempt_host_open INTEGER,
@@ -106,10 +136,6 @@ ORDER BY at_ms, member_id, task_id;
 WITH exhaustion (member_id, kind, heading, at_ms, provider_reset_ms, told, task_id) AS (
     SELECT member_id, kind, heading, at_ms, provider_reset_ms, told, task_id FROM refusals
     WHERE coverage IN ('held', 'moving', 'blocked', 'moved')
-    UNION ALL
-    SELECT secondary.id, r.kind, r.heading, r.at_ms, r.provider_reset_ms, 0, NULL
-    FROM refusals AS r JOIN members AS secondary ON secondary.id = r.to_member_id AND secondary.backup_of = r.member_id
-    WHERE r.coverage = 'swapped'
 ), latest AS (
     SELECT e.member_id, e.kind, e.heading, e.at_ms, e.provider_reset_ms,
            MIN(e.at_ms) OVER per_member AS blocked_at_ms, MAX(e.told) OVER per_member AS told,
@@ -144,7 +170,7 @@ ALTER TABLE pending_handoffs DROP COLUMN guarded;
 INSERT INTO messages (project_id, to_member, from_member, from_board, task_id, kind, body, created_at_ms, subject_member_id)
 SELECT m.project_id, NULL, NULL, 1, NULL, 'note',
        'A switch of @' || m.name || COALESCE(' to the runs of its backup @' || (
-           SELECT name FROM members WHERE backup_of = m.id AND left_at_ms IS NULL ORDER BY id LIMIT 1),
+           SELECT name FROM members WHERE backup_of = m.id ORDER BY id LIMIT 1),
            ' to its backup''s runs') || ', asked for at ' || strftime('%Y-%m-%d %H:%M UTC', s.asked_at_ms / 1000, 'unixepoch')
            || ', was still waiting when this update retired backups. It was not made: nothing about @' || m.name
            || ' changed. Switch it yourself if you still want it.',

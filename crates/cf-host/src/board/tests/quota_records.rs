@@ -237,6 +237,12 @@ async fn six_native_quota_records_keep_work_and_route_new_tasks_to_an_independen
         assert_eq!((held.assignee, held.given_by), (Some(e.seat), Some(e.owner)), "{name}");
         let block = ledger.member_block(e.seat).unwrap().unwrap();
         assert_eq!(block.task_id, Some(task));
+        assert_eq!(
+            block.scheduled.map(|s| s.source),
+            block.provider_reset_ms.filter(|at| *at > SETTLED).map(|_| cf_ledger::RetrySource::Automatic),
+            "{name}"
+        );
+        assert!(ledger.unread_for_member(e.owner).unwrap().is_empty(), "{name}");
         assert!(ledger.pending_handoff_get(task).unwrap().is_none());
         assert!(ledger.unread_for_member(e.seat).unwrap().iter().any(|m| m.id == unread && m.task_id == Some(task)));
         assert!(ledger.unread_for_member(other.id).unwrap().is_empty());
@@ -268,6 +274,7 @@ async fn qm_a03_a09_six_native_quota_records_hold_once_past_every_stated_reset_o
         let name = row.name();
         let clock = Arc::new(ManualClock::at(SETTLED));
         let e = seat_on(&row, &clock);
+        e.rt.board.ledger().project_auto_quota_recovery(e.project.id, false).unwrap();
         let ledger = e.rt.board.ledger();
         let task = e.key.task.unwrap();
         // Two more members on the same adapter and model: one free, one on an unrecognised hold.
@@ -364,7 +371,7 @@ async fn qm_a05_a06_native_fable_and_pi_records_leave_the_other_member_free_obse
         let started = e.live(PaneKey { member: free.id, task: Some(next.id) }, |live| live.pane_id.clone());
         assert!(e.rt.panes.get(&started).unwrap().snapshot().alive, "{name}");
         assert!(ledger.member_block(free.id).unwrap().is_none());
-        assert_eq!(ledger.unread_for_member(e.owner).unwrap().len(), 1, "{name}");
+        assert!(ledger.unread_for_member(e.owner).unwrap().is_empty(), "{name}");
     }
 }
 

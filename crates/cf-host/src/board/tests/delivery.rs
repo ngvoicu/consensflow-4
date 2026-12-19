@@ -3761,6 +3761,7 @@ mod links {
                     assert!(r.rt.board.active_cooldown(r.key.member).unwrap().is_none());
                 }
                 _ => {
+                    r.rt.board.ledger().project_auto_quota_recovery(r.project.id, false).unwrap();
                     let end = s.failed_done();
                     r.rt.turn_ended_as_known(end, Some(refusal(Refused::Usage)), None, None);
                     assert_eq!(r.owner_inbox().len(), 1);

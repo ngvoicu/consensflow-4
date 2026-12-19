@@ -1,5 +1,5 @@
 //! Resolve the requested role and tier against configured members before filtering
-//! for availability. An unavailable configured tier never falls through to another tier.
+//! for availability. Only unstarted work may move down when quota blocks an entire tier.
 
 use cf_ledger::{Member, Party, Route, Task};
 use cf_proto::{Availability, MemberRole, Tier};
@@ -18,27 +18,48 @@ impl Board {
         project_id: i64,
         role: MemberRole,
         asked: Option<Tier>,
+        blind: bool,
     ) -> Result<Route, BoardError> {
         let effective = role.effective();
         if !effective.has_tier() {
             return Ok(Route { role, tier: None, asked: None });
         }
         let asked = asked.unwrap_or_default();
-        let held: Vec<Tier> = self
-            .ledger
-            .members(project_id)?
+        let members = self.ledger.members(project_id)?;
+        let held: Vec<Tier> = members
             .iter()
             .flat_map(Member::slots)
             .filter(|(held, _)| *held == effective)
             .filter_map(|(_, tier)| tier)
             .collect();
-        Ok(match asked.nearest_first().into_iter().find(|tier| held.contains(tier)) {
-            Some(tier) => Route { role, tier: Some(tier), asked: (tier != asked).then_some(asked) },
-            None => Route { role, tier: Some(asked), asked: None },
-        })
+        let Some(tier) = asked.nearest_first().into_iter().find(|tier| held.contains(tier)) else {
+            return Ok(Route { role, tier: Some(asked), asked: None });
+        };
+        let route = Route { role, tier: Some(tier), asked: (tier != asked).then_some(asked) };
+        // A busy, stopped or temporarily resting member keeps work in the requested tier.
+        for member in members.iter().filter(|m| m.holds(role, Some(tier))) {
+            if !matches!(self.availability(member)?, Availability::Blocked { .. }) {
+                return Ok(route);
+            }
+        }
+        if self.ledger.project(project_id)?.is_some_and(|p| p.auto_quota_recovery) {
+            // Search downward from both the requested and the resolved tier. A blind
+            // assignment must never resume another task's private conversation.
+            for lower in Tier::ALL.into_iter().skip(1 + (tier as usize).max(asked as usize)) {
+                for member in members.iter().filter(|m| m.holds(role, Some(lower))) {
+                    if self.can_take_work(member)? && !(blind && self.member_blocks_blind(member)) {
+                        return Ok(Route { role, tier: Some(lower), asked: Some(asked) });
+                    }
+                }
+            }
+        }
+        Ok(route)
     }
 
-    /// Converted members may hold several tasks. None takes more until the last is settled.
+    pub(super) fn waiting_route(&self, project: i64, was: Route, blind: bool) -> Result<Route, BoardError> {
+        self.route_for(project, was.role, was.asked.or(was.tier), blind)
+    }
+
     pub(super) fn slot_is_free(&self, member: &Member) -> Result<bool, BoardError> {
         Ok(self.ledger.open_task_of(member.id)?.is_none())
     }
@@ -87,7 +108,7 @@ impl Board {
 
     /// Keep a blind route from acquiring a runner that would resume a conversation.
     pub fn member_holds_route_slot(&self, project_id: i64, member: &Member, was: Route) -> Result<bool, BoardError> {
-        let resolved = self.route_for(project_id, was.role, was.asked.or(was.tier))?;
+        let resolved = self.waiting_route(project_id, was, true)?;
         Ok(member.project_id == project_id && member.holds(resolved.role, resolved.tier))
     }
 
@@ -115,7 +136,7 @@ impl Board {
             }
             if task.assignee.is_none() {
                 let Some(was) = task.route else { continue };
-                let route = self.route_for(member.project_id, was.role, was.asked.or(was.tier))?;
+                let route = self.waiting_route(member.project_id, was, task.blind == Some(true))?;
                 if !member.holds(route.role, route.tier) {
                     continue;
                 }
@@ -134,9 +155,14 @@ impl Board {
     /// Re-evaluates routes on all waiting routed tasks and dispatches at most one FIFO task
     /// to every free taking slot in `project_id` (`A2-01`).
     pub(super) fn dispatch_all_free_slots(&self, project_id: i64) -> Result<(), BoardError> {
+        self.release_unstarted(project_id)?;
+        self.dispatch_waiting(project_id)
+    }
+
+    pub(super) fn dispatch_waiting(&self, project_id: i64) -> Result<(), BoardError> {
         for task in self.ledger.waiting_for_a_slot(project_id)? {
             let Some(was) = task.route else { continue };
-            let route = self.route_for(project_id, was.role, was.asked.or(was.tier))?;
+            let route = self.waiting_route(project_id, was, task.blind == Some(true))?;
             if route != was {
                 self.ledger.task_set_route(task.id, Some(route))?;
             }

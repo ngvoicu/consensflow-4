@@ -55,6 +55,7 @@ export function MemberFields({
   about,
   fresh = true,
   harnessLocked = false,
+  onSwitch,
   designer = false,
 }: {
   draft: MemberDraft;
@@ -66,6 +67,7 @@ export function MemberFields({
   fresh?: boolean;
   /** A Chief or a lead being changed: another harness is a Switch, not a change. */
   harnessLocked?: boolean;
+  onSwitch?: (() => void) | undefined;
   /** The image designer: on a harness that can generate images, with no model or effort to pick. */
   designer?: boolean;
 }) {
@@ -223,28 +225,34 @@ export function MemberFields({
   }
   return (
     <>
-      <label>
-        Harness
-        <select
-          aria-label={`Harness for ${about}`}
-          value={draft.harness}
-          disabled={harnessLocked}
-          onChange={(event) => {
-            setChanged(null);
-            // A harness's arguments are its own: none goes to another.
-            onChange({ ...draft, harness: event.target.value, model: "", effort: "", read: null, args: [] });
-          }}
-          required
-        >
-          {draft.harness === "" ? <option value="">choose one</option> : null}
-          {listed.map((one) => (
-            <option key={one.id} value={one.id}>
-              {harnessName(one.id, known)}
-              {one.installed ? "" : " (not found on this computer)"}
-            </option>
-          ))}
-        </select>
-      </label>
+      {harnessLocked ? (
+        <div className="fixed-harness">
+          Harness <strong aria-label={`Harness for ${about}`}>{harnessName(draft.harness, known)}</strong>
+          {onSwitch && <button type="button" className="primary-button" onClick={onSwitch}>Switch harness</button>}
+        </div>
+      ) : (
+        <label>
+          Harness
+          <select
+            aria-label={`Harness for ${about}`}
+            value={draft.harness}
+            onChange={(event) => {
+              setChanged(null);
+              // A harness's arguments are its own: none goes to another.
+              onChange({ ...draft, harness: event.target.value, model: "", effort: "", read: null, args: [] });
+            }}
+            required
+          >
+            {draft.harness === "" ? <option value="">choose one</option> : null}
+            {listed.map((one) => (
+              <option key={one.id} value={one.id}>
+                {harnessName(one.id, known)}
+                {one.installed ? "" : " (not found on this computer)"}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       {filterable ? (
         <label className="model-filter">
           <span className="model-filter-label">

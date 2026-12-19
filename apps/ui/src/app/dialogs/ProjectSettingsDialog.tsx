@@ -157,6 +157,18 @@ export function ProjectSettingsDialog({
     if (open?.member) editorForm.current?.scrollIntoView?.({ block: "nearest" });
   }, [open?.member]);
   const [busy, setBusy] = useState(false);
+  const [recoveryProblem, setRecoveryProblem] = useState("");
+  const changeRecovery = async (enabled: boolean) => {
+    setBusy(true);
+    setRecoveryProblem("");
+    try {
+      const result = await ask(bridge, project.slug, { call: "projectAutoQuotaRecovery", enabled });
+      if (result.ok) onChanged();
+      else setRecoveryProblem(result.why);
+    } finally {
+      setBusy(false);
+    }
+  };
   const [refusal, setRefusal] = useState<string | null>(null);
   // A refusal in Team slots lands below the whole grid, far from the card that was pressed, and
   // nothing else changes: it is brought into view. (A plain test page has nothing to scroll.)
@@ -538,6 +550,7 @@ export function ProjectSettingsDialog({
         about={about}
         fresh={open.member === null}
         harnessLocked={isStandingEdit}
+        onSwitch={isStandingEdit && edited && canSwitchMember(edited) ? () => setSwitching(edited.name) : undefined}
         designer={open.role === "designer"}
         key={open.member ?? `${open.role}:${open.slotTier ?? ""}`}
       />
@@ -547,14 +560,9 @@ export function ProjectSettingsDialog({
       {edited?.availability.state === "blocked" && !isStandingEdit ? (
         <p className="dialog-note">Changing the harness or model keeps @{edited.name} blocked until recovery is confirmed.</p>
       ) : null}
-      {isStandingEdit && edited && canSwitchMember(edited) ? (
-        <p className="dialog-note">
-          Changing model within the same harness restarts the session after the current turn. To change harness, use{" "}
-          <button type="button" className="quiet-button" onClick={() => setSwitching(open.member)}>
-            Switch
-          </button>
-        </p>
-      ) : null}
+      {isStandingEdit && (
+        <p className="dialog-note">Changing the model restarts the session after the current turn.</p>
+      )}
       {open.role === "counsel" ? (
         <p className="dialog-help">Private advisor: inspects board, history, and live terminals; project stays read-only. Drafts to Chief wait for your approval.</p>
       ) : null}
@@ -616,6 +624,15 @@ export function ProjectSettingsDialog({
             </p>
           ) : null}
         </div>
+        <label className="choice-row">
+          <input type="checkbox" checked={project.autoQuotaRecovery ?? true} disabled={busy}
+            onChange={(event) => void changeRecovery(event.currentTarget.checked)} />
+          <strong>Automatic quota recovery</strong>
+          <span className="dialog-help">
+            Retry once at a confirmed reset. Unstarted work may move to a lower tier if quota blocks the entire tier.
+          </span>
+        </label>
+        {recoveryProblem && <p className="dialog-refusal" role="alert">{recoveryProblem}</p>}
         <fieldset className="project-section">
           <legend>Leadership</legend>
           <p className="dialog-help">
@@ -644,8 +661,8 @@ export function ProjectSettingsDialog({
                     Edit
                   </button>
                   {canSwitchMember(chief) ? (
-                    <button type="button" className="quiet-button" aria-label={`Switch ${chief.name}`} onClick={() => setSwitching(chief.name)}>
-                      Switch
+                    <button type="button" className="primary-button" aria-label={`Switch ${chief.name}`} onClick={() => setSwitching(chief.name)}>
+                      Switch harness
                     </button>
                   ) : null}
                 </span>
@@ -702,8 +719,8 @@ export function ProjectSettingsDialog({
                         Edit
                       </button>
                       {canSwitchMember(counsel) ? (
-                        <button type="button" className="quiet-button" aria-label={`Switch ${counsel.name}`} onClick={() => setSwitching(counsel.name)}>
-                          Switch
+                        <button type="button" className="primary-button" aria-label={`Switch ${counsel.name}`} onClick={() => setSwitching(counsel.name)}>
+                          Switch harness
                         </button>
                       ) : null}
                     </span>

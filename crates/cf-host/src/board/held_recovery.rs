@@ -253,6 +253,7 @@ impl BoardRuntime {
         if let Err(error) = self.start_retry(&attempt, lifecycle::ConvCheck::from(checked)) {
             tracing::warn!(member = attempt.member_id, %error, "retry could not start");
             warn_err("retry_failed", self.board.ledger().member_retry_failed(&attempt, None));
+            warn_err("quota_attention", self.board.quota_attention(attempt.member_id));
         }
         self.announce(attempt.member_id);
     }
@@ -336,6 +337,8 @@ impl BoardRuntime {
                     if let Some(project) = self.project_of_member(attempt.member_id) {
                         warn_err("route_after_recovery", self.board.give_project_in_line(project.id));
                     }
+                } else {
+                    warn_err("quota_attention", self.board.quota_attention(attempt.member_id));
                 }
                 self.announce(attempt.member_id);
                 true

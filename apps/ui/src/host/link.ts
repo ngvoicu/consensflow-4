@@ -74,6 +74,7 @@ const DURABLE_BOARD_MUTATIONS = new Set([
   "projectRestore",
   "projectRename",
   "projectDescribe",
+  "projectAutoQuotaRecovery",
   "projectRemove",
   "specsSet",
   "projectSpecsSet",

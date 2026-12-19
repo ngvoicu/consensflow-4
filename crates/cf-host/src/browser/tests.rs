@@ -33,6 +33,7 @@ fn test_identity(os: &str) -> HostIdentity {
 
 fn test_project(id: i64, slug: &str) -> Project {
     Project {
+        auto_quota_recovery: true,
         id,
         slug: slug.to_owned(),
         name: slug.to_owned(),

@@ -319,6 +319,7 @@ mod tests {
     fn board(state: TaskState, changed_at_ms: u64) -> BoardView {
         BoardView {
             project: ProjectView {
+                auto_quota_recovery: None,
                 slug: "demo".to_owned(),
                 name: "demo".to_owned(),
                 dir: "/demo".to_owned(),

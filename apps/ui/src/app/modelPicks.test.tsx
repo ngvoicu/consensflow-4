@@ -730,13 +730,26 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
     expect(cardText).not.toContain("ready on demand");
   });
 
+  it("defaults to automatic quota recovery and keeps the current value on a refused change", async () => {
+    const pi = host([[luna]]);
+    const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members: [lead], tasks: [], unreadForYou: 0, change: 0 };
+    const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board} onChanged={() => undefined} onClose={() => undefined} />);
+    const recovery = [...at.querySelectorAll("label")].find((label) => label.textContent?.includes("Automatic quota recovery"))!.querySelector("input")!;
+    expect(recovery.checked).toBe(true);
+    await act(async () => recovery.click());
+    expect(pi.calls).toContainEqual({ call: "projectAutoQuotaRecovery", enabled: false });
+    expect(recovery.checked).toBe(true);
+    expect(at.textContent).toContain("not here");
+  });
+
   it("is where a lead's harness would be changed in Project settings, which keeps its harness", async () => {
     const pi = host([[luna, fable]]);
     const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members: [lead], tasks: [], unreadForYou: 0, change: 0 };
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board} onChanged={() => undefined} onClose={() => undefined} />);
     await act(async () => button(at, "Edit lead1").click());
-    expect((field(at, "Harness for lead1") as HTMLSelectElement).disabled).toBe(true);
-    await act(async () => button(at, "Switch").click());
+    expect(at.querySelector('select[aria-label="Harness for lead1"]')).toBeNull();
+    expect(at.querySelector('strong[aria-label="Harness for lead1"]')?.textContent).toBeTruthy();
+    await act(async () => button(at.querySelector<HTMLElement>(".fixed-harness")!, "Switch harness").click());
     expect(at.querySelector("#switch-title")?.textContent).toBe("Switch @lead1");
   });
 
@@ -746,7 +759,7 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
     let closed = 0;
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board} onChanged={() => undefined} onClose={() => (closed += 1)} />);
     await act(async () => button(at, "Edit lead1").click());
-    await act(async () => button(at, "Switch").click());
+    await act(async () => button(at.querySelector<HTMLElement>(".fixed-harness")!, "Switch harness").click());
     const inner = at.querySelector("#switch-title")?.closest("dialog");
     // What the browser does on Esc: the topmost dialog is closed, and says so.
     await act(async () => inner?.dispatchEvent(new Event("close")));
