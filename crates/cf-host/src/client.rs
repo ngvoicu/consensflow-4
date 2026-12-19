@@ -340,11 +340,24 @@ mod tests {
         let _ = srv_task.await;
     }
 
+    // Both clients share a real lease manager, isolated from other hosts on this desktop.
+    fn lease_test_server(sock: &Path) -> Arc<HostServer> {
+        use crate::desktop::{agent_desktop::AgentDesktopEngine, DesktopLeaseController, DesktopService};
+
+        let leases = crate::DesktopLeaseManager::with_lock_path(sock.with_extension("lock"));
+        let desktop = DesktopService::with_adapter_and_controller(
+            Arc::new(AgentDesktopEngine::new()),
+            Arc::new(DesktopLeaseController::with_manager(Arc::new(leases))),
+        );
+        desktop.set_state_root(sock.with_extension("state"));
+        Arc::new(HostServer::new(sock).with_desktop(Arc::new(desktop)))
+    }
+
     #[tokio::test]
     async fn desktop_lease_queues_and_broadcasts_over_ipc() {
         let tmp = tempfile::tempdir().unwrap();
         let sock = tmp.path().join("lease.sock");
-        let server = Arc::new(HostServer::new(&sock));
+        let server = lease_test_server(&sock);
         let shutdown = server.shutdown_handle();
         let srv_task = {
             let srv = Arc::clone(&server);
@@ -867,7 +880,7 @@ mod tests {
     async fn disconnected_lease_waiter_is_cancelled_and_never_locks_out_the_desktop() {
         let tmp = tempfile::tempdir().unwrap();
         let sock = tmp.path().join("lease-drop.sock");
-        let server = Arc::new(HostServer::new(&sock));
+        let server = lease_test_server(&sock);
         let shutdown = server.shutdown_handle();
         let srv_task = {
             let srv = Arc::clone(&server);
