@@ -13,7 +13,7 @@ use super::preflight::OsPreflight;
 use super::DesktopEngineError;
 
 /// Revision 2 predates the final release-guard check and safe rooted inspection.
-pub(super) const REVIEWED_PATCH_REVISION: u32 = 3;
+pub(super) const REVIEWED_PATCH_REVISION: u32 = 4;
 
 /// Reviewed helper feature token proving `find --name-stdin` is compiled into the helper.
 pub const FEATURE_SAFE_FIND_STDIN: &str = "safe-find-stdin";

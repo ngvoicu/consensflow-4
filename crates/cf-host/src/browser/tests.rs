@@ -758,9 +758,21 @@ impl BrowserService {
         home: &std::path::Path,
         on_start: impl Fn() + Send + Sync + 'static,
     ) -> (Arc<Self>, impl Fn(HostRequest) -> HostResponse + Send + 'static) {
+        Self::desktop_test_browser_in_session(home, &home.join("desktop.lock"), on_start)
+    }
+
+    pub(crate) fn desktop_test_browser_in_session(
+        home: &std::path::Path,
+        lock: &std::path::Path,
+        on_start: impl Fn() + Send + Sync + 'static,
+    ) -> (Arc<Self>, impl Fn(HostRequest) -> HostResponse + Send + 'static) {
         let (mock, state) = MockEngine::new();
         *state.start_hook.lock().unwrap() = Some(Arc::new(move |_| on_start()));
-        let env = Env::from_pairs([("HOME", home.to_string_lossy().as_ref()), ("TERM_PROGRAM", "iTerm.app")]);
+        let env = Env::from_pairs([
+            ("HOME", home.to_string_lossy().as_ref()),
+            ("TERM_PROGRAM", "iTerm.app"),
+            (crate::desktop::session_lock::DESKTOP_LOCK_PATH_ENV, lock.to_string_lossy().as_ref()),
+        ]);
         let svc =
             Arc::new(Self::with_engine(Arc::new(mock)).with_env(env.clone()).with_browser_root(home.join("browser")));
         (Arc::clone(&svc), move |request| svc.handle_host_request(request, &test_identity("macos"), &env, None))
@@ -772,7 +784,13 @@ fn desktop_fenced_before_launch_through_disconnect_or_failed_close() {
     for disconnect in [true, false] {
         let tmp = tempfile::tempdir().unwrap();
         let (mock, state) = MockEngine::new();
-        let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref()), ("TERM_PROGRAM", "iTerm.app")]);
+        let lock = tmp.path().join("session.lock");
+        let (peer, _request) = BrowserService::desktop_test_browser_in_session(&tmp.path().join("other"), &lock, || {});
+        let env = Env::from_pairs([
+            ("HOME", tmp.path().to_string_lossy().as_ref()),
+            ("TERM_PROGRAM", "iTerm.app"),
+            (crate::desktop::session_lock::DESKTOP_LOCK_PATH_ENV, lock.to_string_lossy().as_ref()),
+        ]);
         let svc = Arc::new(
             BrowserService::with_engine(Arc::new(mock))
                 .with_env(env.clone())
@@ -780,10 +798,12 @@ fn desktop_fenced_before_launch_through_disconnect_or_failed_close() {
         );
         let identity = test_identity("macos");
         let weak = Arc::downgrade(&svc);
+        let peer_at_transition = Arc::clone(&peer);
         let check: StartHook = Arc::new(move |launch| {
             assert_eq!(launch.mode, BrowserLaunchMode::ManualOnly);
             let svc = weak.upgrade().unwrap();
             assert!(!svc.desktop_allowed());
+            assert!(peer_at_transition.try_desktop_worker().is_none());
             assert!(svc.try_desktop_worker().is_none());
         });
         *state.start_hook.lock().unwrap() = Some(Arc::clone(&check));
@@ -805,11 +825,13 @@ fn desktop_fenced_before_launch_through_disconnect_or_failed_close() {
         assert_eq!(state.closes.load(Ordering::SeqCst), 0);
         assert!(!svc.desktop_allowed());
         assert!(svc.try_desktop_worker().is_none());
+        assert!(peer.try_desktop_worker().is_none());
         let retry = svc.handle_host_request(HostRequest::BrowserAuthStop, &identity, &env, None);
         assert!(matches!(retry, HostResponse::BrowserAuth { .. }));
         assert_eq!(state.closes.load(Ordering::SeqCst), 1);
         assert!(svc.desktop_allowed());
         assert!(svc.try_desktop_worker().is_some());
+        assert!(peer.try_desktop_worker().is_some());
     }
 }
 

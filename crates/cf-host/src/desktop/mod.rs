@@ -2725,6 +2725,9 @@ mod tests {
 
     #[tokio::test]
     async fn two_home_desktop_services_keep_external_busy_until_stopping_worker_exits() {
+        use crate::browser::BrowserService;
+        use cf_proto::{HostRequest, HostResponse};
+
         let tmp = tempfile::tempdir().unwrap();
         let lock_path = tmp.path().join("shared-session.lock");
         let (tx, rx) = oneshot::channel();
@@ -2737,6 +2740,16 @@ mod tests {
         let env = Env::from_pairs([(session_lock::DESKTOP_LOCK_PATH_ENV, lock_path.to_string_lossy().as_ref())]);
         let svc_a = Arc::new(DesktopService::with_adapter(Arc::clone(&fake_a) as Arc<dyn Desktop>));
         let svc_b = Arc::new(DesktopService::with_adapter(Arc::clone(&fake_b) as Arc<dyn Desktop>));
+        let (browser_a, request_a) =
+            BrowserService::desktop_test_browser_in_session(&tmp.path().join("home-a"), &lock_path, || {});
+        let launches = Arc::new(AtomicUsize::new(0));
+        let on_start = Arc::clone(&launches);
+        let (browser_b, request_b) =
+            BrowserService::desktop_test_browser_in_session(&tmp.path().join("home-b"), &lock_path, move || {
+                on_start.fetch_add(1, Ordering::SeqCst);
+            });
+        svc_a.set_browser(&browser_a);
+        svc_b.set_browser(&browser_b);
         svc_a.seed_identity("home-a", "boot-a", "Mac-A");
         svc_b.seed_identity("home-b", "boot-b", "Mac-B");
         assert!(svc_a.reconcile_on_open(&env));
@@ -2752,6 +2765,11 @@ mod tests {
             sa.execute_desktop_run(call_ctx(1, "alpha", 10, "wa", 1), DesktopOp::ListApps).await
         });
         rx.await.unwrap();
+
+        // The second home has no local workers and cannot interrupt A.
+        let open_b = || request_b(HostRequest::BrowserAuthOpen { url: None });
+        assert!(matches!(open_b(), HostResponse::Error { code, .. } if code == "browser-cleanup-pending"));
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
 
         // While Host A is Running, Host B sees ExternalBusy and refuses acquire with Busy.
         assert_eq!(svc_b.snapshot().state, DesktopLeaseState::ExternalBusy);
@@ -2769,9 +2787,21 @@ mod tests {
         assert!(rev.wait().await);
         let _ = op_a.await.unwrap().unwrap();
         assert_eq!(svc_b.snapshot().state, DesktopLeaseState::Idle);
+        assert!(matches!(open_b(), HostResponse::BrowserAuth { .. }));
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        assert!(matches!(request_b(HostRequest::BrowserAuthStop), HostResponse::BrowserAuth { .. }));
         let ok_b = svc_b.execute_desktop_run(call_ctx(2, "beta", 20, "wb", 1), DesktopOp::ListApps).await.unwrap();
         assert!(ok_b.ok);
         assert_eq!(svc_b.snapshot().holder.unwrap().project_slug, "beta");
+        // An idle lease is fine. A new worker under B's existing lease
+        // cannot inspect A's manual sign-in until confirmed closure.
+        assert!(matches!(request_a(HostRequest::BrowserAuthOpen { url: None }), HostResponse::BrowserAuth { .. }));
+        let list = || svc_b.execute_desktop_run(call_ctx(2, "beta", 20, "wb", 1), DesktopOp::ListWindows { app: None });
+        assert!(matches!(list().await, Err(BoardError::Refused(message)) if message == SIGN_IN_PAUSE));
+        assert_eq!(fake_b.total_calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(request_a(HostRequest::BrowserAuthStop), HostResponse::BrowserAuth { .. }));
+        assert!(list().await.unwrap().ok);
+        assert_eq!(fake_b.total_calls.load(Ordering::SeqCst), 2);
     }
 
     #[cfg(unix)]

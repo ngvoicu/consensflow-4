@@ -175,7 +175,7 @@ if (
     data.get("schemaVersion") != 1
     or data.get("cf4Reviewed") is not True
     or data.get("macLegacySweepRemoved") is not True
-    or data.get("cf4PatchRevision") != 3
+    or data.get("cf4PatchRevision") != 4
     or data.get("features") != ["safe-find-stdin", "target-verify", "contained-screenshot", "guarded-input"]
     or data.get("sha256") != actual
 ):
@@ -200,7 +200,7 @@ if (
     or data.get("os") != "macos"
     or not isinstance(data.get("version"), str)
     or data.get("version") != "1.4.1"
-    or data.get("cf4PatchRevision") != 3
+    or data.get("cf4PatchRevision") != 4
     or data.get("cf4Features") != ["safe-find-stdin", "target-verify", "contained-screenshot", "guarded-input"]
 ):
     sys.exit(f"sign-macos.sh: unexpected signed agent-desktop version response: {doc!r}")

@@ -38,7 +38,7 @@ const WIN_META_SHM_MAGIC: &[u8; 4] = b"CF4M";
 const MAX_SIDECAR_STALE_SKEW: Duration = Duration::from_secs(1);
 
 /// Non-secret owner metadata written inside the OS session lock while held (`[BCU-09]`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionLockMetadata {
     pub host_id: String,
@@ -165,6 +165,23 @@ impl DesktopSessionLock {
             return Self::at(override_path);
         }
         Self::default_for_env_impl(env)
+    }
+
+    /// A separate session-wide interlock covers only active desktop workers
+    /// and manual sign-in, so an idle lease never prevents the owner signing in.
+    /// No browser or desktop owner details cross this boundary.
+    pub(crate) fn try_sign_in_interlock(mut self) -> Option<SessionLockGuard> {
+        match &mut self.backend {
+            LockBackend::File(path) => path.as_mut_os_string().push(".sign-in"),
+            #[cfg(windows)]
+            LockBackend::WindowsKernel { mutex_name, mapping_name, .. } => {
+                mutex_name.push_str("-SignIn");
+                mapping_name.push_str("-SignIn");
+            }
+            #[cfg(windows)]
+            LockBackend::WindowsSessionUnavailable { .. } => return None,
+        }
+        self.try_acquire(&SessionLockMetadata::default()).ok()
     }
 
     /// Resolves the production OS-derived default lock directly (ignoring test overrides).

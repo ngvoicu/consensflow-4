@@ -4102,24 +4102,29 @@ exit 1
             )
         };
         // A matching manifest cannot attest the older release-guard behavior.
-        write_executable(&runtime_dir, "agent-desktop", &report(2));
-        let old_path = write_reviewed_manifest(&ad_bin);
-        let mut old: serde_json::Value = serde_json::from_slice(&std::fs::read(&old_path).unwrap()).unwrap();
-        old["cf4PatchRevision"] = serde_json::json!(2);
-        old["features"] = features.clone();
-        std::fs::write(old_path, serde_json::to_vec(&old).unwrap()).unwrap();
-        // An explicitly stale revision fails discovery before the version probe.
-        let stale = verify();
-        assert_eq!(row_of(&stale, "claude", CapabilityKind::ComputerUse).state, HarnessCapabilityState::Unavailable);
-        assert!(!stale.computer_runtime.as_ref().unwrap().engine_available);
-        assert!(!board.verified_capabilities_get().unwrap().computer_self_test_passed);
-        let rebuilt = report(3);
+        for revision in [2, 3] {
+            write_executable(&runtime_dir, "agent-desktop", &report(revision));
+            let old_path = write_reviewed_manifest(&ad_bin);
+            let mut old: serde_json::Value = serde_json::from_slice(&std::fs::read(&old_path).unwrap()).unwrap();
+            old["cf4PatchRevision"] = serde_json::json!(revision);
+            old["features"] = features.clone();
+            std::fs::write(old_path, serde_json::to_vec(&old).unwrap()).unwrap();
+            // An explicitly stale revision fails discovery before the version probe.
+            let stale = verify();
+            assert_eq!(
+                row_of(&stale, "claude", CapabilityKind::ComputerUse).state,
+                HarnessCapabilityState::Unavailable
+            );
+            assert!(!stale.computer_runtime.as_ref().unwrap().engine_available);
+            assert!(!board.verified_capabilities_get().unwrap().computer_self_test_passed);
+        }
+        let rebuilt = report(4);
         write_executable(&runtime_dir, "agent-desktop", &rebuilt);
         let manifest_path = write_reviewed_manifest(&ad_bin);
         let mismatch = verify();
         assert_eq!(row_of(&mismatch, "claude", CapabilityKind::ComputerUse).state, HarnessCapabilityState::Unverified);
         let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
-        manifest["cf4PatchRevision"] = serde_json::json!(3);
+        manifest["cf4PatchRevision"] = serde_json::json!(4);
         manifest["features"] = features;
         std::fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
         let re_verified = verify();

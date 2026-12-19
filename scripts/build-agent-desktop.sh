@@ -11,7 +11,7 @@
 # - Hard-pins upstream commit e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29 (v1.4.1) and verifies its
 #   SHA-256 checksum strictly before extracting (failing closed on any mismatch).
 # - Applies `scripts/patches/agent-desktop-v1.4.1.patch` strictly (zero fuzz) to remove the
-#   unscoped macOS `stop_legacy_command_hosts()` SIGKILL sweep, add CF4 patch revision 3 desktop
+#   unscoped macOS `stop_legacy_command_hosts()` SIGKILL sweep, add CF4 patch revision 4 desktop
 #   safety features (`safe-find-stdin`, `target-verify`, `contained-screenshot`, `guarded-input`,
 #   plus `CF4_DESKTOP_WINDOW_GEOMETRY` list-windows scale enrichment), and embed Apache-2.0
 #   Section 4(b) modification notices.
@@ -130,7 +130,7 @@ fi
 
 # Belt-and-suspenders post-patch audit: the legacy process sweep and its libc::kill stay removed,
 # the release guard posts only through the PID route (never a global HID tap), and every CF4 patch
-# revision 3 capability is present.
+# revision 4 capability is present.
 audit_failed() {
     echo "build-agent-desktop.sh: post-patch check failed: $1" >&2
     exit 1
@@ -146,7 +146,7 @@ if grep -Eq '^[[:space:]]*agent_desktop_macos::stop_legacy_command_hosts\(' "$SR
 fi
 forbid_text crates/macos/src/system/process/legacy_host.rs 'libc::kill'
 forbid_text crates/macos/src/system/release_guard.rs 'CGEventTapLocation'
-require_text crates/core/src/commands/version.rs '"cf4PatchRevision": 3'
+require_text crates/core/src/commands/version.rs '"cf4PatchRevision": 4'
 require_text src/cli_args/mod.rs 'name-stdin'
 require_text crates/core/src/commands/screenshot.rs 'CF4_DESKTOP_SCOPED_SCREENSHOT'
 require_text crates/macos/src/system/screenshot.rs 'run_with_deadline_in_current_group'
@@ -157,6 +157,8 @@ require_text crates/core/src/commands/list_windows.rs 'CF4_DESKTOP_WINDOW_GEOMET
 require_text crates/macos/src/system/release_guard.rs 'fn refuse_hid_down'
 require_text crates/macos/src/system/release_guard.rs 'fn post_down'
 require_text crates/macos/src/input/keyboard/keyboard_event.rs 'armed.post_down'
+require_text crates/macos/src/system/target_verify.rs 'require_focus_match(effect.element'
+require_text crates/core/src/locator/live_locator/observed_tree.rs 'Snapshot protection evidence is incomplete'
 require_text crates/core/src/refs/ref_root_read.rs 'require_safe_root'
 require_text crates/macos/src/tree/query/node_read.rs 'keep_own_labels'
 require_text crates/core/src/locator/live_locator/safe_find.rs 'fn restrict_to_safe_matches'
@@ -223,7 +225,7 @@ if [ -n "$MACOS_ARCH" ] && command -v nm >/dev/null 2>&1; then
 fi
 
 # When running natively on macOS for the built architecture, verify `version` self-reports
-# version 1.4.1, cf4PatchRevision=3 and all 4 required cf4Features (zero-prompt read-only smoke
+# version 1.4.1, cf4PatchRevision=4 and all 4 required cf4Features (zero-prompt read-only smoke
 # test).
 if [ -n "$MACOS_ARCH" ] && [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "$MACOS_ARCH" ]; then
     SMOKE_HOME="$WORK/version-smoke-home"
@@ -240,7 +242,7 @@ if (
     doc.get("ok") is not True
     or doc.get("command") != "version"
     or data.get("version") != want_version
-    or data.get("cf4PatchRevision") != 3
+    or data.get("cf4PatchRevision") != 4
     or not isinstance(got, list)
     or len(got) != len(want)
     or set(got) != set(want)
@@ -267,7 +269,7 @@ if [ -n "$OUT_MANIFEST" ]; then
   "schemaVersion": 1,
   "cf4Reviewed": true,
   "macLegacySweepRemoved": true,
-  "cf4PatchRevision": 3,
+  "cf4PatchRevision": 4,
   "features": [
     "safe-find-stdin",
     "target-verify",

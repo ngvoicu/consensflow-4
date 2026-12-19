@@ -59,6 +59,7 @@ final class Fixture: NSObject, NSApplicationDelegate {
     let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 260),
                        styleMask: [.titled, .closable], backing: .buffered, defer: false)
     let status = NSTextField(labelWithString: "Active account A")
+    var focusSwitch: DispatchSourceSignal?
     var monitor: Any?
     var decoy: NSWindow?
     var pendingKey: CGKeyCode?
@@ -157,6 +158,30 @@ final class Fixture: NSObject, NSApplicationDelegate {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
             guard !interactive || (self.win.isKeyWindow && NSApp.isActive) else { exit(2) }
+            if CommandLine.arguments.contains("--cell-editor") {
+                // A focused editor inside an AXCell takes the guarded PID
+                // keyboard route. Change first responder only on test request.
+                let cell = NSView(frame: NSRect(x: 25, y: 80, width: 290, height: 30))
+                cell.setAccessibilityElement(true)
+                cell.setAccessibilityRole(.cell)
+                content.addSubview(cell)
+                let editor = NSTextField(frame: cell.bounds)
+                editor.setAccessibilityLabel("Fixture editor")
+                cell.addSubview(editor)
+                let neighbor = NSTextField(frame: NSRect(x: 25, y: 30, width: 290, height: 30))
+                neighbor.setAccessibilityLabel("Fixture neighbor")
+                content.addSubview(neighbor)
+                guard self.win.makeFirstResponder(editor), editor.currentEditor() != nil else { exit(5) }
+                signal(SIGUSR1, SIG_IGN)
+                let change = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+                change.setEventHandler {
+                    guard self.win.isKeyWindow, self.win.makeFirstResponder(neighbor),
+                          neighbor.currentEditor() != nil, editor.currentEditor() == nil else { exit(6) }
+                    record("neighbor")
+                }
+                self.focusSwitch = change
+                change.resume()
+            }
             if CommandLine.arguments.contains("--decoy") {
                 let other = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 250, height: 180),
                                      styleMask: [.titled], backing: .buffered, defer: false)

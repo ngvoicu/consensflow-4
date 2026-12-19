@@ -167,6 +167,7 @@ pub(super) struct FixtureControls {
     pub pause: std::sync::atomic::AtomicBool,
     pub pause_after_arm: std::sync::atomic::AtomicBool,
     pub armed_worker: std::sync::OnceLock<Arc<super::process::WorkerKillControl>>,
+    pub field_change_refused: std::sync::atomic::AtomicBool,
     pub secure_field_refused_before_capture: std::sync::atomic::AtomicBool,
 }
 
@@ -992,6 +993,17 @@ impl Desktop for AgentDesktopEngine {
 
                     #[cfg(all(test, target_os = "macos"))]
                     if let Some(fixture) = &self.fixture {
+                        if matches!(op, DesktopOp::SetText { .. }) && !io.stdout_exceeded {
+                            // Retain only the fixed reason bit, never the payload.
+                            let refused = serde_json::from_slice::<Value>(&io.stdout).is_ok_and(|receipt| {
+                                let error = &receipt["error"];
+                                receipt["ok"] == false
+                                    && error["code"] == "STALE_TARGET"
+                                    && error["details"]["kind"] == "cf4_target"
+                                    && error["details"]["reason"] == "focus_changed"
+                            });
+                            fixture.field_change_refused.store(refused, std::sync::atomic::Ordering::SeqCst);
+                        }
                         if matches!(op, DesktopOp::Screenshot { .. })
                             && fixture.pause.load(std::sync::atomic::Ordering::SeqCst)
                         {

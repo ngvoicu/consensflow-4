@@ -161,6 +161,23 @@ impl Fixture {
         .unwrap()
     }
 
+    async fn suspended_worker(&self) -> OwnedDesktopProcessRecord {
+        until("acknowledged, suspended worker", || {
+            let Some(kill) = self.controls.armed_worker.get() else { return false };
+            let ps = cf_process::Program::new("/bin/ps")
+                .args(["-p", &kill.pid.to_string(), "-o", "state="])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&ps.stdout).trim().starts_with('T')
+        })
+        .await;
+        let kill = self.controls.armed_worker.get().unwrap();
+        let record = self.worker.lock().unwrap().clone().unwrap();
+        assert_eq!(record.pid, kill.pid);
+        assert_eq!(Some(cf_process::identity::of(record.pid).unwrap().unique), record.start_unique);
+        record
+    }
+
     async fn stop(&self) {
         let (_, complete, _) =
             self.svc.controller().force_stop_async(Some("fixture"), Some("fixture-boot")).await.unwrap();
@@ -472,6 +489,40 @@ async fn live_allowlisted_keys() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires an idle disposable macOS session and a supervised guard"]
+async fn live_same_window_field_change_after_ack_prevents_text_down() {
+    let fixture = Fixture::open_mode(true, Some("--cell-editor")).await;
+    let insert = |tree: DesktopNodeView| DesktopOp::SetText {
+        element_handle: node(&tree, "Fixture editor").expect("synthetic cell editor").handle.clone(),
+        text: "A".into(),
+        mode: cf_proto::DesktopTextMode::Insert,
+    };
+    // Same field and payload with no focus switch must reach the fixture.
+    fixture.run(insert(fixture.tree(None, None).await)).await;
+    until("text key-up", || fixture.events().lines().any(|e| e == "key-up")).await;
+    let tree = fixture.tree(None, None).await;
+    assert!(node(&tree, "Fixture neighbor").is_some());
+    let op = insert(tree);
+    let initial = fixture.events();
+    assert_eq!(initial.lines().filter(|e| *e == "key-down").count(), 1);
+    let svc = Arc::clone(&fixture.svc);
+    fixture.controls.pause_after_arm.store(true, Ordering::SeqCst);
+    let call = tokio::spawn(async move { svc.execute_desktop_run(context(), op).await.unwrap() });
+    let record = fixture.suspended_worker().await;
+    let pid = |id| rustix::process::Pid::from_raw(i32::try_from(id).unwrap()).unwrap();
+    rustix::process::kill_process(pid(fixture.app.id()), rustix::process::Signal::USR1).unwrap();
+    until("focus on neighbor", || fixture.events().lines().any(|e| e == "neighbor")).await;
+    rustix::process::kill_process(pid(record.pid), rustix::process::Signal::CONT).unwrap();
+    let reply = call.await.unwrap();
+    assert!(!reply.ok);
+    assert_eq!(reply.disposition, DesktopActionDisposition::NotDelivered);
+    assert!(!fixture.svc.controller().is_cleanup_pending());
+    assert!(fixture.controls.field_change_refused.load(Ordering::SeqCst));
+    assert_eq!(fixture.events(), format!("{initial}neighbor\n"));
+    fixture.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an idle disposable macOS session and a supervised guard"]
 async fn live_guard_death_after_ack_prevents_down_and_blocks_rearm() {
     let fixture = Fixture::open(true).await;
     let initial = fixture.events();
@@ -480,17 +531,8 @@ async fn live_guard_death_after_ack_prevents_down_and_blocks_rearm() {
     let svc = Arc::clone(&fixture.svc);
     fixture.controls.pause_after_arm.store(true, Ordering::SeqCst);
     let call = tokio::spawn(async move { svc.execute_desktop_run(context(), op).await.unwrap() });
-    until("acknowledged, suspended worker", || {
-        let Some(kill) = fixture.controls.armed_worker.get() else { return false };
-        let ps =
-            cf_process::Program::new("/bin/ps").args(["-p", &kill.pid.to_string(), "-o", "state="]).output().unwrap();
-        String::from_utf8_lossy(&ps.stdout).trim().starts_with('T')
-    })
-    .await;
+    let record = fixture.suspended_worker().await;
     let kill = fixture.controls.armed_worker.get().unwrap();
-    let record = fixture.worker.lock().unwrap().clone().unwrap();
-    assert_eq!(record.pid, kill.pid);
-    assert_eq!(Some(cf_process::identity::of(record.pid).unwrap().unique), record.start_unique);
     use std::os::unix::process::ExitStatusExt as _;
     assert_eq!(kill.kill_fixture_guard().unwrap().signal(), Some(9));
     let pid = rustix::process::Pid::from_raw(i32::try_from(record.pid).unwrap()).unwrap();

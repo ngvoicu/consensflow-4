@@ -299,10 +299,18 @@ impl AuthRegistry {
     /// Called only with the host's auth transition lock held. The public Stopped
     /// status cannot distinguish a successful close from an unclosed session.
     pub(super) fn permits_desktop(&self) -> bool {
-        self.entry.try_lock().is_ok_and(|entry| {
-            entry.as_ref().is_none_or(|e| {
-                e.state != BrowserAuthState::AwaitingLogin && e.manual_session.is_none() && e.pending_cleanup.is_empty()
-            })
+        self.entry.try_lock().is_ok_and(|entry| Self::cleanup_confirmed(entry.as_ref()))
+    }
+
+    /// Only the blocking browser transition may wait for a concurrent status
+    /// reader. A transient read must not strand the cross-home interlock.
+    pub(super) fn can_release_sign_in(&self) -> bool {
+        self.entry.lock().is_ok_and(|entry| Self::cleanup_confirmed(entry.as_ref()))
+    }
+
+    fn cleanup_confirmed(entry: Option<&HostAuthEntry>) -> bool {
+        entry.is_none_or(|e| {
+            e.state != BrowserAuthState::AwaitingLogin && e.manual_session.is_none() && e.pending_cleanup.is_empty()
         })
     }
 
