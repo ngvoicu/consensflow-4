@@ -197,10 +197,16 @@ if os.path.islink(bin_path) or not os.path.isfile(bin_path):
     sys.exit(f"package-host.sh: missing regular agent-desktop binary: {bin_path}")
 data = json.load(open(manifest_path, "rb"))
 actual = hashlib.sha256(open(bin_path, "rb").read()).hexdigest()
+want_features = ["safe-find-stdin", "target-verify", "contained-screenshot", "guarded-input"]
+features = data.get("features")
 if (
     data.get("schemaVersion") != 1
     or data.get("cf4Reviewed") is not True
     or data.get("macLegacySweepRemoved") is not True
+    or data.get("cf4PatchRevision") != 2
+    or not isinstance(features, list)
+    or len(features) != len(want_features)
+    or set(features) != set(want_features)
     or data.get("sha256") != actual
 ):
     sys.exit(f"package-host.sh: agent-desktop.manifest.json mismatch for {bin_path}: {data!r} vs sha256={actual}")
@@ -312,17 +318,10 @@ if [ -n "$MACOS_ARCH" ]; then
         chmod 644 "$STAGE/THIRD_PARTY_NOTICES.md"
     else
         echo "── building patched agent-desktop for $TARGET ($RUST_TARGET)"
-        sh "$ROOT/scripts/build-agent-desktop.sh" --target "$RUST_TARGET" --out "$STAGE/agent-desktop"
-        AD_SHA=$(sha256_of "$STAGE/agent-desktop")
-        cat > "$STAGE/agent-desktop.manifest.json" <<EOF
-{
-  "schemaVersion": 1,
-  "cf4Reviewed": true,
-  "macLegacySweepRemoved": true,
-  "sha256": "$AD_SHA"
-}
-EOF
-        chmod 644 "$STAGE/agent-desktop.manifest.json"
+        sh "$ROOT/scripts/build-agent-desktop.sh" \
+            --target "$RUST_TARGET" \
+            --out "$STAGE/agent-desktop" \
+            --manifest "$STAGE/agent-desktop.manifest.json"
         cp "$ROOT/THIRD_PARTY_NOTICES.md" "$STAGE/THIRD_PARTY_NOTICES.md"
         chmod 644 "$STAGE/THIRD_PARTY_NOTICES.md"
     fi

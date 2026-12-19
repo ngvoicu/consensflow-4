@@ -4,16 +4,21 @@
 #
 # Usage:
 #   scripts/build-agent-desktop.sh (--target <rust-target> | --arch arm64|x64) --out <path>
-#                                  [--source-tarball <path>] [--cache-dir <dir>] [--target-dir <dir>]
+#                                  [--manifest <path>] [--source-tarball <path>]
+#                                  [--cache-dir <dir>] [--target-dir <dir>]
 #
 # Security & reproducibility guarantees:
 # - Hard-pins upstream commit e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29 (v1.4.1) and verifies its
 #   SHA-256 checksum strictly before extracting (failing closed on any mismatch).
 # - Applies `scripts/patches/agent-desktop-v1.4.1.patch` strictly (zero fuzz) to remove the
-#   unscoped macOS `stop_legacy_command_hosts()` SIGKILL sweep and embed Apache-2.0 Section 4(b)
-#   modification notices.
+#   unscoped macOS `stop_legacy_command_hosts()` SIGKILL sweep, add CF4 patch revision 2 desktop
+#   safety features (`safe-find-stdin`, `target-verify`, `contained-screenshot`, `guarded-input`,
+#   plus `CF4_DESKTOP_WINDOW_GEOMETRY` list-windows scale enrichment), and embed Apache-2.0
+#   Section 4(b) modification notices.
 # - Builds with `--locked` in an isolated `CARGO_TARGET_DIR` so ConsensFlow 4's `Cargo.lock` and
 #   zero-`aws-lc-rs` workspace graph remain completely untouched.
+# - Optionally emits a reviewed `agent-desktop.manifest.json` (`--manifest <path>`) sealing the
+#   exact binary SHA-256 and v2 feature flags.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -27,6 +32,7 @@ PATCH_FILE="$ROOT/scripts/patches/agent-desktop-v1.4.1.patch"
 RUST_TARGET=""
 ARCH=""
 OUT_BIN=""
+OUT_MANIFEST=""
 SOURCE_TARBALL="${CF4_AGENT_DESKTOP_TARBALL:-}"
 CACHE_DIR="$ROOT/.cache/agent-desktop"
 BUILD_TARGET_DIR="$ROOT/target/agent-desktop-build"
@@ -42,6 +48,7 @@ while [ $# -gt 0 ]; do
         --target) need_value "$1" "${2-}"; RUST_TARGET="$2"; shift 2 ;;
         --arch) need_value "$1" "${2-}"; ARCH="$2"; shift 2 ;;
         --out) need_value "$1" "${2-}"; OUT_BIN="$2"; shift 2 ;;
+        --manifest) need_value "$1" "${2-}"; OUT_MANIFEST="$2"; shift 2 ;;
         --source-tarball) need_value "$1" "${2-}"; SOURCE_TARBALL="$2"; shift 2 ;;
         --cache-dir) need_value "$1" "${2-}"; CACHE_DIR="$2"; shift 2 ;;
         --target-dir) need_value "$1" "${2-}"; BUILD_TARGET_DIR="$2"; shift 2 ;;
@@ -121,15 +128,36 @@ else
     patch -p1 -N -F 0 -t -d "$SRC" < "$PATCH_FILE"
 fi
 
-# Belt-and-suspenders post-patch audit: confirm legacy process sweep & libc::kill are gone.
+# Belt-and-suspenders post-patch audit: the legacy process sweep and its libc::kill stay removed,
+# the release guard posts only through the PID route (never a global HID tap), and every CF4 patch
+# revision 2 capability is present.
+audit_failed() {
+    echo "build-agent-desktop.sh: post-patch check failed: $1" >&2
+    exit 1
+}
+require_text() {
+    grep -Fq -- "$2" "$SRC/$1" 2>/dev/null || audit_failed "$1 lacks $2"
+}
+forbid_text() {
+    if grep -Fq -- "$2" "$SRC/$1"; then audit_failed "$1 still contains $2"; fi
+}
 if grep -Eq '^[[:space:]]*agent_desktop_macos::stop_legacy_command_hosts\(' "$SRC/src/main.rs"; then
-    echo "build-agent-desktop.sh: post-patch check failed: stop_legacy_command_hosts call still present in src/main.rs" >&2
-    exit 1
+    audit_failed "stop_legacy_command_hosts call still present in src/main.rs"
 fi
-if grep -q 'libc::kill' "$SRC/crates/macos/src/system/process/legacy_host.rs"; then
-    echo "build-agent-desktop.sh: post-patch check failed: libc::kill still present in legacy_host.rs" >&2
-    exit 1
-fi
+forbid_text crates/macos/src/system/process/legacy_host.rs 'libc::kill'
+forbid_text crates/macos/src/system/release_guard.rs 'CGEventTapLocation'
+require_text crates/core/src/commands/version.rs '"cf4PatchRevision": 2'
+require_text src/cli_args/mod.rs 'name-stdin'
+require_text crates/core/src/commands/screenshot.rs 'CF4_DESKTOP_SCOPED_SCREENSHOT'
+require_text crates/macos/src/system/screenshot.rs 'run_with_deadline_in_current_group'
+require_text crates/macos/src/system/screenshot_image.rs 'fn strip_png_metadata'
+require_text crates/macos/src/system/target_verify.rs 'CF4_DESKTOP_EXPECTED_TARGET'
+require_text crates/macos/src/system/target_verify.rs 'capture_scan::scan_window'
+require_text crates/core/src/commands/list_windows.rs 'CF4_DESKTOP_WINDOW_GEOMETRY'
+require_text crates/macos/src/system/release_guard.rs 'fn refuse_hid_down'
+require_text crates/core/src/locator/live_locator/safe_find.rs 'fn restrict_to_safe_matches'
+require_text crates/core/src/cf4.rs 'cf4_menu_leaf'
+require_text src/main.rs 'release_guard_from_env'
 
 # Use the active repo/CI pinned Rust toolchain (with cross targets already installed) instead of
 # upstream's rust-toolchain.toml (1.89.0).
@@ -183,10 +211,69 @@ if [ -n "$MACOS_ARCH" ] && command -v strings >/dev/null 2>&1; then
     fi
 fi
 
+if [ -n "$MACOS_ARCH" ] && command -v nm >/dev/null 2>&1; then
+    if nm -n "$BUILT" 2>/dev/null | grep -Fq 'stop_legacy_command_hosts'; then
+        echo "build-agent-desktop.sh: compiled binary still contains removed stop_legacy_command_hosts symbol" >&2
+        exit 1
+    fi
+fi
+
+# When running natively on macOS for the built architecture, verify `version` self-reports
+# version 1.4.1, cf4PatchRevision=2 and all 4 required cf4Features (zero-prompt read-only smoke
+# test).
+if [ -n "$MACOS_ARCH" ] && [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "$MACOS_ARCH" ]; then
+    SMOKE_HOME="$WORK/version-smoke-home"
+    mkdir -p "$SMOKE_HOME"
+    VER_JSON=$(AGENT_DESKTOP_HOME="$SMOKE_HOME" DO_NOT_TRACK=1 "$BUILT" version)
+    python3 - "$VER_JSON" "$AGENT_DESKTOP_VERSION" <<'PY'
+import json, sys
+doc = json.loads(sys.argv[1])
+want_version = sys.argv[2]
+data = doc.get("data") or {}
+want = ["safe-find-stdin", "target-verify", "contained-screenshot", "guarded-input"]
+got = data.get("cf4Features")
+if (
+    doc.get("ok") is not True
+    or doc.get("command") != "version"
+    or data.get("version") != want_version
+    or data.get("cf4PatchRevision") != 2
+    or not isinstance(got, list)
+    or len(got) != len(want)
+    or set(got) != set(want)
+):
+    sys.exit(f"build-agent-desktop.sh: unexpected version capabilities from built binary: {doc!r}")
+PY
+fi
+
 OUT_DIR=$(dirname "$OUT_BIN")
 mkdir -p "$OUT_DIR"
 TMP_OUT="$OUT_DIR/.agent-desktop.$$.tmp"
 cp "$BUILT" "$TMP_OUT"
 chmod 755 "$TMP_OUT"
 mv "$TMP_OUT" "$OUT_BIN"
-echo "Built patched agent-desktop: $OUT_BIN (sha256=$(sha256_of "$OUT_BIN"))"
+OUT_SHA=$(sha256_of "$OUT_BIN")
+echo "Built patched agent-desktop: $OUT_BIN (sha256=$OUT_SHA)"
+
+if [ -n "$OUT_MANIFEST" ]; then
+    MANIFEST_DIR=$(dirname "$OUT_MANIFEST")
+    mkdir -p "$MANIFEST_DIR"
+    TMP_MANIFEST="$MANIFEST_DIR/.agent-desktop.manifest.$$.tmp"
+    cat > "$TMP_MANIFEST" <<EOF
+{
+  "schemaVersion": 1,
+  "cf4Reviewed": true,
+  "macLegacySweepRemoved": true,
+  "cf4PatchRevision": 2,
+  "features": [
+    "safe-find-stdin",
+    "target-verify",
+    "contained-screenshot",
+    "guarded-input"
+  ],
+  "sha256": "$OUT_SHA"
+}
+EOF
+    chmod 644 "$TMP_MANIFEST"
+    mv "$TMP_MANIFEST" "$OUT_MANIFEST"
+    echo "Wrote reviewed manifest: $OUT_MANIFEST"
+fi
