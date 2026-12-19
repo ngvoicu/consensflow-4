@@ -398,8 +398,9 @@ const fn is_desktop(call: &BoardCall) -> bool {
 
 /// A desktop call on a connection made for it alone, as `cf4 desktop` makes one: unbound, greeted
 /// as [`DESKTOP_CLIENT_NAME`], with the member line's pass and session, let go once answered. It is
-/// never made anew, so the call is never sent twice, and a host that does not advertise
-/// `computer-use` is asked nothing.
+/// never made anew, so the call is never sent twice, and a host that does not advertise what the
+/// call needs on this very connection (`computer-use`, and `computer-use-v2` for an extended
+/// action) is asked nothing.
 async fn desktop_call(
     socket: &Path,
     bound_line: &Line,
@@ -419,7 +420,7 @@ async fn desktop_call(
 }
 
 impl mcp::Board for Member<'_> {
-    fn call(&mut self, call: BoardCall, session: Option<String>) -> Result<String, CatalogError> {
+    fn call(&mut self, call: BoardCall, session: Option<String>) -> Result<mcp::ToolOutput, CatalogError> {
         let (Some(runtime), Some(line), Ok(socket), Ok(role)) =
             (&self.runtime, &self.line, &self.context.socket, self.context.role)
         else {
@@ -434,12 +435,7 @@ impl mcp::Board for Member<'_> {
             runtime.block_on(line.call_from(call.clone(), session))
         }
         .map_err(|why| why.tool_error())?;
-        let text = crate::render::reply_for_call(cf_engine::text::Channel::Mcp, Some(role), &call, &reply);
-        if crate::not_done(&reply) {
-            Err(CatalogError::new(CatalogError::BOARD_REFUSED, text))
-        } else {
-            Ok(text)
-        }
+        crate::tool_output(role, &call, reply)
     }
 
     fn handshake(&mut self, reached: Handshake) {

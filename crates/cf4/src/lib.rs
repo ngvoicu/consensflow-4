@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 use std::future::Future;
-use std::io::{BufRead, Read as _, Write};
+use std::io::{BufRead, IsTerminal as _, Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
@@ -344,6 +344,16 @@ fn needs_of(call: &BoardCall) -> Vec<Need> {
         refused_again: "it was reached again, but no longer supports CF4 computer use: nothing was sent again. \
                         Update ConsensFlow and restart its host before trying again",
     };
+    // An older host would refuse an action it does not know, or read an inspection without its
+    // root or surface and inspect the wrong scope: neither is sent to it (`T-1929` §4.1).
+    let computer_use_v2 = || Need {
+        capability: cf_proto::COMPUTER_USE_EXTENDED_CAPABILITY,
+        refused: "this host's computer use does not take this desktop action (it is of a ConsensFlow from before \
+                  Computer Use v2): nothing was sent. Update ConsensFlow and restart its host, then try again",
+        refused_again: "it was reached again, but its computer use no longer takes this desktop action (Computer \
+                        Use v2): nothing was sent again. Update ConsensFlow and restart its host before trying \
+                        again",
+    };
     match call {
         BoardCall::ProjectArchive | BoardCall::ProjectRestore => needs.push(Need {
             capability: cf_proto::host::PROJECT_ARCHIVE_CAPABILITY,
@@ -395,6 +405,10 @@ fn needs_of(call: &BoardCall) -> Vec<Need> {
         }
         BoardCall::BrowserRun { .. } | BoardCall::BrowserDiagnose { .. } => {
             needs.push(browser_use());
+        }
+        BoardCall::DesktopRun { op } if op.needs_extended_capability() => {
+            needs.push(computer_use());
+            needs.push(computer_use_v2());
         }
         BoardCall::DesktopRun { .. } | BoardCall::DesktopStatus | BoardCall::DesktopDone => {
             needs.push(computer_use());
@@ -818,6 +832,25 @@ fn run_project_add(
         }
         Err(why) => Err(why),
     }
+}
+
+/// A board reply as an MCP tool answers it (`ARCH-18`): its words in the MCP channel and, for a
+/// desktop screenshot, its PNG beside them as an image, never as text (`T-1929` §3.4). A reply
+/// that says the work was not done is a refusal, in those words alone.
+pub(crate) fn tool_output(
+    role: cf_proto::MemberRole,
+    call: &BoardCall,
+    reply: BoardReply,
+) -> Result<mcp::ToolOutput, catalog::CatalogError> {
+    let text = render::reply_for_call(cf_engine::text::Channel::Mcp, Some(role), call, &reply);
+    if not_done(&reply) {
+        return Err(catalog::CatalogError::new(catalog::CatalogError::BOARD_REFUSED, text));
+    }
+    let image = match reply {
+        BoardReply::DesktopRun { result } => result.image,
+        _ => None,
+    };
+    Ok(mcp::ToolOutput { text, image })
 }
 
 /// Whether a reply says the board did not do what was asked: a member whose terminal could
@@ -1307,10 +1340,7 @@ pub fn run(
     }
     // Agent `cf4 desktop` requires the issued local socket and member grant, and MUST reject
     // `--machine`, `CF4_MACHINE`, and `--socket` overrides BEFORE normal CLI routing (`eval-bcu-05`).
-    if matches!(
-        invocation.command,
-        Command::Call(BoardCall::DesktopRun { .. } | BoardCall::DesktopStatus | BoardCall::DesktopDone)
-    ) {
+    if invocation.command.is_desktop() {
         if invocation.machine.is_some()
             || env.text("CF4_MACHINE").is_some_and(|v| !v.trim().is_empty())
             || invocation.socket.is_some()
@@ -1329,6 +1359,14 @@ pub fn run(
             );
             let _ = write!(err, "{}", render::call_failed(&refused, true, invocation.json));
             return 1;
+        }
+        // Binary PNG is never written to a terminal: refused before a frame is taken.
+        if let Command::DesktopPng { .. } = invocation.command {
+            if let Some(why) = desktop_cmd::png_output_refused(std::io::stdout().is_terminal()) {
+                let refused = catalog::CatalogError::new(catalog::CatalogError::INVALID_ARGUMENT, why);
+                let _ = write!(err, "{}", render::call_failed(&refused, true, invocation.json));
+                return 1;
+            }
         }
     }
     let remote_machine = invocation.machine.clone().or_else(|| env.text("CF4_MACHINE").map(str::to_owned));
@@ -1529,12 +1567,7 @@ pub fn run(
             }
             mcp::serve_typed(input, out, &served, &mut |call, session| {
                 let reply = ask(call.clone(), session).map_err(|why| why.tool_error())?;
-                let text = render::reply_for_call(cf_engine::text::Channel::Mcp, Some(role), &call, &reply);
-                if not_done(&reply) {
-                    Err(catalog::CatalogError::new(catalog::CatalogError::BOARD_REFUSED, text))
-                } else {
-                    Ok(text)
-                }
+                tool_output(role, &call, reply)
             })
         }
         Command::HostStop => match runtime.block_on(line.client().request(HostRequest::Shutdown)) {
@@ -1703,6 +1736,36 @@ pub fn run(
             };
             let _ = write!(out, "{shown}");
             0
+        }
+        // The frame's PNG bytes to stdout, checked to be one (never to a terminal: refused above),
+        // its handle and size to stderr; anything else as any reply is said, with no image bytes.
+        Command::DesktopPng { window_handle } => {
+            let call = BoardCall::DesktopRun { op: cf_proto::DesktopOp::Screenshot { window_handle } };
+            match ask(call.clone(), None) {
+                Ok(BoardReply::DesktopRun { result }) if result.ok => match desktop_cmd::png_of(&result) {
+                    Ok((png, receipt)) => {
+                        if out.write_all(&png).and_then(|()| out.flush()).is_err() {
+                            let _ = writeln!(err, "cf4: the PNG could not be written");
+                            return 1;
+                        }
+                        let _ = write!(err, "{receipt}");
+                        0
+                    }
+                    Err(why) => {
+                        let unread = catalog::CatalogError::new(catalog::CatalogError::BOARD_FAILED, why);
+                        let _ = write!(err, "{}", render::call_failed(&unread, caller_role.is_some(), false));
+                        1
+                    }
+                },
+                Ok(reply) => {
+                    let _ = write!(err, "{}", show(&call, &reply));
+                    1
+                }
+                Err(why) => {
+                    let _ = write!(err, "{}", failed(&why));
+                    1
+                }
+            }
         }
         Command::Call(ref call) => match ask(call.clone(), None) {
             Ok(reply) if not_done(&reply) => {
@@ -3240,7 +3303,7 @@ mod tests {
                 &mut |call, session| {
                     runtime
                         .block_on(line.call_from(call, session))
-                        .map(|_| String::new())
+                        .map(|_| mcp::ToolOutput::default())
                         .map_err(|why| why.tool_error())
                 },
             );
@@ -3891,6 +3954,152 @@ mod tests {
         }
     }
 
+    /// `T-1929` §4.1: an extended desktop action, or an inspection with a root or a surface, goes
+    /// only to a host advertising both `computer-use` and `computer-use-v2`: an older host is sent
+    /// nothing (it could read an inspection without its scope, and inspect the wrong one), and the
+    /// caller is told it needs updating. The original actions, a plain inspection, `status` and
+    /// `done` need `computer-use` alone, as ever.
+    #[tokio::test]
+    async fn extended_desktop_actions_go_only_to_a_host_with_computer_use_v2() {
+        use cf_proto::{DesktopGesture, DesktopKey, DesktopModifier, DesktopOp, DesktopSurface};
+        const CU: &[&str] = &[cf_proto::COMPUTER_USE_CAPABILITY];
+        const V2_ALONE: &[&str] = &[cf_proto::COMPUTER_USE_EXTENDED_CAPABILITY];
+        const BOTH: &[&str] = &[cf_proto::COMPUTER_USE_CAPABILITY, cf_proto::COMPUTER_USE_EXTENDED_CAPABILITY];
+        let window = || "win-1".to_owned();
+        let element = || "el-1".to_owned();
+        let inspect = |root_handle: Option<String>, surface: Option<DesktopSurface>| DesktopOp::InspectWindow {
+            window_handle: window(),
+            max_depth: Some(8),
+            max_nodes: None,
+            root_handle,
+            surface,
+        };
+        let run = |op| BoardCall::DesktopRun { op };
+        let legacy = [
+            run(DesktopOp::ListApps),
+            run(DesktopOp::ListWindows { app: None }),
+            run(inspect(None, None)),
+            run(DesktopOp::InvokeControl { element_handle: element() }),
+            run(DesktopOp::SetText { element_handle: element(), text: "x".into(), mode: Default::default() }),
+            run(DesktopOp::Scroll {
+                element_handle: element(),
+                direction: cf_proto::DesktopScrollDirection::Up,
+                amount: None,
+            }),
+            BoardCall::DesktopStatus,
+            BoardCall::DesktopDone,
+        ];
+        let extended = [
+            run(inspect(Some(element()), None)),
+            run(inspect(None, Some(DesktopSurface::Window))),
+            run(DesktopOp::Find {
+                window_handle: window(),
+                root_handle: None,
+                surface: None,
+                role: Some("button".into()),
+                name: None,
+                exact: None,
+                limit: None,
+            }),
+            run(DesktopOp::FocusControl { element_handle: element() }),
+            run(DesktopOp::FocusWindow { window_handle: window() }),
+            run(DesktopOp::PressKey { window_handle: window(), key: DesktopKey::Tab }),
+            run(DesktopOp::Hotkey {
+                window_handle: window(),
+                modifiers: vec![DesktopModifier::Cmd],
+                key: DesktopKey::Comma,
+            }),
+            run(DesktopOp::Screenshot { window_handle: window() }),
+            run(DesktopOp::Pointer {
+                window_handle: window(),
+                frame_handle: "f-1".into(),
+                gesture: DesktopGesture::Click,
+                x: 1,
+                y: 2,
+                to_x: None,
+                to_y: None,
+            }),
+        ];
+        for call in &extended {
+            let BoardCall::DesktopRun { op } = call else { unreachable!() };
+            assert!(op.needs_extended_capability(), "{call:?}");
+        }
+
+        // A host of Computer Use v1: the original calls go; no extended one is sent.
+        let (line, _, mut heard) = line_advertising((Does::Answers, CU), (Does::Answers, CU)).await;
+        for call in &extended {
+            let err = within_typed(&line, call.clone()).await.unwrap_err();
+            assert_eq!(err.code(), "HOST_UNSUPPORTED", "{call:?}");
+            assert!(err.message().contains("before Computer Use v2"), "{err}");
+            assert!(err.message().contains("Update ConsensFlow and restart its host"), "{err}");
+            assert!(err.message().contains("nothing was sent"), "{err}");
+        }
+        assert!(all(&mut heard).is_empty());
+        for call in &legacy {
+            assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
+            assert_eq!(all(&mut heard).len(), 1, "{call:?}");
+        }
+
+        // `computer-use-v2` alone is no Computer Use: nothing desktop goes.
+        let (line, _, mut heard) = line_advertising((Does::Answers, V2_ALONE), (Does::Answers, V2_ALONE)).await;
+        for call in legacy.iter().chain(&extended) {
+            let err = within_typed(&line, call.clone()).await.unwrap_err();
+            assert!(err.message().contains("does not support CF4 computer use"), "{call:?}: {err}");
+        }
+        assert!(all(&mut heard).is_empty());
+
+        // Both: every call goes, as it is, with no `op_id`.
+        let (line, _, mut heard) = line_advertising((Does::Answers, BOTH), (Does::Answers, BOTH)).await;
+        for call in legacy.iter().chain(&extended) {
+            assert_eq!(within(&line, call.clone()).await, Ok(BoardReply::Heard), "{call:?}");
+            let sent = all(&mut heard);
+            let [HostRequest::Board { call: sent, op_id: None, .. }] = &sent[..] else { panic!("{sent:?}") };
+            assert_eq!(sent, call);
+        }
+    }
+
+    /// `T-1929` §3.4: a screenshot's reply is answered over MCP with its words, which say its
+    /// frame and never its bytes, and its PNG as an image beside them; a failed one, or any other
+    /// reply, with words alone.
+    #[test]
+    fn a_screenshot_reply_goes_to_mcp_as_words_and_an_image() {
+        const DATA: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
+        let call = BoardCall::DesktopRun { op: cf_proto::DesktopOp::Screenshot { window_handle: "win-1".into() } };
+        let image =
+            cf_proto::DesktopImage { mime_type: cf_proto::DesktopImageMime::ImagePng, data_base64: DATA.into() };
+        let result = cf_proto::DesktopReply {
+            ok: true,
+            target_label: "Desktop · Studio".into(),
+            disposition: cf_proto::DesktopActionDisposition::DeliveredVerified,
+            apps: Vec::new(),
+            windows: Vec::new(),
+            root: None,
+            matches: None,
+            frame: Some(cf_proto::DesktopFrame { handle: "f-1".into(), width: 640, height: 480 }),
+            image: Some(image.clone()),
+            truncated: false,
+            incomplete_reason: None,
+            message: String::new(),
+            error_code: None,
+        };
+        let role = cf_proto::MemberRole::Worker;
+        let output = tool_output(role, &call, BoardReply::DesktopRun { result: result.clone() }).unwrap();
+        assert_eq!(output.image, Some(image));
+        assert!(output.text.contains("Frame: f-1 (640x480, image/png attached)"), "{}", output.text);
+        assert!(!output.text.contains(DATA), "{}", output.text);
+
+        let failed = cf_proto::DesktopReply {
+            ok: false,
+            error_code: Some(cf_proto::DesktopErrorCode::Permission),
+            disposition: cf_proto::DesktopActionDisposition::NotDelivered,
+            ..result
+        };
+        let refused = tool_output(role, &call, BoardReply::DesktopRun { result: failed }).unwrap_err();
+        assert_eq!(refused.code, catalog::CatalogError::BOARD_REFUSED);
+        assert!(!refused.message.contains(DATA), "{}", refused.message);
+        assert_eq!(tool_output(role, &BoardCall::Show { tasks: None }, BoardReply::Heard).unwrap().image, None);
+    }
+
     #[test]
     fn desktop_cli_pre_routing_rejects_remote_flags_socket_override_and_missing_member_env() {
         let cwd = Path::new("/work/demo");
@@ -3938,10 +4147,22 @@ mod tests {
                 "INVALID_ARGUMENT",
             ),
             (&["desktop", "invoke", "el-1"][..], &[("CF4_SOCKET", "/tmp/x.sock")][..], "MEMBER_CONTEXT_MISSING"),
+            // A screenshot's PNG is a desktop call like any other.
+            (
+                &["--machine", "devbox", "desktop", "screenshot", "win-1", "--png"][..],
+                &[("CF4_SOCKET", "/tmp/x.sock"), ("CF4_MEMBER", "g-1")][..],
+                "INVALID_ARGUMENT",
+            ),
+            (&["desktop", "screenshot", "win-1", "--png"][..], &[("CF4_MEMBER", "g-1")][..], "MEMBER_CONTEXT_MISSING"),
         ] {
             let (code, stderr) = run(argv, vars);
             assert_eq!(code, 1, "{argv:?} {vars:?}: {stderr}");
             assert!(stderr.contains(expected), "{argv:?} {vars:?}: {stderr}");
         }
+        // A screenshot with no output named is not understood, and nothing is sent.
+        let (code, stderr) =
+            run(&["desktop", "screenshot", "win-1"], &[("CF4_SOCKET", "/tmp/x.sock"), ("CF4_MEMBER", "g-1")]);
+        assert_eq!(code, 2, "{stderr}");
+        assert!(stderr.contains("--png") && stderr.contains("--json"), "{stderr}");
     }
 }

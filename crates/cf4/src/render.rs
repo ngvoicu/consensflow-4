@@ -2215,7 +2215,9 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
         BoardReply::BrowserAction { result } => crate::browser_cmd::render_browser_action(result),
         BoardReply::BrowserDiagnostic { result } => crate::browser_cmd::render_browser_diagnostic(result),
         BoardReply::DesktopRun { result } => crate::desktop_cmd::render_desktop_reply(result),
-        BoardReply::DesktopStatus { snapshot, .. } => crate::desktop_cmd::render_desktop_lease("Desktop", snapshot),
+        BoardReply::DesktopStatus { snapshot, availability } => {
+            crate::desktop_cmd::render_desktop_status(channel, snapshot, availability.as_ref())
+        }
         BoardReply::DesktopDone { snapshot } => crate::desktop_cmd::render_desktop_lease("Desktop released", snapshot),
         BoardReply::NativeSpecs { specs } => crate::specs_cmd::render_specs_list(specs),
         BoardReply::NativeSpec { spec } => crate::specs_cmd::render_spec_view(spec),

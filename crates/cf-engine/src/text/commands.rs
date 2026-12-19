@@ -319,11 +319,13 @@ pub fn commands_for_capabilities(
             what: "Control the host's CF4-managed browser (isolated by default, or authenticated when opened by the user) and run allowlisted diagnostics; when a site needs the user's sign-in, request login (it returns at once; a board note follows).",
         });
     }
+    // The live actions are the host's to say (`cf4 desktop status`): no operation list here, so a
+    // launch's argv stays within its bound (`T-1929` §4.3).
     if !role.is_counsel() && computer_enabled {
         out.push(Command {
             op: "desktop",
-            cli: "cf4 desktop <list-apps|list-windows|inspect-window|invoke-control|set-text|scroll|status|done> ...",
-            what: "Control the host's interactive desktop session under the host desktop lease (never redirects remotely).",
+            cli: "cf4 desktop status",
+            what: "Host desktop only. See status for actions. Use done to release.",
         });
     }
     out
@@ -733,6 +735,28 @@ mod tests {
             assert_eq!(promised.is_some(), state == State::Lost, "{state:?}: {promised:?}");
             for (person, screen) in [(true, false), (false, true), (false, false)] {
                 assert_eq!(promised, board_link_action(&link, "w3", person, screen));
+            }
+        }
+    }
+
+    /// `T-1929` §4.3: the desktop hint is these short words on either channel, listing no action
+    /// (the host's status says which it runs), and is given to no Counsel and to no terminal
+    /// launched without Computer Use.
+    #[test]
+    fn desktop_hint_is_short_and_lists_no_operation() {
+        const HINT: &str = "Host desktop only. See status for actions. Use done to release.";
+        for role in [MemberRole::Chief, MemberRole::Lead, MemberRole::Worker, MemberRole::Counsel] {
+            assert!(commands_for_capabilities(role, true, true, false).iter().all(|cmd| cmd.op != "desktop"));
+            let mcp = render_commands_for_capabilities(role, Channel::Mcp, true, false, true);
+            let cli = render_commands_for_capabilities(role, Channel::Cli, true, false, true);
+            if role.is_counsel() {
+                assert!(!mcp.contains("desktop") && !cli.contains("desktop"), "{role:?}");
+                continue;
+            }
+            assert!(mcp.lines().any(|line| line == format!("- `desktop` — {HINT}")), "{mcp}");
+            assert!(cli.lines().any(|line| line == format!("- `cf4 desktop status` — {HINT}")), "{cli}");
+            for action in ["list-apps", "inspect", "invoke", "set-text", "screenshot", "pointer", "hotkey"] {
+                assert!(!cli.contains(action) && !mcp.contains(action), "{role:?} lists {action}");
             }
         }
     }

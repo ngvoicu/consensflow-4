@@ -320,8 +320,16 @@ async fn member_mcp_desktop_call_reaches_real_host_desktop_dispatch() {
     // the caller outside that terminal.
     assert_eq!(code, "not-allowed", "{message}");
     assert!(message.contains("is not inside @chief's live terminal pane"), "{message}");
+    let screenshot = json!({"op": "screenshot", "windowHandle": "win-1"});
     let answers = chief
-        .run("mcp", &mcp_lines(&[tool(3, "desktop", json!({"op": "status"})), tool(4, "inbox_read", json!({}))]))
+        .run(
+            "mcp",
+            &mcp_lines(&[
+                tool(3, "desktop", json!({"op": "status"})),
+                tool(4, "inbox_read", json!({})),
+                tool(5, "desktop", screenshot),
+            ]),
+        )
         .await;
     let names: Vec<&str> =
         by_id(&answers, 2)["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
@@ -332,6 +340,12 @@ async fn member_mcp_desktop_call_reaches_real_host_desktop_dispatch() {
     assert!(said.contains("ConsensFlow Computer Use is not enabled for this terminal session"), "{status}");
     let inbox = &by_id(&answers, 4)["result"];
     assert_ne!(inbox["isError"], json!(true), "the bound line's call was refused: {inbox}");
+    // `T-1929` §4.1: an extended action goes too, its own connection having heard the host
+    // advertise `computer-use-v2`: it is the host that refuses it, for the same reason.
+    let extended = &by_id(&answers, 5)["result"];
+    assert_ne!(extended["_meta"]["errorCode"], "HOST_UNSUPPORTED", "{extended}");
+    let said = extended["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(said.contains("ConsensFlow Computer Use is not enabled for this terminal session"), "{extended}");
 
     // 2. Raw frames from inside the worker's terminal: once bound and Ready under the reserved
     //    name, its line refuses a desktop call; under the desktop name, unbound, the same call is

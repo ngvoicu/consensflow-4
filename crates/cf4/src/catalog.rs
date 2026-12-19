@@ -2143,6 +2143,60 @@ mod tests {
                 vec!["desktop", "scroll", "el-4", "down", "--amount", "3"],
                 json!({ "op": "scroll", "elementHandle": "el-4", "direction": "down", "amount": 3 }),
             ),
+            (
+                "desktop",
+                MemberRole::Worker,
+                vec!["desktop", "inspect", "win-1", "--surface", "menu", "--root", "el-5"],
+                json!({ "op": "inspectWindow", "windowHandle": "win-1", "surface": "menu", "rootHandle": "el-5" }),
+            ),
+            (
+                "desktop",
+                MemberRole::Worker,
+                vec!["desktop", "find", "win-1", "--role", "button", "--name", "Usage", "--exact", "--limit", "3"],
+                json!({
+                    "op": "find", "windowHandle": "win-1", "role": "button", "name": "Usage",
+                    "exact": true, "limit": 3
+                }),
+            ),
+            (
+                "desktop",
+                MemberRole::Worker,
+                vec!["desktop", "focus-control", "el-6"],
+                json!({ "op": "focusControl", "elementHandle": "el-6" }),
+            ),
+            (
+                "desktop",
+                MemberRole::Worker,
+                vec!["desktop", "focus-window", "win-1"],
+                json!({ "op": "focusWindow", "windowHandle": "win-1" }),
+            ),
+            (
+                "desktop",
+                MemberRole::Worker,
+                vec!["desktop", "press-key", "win-1", "tab"],
+                json!({ "op": "pressKey", "windowHandle": "win-1", "key": "tab" }),
+            ),
+            (
+                "desktop",
+                MemberRole::Worker,
+                vec!["desktop", "hotkey", "win-1", "shift+tab"],
+                json!({ "op": "hotkey", "windowHandle": "win-1", "modifiers": ["shift"], "key": "tab" }),
+            ),
+            (
+                "desktop",
+                MemberRole::Worker,
+                vec!["--json", "desktop", "screenshot", "win-1"],
+                json!({ "op": "screenshot", "windowHandle": "win-1" }),
+            ),
+            (
+                "desktop",
+                MemberRole::Worker,
+                vec!["desktop", "pointer", "win-1", "f-1", "drag", "1", "2", "--to-x", "3", "--to-y", "4"],
+                json!({
+                    "op": "pointer", "windowHandle": "win-1", "frameHandle": "f-1", "gesture": "drag",
+                    "x": 1, "y": 2, "toX": 3, "toY": 4
+                }),
+            ),
             ("desktop", MemberRole::Worker, vec!["desktop", "status"], json!({ "op": "status" })),
             ("desktop", MemberRole::Worker, vec!["desktop", "done"], json!({ "op": "done" })),
         ];
@@ -2153,6 +2207,13 @@ mod tests {
                 cases.iter().any(|(name, _, _, _)| *name == op.mcp_name),
                 "catalog operation {} missing from CLI/MCP parity test",
                 op.mcp_name
+            );
+        }
+        // So is every desktop operation, and `status` and `done` (`T-1929` §4.2).
+        for op in cf_proto::DesktopOpKind::ALL.iter().map(|kind| kind.word()).chain(["status", "done"]) {
+            assert!(
+                cases.iter().any(|(name, _, _, args)| *name == "desktop" && args["op"] == op),
+                "desktop {op} missing from CLI/MCP parity test"
             );
         }
 
