@@ -296,6 +296,16 @@ pub struct AuthRegistry {
 }
 
 impl AuthRegistry {
+    /// Called only with the host's auth transition lock held. The public Stopped
+    /// status cannot distinguish a successful close from an unclosed session.
+    pub(super) fn permits_desktop(&self) -> bool {
+        self.entry.try_lock().is_ok_and(|entry| {
+            entry.as_ref().is_none_or(|e| {
+                e.state != BrowserAuthState::AwaitingLogin && e.manual_session.is_none() && e.pending_cleanup.is_empty()
+            })
+        })
+    }
+
     /// Returns the validated `<browser_root>/host-profile` path, refusing symlinks or escapes on
     /// either `browser_root` or `host-profile`.
     pub fn host_profile_dir(browser_root: &Path) -> Result<PathBuf, String> {

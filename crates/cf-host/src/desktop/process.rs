@@ -482,6 +482,15 @@ pub struct WorkerKillControl {
 }
 
 impl WorkerKillControl {
+    /// Only the disposable macOS fixture may remove the guard mid-operation.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn kill_fixture_guard(&self) -> std::io::Result<std::process::ExitStatus> {
+        let mut slot = self.release_guard.lock().map_err(|_| std::io::Error::other("guard lock poisoned"))?;
+        let guard = slot.as_mut().ok_or_else(|| std::io::Error::other("no release guard"))?;
+        guard.child.kill()?;
+        guard.child.wait()
+    }
+
     /// Closes the Unix parent-liveness pipe write end (delivering immediate EOF to the worker)
     /// and signals any independent held-input release guard.
     pub fn close_liveness_pipe(&self) {

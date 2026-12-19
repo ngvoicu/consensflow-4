@@ -471,6 +471,43 @@ async fn live_allowlisted_keys() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an idle disposable macOS session and a supervised guard"]
+async fn live_guard_death_after_ack_prevents_down_and_blocks_rearm() {
+    let fixture = Fixture::open(true).await;
+    let initial = fixture.events();
+    assert!(initial.lines().all(|e| e.starts_with("ready ")), "discard trial with unrelated input");
+    let op = DesktopOp::PressKey { window_handle: fixture.window.clone(), key: DesktopKey::Tab };
+    let svc = Arc::clone(&fixture.svc);
+    fixture.controls.pause_after_arm.store(true, Ordering::SeqCst);
+    let call = tokio::spawn(async move { svc.execute_desktop_run(context(), op).await.unwrap() });
+    until("acknowledged, suspended worker", || {
+        let Some(kill) = fixture.controls.armed_worker.get() else { return false };
+        let ps =
+            cf_process::Program::new("/bin/ps").args(["-p", &kill.pid.to_string(), "-o", "state="]).output().unwrap();
+        String::from_utf8_lossy(&ps.stdout).trim().starts_with('T')
+    })
+    .await;
+    let kill = fixture.controls.armed_worker.get().unwrap();
+    let record = fixture.worker.lock().unwrap().clone().unwrap();
+    assert_eq!(record.pid, kill.pid);
+    assert_eq!(Some(cf_process::identity::of(record.pid).unwrap().unique), record.start_unique);
+    use std::os::unix::process::ExitStatusExt as _;
+    assert_eq!(kill.kill_fixture_guard().unwrap().signal(), Some(9));
+    let pid = rustix::process::Pid::from_raw(i32::try_from(record.pid).unwrap()).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::CONT).unwrap();
+    let reply = call.await.unwrap();
+    assert_eq!(reply.error_code, Some(DesktopErrorCode::CleanupPending));
+    assert!(cf_process::identity::of(record.pid).is_none());
+    assert!(fixture.events() == initial, "guard loss must prevent any input");
+    assert!(fixture.svc.controller().is_cleanup_pending());
+    assert!(fixture.svc.controller().supervise_arm(1, Some("fixture"), Some("fixture-boot"), Some(5_000)).is_err());
+    assert!(matches!(
+        DesktopSessionLock::at(fixture._tmp.path().join("test.lock")).probe(),
+        SessionLockProbe::ExternalBusy(_)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires an idle disposable macOS session and guarded keyboard input"]
 async fn live_shortcuts_stop_and_sigkill() {
     // Neutral modifiers are flags on the guarded down, with no separate

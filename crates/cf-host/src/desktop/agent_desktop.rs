@@ -165,6 +165,8 @@ impl std::fmt::Debug for AgentDesktopConfig {
 pub(super) struct FixtureControls {
     pub window: std::sync::OnceLock<(u32, String)>,
     pub pause: std::sync::atomic::AtomicBool,
+    pub pause_after_arm: std::sync::atomic::AtomicBool,
+    pub armed_worker: std::sync::OnceLock<Arc<super::process::WorkerKillControl>>,
     pub secure_field_refused_before_capture: std::sync::atomic::AtomicBool,
 }
 
@@ -469,6 +471,12 @@ impl Desktop for AgentDesktopEngine {
             })?;
 
             let kill = Arc::clone(&worker.kill);
+            #[cfg(all(test, target_os = "macos"))]
+            if let Some(fixture) = &self.fixture {
+                if fixture.pause_after_arm.load(std::sync::atomic::Ordering::SeqCst) {
+                    assert!(fixture.armed_worker.set(Arc::clone(&kill)).is_ok());
+                }
+            }
             let mut child = worker.child;
             let (io_tx, mut io_rx) = oneshot::channel::<WorkerIoResult>();
             tokio::task::spawn_blocking(move || {
@@ -686,6 +694,11 @@ impl Desktop for AgentDesktopEngine {
                     child_env.push(("CF4_DESKTOP_TEST_HOLD_AFTER_DOWN_MS".into(), "5000".into()));
                 }
             }
+            #[cfg(all(test, target_os = "macos"))]
+            if self.fixture.as_ref().is_some_and(|f| f.pause_after_arm.load(std::sync::atomic::Ordering::SeqCst)) {
+                assert!(prepared.use_release_guard);
+                child_env.push(("CF4_DESKTOP_TEST_PAUSE_AFTER_ARM".into(), "1".into()));
+            }
             let session_lock_path = {
                 #[cfg(test)]
                 {
@@ -772,6 +785,12 @@ impl Desktop for AgentDesktopEngine {
             };
 
             let kill = Arc::clone(&worker.kill);
+            #[cfg(all(test, target_os = "macos"))]
+            if let Some(fixture) = &self.fixture {
+                if fixture.pause_after_arm.load(std::sync::atomic::Ordering::SeqCst) {
+                    assert!(fixture.armed_worker.set(Arc::clone(&kill)).is_ok());
+                }
+            }
             let mut child = worker.child;
             let verify_timeout = self.verify_timeout();
 
@@ -1122,10 +1141,12 @@ fn validate_self_test_output_with_features(
     let features = if data.get("cf4PatchRevision").is_some() || data.get("cf4Features").is_some() {
         let list = data.get("cf4Features").and_then(Value::as_array).ok_or_else(fail)?;
         let names = list.iter().map(|v| v.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>().ok_or_else(fail)?;
-        if data.get("cf4PatchRevision").and_then(Value::as_u64) != Some(2) || !policy::reviewed_features(&names) {
+        if data.get("cf4PatchRevision").and_then(Value::as_u64) != Some(u64::from(policy::REVIEWED_PATCH_REVISION))
+            || !policy::reviewed_features(&names)
+        {
             return Err(fail());
         }
-        HelperFeatures::from_manifest(Some(2), &names)
+        HelperFeatures::from_manifest(Some(policy::REVIEWED_PATCH_REVISION), &names)
     } else {
         HelperFeatures::default()
     };
@@ -1388,7 +1409,8 @@ pub fn validate_agent_desktop_manifest_bytes(bytes: &[u8], expected_binary_sha25
         return Err("agent-desktop manifest macLegacySweepRemoved must be true".to_owned());
     }
     if (parsed.cf4_patch_revision.is_some() || !parsed.features.is_empty())
-        && (parsed.cf4_patch_revision != Some(2) || !policy::reviewed_features(&parsed.features))
+        && (parsed.cf4_patch_revision != Some(policy::REVIEWED_PATCH_REVISION)
+            || !policy::reviewed_features(&parsed.features))
     {
         return Err("agent-desktop manifest contains an unreviewed patch or feature set".to_owned());
     }

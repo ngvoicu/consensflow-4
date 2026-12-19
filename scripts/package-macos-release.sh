@@ -116,7 +116,7 @@ if (
     data.get("schemaVersion") != 1
     or data.get("cf4Reviewed") is not True
     or data.get("macLegacySweepRemoved") is not True
-    or data.get("cf4PatchRevision") != 2
+    or data.get("cf4PatchRevision") != 3
     or not isinstance(features, list)
     or len(features) != len(want_features)
     or set(features) != set(want_features)

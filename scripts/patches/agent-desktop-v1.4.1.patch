@@ -741,7 +741,7 @@ index da47285..9eecfcc 100644
      let opts = tree_options(&args);
  
 diff --git a/crates/core/src/commands/version.rs b/crates/core/src/commands/version.rs
-index 180a3a4..a7e6dd2 100644
+index 180a3a4..5219f6b 100644
 --- a/crates/core/src/commands/version.rs
 +++ b/crates/core/src/commands/version.rs
 @@ -1,3 +1,7 @@
@@ -756,7 +756,7 @@ index 180a3a4..a7e6dd2 100644
          "version": env!("CARGO_PKG_VERSION"),
          "target": std::env::consts::ARCH,
          "os": std::env::consts::OS,
-+        "cf4PatchRevision": 2,
++        "cf4PatchRevision": 3,
 +        "cf4Features": [
 +            "safe-find-stdin",
 +            "target-verify",
@@ -950,10 +950,10 @@ index 2b46e8e..7d7f6a1 100644
  
 diff --git a/crates/core/src/locator/live_locator/safe_find.rs b/crates/core/src/locator/live_locator/safe_find.rs
 new file mode 100644
-index 0000000..806412f
+index 0000000..9aa13f8
 --- /dev/null
 +++ b/crates/core/src/locator/live_locator/safe_find.rs
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,158 @@
 +// ADDED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-19):
 +// The nodes a CF4 safe find may return, decided structurally over the whole
 +// observation before any match is selected, independent of localized names.
@@ -982,6 +982,20 @@ index 0000000..806412f
 +        Ok(())
 +    }
 +
++    /// Check the exact observation used to project a subtree. A retained
++    /// token alone says nothing about a new hidden or protected ancestor.
++    pub(crate) fn require_safe_root(&self, index: usize) -> Result<(), AdapterError> {
++        if self.surface() == SnapshotSurface::Window
++            && self.safe_window_nodes().get(index) == Some(&true)
++        {
++            Ok(())
++        } else {
++            Err(AdapterError::stale_target(
++                "The requested root no longer has a safe window path",
++            ))
++        }
++    }
++
 +    /// A window node may match when it and every ancestor read as neither
 +    /// hidden nor secure (unread states count as unsafe) and none of them is a
 +    /// menu item that opens a submenu.
@@ -990,7 +1004,7 @@ index 0000000..806412f
 +        let mut pending: Vec<usize> = self.roots.iter().map(|root| *root as usize).collect();
 +        while let Some(index) = pending.pop() {
 +            let node = &self.nodes[index];
-+            if states_safe(node) && !opens_submenu(node) {
++            if role(node).is_some() && states_safe(node) && !opens_submenu(node) {
 +                allowed[index] = true;
 +                pending.extend(node.children.iter().map(|child| *child as usize));
 +            }
@@ -1100,10 +1114,10 @@ index 0000000..806412f
 +mod tests;
 diff --git a/crates/core/src/locator/live_locator/safe_find_tests.rs b/crates/core/src/locator/live_locator/safe_find_tests.rs
 new file mode 100644
-index 0000000..fd6bf58
+index 0000000..69d336d
 --- /dev/null
 +++ b/crates/core/src/locator/live_locator/safe_find_tests.rs
-@@ -0,0 +1,448 @@
+@@ -0,0 +1,471 @@
 +// ADDED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-19):
 +// Tests of the CF4 safe-find match restriction, including the menu bar's
 +// verified-leaf rule.
@@ -1552,6 +1566,29 @@ index 0000000..fd6bf58
 +    assert_eq!(empty.meta.total_matches, 0);
 +    assert_eq!(empty.meta.roles_present, ["window"]);
 +}
++
++#[test]
++fn unchanged_root_requires_current_safe_ancestors_before_projection() {
++    let mut observed = tree(
++        vec![
++            node(0, evidence("window", Some("Doc")), vec![1], &[]),
++            node(1, evidence("group", None), vec![2], &[0]),
++            node(2, evidence("button", Some("root canary")), vec![], &[0, 0]),
++        ],
++        vec![0],
++        true,
++    );
++    observed.require_safe_root(2).unwrap();
++    for ancestor in [
++        with_states("group", None, &[state::HIDDEN]),
++        with_states("group", None, &[state::SECURE]),
++        unread_states("group", None),
++        unread_role(None),
++    ] {
++        observed.nodes[1].evidence = ancestor;
++        assert!(observed.require_safe_root(2).is_err());
++    }
++}
 diff --git a/crates/core/src/locator/live_locator/test_support.rs b/crates/core/src/locator/live_locator/test_support.rs
 index 980198f..459627d 100644
 --- a/crates/core/src/locator/live_locator/test_support.rs
@@ -1571,6 +1608,40 @@ index 980198f..459627d 100644
      };
      observed.mark_positional_native_ids();
      observed
+diff --git a/crates/core/src/refs/ref_root_read.rs b/crates/core/src/refs/ref_root_read.rs
+index 444f249..5b5f293 100644
+--- a/crates/core/src/refs/ref_root_read.rs
++++ b/crates/core/src/refs/ref_root_read.rs
+@@ -1,3 +1,5 @@
++// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-19):
++// Check the full current ancestry of a targeted root before any projection.
+ use crate::{
+     AppError, Deadline, PlatformAdapter, RefEntry, WindowInfo,
+     adapter::NativeHandle,
+@@ -24,7 +26,8 @@ pub(crate) fn read_saved_root<T>(
+     read_subtree: impl FnOnce(&WindowInfo, &NativeHandle) -> Result<T, AppError>,
+     stands_alone: impl FnOnce(&T) -> bool,
+ ) -> Result<RootRead<T>, AppError> {
+-    if element_token(entry).is_some() {
++    let targeted = crate::cf4::is_targeted();
++    if !targeted && element_token(entry).is_some() {
+         let window = recorded_window(adapter, entry, deadline)?;
+         let handle = adapter.resolve_element_strict(entry, deadline)?;
+         crate::actionability::live::verify_grid_cell_handle(adapter, entry, &handle, deadline)?;
+@@ -33,7 +36,10 @@ pub(crate) fn read_saved_root<T>(
+             return Ok(RootRead::Subtree(subtree));
+         }
+     }
+-    Ok(RootRead::Window(Box::new(observe_saved_ref(
+-        adapter, entry, deadline, None, false,
+-    )?)))
++    let resolved = observe_saved_ref(adapter, entry, deadline, None, false)?;
++    if targeted {
++        let (_, tree, index) = &resolved;
++        tree.require_safe_root(*index)?;
++    }
++    Ok(RootRead::Window(Box::new(resolved)))
+ }
 diff --git a/crates/core/src/response/adapter_error.rs b/crates/core/src/response/adapter_error.rs
 index 730a47b..680b6c7 100644
 --- a/crates/core/src/response/adapter_error.rs
@@ -1898,7 +1969,7 @@ index 7cf6f24..61efdb0 100644
  
  fn execute_global_action(
 diff --git a/crates/macos/src/actions/window_click.rs b/crates/macos/src/actions/window_click.rs
-index 0a77ef7..8dd5fd1 100644
+index 0a77ef7..cf1cdfe 100644
 --- a/crates/macos/src/actions/window_click.rs
 +++ b/crates/macos/src/actions/window_click.rs
 @@ -1,3 +1,11 @@
@@ -2051,7 +2122,7 @@ index 0a77ef7..8dd5fd1 100644
      route.stamp(&moved);
      moved.post_to_pid(route.pid());
      delivery.mark_delivered();
-@@ -322,12 +370,25 @@ fn deliver(
+@@ -322,12 +370,29 @@ fn deliver(
          down.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, i64::from(state));
          up.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, i64::from(state));
          verify().map_err(|error| delivery.annotate(error))?;
@@ -2067,8 +2138,13 @@ index 0a77ef7..8dd5fd1 100644
 +            .map_err(|error| delivery.annotate(error))?;
 +        verify_target().map_err(|error| delivery.annotate(error))?;
          route.stamp(&down);
-         down.post_to_pid(route.pid());
-+        armed.down_sent();
+-        down.post_to_pid(route.pid());
++        armed
++            .post_down(|| {
++                down.post_to_pid(route.pid());
++                Ok(())
++            })
++            .map_err(|error| delivery.annotate(error))?;
          delivery.mark_delivered();
          let held = sleep_bounded(deadline, PRESS_HOLD, delivery);
          route.stamp(&up);
@@ -2161,7 +2237,7 @@ index 28f063d..0a4f31f 100644
              }
          }
 diff --git a/crates/macos/src/input/keyboard/keyboard_event.rs b/crates/macos/src/input/keyboard/keyboard_event.rs
-index 98c5869..86909c9 100644
+index 98c5869..c69d8c7 100644
 --- a/crates/macos/src/input/keyboard/keyboard_event.rs
 +++ b/crates/macos/src/input/keyboard/keyboard_event.rs
 @@ -1,3 +1,9 @@
@@ -2260,7 +2336,7 @@ index 98c5869..86909c9 100644
          delivery.mark_delivered();
      }
      sleep_bounded(deadline, KEY_SETTLE, *delivery, total)?;
-@@ -131,8 +134,39 @@ fn post_pairs(
+@@ -131,8 +134,38 @@ fn post_pairs(
      ensure_budget(deadline, total, *delivery)
  }
  
@@ -2278,8 +2354,7 @@ index 98c5869..86909c9 100644
 +        crate::system::target_verify::Effect::keyboard(),
 +        deadline,
 +    )?;
-+    held.press(&pair.down, pair.up)?;
-+    armed.down_sent();
++    armed.post_down(|| held.press(&pair.down, pair.up))?;
 +    held.sink_mut().armed.push(armed);
 +    Ok(())
 +}
@@ -2300,7 +2375,7 @@ index 98c5869..86909c9 100644
  }
  
  impl KeySink for CgEventSink {
-@@ -143,19 +177,28 @@ impl KeySink for CgEventSink {
+@@ -143,19 +176,28 @@ impl KeySink for CgEventSink {
          Ok(())
      }
  
@@ -2334,7 +2409,7 @@ index 98c5869..86909c9 100644
  }
  
  fn create_key_event(
-@@ -285,7 +328,7 @@ mod tests {
+@@ -285,7 +327,7 @@ mod tests {
          };
          let shapes: Vec<_> = events
              .iter()
@@ -2838,14 +2913,14 @@ index 0000000..2e6b3f9
 +    assert_eq!(scan(&wide, 0, deadline()), Protection::Clear);
 +}
 diff --git a/crates/macos/src/system/key_dispatch.rs b/crates/macos/src/system/key_dispatch.rs
-index d693d46..f21998a 100644
+index d693d46..f71bf2d 100644
 --- a/crates/macos/src/system/key_dispatch.rs
 +++ b/crates/macos/src/system/key_dispatch.rs
 @@ -1,3 +1,8 @@
 +// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-19):
 +// Under CF4 targeting a key press verifies the selected process and the live
-+// keyboard target (safe focus inside the expected window) before any semantic,
-+// menu or physical key route runs.
++// keyboard target. Only guarded PID events may follow. Semantic actions and
++// menu searches can retarget another element or surface after verification.
 +
  use agent_desktop_core::{
      ActionResult, ActionStep, AdapterError, Deadline, DeliverySemantics, ErrorCode,
@@ -2862,6 +2937,71 @@ index d693d46..f21998a 100644
      let app = crate::tree::element_for_pid(identity.pid());
      if policy.allow_focus_steal {
          press_for_app_focus(&process, &app, combo, policy, deadline)
+@@ -46,7 +56,7 @@ fn press_for_app_focus(
+     policy.require(agent_desktop_core::Effect::FocusSteal, "keyboard input")?;
+     let identity = crate::system::process::process_identity::require_core(process)?;
+     let pid = identity.pid();
+-    if uses_menu_shortcut(combo, policy) {
++    if !crate::system::target_verify::is_active() && uses_menu_shortcut(combo, policy) {
+         match menu::try_menu_bar_shortcut(app, combo, deadline) {
+             Ok(true) => {
+                 return post_delivery_process_result(process, semantic_step("AXPress menu item"));
+@@ -58,7 +68,7 @@ fn press_for_app_focus(
+             Err(error) => return Err(error),
+         }
+     }
+-    if let Some(action) = simple_key_action(combo)
++    if let Some(action) = targeted_key_action(combo, crate::system::target_verify::is_active())
+         && let Some(step) = deliver_semantic_key(identity, app, action, deadline)?
+     {
+         return post_delivery_process_result(process, step);
+@@ -87,7 +97,7 @@ fn press_for_app_background(
+ ) -> Result<ActionResult, AdapterError> {
+     let identity = crate::system::process::process_identity::require_core(process)?;
+     let pid = identity.pid();
+-    if let Some(action) = simple_key_action(combo)
++    if let Some(action) = targeted_key_action(combo, crate::system::target_verify::is_active())
+         && let Some(step) = deliver_semantic_key(identity, app, action, deadline)?
+     {
+         return post_delivery_process_result(process, step);
+@@ -280,6 +290,14 @@ fn uses_menu_shortcut(combo: &KeyCombo, policy: InteractionPolicy) -> bool {
+             .any(|modifier| modifier.is_side_specific())
+ }
+ 
++fn targeted_key_action(combo: &KeyCombo, targeted: bool) -> Option<&'static str> {
++    if targeted {
++        None
++    } else {
++        simple_key_action(combo)
++    }
++}
++
+ fn simple_key_action(combo: &KeyCombo) -> Option<&'static str> {
+     if !combo.modifiers.is_empty() {
+         return None;
+diff --git a/crates/macos/src/system/key_dispatch_tests.rs b/crates/macos/src/system/key_dispatch_tests.rs
+index 6588f8a..14b16a2 100644
+--- a/crates/macos/src/system/key_dispatch_tests.rs
++++ b/crates/macos/src/system/key_dispatch_tests.rs
+@@ -1,3 +1,5 @@
++// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-19):
++// Verify targeted keys cannot dispatch a semantic action to a different surface.
+ use super::*;
+ use agent_desktop_core::Modifier;
+ 
+@@ -231,3 +233,12 @@ fn plain_and_shift_keys_and_headed_delivery_do_not_need_the_front_app() {
+         agent_desktop_core::InteractionPolicy::headed()
+     ));
+ }
++
++#[test]
++fn targeted_confirm_and_cancel_never_search_for_a_semantic_target() {
++    for name in ["escape", "esc", "return", "enter"] {
++        let combo = key(name, Vec::new());
++        assert!(targeted_key_action(&combo, false).is_some());
++        assert_eq!(targeted_key_action(&combo, true), None);
++    }
++}
 diff --git a/crates/macos/src/system/mod.rs b/crates/macos/src/system/mod.rs
 index 2040e7b..11bd7c0 100644
 --- a/crates/macos/src/system/mod.rs
@@ -3245,10 +3385,10 @@ index e495e00..6e6832f 100644
 +}
 diff --git a/crates/macos/src/system/release_guard.rs b/crates/macos/src/system/release_guard.rs
 new file mode 100644
-index 0000000..dc32ccb
+index 0000000..7ceb49a
 --- /dev/null
 +++ b/crates/macos/src/system/release_guard.rs
-@@ -0,0 +1,1166 @@
+@@ -0,0 +1,1194 @@
 +// ADDED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-19):
 +// Independent release-only held-input guard (`CF4_DESKTOP_RELEASE_GUARD=1`)
 +// and its worker-side client (`CF4_DESKTOP_GUARD_REQ_FD` / `_ACK_FD`).
@@ -4145,27 +4285,48 @@ index 0000000..dc32ccb
 +/// an unconfirmed down stays pending for the guard to release.
 +#[must_use]
 +pub(crate) struct Armed {
-+    seq: Option<u32>,
++    permit: Option<(u32, RawFd)>,
 +    down_sent: bool,
 +}
 +
 +impl Armed {
 +    fn inactive() -> Self {
 +        Self {
-+            seq: None,
++            permit: None,
 +            down_sent: false,
 +        }
 +    }
 +
-+    pub(crate) fn down_sent(&mut self) {
++    /// AX verification after arm can block. Immediately before posting, require
++    /// the guard's sole ACK writer to still be present. The protocol is idle
++    /// after ACK, so any pending bytes, EOF, hangup or poll error are unsafe.
++    pub(crate) fn post_down(
++        &mut self,
++        post: impl FnOnce() -> Result<(), AdapterError>,
++    ) -> Result<(), AdapterError> {
++        if let Some((_, fd)) = self.permit {
++            let mut pipe = libc::pollfd {
++                fd,
++                events: libc::POLLIN,
++                revents: 0,
++            };
++            if unsafe { libc::poll(&mut pipe, 1, 0) } != 0 {
++                return Err(guard_error(
++                    "guard_unavailable",
++                    "The release guard was lost before input",
++                ));
++            }
++        }
++        post()?;
 +        self.down_sent = true;
 +        maybe_test_hold_after_down();
++        Ok(())
 +    }
 +
 +    /// Confirms the posted up with the guard, which clears the entry only
 +    /// once the button or key reads released.
 +    pub(crate) fn disarm(mut self) -> Result<(), AdapterError> {
-+        let Some(seq) = self.seq.take() else {
++        let Some((seq, _)) = self.permit.take() else {
 +            return Ok(());
 +        };
 +        request(format!("{{\"cmd\":\"disarm\",\"seq\":{seq}}}\n")).map_err(|error| {
@@ -4180,7 +4341,7 @@ index 0000000..dc32ccb
 +
 +impl Drop for Armed {
 +    fn drop(&mut self) {
-+        if let Some(seq) = self.seq.take()
++        if let Some((seq, _)) = self.permit.take()
 +            && !self.down_sent
 +        {
 +            let _ = request(format!("{{\"cmd\":\"cancel\",\"seq\":{seq}}}\n"));
@@ -4284,8 +4445,15 @@ index 0000000..dc32ccb
 +    let seq = state.next_seq;
 +    state.next_seq = state.next_seq.wrapping_add(1);
 +    exchange(&mut state, line(seq).as_bytes())?;
++    // The host's opt-in fixture can suspend this worker after ACK to remove
++    // the guard before target verification. Production child env excludes it.
++    if std::env::var("CF4_DESKTOP_TEST_PAUSE_AFTER_ARM").as_deref() == Ok("1") {
++        unsafe {
++            libc::raise(libc::SIGSTOP);
++        }
++    }
 +    Ok(Armed {
-+        seq: Some(seq),
++        permit: Some((seq, state.ack_fd)),
 +        down_sent: false,
 +    })
 +}
@@ -4417,10 +4585,10 @@ index 0000000..dc32ccb
 +mod tests;
 diff --git a/crates/macos/src/system/release_guard_tests.rs b/crates/macos/src/system/release_guard_tests.rs
 new file mode 100644
-index 0000000..7a321e0
+index 0000000..c412971
 --- /dev/null
 +++ b/crates/macos/src/system/release_guard_tests.rs
-@@ -0,0 +1,497 @@
+@@ -0,0 +1,527 @@
 +// ADDED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-19):
 +// Tests of the CF4 held-input release guard ledger, release path and OS probes.
 +
@@ -4916,6 +5084,36 @@ index 0000000..7a321e0
 +            prove_process(&target_for(pid, &token)),
 +            Err("target_process_changed")
 +        );
++    }
++}
++
++#[test]
++fn loss_after_ack_prevents_down_even_when_target_verification_succeeds() {
++    for guard_dies in [true, false] {
++        let (ack_r, ack_w) = make_pipe();
++        assert!(write_all_fd(ack_w, b"{\"ok\":true}\n"));
++        assert!(read_ack(ack_r).unwrap().ok);
++        let mut armed = Armed {
++            permit: Some((1, ack_r)),
++            down_sent: false,
++        };
++        // Same pipe transition as guard exit during a blocking AX read.
++        if guard_dies {
++            close(ack_w);
++        }
++        let mut downs = 0;
++        let result = armed.post_down(|| {
++            downs += 1;
++            Ok(())
++        });
++        assert_eq!(downs, usize::from(!guard_dies));
++        assert_eq!(result.is_err(), guard_dies);
++        assert_eq!(armed.down_sent, !guard_dies);
++        armed.permit.take();
++        if !guard_dies {
++            close(ack_w);
++        }
++        close(ack_r);
 +    }
 +}
 diff --git a/crates/macos/src/system/screenshot.rs b/crates/macos/src/system/screenshot.rs
@@ -5930,10 +6128,10 @@ index 0000000..c8c8c80
 +}
 diff --git a/crates/macos/src/system/target_verify.rs b/crates/macos/src/system/target_verify.rs
 new file mode 100644
-index 0000000..d656fe6
+index 0000000..b94b466
 --- /dev/null
 +++ b/crates/macos/src/system/target_verify.rs
-@@ -0,0 +1,665 @@
+@@ -0,0 +1,679 @@
 +// ADDED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-19):
 +// Same-process target verification (`CF4_DESKTOP_EXPECTED_TARGET`). Every
 +// effect a CF4-targeted invocation produces (pointer, keyboard, semantic
@@ -6493,7 +6691,10 @@ index 0000000..d656fe6
 +            let displays = crate::system::display::list_displays_impl(deadline).ok()?;
 +            DisplayInfo::proven_scale(&displays, window.bounds)
 +        });
-+    let element = effect.element.map(|element| read_owned(element, ax));
++    let element = effect
++        .element
++        .map(|element| read_owned(element, ax))
++        .transpose()?;
 +    let element_in_menu = element.as_ref().is_some_and(|element| element.menu);
 +    let frontmost = (target.expected.require_frontmost || checks.foreground || element_in_menu)
 +        .then(|| read_frontmost(target.pid, ax));
@@ -6503,6 +6704,7 @@ index 0000000..d656fe6
 +            .ok()
 +            .flatten()
 +            .map(|focused| read_owned(&focused, ax))
++            .transpose()?
 +    } else {
 +        None
 +    };
@@ -6554,23 +6756,34 @@ index 0000000..d656fe6
 +}
 +
 +#[cfg(target_os = "macos")]
-+fn read_owned(element: &crate::tree::AXElement, deadline: Deadline) -> OwnedElement {
++fn read_roles(
++    mut read: impl FnMut(&str) -> Result<Option<String>, AdapterError>,
++) -> Result<(String, Option<String>), AdapterError> {
++    let role = read("AXRole")?
++        .filter(|r| !r.is_empty() && r != "AXUnknown")
++        .ok_or_else(|| stale("role_unknown", "The target role is unknown"))?;
++    // A genuinely absent subrole is common. A failed read cannot establish
++    // that the element is safe for keyboard or text input.
++    Ok((role, read("AXSubrole")?))
++}
++
++#[cfg(target_os = "macos")]
++fn read_owned(
++    element: &crate::tree::AXElement,
++    deadline: Deadline,
++) -> Result<OwnedElement, AdapterError> {
 +    use crate::tree::surface_read;
 +
-+    let role = surface_read::string(element, "AXRole", deadline)
-+        .ok()
-+        .flatten();
-+    let subrole = surface_read::string(element, "AXSubrole", deadline)
-+        .ok()
-+        .flatten();
-+    let window = if role.as_deref() == Some("AXWindow") {
++    let (role, subrole) =
++        read_roles(|attribute| surface_read::string(element, attribute, deadline))?;
++    let window = if role == "AXWindow" {
 +        Some(element.clone())
 +    } else {
 +        surface_read::element(element, "AXWindow", deadline)
 +            .ok()
 +            .flatten()
 +    };
-+    OwnedElement {
++    Ok(OwnedElement {
 +        pid: crate::tree::properties::ax_ipc::pid(element, deadline).ok(),
 +        window: window.and_then(|window| {
 +            crate::system::window::window_resolve::ax_window_id_with_deadline(&window, deadline)
@@ -6578,12 +6791,11 @@ index 0000000..d656fe6
 +                .flatten()
 +        }),
 +        menu: matches!(
-+            role.as_deref(),
-+            Some("AXMenuItem" | "AXMenuBarItem" | "AXMenu" | "AXMenuBar")
++            role.as_str(),
++            "AXMenuItem" | "AXMenuBarItem" | "AXMenu" | "AXMenuBar"
 +        ),
-+        secure: role.as_deref() == Some("AXSecureTextField")
-+            || subrole.as_deref() == Some("AXSecureTextField"),
-+    }
++        secure: role == "AXSecureTextField" || subrole.as_deref() == Some("AXSecureTextField"),
++    })
 +}
 +
 +/// Whether any process holds secure keyboard entry (a password prompt).
@@ -6601,10 +6813,10 @@ index 0000000..d656fe6
 +mod tests;
 diff --git a/crates/macos/src/system/target_verify_tests.rs b/crates/macos/src/system/target_verify_tests.rs
 new file mode 100644
-index 0000000..2247e27
+index 0000000..33e6c7d
 --- /dev/null
 +++ b/crates/macos/src/system/target_verify_tests.rs
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,365 @@
 +// ADDED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-19):
 +// Tests of the CF4 same-process target verification rules.
 +
@@ -6947,6 +7159,29 @@ index 0000000..2247e27
 +    live.window_scan = None;
 +    evaluate(&t, &Checks::default(), &live).unwrap();
 +}
++
++#[cfg(target_os = "macos")]
++#[test]
++fn failed_role_or_subrole_read_cannot_prove_safe_keyboard_focus() {
++    for failed in ["AXRole", "AXSubrole"] {
++        assert!(
++            read_roles(|attribute| {
++                if attribute == failed {
++                    Err(stale("ax_error", "unreadable"))
++                } else {
++                    Ok(Some("AXTextField".to_owned()))
++                }
++            })
++            .is_err()
++        );
++    }
++    assert!(read_roles(|_| Ok(None)).is_err());
++    assert!(read_roles(|_| Ok(Some("AXUnknown".to_owned()))).is_err());
++    assert_eq!(
++        read_roles(|name| Ok((name == "AXRole").then(|| "AXButton".to_owned()))).unwrap(),
++        ("AXButton".to_owned(), None),
++    );
++}
 diff --git a/crates/macos/src/system/window/cg_window_stack.rs b/crates/macos/src/system/window/cg_window_stack.rs
 index 63e4a14..a7a9413 100644
 --- a/crates/macos/src/system/window/cg_window_stack.rs
@@ -7017,6 +7252,112 @@ index 63e4a14..a7a9413 100644
  /// One read of every on-screen window in true front-to-back order, at every
  /// layer (the Dock, menus and banners cover a point too), without reading
  /// process identity or names. A caller that only compares owner pids must not
+diff --git a/crates/macos/src/tree/query/node_read.rs b/crates/macos/src/tree/query/node_read.rs
+index 66cacbb..6329195 100644
+--- a/crates/macos/src/tree/query/node_read.rs
++++ b/crates/macos/src/tree/query/node_read.rs
+@@ -1,3 +1,6 @@
++// MODIFIED BY ConsensFlow 4 (Apache-2.0 Section 4(b) notice, 2026-12-19):
++// A label borrowed from another node lacks proven ancestry. Use only
++// the node's own evidence on the CF4 inspection and find paths.
+ use agent_desktop_core::{
+     AdapterError, ErrorCode, LocatorEvidence, LocatorField, LocatorRefEvidence, LocatorStats,
+ };
+@@ -12,6 +15,26 @@ use crate::tree::query::node_evidence::{
+ use crate::tree::query::node_read_context::NodeReadContext;
+ use crate::tree::{AXElement, query::child_read::ChildRead};
+ 
++// Even a label relation outside the traversed tree can point into a
++// protected subtree. Some providers mirror its text as the native title.
++fn keep_own_labels(name: &mut agent_desktop_core::NameEvidence) {
++    for borrowed in [name.labelled_by_text.take(), name.child_label.take()]
++        .into_iter()
++        .flatten()
++    {
++        for slot in [
++            &mut name.explicit_label,
++            &mut name.native_title,
++            &mut name.description,
++            &mut name.placeholder,
++        ] {
++            if slot.as_ref().is_some_and(|s| s.trim() == borrowed.trim()) {
++                *slot = None;
++            }
++        }
++    }
++}
++
+ pub(crate) struct NodeRead {
+     pub(crate) attrs: crate::tree::NodeAttrs,
+     pub(crate) evidence: LocatorEvidence,
+@@ -71,6 +94,10 @@ pub(crate) fn read_node(
+         });
+     }
+     let mut attrs = read.attrs;
++    let targeted = crate::system::target_verify::is_active();
++    if targeted {
++        keep_own_labels(&mut attrs.name_evidence);
++    }
+     let role = attrs
+         .role
+         .as_deref()
+@@ -119,7 +146,8 @@ pub(crate) fn read_node(
+         &identifiers,
+         &actions,
+     );
+-    let wants_child_label = (requirements.name || requirements.description)
++    let wants_child_label = !targeted
++        && (requirements.name || requirements.description)
+         && crate::tree::child_labels::should_read_child_label(&role, &attrs.name_evidence);
+     let budget = child_plan.max_elements(wrapper_candidate, wants_child_label);
+     let child_read = crate::tree::query::visible_rows::read(
+@@ -155,7 +183,7 @@ pub(crate) fn read_node(
+             child_read: ChildRead::empty(false),
+         });
+     }
+-    let (name_evidence, child_label_complete) = if requirements.name || requirements.description {
++    let (name_evidence, child_label_complete) = if wants_child_label {
+         crate::tree::child_labels::complete_name_evidence_with_deadline(
+             &attrs,
+             &role,
+@@ -371,3 +399,37 @@ mod tests {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod cf4_label_tests {
++    use super::*;
++    use crate::tree::properties::node_attribute_status::NodeAttributeStatus;
++    use agent_desktop_core::NameEvidence;
++
++    #[test]
++    fn hidden_child_and_external_title_canaries_never_supply_visible_names() {
++        for role in ["AXRow", "AXButton"] {
++            let mut evidence = NameEvidence {
++                child_label: Some("hidden child canary".into()),
++                labelled_by_text: Some("hidden title canary".into()),
++                native_title: Some("hidden title canary".into()),
++                ..Default::default()
++            };
++            keep_own_labels(&mut evidence);
++            let status = NodeAttributeStatus::default();
++            assert_eq!(
++                name_field(&evidence, &status, Some(role), true),
++                LocatorField::Absent
++            );
++            assert_eq!(
++                description_field(&evidence, &status, Some(role), true),
++                LocatorField::Absent
++            );
++            evidence.native_title = Some("own label".into());
++            assert_eq!(
++                name_field(&evidence, &status, Some(role), true),
++                LocatorField::Known("own label".into())
++            );
++        }
++    }
++}
 diff --git a/src/cli_args/mod.rs b/src/cli_args/mod.rs
 index a6810f7..75f65d6 100644
 --- a/src/cli_args/mod.rs
@@ -7453,9 +7794,9 @@ index 3ba2bc8..e1b01d5 100644
          exit_within(&mut unmarked, Duration::from_secs(1)).is_none(),
          "a process without the marker was stopped"
 diff --git a/tests/fixtures/contract/inventory-version_reports_package_version_target_and_os.json b/tests/fixtures/contract/inventory-version_reports_package_version_target_and_os.json
-index 7f403a2..faff12f 100644
+index 7f403a2..45961b8 100644
 --- a/tests/fixtures/contract/inventory-version_reports_package_version_target_and_os.json
 +++ b/tests/fixtures/contract/inventory-version_reports_package_version_target_and_os.json
 @@ -1 +1 @@
 -{"os":"<varies>","target":"<varies>","version":"<varies>"}
-+{"cf4Features":["safe-find-stdin","target-verify","contained-screenshot","guarded-input"],"cf4PatchRevision":2,"os":"<varies>","target":"<varies>","version":"<varies>"}
++{"cf4Features":["safe-find-stdin","target-verify","contained-screenshot","guarded-input"],"cf4PatchRevision":3,"os":"<varies>","target":"<varies>","version":"<varies>"}

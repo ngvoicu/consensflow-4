@@ -753,6 +753,66 @@ fn interactive_viewer_available_matrix_and_non_linux_viewer_gating() {
     assert!(matches!(mac_resp, HostResponse::Error { ref code, .. } if code == "viewer-unavailable"), "{mac_resp:?}");
 }
 
+impl BrowserService {
+    pub(crate) fn desktop_test_browser(
+        home: &std::path::Path,
+        on_start: impl Fn() + Send + Sync + 'static,
+    ) -> (Arc<Self>, impl Fn(HostRequest) -> HostResponse + Send + 'static) {
+        let (mock, state) = MockEngine::new();
+        *state.start_hook.lock().unwrap() = Some(Arc::new(move |_| on_start()));
+        let env = Env::from_pairs([("HOME", home.to_string_lossy().as_ref()), ("TERM_PROGRAM", "iTerm.app")]);
+        let svc =
+            Arc::new(Self::with_engine(Arc::new(mock)).with_env(env.clone()).with_browser_root(home.join("browser")));
+        (Arc::clone(&svc), move |request| svc.handle_host_request(request, &test_identity("macos"), &env, None))
+    }
+}
+
+#[test]
+fn desktop_fenced_before_launch_through_disconnect_or_failed_close() {
+    for disconnect in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mock, state) = MockEngine::new();
+        let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref()), ("TERM_PROGRAM", "iTerm.app")]);
+        let svc = Arc::new(
+            BrowserService::with_engine(Arc::new(mock))
+                .with_env(env.clone())
+                .with_browser_root(tmp.path().join("browser")),
+        );
+        let identity = test_identity("macos");
+        let weak = Arc::downgrade(&svc);
+        let check: StartHook = Arc::new(move |launch| {
+            assert_eq!(launch.mode, BrowserLaunchMode::ManualOnly);
+            let svc = weak.upgrade().unwrap();
+            assert!(!svc.desktop_allowed());
+            assert!(svc.try_desktop_worker().is_none());
+        });
+        *state.start_hook.lock().unwrap() = Some(Arc::clone(&check));
+        *state.close_hook.lock().unwrap() = Some(check);
+        let owner = ViewerOwner { conn_id: 21, event_tx: mpsc::channel(1).0 };
+        assert!(svc.desktop_allowed());
+        let opened =
+            svc.handle_host_request(HostRequest::BrowserAuthOpen { url: None }, &identity, &env, Some(owner.clone()));
+        assert!(matches!(opened, HostResponse::BrowserAuth { .. }));
+        assert!(!svc.desktop_allowed());
+        state.close_pending_count.store(if disconnect { 1 } else { 2 }, Ordering::SeqCst);
+        if disconnect {
+            svc.on_client_disconnect(owner.conn_id);
+        } else {
+            let stop = svc.handle_host_request(HostRequest::BrowserAuthStop, &identity, &env, Some(owner));
+            assert!(matches!(stop, HostResponse::Error { code, .. } if code == "browser-cleanup-pending"));
+        }
+        assert_eq!(svc.current_auth_status().state, BrowserAuthState::Stopped);
+        assert_eq!(state.closes.load(Ordering::SeqCst), 0);
+        assert!(!svc.desktop_allowed());
+        assert!(svc.try_desktop_worker().is_none());
+        let retry = svc.handle_host_request(HostRequest::BrowserAuthStop, &identity, &env, None);
+        assert!(matches!(retry, HostResponse::BrowserAuth { .. }));
+        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
+        assert!(svc.desktop_allowed());
+        assert!(svc.try_desktop_worker().is_some());
+    }
+}
+
 #[test]
 fn cleanup_pending_retains_handles_blocks_resume_clear_and_retries_cleanly() {
     let tmp = tempfile::tempdir().unwrap();

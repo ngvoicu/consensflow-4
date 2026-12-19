@@ -54,15 +54,11 @@ pub(crate) type DesktopReconciler = Arc<dyn Fn(&Env) -> Result<(), String> + Sen
 
 const SIGN_IN_PAUSE: &str = "Desktop access is paused during browser sign-in.";
 
-// Subscribe before the state check. Even a short sign-in that ends during the operation
-// must suppress its reply. A missed update leaves the observation unsafe to deliver.
-async fn wait_for_sign_in(events: &mut Option<broadcast::Receiver<cf_proto::BrowserAuthSessionView>>) {
+// Any notification, lag or channel closure invalidates this operation,
+// even if the manual window has already closed by the time we observe it.
+async fn wait_for_sign_in(events: &mut Option<broadcast::Receiver<()>>) {
     let Some(events) = events else { return std::future::pending().await };
-    while let Ok(view) = events.recv().await {
-        if view.state == cf_proto::BrowserAuthState::AwaitingLogin {
-            return;
-        }
-    }
+    let _ = events.recv().await;
 }
 
 /// Local, bounded, non-interactive host context passed to [`Desktop::probe`].
@@ -606,6 +602,9 @@ pub struct DesktopService {
     last_accessibility_granted: Mutex<Option<bool>>,
     state_root: Arc<Mutex<Option<PathBuf>>>,
     browser: Mutex<Option<Arc<crate::browser::BrowserService>>>,
+    // If worker cleanup fails, the sign-in interlock must outlive the adapter
+    // task. Only a successful startup reconciliation proves the worker gone.
+    pending_browser_fence: Arc<Mutex<Option<crate::browser::DesktopWorker>>>,
 }
 
 impl Default for DesktopService {
@@ -659,6 +658,7 @@ impl DesktopService {
             last_accessibility_granted: Mutex::new(None),
             state_root,
             browser: Mutex::new(None),
+            pending_browser_fence: Arc::default(),
         }
     }
 
@@ -671,8 +671,7 @@ impl DesktopService {
     }
 
     fn is_browser_auth_active(&self) -> bool {
-        self.browser()
-            .is_some_and(|browser| browser.current_auth_status().state == cf_proto::BrowserAuthState::AwaitingLogin)
+        self.browser().is_some_and(|browser| !browser.desktop_allowed())
     }
 
     pub fn set_enabled_persistence(&self, cb: EnabledPersistenceCallback) {
@@ -734,6 +733,7 @@ impl DesktopService {
         if ok {
             let root = self.resolve_state_root(env);
             sweep_lease_state_dirs(&root);
+            self.pending_browser_fence.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         }
         ok
     }
@@ -1347,11 +1347,15 @@ impl DesktopService {
             return Err(BoardError::Refused("desktop caller disconnected before dispatch".to_owned()));
         }
 
-        let mut auth_events = self.browser().map(|browser| browser.subscribe_auth());
-        if self.is_browser_auth_active() {
-            slot.abort(true);
-            return Err(BoardError::Refused(SIGN_IN_PAUSE.to_owned()));
-        }
+        let (desktop_worker, mut auth_events) = if let Some(browser) = self.browser() {
+            let Some((worker, events)) = browser.try_desktop_worker() else {
+                slot.abort(true);
+                return Err(BoardError::Refused(SIGN_IN_PAUSE.to_owned()));
+            };
+            (Some(worker), Some(events))
+        } else {
+            (None, None)
+        };
 
         // 5. Transition `Held -> Running` atomically. Any Stop/revocation racing before this point
         //    returns `NotDelivered` + `Revoked` (cancelled-before-spawn).
@@ -1409,16 +1413,27 @@ impl DesktopService {
         let worker_op_id = op_id.clone();
         let (result_tx, result_rx) = oneshot::channel::<(Result<DesktopReply, DesktopEngineError>, bool, bool)>();
 
+        let pending_browser_fence = Arc::clone(&self.pending_browser_fence);
         tokio::spawn(async move {
             struct PanicFailClosedGuard {
+                worker: Option<crate::browser::DesktopWorker>,
+                pending: Arc<Mutex<Option<crate::browser::DesktopWorker>>>,
                 controller: Arc<DesktopLeaseController>,
                 lease_id: String,
                 op_id: String,
                 armed: bool,
             }
+            impl PanicFailClosedGuard {
+                fn retain_worker(&mut self) {
+                    if let Some(worker) = self.worker.take() {
+                        *self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(worker);
+                    }
+                }
+            }
             impl Drop for PanicFailClosedGuard {
                 fn drop(&mut self) {
                     if self.armed {
+                        self.retain_worker();
                         let _ = self.controller.complete_op(
                             &self.lease_id,
                             &self.op_id,
@@ -1431,6 +1446,8 @@ impl DesktopService {
             }
 
             let mut guard = PanicFailClosedGuard {
+                worker: desktop_worker,
+                pending: pending_browser_fence,
                 controller: Arc::clone(&controller_for_worker),
                 lease_id: worker_lease_id.clone(),
                 op_id: worker_op_id.clone(),
@@ -1439,12 +1456,14 @@ impl DesktopService {
             let res = adapter.execute(cx, op).await;
             let outcome = match &res {
                 Err(err) if err.code == DesktopErrorCode::CleanupPending => {
+                    guard.retain_worker();
                     CleanupOutcome::CleanupPending(sanitize_message(&err.message))
                 }
                 _ => CleanupOutcome::Clean,
             };
-            guard.armed = false;
             let was_revoked = controller_for_worker.complete_op(&worker_lease_id, &worker_op_id, outcome);
+            guard.armed = false;
+            drop(guard);
             let cleanup_failed = controller_for_worker.is_cleanup_pending();
             let _ = result_tx.send((res, was_revoked, cleanup_failed));
         });
@@ -1937,32 +1956,17 @@ mod tests {
 
     #[tokio::test]
     async fn transient_sign_in_or_missed_auth_update_fences_in_flight_results() {
-        use cf_proto::BrowserAuthState::{AwaitingLogin, Idle};
-        let view = |state| cf_proto::BrowserAuthSessionView {
-            state,
-            same_user_notice: None,
-            persistent_browser_kind: None,
-            persistent_browser_label: None,
-            persistent_browser_notice: None,
-            interactive_viewer_available: false,
-            viewer_token_active: false,
-            updated_at_ms: 0,
-            pending_login_requests: Vec::new(),
-        };
-        let (tx, rx) = broadcast::channel(4);
+        let (tx, rx) = broadcast::channel(1);
         let mut events = Some(rx);
-        tx.send(view(Idle)).unwrap();
         tokio::select! {
             biased;
             _ = wait_for_sign_in(&mut events) => panic!("idle must not block desktop work"),
             _ = std::future::ready(()) => (),
         }
-        tx.send(view(AwaitingLogin)).unwrap();
-        tx.send(view(Idle)).unwrap();
+        tx.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(1), wait_for_sign_in(&mut events)).await.unwrap();
-        for _ in 0..6 {
-            tx.send(view(Idle)).unwrap();
-        }
+        tx.send(()).unwrap();
+        tx.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(1), wait_for_sign_in(&mut events)).await.unwrap();
     }
 
@@ -2310,6 +2314,106 @@ mod tests {
         assert_eq!(reply.disposition, DesktopActionDisposition::NotDelivered);
         assert_eq!(reply.target_label, "Desktop · mac-studio · Session 0");
         assert_eq!(fake.total_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn sign_in_interrupts_and_drains_desktop_before_launch_then_cleanup_reopens_it() {
+        use cf_proto::{HostRequest, HostResponse};
+        let tmp = tempfile::tempdir().unwrap();
+        let (tx, rx) = oneshot::channel();
+        let fake = Arc::new(FakeAdapter::new(FakeBehavior::BlockUntilCancel {
+            started_tx: Arc::new(Mutex::new(Some(tx))),
+            exit_delay: Duration::ZERO,
+        }));
+        let service = make_service(&tmp, fake.clone(), Duration::from_secs(1));
+        let active = Arc::clone(&fake.active_calls);
+        let (browser, request) = crate::browser::BrowserService::desktop_test_browser(tmp.path(), move || {
+            assert_eq!(active.load(Ordering::SeqCst), 0, "manual launch raced the desktop adapter");
+        });
+        service.set_browser(&browser);
+        service.controller().supervise_arm(1, Some("host-a"), Some("boot-1"), Some(5_000)).unwrap();
+        let run = |svc: Arc<DesktopService>| async move {
+            svc.execute_desktop_run(call_ctx(1, "alpha", 10, "w1", 1), DesktopOp::ListWindows { app: None }).await
+        };
+        let running = tokio::spawn(run(Arc::clone(&service)));
+        rx.await.unwrap();
+        let request = tokio::task::spawn_blocking(move || {
+            assert!(matches!(request(HostRequest::BrowserAuthOpen { url: None }), HostResponse::BrowserAuth { .. }));
+            request
+        })
+        .await
+        .unwrap();
+        let suppressed = running.await.unwrap().unwrap();
+        assert_eq!(suppressed.error_code, Some(DesktopErrorCode::Revoked));
+        assert!(suppressed.windows.is_empty());
+        assert_eq!(suppressed.message, SIGN_IN_PAUSE);
+        assert!(matches!(run(Arc::clone(&service)).await, Err(BoardError::Refused(_))));
+        assert_eq!(fake.total_calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(request(HostRequest::BrowserAuthStop), HostResponse::BrowserAuth { .. }));
+        fake.set_behavior(FakeBehavior::ImmediateOk);
+        assert!(run(service).await.unwrap().ok);
+    }
+
+    #[tokio::test]
+    async fn sign_in_cannot_start_after_unconfirmed_desktop_cleanup_until_reconciled() {
+        use cf_proto::{HostRequest, HostResponse};
+        let tmp = tempfile::tempdir().unwrap();
+        let (tx, rx) = oneshot::channel();
+        let fake = Arc::new(FakeAdapter::new(FakeBehavior::ReturnCleanupPending {
+            started_tx: Arc::new(Mutex::new(Some(tx))),
+        }));
+        let service = make_service(&tmp, fake, Duration::from_secs(1));
+        let (browser, request) = crate::browser::BrowserService::desktop_test_browser(tmp.path(), || {});
+        service.set_browser(&browser);
+        service.controller().supervise_arm(1, Some("host-a"), Some("boot-1"), Some(5_000)).unwrap();
+        let worker = Arc::clone(&service);
+        let running = tokio::spawn(async move {
+            worker.execute_desktop_run(call_ctx(1, "alpha", 10, "w1", 1), DesktopOp::ListApps).await
+        });
+        rx.await.unwrap();
+        let request = tokio::task::spawn_blocking(move || {
+            let reply = request(HostRequest::BrowserAuthOpen { url: None });
+            assert!(matches!(reply, HostResponse::Error { code, .. } if code == "browser-cleanup-pending"));
+            request
+        })
+        .await
+        .unwrap();
+        assert_eq!(running.await.unwrap().unwrap().error_code, Some(DesktopErrorCode::CleanupPending));
+        assert!(service.reconcile_on_open(&Env::default()));
+        assert!(matches!(request(HostRequest::BrowserAuthOpen { url: None }), HostResponse::BrowserAuth { .. }));
+        assert!(matches!(request(HostRequest::BrowserAuthStop), HostResponse::BrowserAuth { .. }));
+    }
+
+    #[tokio::test]
+    async fn sign_in_during_final_revalidation_suppresses_an_already_successful_observation() {
+        use cf_proto::{HostRequest, HostResponse};
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = Arc::new(FakeAdapter::new(FakeBehavior::ImmediateOk));
+        let service = make_service(&tmp, fake.clone(), Duration::from_secs(1));
+        let (browser, request) = crate::browser::BrowserService::desktop_test_browser(tmp.path(), || {});
+        service.set_browser(&browser);
+        service.controller().supervise_arm(1, Some("host-a"), Some("boot-1"), Some(5_000)).unwrap();
+
+        // Start and complete sign-in after the adapter returned, before the
+        // reply leaves the host. A snapshot of the current status would miss it.
+        let mut ctx = call_ctx(1, "alpha", 10, "w1", 1);
+        let request = Mutex::new(request);
+        ctx.revalidate = Arc::new(move || {
+            if fake.total_calls.load(Ordering::SeqCst) != 0 {
+                let request = request.lock().unwrap();
+                assert!(matches!(
+                    request(HostRequest::BrowserAuthOpen { url: None }),
+                    HostResponse::BrowserAuth { .. }
+                ));
+                assert!(matches!(request(HostRequest::BrowserAuthStop), HostResponse::BrowserAuth { .. }));
+            }
+            Ok(())
+        });
+        let (reply, hold) = service.execute_desktop_run_with_disconnect(ctx, DesktopOp::ListApps, None).await.unwrap();
+        assert!(browser.desktop_allowed());
+        assert_eq!(reply.error_code, Some(DesktopErrorCode::Revoked));
+        assert_eq!(reply.message, SIGN_IN_PAUSE);
+        assert!(hold.is_none());
     }
 
     #[tokio::test]
@@ -2771,6 +2875,7 @@ mod tests {
                     tokio::runtime::Handle::current(),
                 )
                 .unwrap();
+                assert!(Arc::ptr_eq(&desktop.browser().unwrap(), rt.browser()));
                 rt.host_capabilities_set(None, Some(CapabilityMode::ConsensFlow)).unwrap();
                 // Resume both projects so standing seats start and acquire live grants.
                 rt.handle(None, Some(&proj_a.slug), None, None, BoardCall::ProjectResume).unwrap();

@@ -453,6 +453,11 @@ struct BrowserCore {
     /// Host-level mutex serializing owner auth/viewer lifecycle transitions (`AuthOpen`,
     /// `AuthResume`, `AuthStop`, `AuthClear`, `ViewerStart`, disconnect/watchdog teardown).
     auth_op_lock: Mutex<()>,
+    // Desktop workers register under auth_op_lock. Notify them before any sign-in
+    // launch, even one that fails or closes before the next public status update.
+    desktop_interrupt: broadcast::Sender<()>,
+    desktop_workers: Mutex<usize>,
+    desktop_drained: Condvar,
     /// Serializes fresh [`BrowserAuthSessionView`] snapshot computation and `auth_events`
     /// broadcast publication so concurrent auth transitions and login-request mutations never emit
     /// an older snapshot after a newer one.
@@ -887,6 +892,19 @@ pub struct BrowserService {
     reaper: BackgroundReaper,
 }
 
+/// Owned by the adapter task through cleanup, independent of caller cancellation.
+pub(crate) struct DesktopWorker(Arc<BrowserCore>);
+
+impl Drop for DesktopWorker {
+    fn drop(&mut self) {
+        let mut count = self.0.desktop_workers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *count -= 1;
+        if *count == 0 {
+            self.0.desktop_drained.notify_all();
+        }
+    }
+}
+
 impl Default for BrowserService {
     fn default() -> Self {
         Self::new()
@@ -925,6 +943,9 @@ impl BrowserService {
                 auth_events,
                 login_notifier: Mutex::new(None),
                 auth_op_lock: Mutex::new(()),
+                desktop_interrupt: broadcast::channel(1).0,
+                desktop_workers: Mutex::new(0),
+                desktop_drained: Condvar::new(),
                 auth_publish_lock: Mutex::new(()),
                 disposable_sessions: Mutex::new(HashMap::new()),
                 pending_disposable_cleanup: Mutex::new(Vec::new()),
@@ -963,6 +984,31 @@ impl BrowserService {
     pub fn with_host_label(self, label: impl Into<String>) -> Self {
         *self.core.host_label.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(label.into());
         self
+    }
+
+    pub(crate) fn desktop_allowed(&self) -> bool {
+        let Ok(_transition) = self.core.auth_op_lock.try_lock() else { return false };
+        self.core.auth.permits_desktop()
+    }
+
+    pub(crate) fn try_desktop_worker(&self) -> Option<(DesktopWorker, broadcast::Receiver<()>)> {
+        let _transition = self.core.auth_op_lock.try_lock().ok()?;
+        if !self.core.auth.permits_desktop() {
+            return None;
+        }
+        *self.core.desktop_workers.try_lock().ok()? += 1;
+        Some((DesktopWorker(Arc::clone(&self.core)), self.core.desktop_interrupt.subscribe()))
+    }
+
+    // Only the blocking browser handler waits. Holding auth_op_lock prevents
+    // new admissions. A worker retiring during sign-in never needs that lock.
+    fn interrupt_desktop_before_login(&self) -> bool {
+        let _ = self.core.desktop_interrupt.send(());
+        let Ok(count) = self.core.desktop_workers.lock() else { return false };
+        self.core
+            .desktop_drained
+            .wait_timeout_while(count, START_DRAIN_WAIT, |n| *n != 0)
+            .is_ok_and(|(count, _)| *count == 0)
     }
 
     /// Subscribes to Person-only host-wide [`BrowserAuthSessionView`] updates (`HostEvent::BrowserAuthChanged`).
@@ -1378,9 +1424,12 @@ impl BrowserService {
             stopped += 1;
         }
 
-        for session in self.core.auth.detach_all() {
-            let _ = session.close(MANUAL_CLOSE_DEADLINE_MS);
-            stopped += 1;
+        {
+            let _transition = self.core.auth_op_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let sessions = self.core.auth.detach_all();
+            stopped += sessions.len();
+            let (unclosed, _) = close_all_and_partition(sessions, MANUAL_CLOSE_DEADLINE_MS);
+            self.core.auth.retain_pending_cleanup(unclosed, self.core.now_ms());
         }
 
         stopped += self.core.diagnostics.stop_all(DIAG_CLOSE_DEADLINE_MS, &self.core.start_gate);
@@ -1635,6 +1684,14 @@ impl BrowserService {
                     let owner_conn_id = viewer_owner.as_ref().map(|o| o.conn_id);
                     if let Err(message) = self.core.auth.check_auth_open_owner(owner_conn_id) {
                         (Some(HostResponse::Error { code: "browser-auth-busy".to_owned(), message }), false)
+                    } else if !self.interrupt_desktop_before_login() {
+                        (
+                            Some(HostResponse::Error {
+                                code: "browser-cleanup-pending".to_owned(),
+                                message: "Desktop work is still stopping. Retry sign-in after cleanup.".to_owned(),
+                            }),
+                            false,
+                        )
                     } else {
                         // Step 1: Atomically fence & drain all active controlled/manual/pending sessions,
                         // host diagnostics, and in-flight `HostAuth` starts FIRST, then re-sweep.

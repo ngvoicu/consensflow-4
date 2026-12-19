@@ -12,6 +12,9 @@ use super::handles::BoundFrameMeta;
 use super::preflight::OsPreflight;
 use super::DesktopEngineError;
 
+/// Revision 2 predates the final release-guard check and safe rooted inspection.
+pub(super) const REVIEWED_PATCH_REVISION: u32 = 3;
+
 /// Reviewed helper feature token proving `find --name-stdin` is compiled into the helper.
 pub const FEATURE_SAFE_FIND_STDIN: &str = "safe-find-stdin";
 /// Reviewed helper feature token proving same-process pre-input target verification is compiled in.
@@ -42,7 +45,7 @@ pub struct HelperFeatures {
 
 impl HelperFeatures {
     pub fn from_manifest(patch_revision: Option<u32>, features: &[String]) -> Self {
-        if patch_revision != Some(2) {
+        if patch_revision != Some(REVIEWED_PATCH_REVISION) {
             return Self::default();
         }
         let has = |token: &str| features.iter().any(|f| f == token);
@@ -156,7 +159,7 @@ pub(super) fn derive_with_evidence(
         operations.push(DesktopOpKind::Scroll);
     }
     let mut surfaces = vec![DesktopSurface::Window];
-    let extended = is_macos && features.patch_revision == Some(2) && features.target_verify;
+    let extended = is_macos && features.patch_revision == Some(REVIEWED_PATCH_REVISION) && features.target_verify;
     if extended {
         // This build proves application menubar ancestry only. Popup menu roots
         // cannot be tied to the supplied window reliably.
@@ -415,11 +418,10 @@ mod tests {
 
     #[test]
     fn availability_intersects_permissions_features_and_browser_auth_strictly() {
-        let all = HelperFeatures::from_manifest(
-            Some(2),
-            &ALL_REVIEWED_FEATURES.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
-        );
+        let names = ALL_REVIEWED_FEATURES.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let all = HelperFeatures::from_manifest(Some(REVIEWED_PATCH_REVISION), &names);
         let legacy = HelperFeatures::default();
+        assert_eq!(HelperFeatures::from_manifest(Some(2), &names), legacy);
 
         // 1. Legacy v1.4.1 build without v2 features never advertises find/focus/keys/screenshot/pointer.
         let avail_legacy = derive_availability(&mac_preflight(Some(true), Some(true)), true, &legacy, false);
@@ -465,7 +467,7 @@ mod tests {
     #[test]
     fn unsupported_popup_reads_are_refused_before_command_preparation() {
         let all = HelperFeatures::from_manifest(
-            Some(2),
+            Some(REVIEWED_PATCH_REVISION),
             &ALL_REVIEWED_FEATURES.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
         );
         let avail = derive_availability(&mac_preflight(Some(true), Some(true)), true, &all, false);
@@ -498,7 +500,7 @@ mod tests {
     #[test]
     fn standalone_key_evidence_does_not_authorize_hotkeys() {
         let all = HelperFeatures::from_manifest(
-            Some(2),
+            Some(REVIEWED_PATCH_REVISION),
             &ALL_REVIEWED_FEATURES.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
         );
         let keys_only = derive_with_evidence(
