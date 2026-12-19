@@ -110,6 +110,9 @@ pub struct PlaywrightEngineConfig {
     /// `vendor_browser_override` executable (never applies to production `CF4_BROWSER_VENDOR_BIN`).
     #[cfg(test)]
     pub trust_vendor_override_for_tests: bool,
+    /// Inject an I/O failure after binding validation and before the atomic write.
+    #[cfg(test)]
+    pub before_profile_binding_write: Option<fn(&Path)>,
     /// Test-only replacement for [`SELF_TEST_TIMEOUT`].
     #[cfg(test)]
     pub self_test_timeout_override: Option<Duration>,
@@ -439,6 +442,10 @@ impl PlaywrightLibraryEngine {
         })?;
         let binding =
             BrowserProfileBinding { version: 1, kind, executable_path: executable_path.clone(), product_label };
+        #[cfg(test)]
+        if let Some(hook) = self.config.before_profile_binding_write {
+            hook(profile_dir);
+        }
         write_profile_binding(&rt.browser_root, profile_dir, &binding).map_err(BrowserEngineError::Internal)?;
         Ok(Some(executable_path))
     }
@@ -860,7 +867,13 @@ impl BrowserEngine for PlaywrightLibraryEngine {
                     )
                 })?;
                 let executable = self
-                    .resolve_and_bind_persistent_executable(env, &rt, profile_dir)?
+                    .resolve_and_bind_persistent_executable(env, &rt, profile_dir)
+                    // Profile preparation and binding finish before ManualOnly
+                    // can spawn. These errors may release this launch's reservation.
+                    .map_err(|error| match error {
+                        BrowserEngineError::Internal(detail) => BrowserEngineError::Unavailable(detail),
+                        other => other,
+                    })?
                     .ok_or_else(|| {
                         BrowserEngineError::Unavailable(
                             "no supported persistent browser binary is installed on this host (install Chrome, Edge, or Brave, or set up ConsensFlow Browser Use)"

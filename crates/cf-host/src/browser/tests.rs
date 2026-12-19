@@ -4253,6 +4253,71 @@ done
     }
 
     #[test]
+    fn manual_prelaunch_binding_and_exec_failures_allow_peer_work_and_repaired_login() {
+        use crate::browser::auth::HANDOVER_INTERRUPTED_MARKER;
+        use crate::browser::playwright::BROWSER_BINDING_FILE;
+
+        // A short absolute shebang keeps the missing interpreter deterministic.
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let lock = tmp.path().join("session.lock");
+        let marker = tmp.path().join("session.lock.sign-in.pending");
+        let home = tmp.path().join("a");
+        let root = home.join("browser");
+        let profile = root.join("host-profile");
+        let binding = profile.join(BROWSER_BINDING_FILE);
+        let fake = tmp.path().join("fake-browser");
+        std::fs::write(&fake, format!("#!{}/missing-interpreter\n", tmp.path().display())).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(root.join("obstruction")).unwrap();
+        let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
+            browser_root_override: Some(root.clone()),
+            node_override: Some(PathBuf::from("/bin/sh")),
+            adapter_script_override: Some(fake.clone()),
+            executable_override: Some(fake.clone()),
+            disable_vendor_discovery: true,
+            before_profile_binding_write: Some(|profile| {
+                // Refuse the first atomic rename, after the absence check passed.
+                let obstruction = profile.parent().unwrap().join("obstruction");
+                if obstruction.is_dir() {
+                    std::fs::rename(obstruction, profile.join(BROWSER_BINDING_FILE)).unwrap();
+                }
+            }),
+            ..PlaywrightEngineConfig::default()
+        });
+        let (owner, send) = BrowserService::desktop_test_browser_with_engine(&home, &lock, Arc::new(engine));
+        let (peer, _request) = BrowserService::desktop_test_browser_in_session(&tmp.path().join("b"), &lock, || {});
+        let expect_no_launch = |detail: &str| {
+            let response = send(HostRequest::BrowserAuthOpen { url: None });
+            assert!(
+                matches!(&response, HostResponse::Error { code, message }
+                if code == "browser-unavailable" && message.contains(detail)),
+                "{response:?}"
+            );
+            assert!(!root.join(OWNED_PROCESSES_FILE).exists());
+            assert!(!marker.exists());
+            assert!(!profile.join(HANDOVER_INTERRUPTED_MARKER).exists());
+            assert!(peer.desktop_allowed() && peer.try_desktop_worker().is_some());
+        };
+
+        expect_no_launch("failed to persist browser profile binding metadata");
+        std::fs::remove_dir(&binding).unwrap();
+        expect_no_launch("failed to launch CF4 manual browser");
+        assert!(binding.is_file());
+        assert!(matches!(send(HostRequest::BrowserAuthStop), HostResponse::BrowserAuth { .. }));
+        assert_eq!(owner.reconcile_orphans(&home), 0);
+        assert!(peer.desktop_allowed() && peer.try_desktop_worker().is_some());
+
+        std::fs::write(&fake, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+        assert!(matches!(send(HostRequest::BrowserAuthOpen { url: None }),
+            HostResponse::BrowserAuth { session } if session.state == BrowserAuthState::AwaitingLogin));
+        assert!(root.join(OWNED_PROCESSES_FILE).is_file() && marker.is_file());
+        assert!(!peer.desktop_allowed() && peer.try_desktop_worker().is_none());
+        assert!(matches!(send(HostRequest::BrowserAuthStop), HostResponse::BrowserAuth { .. }));
+        assert!(!marker.exists());
+        assert!(peer.desktop_allowed() && peer.try_desktop_worker().is_some());
+    }
+
+    #[test]
     fn manual_only_browser_enforces_sandbox_strips_secrets_and_refuses_automation() {
         let tmp = tempfile::tempdir().unwrap();
         let browser_root = tmp.path().join("browser");
