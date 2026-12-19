@@ -4373,12 +4373,20 @@ done
         assert!(
             matches!(opened_g, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin)
         );
-        let deadline_g = std::time::Instant::now() + Duration::from_secs(2);
-        while !graceful_pid_file.is_file() {
-            assert!(std::time::Instant::now() < deadline_g);
-            std::thread::sleep(Duration::from_millis(15));
+        fn wait_for_pid_file(path: &std::path::Path, timeout: Duration) -> u32 {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                if let Ok(raw) = std::fs::read_to_string(path) {
+                    if let Ok(pid) = raw.trim().parse::<u32>() {
+                        return pid;
+                    }
+                }
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for pid in {}", path.display());
+                std::thread::sleep(Duration::from_millis(15));
+            }
         }
-        let g_pid: u32 = std::fs::read_to_string(&graceful_pid_file).unwrap().trim().parse().unwrap();
+
+        let g_pid = wait_for_pid_file(&graceful_pid_file, Duration::from_secs(2));
         // Seed initialized profile metadata as Chrome writes before graceful exit.
         let g_profile = browser_root_graceful.join("host-profile");
         std::fs::create_dir_all(g_profile.join("Default")).unwrap();
@@ -4429,12 +4437,7 @@ done
         assert!(
             matches!(opened_h, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin)
         );
-        let deadline_h = std::time::Instant::now() + Duration::from_secs(2);
-        while !helper_pid_file.is_file() {
-            assert!(std::time::Instant::now() < deadline_h);
-            std::thread::sleep(Duration::from_millis(15));
-        }
-        let helper_pid: u32 = std::fs::read_to_string(&helper_pid_file).unwrap().trim().parse().unwrap();
+        let helper_pid = wait_for_pid_file(&helper_pid_file, Duration::from_secs(2));
         let h_profile = browser_root_helper.join("host-profile");
         std::fs::create_dir_all(h_profile.join("Default")).unwrap();
         std::fs::write(h_profile.join("Local State"), b"{}").unwrap();
@@ -4501,12 +4504,7 @@ done
         assert!(
             matches!(opened_abn, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin)
         );
-        let deadline_abn = std::time::Instant::now() + Duration::from_secs(2);
-        while !abn_pid_file.is_file() {
-            assert!(std::time::Instant::now() < deadline_abn);
-            std::thread::sleep(Duration::from_millis(15));
-        }
-        let abn_helper_pid: u32 = std::fs::read_to_string(&abn_pid_file).unwrap().trim().parse().unwrap();
+        let abn_helper_pid = wait_for_pid_file(&abn_pid_file, Duration::from_secs(2));
 
         // First Resume: abnormal root exit -> `browser-handover-interrupted`, helper STILL alive!
         let r1 = svc_abn.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
@@ -4558,12 +4556,7 @@ done
             matches!(opened, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
             "{opened:?}"
         );
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while !pid_file.is_file() {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(15));
-        }
-        let child_pid: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let child_pid = wait_for_pid_file(&pid_file, Duration::from_secs(2));
 
         let resume_open = svc_live.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
         assert!(
