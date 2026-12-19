@@ -606,9 +606,12 @@ impl Desktop for AgentDesktopEngine {
                     true,
                     &verified_bin.features,
                     cx.browser_auth_active,
-                    true,
-                    true,
-                    &[DesktopGesture::Click, DesktopGesture::RightClick, DesktopGesture::DoubleClick],
+                    policy::VerifiedRoutes {
+                        screenshot: true,
+                        keys: true,
+                        hotkeys: true,
+                        gestures: &[DesktopGesture::Click, DesktopGesture::RightClick, DesktopGesture::DoubleClick],
+                    },
                 )
             } else {
                 availability

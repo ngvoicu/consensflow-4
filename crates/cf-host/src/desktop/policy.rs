@@ -92,14 +92,25 @@ pub fn allowed_hotkeys(session_class: &str) -> Vec<DesktopChord> {
     chords
 }
 
-// A helper feature is a prerequisite. Enable each route here only after
-// the disposable macOS fixture proves containment or owned release.
-// No runtime or manifest override can enable an unverified route.
-const VERIFIED_SCREENSHOT: bool = false;
-const VERIFIED_GESTURES: &[DesktopGesture] = &[];
-// All 12 keys and 11 chords exercised on AppKit. Tab and Shift+Tab
-// are additionally interrupted post-down by Stop and worker SIGKILL.
-const VERIFIED_KEYS: bool = true;
+// Each route requires independent live fixture evidence in addition to
+// the reviewed helper features. No environment or manifest can enable it.
+#[derive(Clone, Copy, Default)]
+pub(super) struct VerifiedRoutes {
+    pub screenshot: bool,
+    pub gestures: &'static [DesktopGesture],
+    pub keys: bool,
+    pub hotkeys: bool,
+}
+
+const VERIFIED: VerifiedRoutes = VerifiedRoutes {
+    screenshot: false,
+    gestures: &[],
+    // All 12 standalone keys exercised on AppKit, with Tab interrupted
+    // post-down by Stop and worker SIGKILL.
+    keys: true,
+    // Modifier cleanup must be proven independently of standalone keys.
+    hotkeys: false,
+};
 
 /// Derives live [`DesktopAvailability`] by intersecting reviewed helper features, OS/session
 /// backend, zero-prompt permissions, and browser-auth isolation (`T-1929` §4.1).
@@ -112,15 +123,7 @@ pub fn derive_availability(
     features: &HelperFeatures,
     browser_auth_active: bool,
 ) -> DesktopAvailability {
-    derive_with_evidence(
-        preflight,
-        engine_available,
-        features,
-        browser_auth_active,
-        VERIFIED_SCREENSHOT,
-        VERIFIED_KEYS,
-        VERIFIED_GESTURES,
-    )
+    derive_with_evidence(preflight, engine_available, features, browser_auth_active, VERIFIED)
 }
 
 pub(super) fn derive_with_evidence(
@@ -128,9 +131,7 @@ pub(super) fn derive_with_evidence(
     engine_available: bool,
     features: &HelperFeatures,
     browser_auth_active: bool,
-    screenshot: bool,
-    guarded_keys: bool,
-    verified_gestures: &[DesktopGesture],
+    verified: VerifiedRoutes,
 ) -> DesktopAvailability {
     let session = preflight.session_class.as_str();
     let is_macos = session == "macos-aqua";
@@ -167,17 +168,26 @@ pub(super) fn derive_with_evidence(
 
     let mut keys = Vec::new();
     let mut hotkeys = Vec::new();
-    if extended && features.guarded_input && guarded_keys {
-        keys = allowed_standalone_keys(session);
-        hotkeys = allowed_hotkeys(session);
-        operations.extend([DesktopOpKind::PressKey, DesktopOpKind::Hotkey]);
+    if extended && features.guarded_input {
+        if verified.keys {
+            keys = allowed_standalone_keys(session);
+            operations.push(DesktopOpKind::PressKey);
+        }
+        if verified.hotkeys {
+            hotkeys = allowed_hotkeys(session);
+            operations.push(DesktopOpKind::Hotkey);
+        }
     }
 
     let mut gestures = Vec::new();
-    if extended && features.contained_screenshot && screenshot && preflight.screen_recording_granted == Some(true) {
+    if extended
+        && features.contained_screenshot
+        && verified.screenshot
+        && preflight.screen_recording_granted == Some(true)
+    {
         operations.push(DesktopOpKind::Screenshot);
-        if features.guarded_input && !verified_gestures.is_empty() {
-            gestures.extend_from_slice(verified_gestures);
+        if features.guarded_input && !verified.gestures.is_empty() {
+            gestures.extend_from_slice(verified.gestures);
             operations.push(DesktopOpKind::Pointer);
         }
     }
@@ -428,12 +438,13 @@ mod tests {
         assert!(semantic.supports_op(DesktopOpKind::FocusWindow));
         assert!(semantic.supports_surface(DesktopSurface::Menubar));
         assert!(!semantic.supports_surface(DesktopSurface::Menu));
-        assert_eq!(semantic.supports_op(DesktopOpKind::Hotkey), VERIFIED_KEYS);
+        assert_eq!(semantic.supports_op(DesktopOpKind::PressKey), VERIFIED.keys);
+        assert_eq!(semantic.supports_op(DesktopOpKind::Hotkey), VERIFIED.hotkeys);
         assert!(!semantic.supports_op(DesktopOpKind::Screenshot));
         assert!(!semantic.supports_op(DesktopOpKind::Pointer));
         let live = derive_availability(&granted, true, &all, false);
-        assert_eq!(live.supports_op(DesktopOpKind::Screenshot), VERIFIED_SCREENSHOT);
-        assert_eq!(live.gestures, VERIFIED_GESTURES);
+        assert_eq!(live.supports_op(DesktopOpKind::Screenshot), VERIFIED.screenshot);
+        assert_eq!(live.gestures, VERIFIED.gestures);
         assert_eq!(live.supports_op(DesktopOpKind::Pointer), !live.gestures.is_empty());
         assert!(derive_availability(&granted, true, &all, true).operations.is_empty());
         for ax in [None, Some(false)] {
@@ -448,6 +459,31 @@ mod tests {
         }
         let headless = OsPreflight { session_class: "macos-headless".into(), ..mac_preflight(Some(true), Some(true)) };
         assert!(derive_availability(&headless, true, &all, false).operations.is_empty());
+    }
+
+    #[test]
+    fn standalone_key_evidence_does_not_authorize_hotkeys() {
+        let all = HelperFeatures::from_manifest(
+            Some(2),
+            &ALL_REVIEWED_FEATURES.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+        );
+        let keys_only = derive_with_evidence(
+            &mac_preflight(Some(true), Some(true)),
+            true,
+            &all,
+            false,
+            VerifiedRoutes { keys: true, ..Default::default() },
+        );
+        assert!(keys_only.supports_op(DesktopOpKind::PressKey));
+        assert!(keys_only.supports_key(DesktopKey::Tab));
+        assert!(!keys_only.supports_op(DesktopOpKind::Hotkey));
+        assert!(keys_only.hotkeys.is_empty());
+        let op = DesktopOp::Hotkey {
+            window_handle: "fixture".into(),
+            modifiers: vec![DesktopModifier::Shift],
+            key: DesktopKey::Tab,
+        };
+        assert_eq!(validate_op_against_availability(&keys_only, &op).unwrap_err().code, DesktopErrorCode::Unsupported,);
     }
 
     #[test]
