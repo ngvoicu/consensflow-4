@@ -86,7 +86,6 @@ typed_lines() {
   done
 }
 stty -echo 2>/dev/null
-echo started >> "$steps.starts"
 # Which of the two stand-ins it was started as.
 echo "${STANDIN_HARNESS:-scripted}" >> "$steps.harnesses"
 # What it was started on: its model and its effort.
@@ -94,6 +93,8 @@ echo "$STANDIN_MODEL $STANDIN_EFFORT" >> "$steps.models"
 # The conversation it was started on, as a harness that keeps its conversations has it: a
 # new one under a name, or an earlier one taken up by its name.
 if [ -n "$STANDIN_CONVERSATION" ]; then echo "$STANDIN_CONVERSATION" >> "$steps.conversations"; fi
+# Readers use this line as the barrier for all three launch records above.
+echo started >> "$steps.starts"
 # One that names its own session: the one it takes up, or one it names now, by its starts.
 if [ -n "$STANDIN_NAMES_IN_RECORD" ]; then
   if [ -n "$STANDIN_TAKES_UP" ]; then echo "$STANDIN_TAKES_UP" > "$steps.own-session"
