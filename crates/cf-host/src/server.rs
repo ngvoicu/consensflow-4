@@ -7,8 +7,9 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use cf_panes::{PaneConfig, PaneEvent, PaneHandle};
 use cf_proto::host::{
-    BROWSER_USE_CAPABILITY, COMPUTER_USE_CAPABILITY, HOST_CAPABILITIES_CAPABILITY, MEMBER_MCP_CAPABILITY,
-    NATIVE_SPECS_CAPABILITY, PROJECT_ARCHIVE_CAPABILITY, PROJECT_MEMORY_CAPABILITY, TASK_CHECKS_CAPABILITY,
+    BROWSER_USE_CAPABILITY, COMPUTER_USE_CAPABILITY, COMPUTER_USE_EXTENDED_CAPABILITY, HOST_CAPABILITIES_CAPABILITY,
+    MEMBER_MCP_CAPABILITY, NATIVE_SPECS_CAPABILITY, PROJECT_ARCHIVE_CAPABILITY, PROJECT_MEMORY_CAPABILITY,
+    TASK_CHECKS_CAPABILITY,
 };
 use cf_proto::{
     negotiate_protocol, BoardCall, HostErrorCode, HostEvent, HostRequest, HostResponse, SessionMode, MAX_FRAME_BYTES,
@@ -129,6 +130,7 @@ impl HostIdentity {
             HOST_CAPABILITIES_CAPABILITY.to_owned(),
             BROWSER_USE_CAPABILITY.to_owned(),
             COMPUTER_USE_CAPABILITY.to_owned(),
+            COMPUTER_USE_EXTENDED_CAPABILITY.to_owned(),
             NATIVE_SPECS_CAPABILITY.to_owned(),
         ];
         Self {
@@ -262,11 +264,14 @@ pub struct HostServer {
 impl HostServer {
     pub fn new(socket_path: impl AsRef<Path>) -> Self {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let desktop = Arc::new(DesktopService::new());
+        let browser = Arc::new(crate::browser::BrowserService::new());
+        desktop.set_browser(&browser);
         Self {
             socket_path: socket_path.as_ref().to_path_buf(),
             panes: Arc::new(PaneRegistry::new()),
-            desktop: Arc::new(DesktopService::new()),
-            browser: Arc::new(crate::browser::BrowserService::new()),
+            desktop,
+            browser,
             shutdown_tx,
             shutdown_rx,
             board: std::sync::Mutex::new(None),
@@ -296,6 +301,7 @@ impl HostServer {
     /// Gives this host an explicit shared [`crate::browser::BrowserService`] (otherwise a default
     /// service is created).
     pub fn with_browser(mut self, browser: Arc<crate::browser::BrowserService>) -> Self {
+        self.desktop.set_browser(&browser);
         self.browser = browser;
         self
     }
@@ -307,6 +313,7 @@ impl HostServer {
     /// Gives this host an explicit shared [`DesktopService`] (otherwise a default service is
     /// created).
     pub fn with_desktop(mut self, desktop: Arc<DesktopService>) -> Self {
+        desktop.set_browser(&self.browser);
         self.desktop = desktop;
         self
     }
@@ -1822,6 +1829,7 @@ pub(crate) async fn serve_client_for_test(
     let browser =
         board.as_ref().map_or_else(|| Arc::new(crate::browser::BrowserService::new()), |rt| Arc::clone(rt.browser()));
     browser.seed_host_identity(&identity.os, &identity.hostname);
+    desktop.set_browser(&browser);
     let ctx = Arc::new(ClientContext {
         identity: Arc::new(identity),
         host_env,

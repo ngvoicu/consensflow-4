@@ -136,15 +136,20 @@ write_agent_desktop_manifest() {
         exit 1
     fi
     mkdir -p "$APP/Contents/Resources"
-    AD_SHA=$(shasum -a 256 "$AD_BIN" | awk '{print $1}')
-    cat > "$AD_MANIFEST" <<EOF
-{
-  "schemaVersion": 1,
-  "cf4Reviewed": true,
-  "macLegacySweepRemoved": true,
-  "sha256": "$AD_SHA"
-}
-EOF
+    # Only the binary digest changes when signing. Preserve the audited feature
+    # list from the verified unsigned build instead of granting features here.
+    python3 - "$AD_BIN" "$AD_MANIFEST" <<'PYTHON'
+import hashlib, json, os, sys
+binary, manifest = sys.argv[1:]
+if os.path.islink(manifest) or not os.path.isfile(manifest):
+    sys.exit("sign-macos.sh: missing regular agent-desktop manifest")
+with open(manifest, "rb") as source:
+    data = json.load(source)
+with open(binary, "rb") as source:
+    data["sha256"] = hashlib.sha256(source.read()).hexdigest()
+with open(manifest, "w") as out:
+    print(json.dumps(data, indent=2), file=out)
+PYTHON
     chmod 644 "$AD_MANIFEST"
 }
 
@@ -170,6 +175,8 @@ if (
     data.get("schemaVersion") != 1
     or data.get("cf4Reviewed") is not True
     or data.get("macLegacySweepRemoved") is not True
+    or data.get("cf4PatchRevision") != 4
+    or data.get("features") != ["safe-find-stdin", "target-verify", "contained-screenshot", "guarded-input"]
     or data.get("sha256") != actual
 ):
     sys.exit(f"sign-macos.sh: agent-desktop manifest mismatch for {bin_path}: {data!r} vs sha256={actual}")
@@ -192,7 +199,9 @@ if (
     or doc.get("command") != "version"
     or data.get("os") != "macos"
     or not isinstance(data.get("version"), str)
-    or "." not in data["version"]
+    or data.get("version") != "1.4.1"
+    or data.get("cf4PatchRevision") != 4
+    or data.get("cf4Features") != ["safe-find-stdin", "target-verify", "contained-screenshot", "guarded-input"]
 ):
     sys.exit(f"sign-macos.sh: unexpected signed agent-desktop version response: {doc!r}")
 PY
@@ -272,8 +281,7 @@ notarize_and_check() {
 
 if [ "$ADHOC" -eq 1 ]; then
     echo "Signing $APP inside-out (ad-hoc, --timestamp=none; skipping notarization)..."
-    verify_patched_agent_desktop_binary
-    verify_third_party_notices
+    verify_agent_desktop_manifest
     for bin in cf-host cf4 agent-desktop; do
         [ -f "$APP/Contents/MacOS/$bin" ] || { echo "sign-macos.sh: missing $APP/Contents/MacOS/$bin" >&2; exit 1; }
         codesign --force --timestamp=none --identifier "${BUNDLE_ID}.${bin}" --sign - "$APP/Contents/MacOS/$bin"
@@ -361,8 +369,7 @@ echo "Using Developer ID Application identity: $IDENTITY"
 # Inside-out signing: verify patched agent-desktop provenance and Apache-2.0 notices first, sign
 # non-main Mach-Os (hardened runtime, no entitlements), seal Contents/Resources/agent-desktop.manifest.json
 # for the signed Mach-O, then sign .app with Entitlements.plist.
-verify_patched_agent_desktop_binary
-verify_third_party_notices
+verify_agent_desktop_manifest
 for bin in cf-host cf4 agent-desktop; do
     [ -f "$APP/Contents/MacOS/$bin" ] || { echo "sign-macos.sh: missing $APP/Contents/MacOS/$bin" >&2; exit 1; }
     codesign --force --timestamp --options runtime \

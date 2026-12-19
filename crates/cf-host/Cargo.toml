@@ -18,6 +18,7 @@ cf-panes.workspace = true
 cf-process.workspace = true
 cf-proto.workspace = true
 flate2.workspace = true
+png.workspace = true
 reqwest.workspace = true
 ring.workspace = true
 rustls.workspace = true

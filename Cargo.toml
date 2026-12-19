@@ -33,6 +33,7 @@ cf-harness = { path = "crates/cf-harness" }
 cf-host = { path = "crates/cf-host" }
 base64 = "0.22"
 parking_lot = "0.12"
+png = "0.18.1"
 portable-pty = "0.9"
 rusqlite = { version = "0.40", features = ["bundled"] }
 rustix = { version = "1", features = ["process", "system"] }

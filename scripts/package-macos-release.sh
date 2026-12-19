@@ -57,7 +57,11 @@ export CF4_HOME_FOLDER="$HOME_FOLDER"
 
 CARGO_TARGET_DIR="$BUILD/host" cargo build --locked --release --target "$RUST_TARGET" -p cf-host -p cf4 --bin cf-host --bin cf4
 AGENT_DESKTOP_BIN="$BUILD/agent-desktop/$RUST_TARGET/agent-desktop"
-sh "$ROOT/scripts/build-agent-desktop.sh" --target "$RUST_TARGET" --out "$AGENT_DESKTOP_BIN"
+AGENT_DESKTOP_MANIFEST="$BUILD/agent-desktop/$RUST_TARGET/agent-desktop.manifest.json"
+sh "$ROOT/scripts/build-agent-desktop.sh" \
+    --target "$RUST_TARGET" \
+    --out "$AGENT_DESKTOP_BIN" \
+    --manifest "$AGENT_DESKTOP_MANIFEST"
 (cd apps/ui && pnpm install --frozen-lockfile --silent && pnpm build >/dev/null)
 
 TAURI_CONFIG=$(python3 - "$NAME" "$ID" <<'EOF'
@@ -87,6 +91,39 @@ case " $AD_ARCHS " in
     *" $MACOS_LIPO_ARCH "*) ;;
     *) echo "package-macos-release.sh: agent-desktop has Mach-O arch '$AD_ARCHS', expected '$MACOS_LIPO_ARCH'" >&2; exit 1 ;;
 esac
+if strings "$APP/Contents/MacOS/agent-desktop" | grep -Fq 'AGENT_DESKTOP_INTERNAL_COMMAND_HOST'; then
+    echo "package-macos-release.sh: refusing unpatched agent-desktop containing AGENT_DESKTOP_INTERNAL_COMMAND_HOST" >&2
+    exit 1
+fi
+cp "$AGENT_DESKTOP_MANIFEST" "$APP/Contents/Resources/agent-desktop.manifest.json"
+chmod 644 "$APP/Contents/Resources/agent-desktop.manifest.json"
+if [ -e "$APP/Contents/MacOS/agent-desktop.manifest.json" ]; then
+    echo "package-macos-release.sh: forbidden Contents/MacOS/agent-desktop.manifest.json present" >&2
+    exit 1
+fi
+python3 - "$APP/Contents/MacOS/agent-desktop" "$APP/Contents/Resources/agent-desktop.manifest.json" <<'PY'
+import hashlib, json, os, sys
+bin_path, manifest_path = sys.argv[1:]
+if os.path.islink(manifest_path) or not os.path.isfile(manifest_path):
+    sys.exit(f"package-macos-release.sh: missing regular manifest {manifest_path}")
+if os.path.islink(bin_path) or not os.path.isfile(bin_path):
+    sys.exit(f"package-macos-release.sh: missing regular binary {bin_path}")
+data = json.load(open(manifest_path, "rb"))
+actual = hashlib.sha256(open(bin_path, "rb").read()).hexdigest()
+want_features = ["safe-find-stdin", "target-verify", "contained-screenshot", "guarded-input"]
+features = data.get("features")
+if (
+    data.get("schemaVersion") != 1
+    or data.get("cf4Reviewed") is not True
+    or data.get("macLegacySweepRemoved") is not True
+    or data.get("cf4PatchRevision") != 4
+    or not isinstance(features, list)
+    or len(features) != len(want_features)
+    or set(features) != set(want_features)
+    or data.get("sha256") != actual
+):
+    sys.exit(f"package-macos-release.sh: agent-desktop manifest mismatch: {data!r} vs sha256={actual}")
+PY
 [ -f "$ROOT/THIRD_PARTY_NOTICES.md" ] || { echo "package-macos-release.sh: missing THIRD_PARTY_NOTICES.md" >&2; exit 1; }
 cp "$ROOT/THIRD_PARTY_NOTICES.md" "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
 chmod 644 "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"

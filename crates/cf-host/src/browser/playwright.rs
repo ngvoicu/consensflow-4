@@ -46,7 +46,8 @@ pub use super::discovery::{
 use super::process::{
     check_tracked_child_clean_exit, ensure_private_dir, focus_tracked_child_window, graceful_close_tracked_child,
     is_tracked_child_running, remove_owned_temp_dir, resolve_browser_root, spawn_tracked, stop_tracked_child,
-    stop_tracked_child_until, write_private_file_atomic, OwnedProcessKind, SpawnStdio, TrackedChild, TrackedSpawn,
+    stop_tracked_child_until, write_private_file_atomic, OwnedProcessKind, SpawnError, SpawnStdio, TrackedChild,
+    TrackedSpawn,
 };
 use super::provision::provision_runtime_and_browser;
 pub use super::provision::PINNED_PLAYWRIGHT_VERSION;
@@ -110,6 +111,9 @@ pub struct PlaywrightEngineConfig {
     /// `vendor_browser_override` executable (never applies to production `CF4_BROWSER_VENDOR_BIN`).
     #[cfg(test)]
     pub trust_vendor_override_for_tests: bool,
+    /// Inject an I/O failure after binding validation and before the atomic write.
+    #[cfg(test)]
+    pub before_profile_binding_write: Option<fn(&Path)>,
     /// Test-only replacement for [`SELF_TEST_TIMEOUT`].
     #[cfg(test)]
     pub self_test_timeout_override: Option<Duration>,
@@ -439,6 +443,10 @@ impl PlaywrightLibraryEngine {
         })?;
         let binding =
             BrowserProfileBinding { version: 1, kind, executable_path: executable_path.clone(), product_label };
+        #[cfg(test)]
+        if let Some(hook) = self.config.before_profile_binding_write {
+            hook(profile_dir);
+        }
         write_profile_binding(&rt.browser_root, profile_dir, &binding).map_err(BrowserEngineError::Internal)?;
         Ok(Some(executable_path))
     }
@@ -854,13 +862,19 @@ impl BrowserEngine for PlaywrightLibraryEngine {
 
         match launch.mode {
             BrowserLaunchMode::ManualOnly => {
-                let profile_dir = launch.profile_dir.ok_or_else(|| {
+                let profile_dir = launch.profile_dir.as_deref().ok_or_else(|| {
                     BrowserEngineError::Refused(
                         "manual sign-in requires a host-managed persistent profile directory".to_owned(),
                     )
                 })?;
                 let executable = self
-                    .resolve_and_bind_persistent_executable(env, &rt, &profile_dir)?
+                    .resolve_and_bind_persistent_executable(env, &rt, profile_dir)
+                    // Profile preparation and binding finish before ManualOnly
+                    // can spawn. These errors may release this launch's reservation.
+                    .map_err(|error| match error {
+                        BrowserEngineError::Internal(detail) => BrowserEngineError::Unavailable(detail),
+                        other => other,
+                    })?
                     .ok_or_else(|| {
                         BrowserEngineError::Unavailable(
                             "no supported persistent browser binary is installed on this host (install Chrome, Edge, or Brave, or set up ConsensFlow Browser Use)"
@@ -869,8 +883,8 @@ impl BrowserEngine for PlaywrightLibraryEngine {
                     })?;
                 let session = ManualBrowserSession::spawn(
                     &executable,
-                    &profile_dir,
-                    launch.url.as_deref(),
+                    profile_dir,
+                    &launch,
                     &rt.browser_root,
                     env,
                     display,
@@ -1736,17 +1750,17 @@ impl ManualBrowserSession {
         }
     }
 
-    fn spawn(
+    pub(super) fn spawn(
         executable: &Path,
         profile_dir: &Path,
-        url: Option<&str>,
+        launch: &BrowserLaunchRequest,
         browser_root: &Path,
         env: &Env,
         display: Option<&str>,
         allow_no_sandbox: bool,
     ) -> Result<Self, BrowserEngineError> {
         ensure_private_dir(profile_dir).map_err(|e| {
-            BrowserEngineError::Internal(format!("failed to prepare persistent profile directory: {e}"))
+            BrowserEngineError::Unavailable(format!("failed to prepare persistent profile directory: {e}"))
         })?;
 
         let mut args: Vec<OsString> = vec![
@@ -1760,26 +1774,38 @@ impl ManualBrowserSession {
         if allow_no_sandbox {
             args.push(OsString::from("--no-sandbox"));
         }
-        if let Some(target_url) = url {
+        if let Some(target_url) = launch.url.as_deref() {
             args.push(OsString::from(target_url));
         }
 
         let child_env = build_clean_child_env(env, None, display);
 
-        let mut tracked = spawn_tracked(TrackedSpawn {
-            kind: OwnedProcessKind::ManualBrowser,
-            program: executable.to_path_buf(),
-            args,
-            cwd: None,
-            env: child_env,
-            clear_env: true,
-            stdio: SpawnStdio::NullInOutPipedErr,
-            hide_window: false,
-            browser_root: browser_root.to_path_buf(),
-            // NEVER set `owned_temp_root` to `profile_dir`: crash reconciliation must preserve profiles!
-            owned_temp_root: None,
-        })
-        .map_err(|e| BrowserEngineError::Unavailable(format!("failed to launch CF4 manual browser: {e}")))?;
+        // BrowserService assigns a fresh non-secret launch identifier.
+        // Never persist arbitrary session labels supplied by a direct engine caller.
+        let record_id = match launch.session_key.strip_prefix("manual-") {
+            Some(id) if uuid::Uuid::parse_str(id).is_ok() => launch.session_key.clone(),
+            _ => format!("bp-{}", uuid::Uuid::new_v4().simple()),
+        };
+        let mut tracked = super::process::spawn_recorded(
+            TrackedSpawn {
+                kind: OwnedProcessKind::ManualBrowser,
+                program: executable.to_path_buf(),
+                args,
+                cwd: None,
+                env: child_env,
+                clear_env: true,
+                stdio: SpawnStdio::NullInOutPipedErr,
+                hide_window: false,
+                browser_root: browser_root.to_path_buf(),
+                // NEVER set `owned_temp_root` to `profile_dir`: crash reconciliation must preserve profiles!
+                owned_temp_root: None,
+            },
+            record_id,
+        )
+        .map_err(|err| match err {
+            SpawnError::NotStarted(_) => BrowserEngineError::Unavailable("failed to launch CF4 manual browser".into()),
+            SpawnError::AfterStart(_) => BrowserEngineError::ManualLaunchUnconfirmed,
+        })?;
 
         let credential_store_failed = Arc::new(AtomicBool::new(false));
         let scan_incomplete = Arc::new(AtomicBool::new(false));

@@ -126,6 +126,11 @@ pub const NATIVE_SPECS_CAPABILITY: &str = "native-specs";
 /// Only send `BoardCall::DesktopRun` / `DesktopStatus` / `DesktopDone` or person-only desktop
 /// supervision/control requests to a host advertising this capability (`BCU-09`, Protocol 25).
 pub const COMPUTER_USE_CAPABILITY: &str = "computer-use";
+/// Only send extended `DesktopOp` variants (`Find`, `FocusWindow`, `FocusControl`, `PressKey`,
+/// `Hotkey`, `Screenshot`, `Pointer`) or extended `InspectWindow` fields (`root_handle`,
+/// `surface`) to a host advertising this capability alongside [`COMPUTER_USE_CAPABILITY`]
+/// (`T-1929`, additive on Protocol 26).
+pub const COMPUTER_USE_EXTENDED_CAPABILITY: &str = "computer-use-v2";
 /// Hard ceiling on a single client request or chunked replay wire frame (1 MiB, `RM-01`/`RM-02`).
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Maximum raw byte payload inside a single `PaneAttached` / `PaneReplayChunk` replay frame (256 KiB).
@@ -888,8 +893,8 @@ mod tests {
     #[test]
     fn alpha35_capabilities_browser_and_native_specs_wire_round_trips() {
         use super::{
-            HostEvent, BROWSER_USE_CAPABILITY, COMPUTER_USE_CAPABILITY, HOST_CAPABILITIES_CAPABILITY,
-            NATIVE_SPECS_CAPABILITY,
+            HostEvent, BROWSER_USE_CAPABILITY, COMPUTER_USE_CAPABILITY, COMPUTER_USE_EXTENDED_CAPABILITY,
+            HOST_CAPABILITIES_CAPABILITY, NATIVE_SPECS_CAPABILITY,
         };
         use crate::capabilities::{
             BrowserAuthSessionView, BrowserAuthState, BrowserRuntimeState, BrowserRuntimeStatusView,
@@ -904,6 +909,7 @@ mod tests {
         assert_eq!(BROWSER_USE_CAPABILITY, "browser-use");
         assert_eq!(NATIVE_SPECS_CAPABILITY, "native-specs");
         assert_eq!(COMPUTER_USE_CAPABILITY, "computer-use");
+        assert_eq!(COMPUTER_USE_EXTENDED_CAPABILITY, "computer-use-v2");
 
         // Legacy unauthenticated DesktopLeaseAcquire / Renew / Release and DesktopLeaseGranted are retired.
         for retired in [
@@ -1010,6 +1016,7 @@ mod tests {
                         semantic_supported: false,
                         image_supported: false,
                         input_supported: false,
+                        availability: None,
                         accessibility_granted: None,
                         screen_recording_granted: None,
                         responsible_app: None,

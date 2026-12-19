@@ -2,6 +2,7 @@
 import type { BoardView } from "./BoardView";
 import type { BrowserActionResult } from "./BrowserActionResult";
 import type { BrowserDiagnosticResult } from "./BrowserDiagnosticResult";
+import type { DesktopAvailability } from "./DesktopAvailability";
 import type { DesktopLeaseSnapshot } from "./DesktopLeaseSnapshot";
 import type { DesktopReply } from "./DesktopReply";
 import type { EffectiveSpecs } from "./EffectiveSpecs";
@@ -108,4 +109,4 @@ already_cancelled?: boolean, } | { "reply": "roleBrief", brief: string, revision
 /**
  * Each standing member told to read its role brief again (`<project-slug>/@<member>`).
  */
-notified?: Array<string>, } | { "reply": "screen", member: string, task?: string, text: string, } | { "reply": "memorySearch", hits: Array<MemorySearchHit>, total_matched: number, truncated: boolean, } | { "reply": "memorySaved", saved: MemorySavedAck, } | { "reply": "memoryWithdrawn", withdrawn: MemoryWithdrawnAck, } | { "reply": "browserAction", result: BrowserActionResult, } | { "reply": "browserDiagnostic", result: BrowserDiagnosticResult, } | { "reply": "desktopRun", result: DesktopReply, } | { "reply": "desktopStatus", snapshot: DesktopLeaseSnapshot, } | { "reply": "desktopDone", snapshot: DesktopLeaseSnapshot, } | { "reply": "nativeSpecs", specs: Array<NativeSpecSummary>, } | { "reply": "nativeSpec", spec: NativeSpecView, } | { "reply": "nativeSpecExport", bundle: SpecExportBundle, } | { "reply": "quotaRetries", requested: number, };
+notified?: Array<string>, } | { "reply": "screen", member: string, task?: string, text: string, } | { "reply": "memorySearch", hits: Array<MemorySearchHit>, total_matched: number, truncated: boolean, } | { "reply": "memorySaved", saved: MemorySavedAck, } | { "reply": "memoryWithdrawn", withdrawn: MemoryWithdrawnAck, } | { "reply": "browserAction", result: BrowserActionResult, } | { "reply": "browserDiagnostic", result: BrowserDiagnosticResult, } | { "reply": "desktopRun", result: DesktopReply, } | { "reply": "desktopStatus", snapshot: DesktopLeaseSnapshot, availability?: DesktopAvailability, } | { "reply": "desktopDone", snapshot: DesktopLeaseSnapshot, } | { "reply": "nativeSpecs", specs: Array<NativeSpecSummary>, } | { "reply": "nativeSpec", spec: NativeSpecView, } | { "reply": "nativeSpecExport", bundle: SpecExportBundle, } | { "reply": "quotaRetries", requested: number, };

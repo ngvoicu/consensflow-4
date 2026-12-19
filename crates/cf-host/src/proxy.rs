@@ -957,7 +957,13 @@ mod tests {
         let ops = [
             DesktopOp::ListApps,
             DesktopOp::ListWindows { app: Some("Notes".into()) },
-            DesktopOp::InspectWindow { window_handle: "win-1".into(), max_depth: Some(4), max_nodes: Some(64) },
+            DesktopOp::InspectWindow {
+                window_handle: "win-1".into(),
+                max_depth: Some(4),
+                max_nodes: Some(64),
+                root_handle: None,
+                surface: None,
+            },
             DesktopOp::InvokeControl { element_handle: "el-1".into() },
             DesktopOp::SetText { element_handle: "el-2".into(), text: "hello".into(), mode: DesktopTextMode::Replace },
             DesktopOp::Scroll {

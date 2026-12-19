@@ -47,6 +47,18 @@ pub const OWNED_DESKTOP_PROCESSES_FILE: &str = "desktop-owned-processes.json";
 
 /// Environment variable passing the inherited parent-liveness pipe read-end FD on Unix.
 pub const PARENT_LIVENESS_FD_ENV: &str = "CF4_DESKTOP_PARENT_FD";
+/// Environment variable selecting the hidden release-only held-input guard entrypoint (`T-1929` §3.3).
+pub const RELEASE_GUARD_ENV: &str = "CF4_DESKTOP_RELEASE_GUARD";
+/// Environment variable carrying the private guard request pipe FD (worker write / guard read).
+pub const GUARD_REQ_FD_ENV: &str = "CF4_DESKTOP_GUARD_REQ_FD";
+/// Environment variable carrying the private guard ack pipe FD (guard write / worker read).
+pub const GUARD_ACK_FD_ENV: &str = "CF4_DESKTOP_GUARD_ACK_FD";
+/// Environment variable carrying the guard -> host release status pipe write FD.
+pub const GUARD_STATUS_FD_ENV: &str = "CF4_DESKTOP_GUARD_STATUS_FD";
+/// Environment variable carrying the host -> guard liveness/cancel pipe read FD.
+pub const GUARD_HOST_FD_ENV: &str = "CF4_DESKTOP_GUARD_HOST_FD";
+/// Environment variable carrying the worker PID monitored by the independent release guard.
+pub const GUARD_WORKER_PID_ENV: &str = "CF4_DESKTOP_GUARD_WORKER_PID";
 
 /// Default bounded verification window after immediate `SIGKILL` / `TerminateJobObject`.
 pub const DEFAULT_KILL_VERIFY_TIMEOUT: Duration = Duration::from_millis(800);
@@ -113,6 +125,9 @@ impl OwnerHostIdentity {
 #[serde(rename_all = "camelCase")]
 pub struct OwnedDesktopProcessRecord {
     pub record_id: String,
+    /// The host removes this record only after receiving a verified release receipt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub release_pending: bool,
     pub pid: u32,
     pub pgid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -159,6 +174,10 @@ pub struct DesktopWorkerSpawn {
     /// so `Stop`/revocation and OS start-gate (`b'G'` / `resume_suspended`) are strictly
     /// serialized with ZERO race window (`[BCU-09]`, Blocker #2/#16).
     pub spawn_gate: Option<(Arc<SpawnGate>, Instant)>,
+    /// When `true`, spawns an independent release-only held-input guard outside the worker's
+    /// process group (`T-1929` §3.3) so Stop / SIGKILL / timeout / EOF always issues pending ups
+    /// in reverse order and fails closed into `CleanupPending` if cleanup cannot be proven.
+    pub use_release_guard: bool,
 }
 
 /// Sibling process manifest co-located with [`DesktopSessionLock`] (`<lock_path>.processes.json`)
@@ -267,6 +286,174 @@ impl Drop for UnixWatchdog {
     }
 }
 
+/// Independent short-lived release-only held-input guard running in its OWN process group
+/// outside the worker kill group (`T-1929` §3.3). Survives worker `SIGKILL`, receives bounded
+/// arm/disarm release plans over private pipes before any button/key down, and issues pending
+/// ups in reverse order on Stop / SIGKILL / timeout / worker EOF / host EOF.
+#[cfg(unix)]
+struct UnixReleaseGuard {
+    child: Child,
+    pgid: u32,
+    host_write: Option<std::io::PipeWriter>,
+    status_read: Option<std::io::PipeReader>,
+    settled: Option<Result<(), String>>,
+}
+
+#[cfg(unix)]
+impl UnixReleaseGuard {
+    #[allow(
+        clippy::disallowed_methods,
+        clippy::too_many_arguments,
+        reason = "independent release-only held-input guard outside worker kill group"
+    )]
+    fn spawn(
+        program: &Path,
+        clean_env: &[(OsString, OsString)],
+        worker_pid: u32,
+        req_read: std::io::PipeReader,
+        ack_write: std::io::PipeWriter,
+        status_write: std::io::PipeWriter,
+        host_read: std::io::PipeReader,
+        status_read: std::io::PipeReader,
+        host_write: std::io::PipeWriter,
+    ) -> std::io::Result<Self> {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+
+        let req_read_fd = req_read.as_raw_fd();
+        let ack_write_fd = ack_write.as_raw_fd();
+        let status_write_fd = status_write.as_raw_fd();
+        let host_read_fd = host_read.as_raw_fd();
+
+        let mut cmd = std::process::Command::new(program);
+        cmd.env_clear();
+        for (k, v) in clean_env {
+            let ks = k.to_string_lossy();
+            if ks.starts_with("CF4_DESKTOP_") && ks != "CF4_DESKTOP_EXPECTED_TARGET" {
+                continue;
+            }
+            cmd.env(k, v);
+        }
+        cmd.env(RELEASE_GUARD_ENV, "1")
+            .env(GUARD_REQ_FD_ENV, req_read_fd.to_string())
+            .env(GUARD_ACK_FD_ENV, ack_write_fd.to_string())
+            .env(GUARD_STATUS_FD_ENV, status_write_fd.to_string())
+            .env(GUARD_HOST_FD_ENV, host_read_fd.to_string())
+            .env(GUARD_WORKER_PID_ENV, worker_pid.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cf_process::hold_only_the_streams(&mut cmd);
+        // SAFETY: only async-signal-safe `setpgid` + `fcntl(F_SETFD, 0)` on the 4 inherited FDs.
+        unsafe {
+            cmd.pre_exec(move || {
+                unix_sys::pre_exec_release_guard(req_read_fd, ack_write_fd, status_write_fd, host_read_fd)
+            });
+        }
+        let child = cmd.spawn()?;
+        let pgid = child.id();
+        drop(req_read);
+        drop(ack_write);
+        drop(status_write);
+        drop(host_read);
+        Ok(Self { child, pgid, host_write: Some(host_write), status_read: Some(status_read), settled: None })
+    }
+
+    fn signal_cancel(&mut self) {
+        self.host_write.take();
+    }
+
+    fn abort_before_worker_start(&mut self) {
+        self.host_write.take();
+        self.status_read.take();
+        kill_unix_group_now(self.pgid);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.settled = Some(Ok(()));
+    }
+
+    fn wait_cleared(&mut self, timeout: Duration) -> Result<(), String> {
+        if let Some(res) = &self.settled {
+            return res.clone();
+        }
+        self.host_write.take();
+        let Some(mut status_read) = self.status_read.take() else {
+            let err = Err("Desktop held-input release guard status pipe was missing.".to_owned());
+            self.settled = Some(err.clone());
+            return err;
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<Vec<u8>>>();
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let res = (&mut status_read).take(1024).read_to_end(&mut buf).map(|_| buf);
+            let _ = tx.send(res);
+        });
+
+        let wait_budget = timeout;
+        let deadline = Instant::now() + timeout;
+        let raw_result = match rx.recv_timeout(wait_budget) {
+            Ok(Ok(bytes)) => {
+                let _ = reader.join();
+                let exited_cleanly = loop {
+                    match self.child.try_wait() {
+                        Ok(Some(status)) => break status.success(),
+                        Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                        _ => {
+                            kill_unix_group_now(self.pgid);
+                            let _ = self.child.kill();
+                            let _ = self.child.wait();
+                            break false;
+                        }
+                    }
+                };
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Receipt {
+                    cleared: bool,
+                    released: u8,
+                }
+                let cleared = exited_cleanly
+                    && bytes.len() < 1024
+                    && serde_json::from_slice::<Receipt>(&bytes).is_ok_and(|r| r.cleared && r.released <= 16);
+                if cleared {
+                    Ok(())
+                } else {
+                    Err("Desktop held-input release guard could not prove all held inputs were released.".to_owned())
+                }
+            }
+            Ok(Err(io_err)) => {
+                kill_unix_group_now(self.pgid);
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                let _ = reader.join();
+                Err(format!("Desktop held-input release guard status read failed: {io_err}"))
+            }
+            Err(_) => {
+                kill_unix_group_now(self.pgid);
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                let _ = reader.join();
+                Err(format!(
+                    "Desktop held-input release guard did not confirm cleanup within {} ms.",
+                    wait_budget.as_millis()
+                ))
+            }
+        };
+        self.settled = Some(raw_result.clone());
+        raw_result
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnixReleaseGuard {
+    fn drop(&mut self) {
+        if self.settled.is_none() {
+            let _ = self.wait_cleared(Duration::from_millis(300));
+        }
+    }
+}
+
 /// Independent kill + verification handle shared between the async canceller and blocking waiter.
 ///
 /// Dropping the last `Arc<WorkerKillControl>` closes the parent-liveness pipe and stops the
@@ -286,6 +473,8 @@ pub struct WorkerKillControl {
     parent_liveness_write: Mutex<Option<std::io::PipeWriter>>,
     #[cfg(unix)]
     watchdog: Mutex<Option<UnixWatchdog>>,
+    #[cfg(unix)]
+    release_guard: Mutex<Option<UnixReleaseGuard>>,
     #[cfg(windows)]
     windows_ending: Mutex<Option<cf_process::tree::Ending>>,
     #[cfg(windows)]
@@ -293,14 +482,39 @@ pub struct WorkerKillControl {
 }
 
 impl WorkerKillControl {
-    /// Closes the Unix parent-liveness pipe write end (delivering immediate EOF to the worker).
+    /// Only the disposable macOS fixture may remove the guard mid-operation.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn kill_fixture_guard(&self) -> std::io::Result<std::process::ExitStatus> {
+        let mut slot = self.release_guard.lock().map_err(|_| std::io::Error::other("guard lock poisoned"))?;
+        let guard = slot.as_mut().ok_or_else(|| std::io::Error::other("no release guard"))?;
+        guard.child.kill()?;
+        guard.child.wait()
+    }
+
+    /// Closes the Unix parent-liveness pipe write end (delivering immediate EOF to the worker)
+    /// and signals any independent held-input release guard.
     pub fn close_liveness_pipe(&self) {
         #[cfg(unix)]
         {
             if let Ok(mut slot) = self.parent_liveness_write.lock() {
                 slot.take();
             }
+            if let Ok(mut slot) = self.release_guard.lock() {
+                if let Some(guard) = slot.as_mut() {
+                    guard.signal_cancel();
+                }
+            }
         }
+    }
+
+    #[cfg(unix)]
+    fn wait_release_guard(&self, timeout: Duration) -> Result<(), String> {
+        let mut guard_opt =
+            self.release_guard.lock().map_err(|_| "Desktop held-input release guard lock was poisoned.".to_owned())?;
+        if let Some(guard) = guard_opt.as_mut() {
+            guard.wait_cleared(timeout)?;
+        }
+        Ok(())
     }
 
     /// Cleanly terminates and reaps the independent Unix EOF watchdog (zero zombies).
@@ -360,7 +574,8 @@ impl WorkerKillControl {
                 let group_empty = is_unix_group_empty(self.pgid);
                 if identity_gone && group_empty {
                     self.stop_watchdog();
-                    return Ok(());
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    return self.wait_release_guard(rem);
                 }
                 if Instant::now() >= deadline {
                     return Err(format!(
@@ -484,7 +699,7 @@ impl WorkerKillControl {
         {
             if is_unix_group_empty(self.pgid) {
                 self.stop_watchdog();
-                return Ok(());
+                return self.wait_release_guard(timeout);
             }
             kill_unix_group_now(self.pgid);
             self.verify_tree_empty(timeout)
@@ -812,6 +1027,13 @@ where
     verify_dir_strictly_inside(&spec.state_dir, &spec.ad_home)
         .map_err(|message| DesktopSpawnError::PreStart { code: DesktopErrorCode::InvalidRequest, message })?;
 
+    // A failed private temp directory must stop the spawn, never fall back to a
+    // system-wide path. Validate its parents before creating any descendants.
+    ensure_private_dir(&spec.ad_home.join("tmp")).map_err(|e| DesktopSpawnError::PreStart {
+        code: DesktopErrorCode::Unsupported,
+        message: format!("failed to prepare private desktop temporary directory: {e}"),
+    })?;
+
     #[cfg(unix)]
     {
         spawn_unix_gated(spec, before_release)
@@ -831,23 +1053,36 @@ where
 }
 
 #[cfg(unix)]
-#[allow(
-    clippy::disallowed_methods,
-    reason = "Unix start-gate spawn sequence running inside cf_process::while_starting"
-)]
 fn spawn_unix_gated<F>(spec: DesktopWorkerSpawn, before_release: F) -> Result<SupervisedWorker, DesktopSpawnError>
+where
+    F: FnOnce(&OwnedDesktopProcessRecord) -> Result<(), PreReleaseAbort>,
+{
+    let (watchdog, wd_stdout) = UnixWatchdog::spawn().map_err(|e| DesktopSpawnError::PreStart {
+        code: DesktopErrorCode::Unsupported,
+        message: format!("failed to start desktop worker EOF watchdog: {e}"),
+    })?;
+    // The paused worker cannot finish exec until its release guard is running.
+    // Hold the process-wide spawn lock once for the pair, never recursively.
+    // Read boot identity first because it can start sysctl on macOS.
+    let boot_id = cf_process::identity::boot();
+    cf_process::while_starting(|| spawn_unix_locked(spec, before_release, watchdog, wd_stdout, boot_id))
+}
+
+#[cfg(unix)]
+#[allow(clippy::disallowed_methods, reason = "worker and guard start under the same cf_process::while_starting lock")]
+fn spawn_unix_locked<F>(
+    spec: DesktopWorkerSpawn,
+    before_release: F,
+    mut watchdog: UnixWatchdog,
+    wd_stdout: std::process::ChildStdout,
+    boot_id: Option<String>,
+) -> Result<SupervisedWorker, DesktopSpawnError>
 where
     F: FnOnce(&OwnedDesktopProcessRecord) -> Result<(), PreReleaseAbort>,
 {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::process::CommandExt as _;
 
-    // 1. Spawn the independent EOF watchdog BEFORE spawning the worker so no lock inversion with
-    //    `cf_process::while_starting` is possible and the watchdog is ready immediately.
-    let (mut watchdog, wd_stdout) = UnixWatchdog::spawn().map_err(|e| DesktopSpawnError::PreStart {
-        code: DesktopErrorCode::Unsupported,
-        message: format!("failed to start desktop worker EOF watchdog: {e}"),
-    })?;
     let watchdog_stdin_fd = watchdog.stdin_raw_fd();
 
     // 2. Create parent-liveness, pid-handoff, and start-gate pipes (all `FD_CLOEXEC`).
@@ -863,6 +1098,55 @@ where
         code: DesktopErrorCode::Unsupported,
         message: format!("failed to create desktop worker start-gate pipe: {e}"),
     })?;
+
+    // Optional independent release-only held-input guard pipes (`T-1929` §3.3).
+    let guard_pipes = if spec.use_release_guard {
+        let (req_read, req_write) = std::io::pipe().map_err(|e| DesktopSpawnError::PreStart {
+            code: DesktopErrorCode::Unsupported,
+            message: format!("failed to create desktop guard req pipe: {e}"),
+        })?;
+        let (ack_read, ack_write) = std::io::pipe().map_err(|e| DesktopSpawnError::PreStart {
+            code: DesktopErrorCode::Unsupported,
+            message: format!("failed to create desktop guard ack pipe: {e}"),
+        })?;
+        let (status_read, status_write) = std::io::pipe().map_err(|e| DesktopSpawnError::PreStart {
+            code: DesktopErrorCode::Unsupported,
+            message: format!("failed to create desktop guard status pipe: {e}"),
+        })?;
+        let (host_read, host_write) = std::io::pipe().map_err(|e| DesktopSpawnError::PreStart {
+            code: DesktopErrorCode::Unsupported,
+            message: format!("failed to create desktop guard host pipe: {e}"),
+        })?;
+        for fd in [
+            req_read.as_raw_fd(),
+            req_write.as_raw_fd(),
+            ack_read.as_raw_fd(),
+            ack_write.as_raw_fd(),
+            status_read.as_raw_fd(),
+            status_write.as_raw_fd(),
+            host_read.as_raw_fd(),
+            host_write.as_raw_fd(),
+        ] {
+            unix_sys::ensure_cloexec(fd).map_err(|e| DesktopSpawnError::PreStart {
+                code: DesktopErrorCode::Unsupported,
+                message: format!("failed to mark desktop guard pipe FD_CLOEXEC: {e}"),
+            })?;
+        }
+        Some((req_read, req_write, ack_read, ack_write, status_read, status_write, host_read, host_write))
+    } else {
+        None
+    };
+
+    let (guard_req_write_fd, guard_ack_read_fd) = match guard_pipes.as_ref() {
+        Some((_, req_w, ack_r, _, _, _, _, _)) => (req_w.as_raw_fd(), ack_r.as_raw_fd()),
+        None => (-1, -1),
+    };
+    let (guard_req_write, guard_ack_read, mut guard_parent_pipes) = match guard_pipes {
+        Some((req_r, req_w, ack_r, ack_w, status_r, status_w, host_r, host_w)) => {
+            (Some(req_w), Some(ack_r), Some((req_r, ack_w, status_r, status_w, host_r, host_w)))
+        }
+        None => (None, None, None),
+    };
 
     for fd in [
         liveness_write.as_raw_fd(),
@@ -885,10 +1169,6 @@ where
     let gate_write_fd = gate_write.as_raw_fd();
 
     let resolved_exe_path = resolve_expected_exe_path(&spec.program);
-    // Capture `boot_id` BEFORE `spawn_thread` acquires `cf_process::while_starting` (on macOS,
-    // `identity::boot()` spawns `sysctl` under `cf_process::while_starting`).
-    let boot_id = cf_process::identity::boot();
-
     let mut cmd = std::process::Command::new(&spec.program);
     cmd.args(&spec.args);
     cmd.env_clear();
@@ -896,6 +1176,10 @@ where
         cmd.env(k, v);
     }
     cmd.env(PARENT_LIVENESS_FD_ENV, liveness_read_fd.to_string());
+    if guard_req_write_fd >= 0 && guard_ack_read_fd >= 0 {
+        cmd.env(GUARD_REQ_FD_ENV, guard_req_write_fd.to_string());
+        cmd.env(GUARD_ACK_FD_ENV, guard_ack_read_fd.to_string());
+    }
     cmd.stdin(if spec.pipe_stdin { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -915,17 +1199,21 @@ where
                 gate_read_fd,
                 gate_write_fd,
                 watchdog_stdin_fd,
+                guard_req_write_fd,
+                guard_ack_read_fd,
             )
         });
     }
 
-    // 3. Fork child on a helper thread while keeping `liveness_read`, `pid_write`, and `gate_read`
-    //    alive strictly until `cmd.spawn()` completes (and closed immediately on return!).
+    // 3. Fork child on a helper thread while keeping `liveness_read`, `pid_write`, `gate_read`,
+    //    and worker-owned guard pipe ends alive strictly until `cmd.spawn()` completes!
     let spawn_thread = std::thread::spawn(move || {
-        let res = cf_process::while_starting(|| cmd.spawn());
+        let res = cmd.spawn();
         drop(liveness_read);
         drop(pid_write);
         drop(gate_read);
+        drop(guard_req_write);
+        drop(guard_ack_read);
         res
     });
 
@@ -1023,8 +1311,36 @@ where
         });
     }
 
+    // 6b. If guarded input is requested, start the independent release-only guard in its OWN
+    //     process group BEFORE releasing the worker's start-gate (`T-1929` §3.3).
+    let mut release_guard = if let Some((req_r, ack_w, status_r, status_w, host_r, host_w)) = guard_parent_pipes.take()
+    {
+        match UnixReleaseGuard::spawn(&spec.program, &spec.env, pid, req_r, ack_w, status_w, host_r, status_r, host_w) {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                abort_pre_gate(
+                    watchdog,
+                    gate_write,
+                    spawn_thread,
+                    &spec.state_root,
+                    &spec.state_dir,
+                    &spec.ad_home,
+                    spec.session_lock_path.as_deref(),
+                    None,
+                );
+                return Err(DesktopSpawnError::PreStart {
+                    code: DesktopErrorCode::Unsupported,
+                    message: format!("failed to start desktop held-input release guard: {err}"),
+                });
+            }
+        }
+    } else {
+        None
+    };
+
     let record_id = format!("dw-{}", uuid::Uuid::new_v4().simple());
     let record = OwnedDesktopProcessRecord {
+        release_pending: spec.use_release_guard,
         record_id: record_id.clone(),
         pid,
         pgid,
@@ -1044,6 +1360,9 @@ where
     // 7. Write & fsync `desktop-owned-processes.json` (and shared session manifest) atomically
     //    BEFORE releasing the start-gate!
     if let Err(err) = record_owned_process_everywhere(&spec.state_root, spec.session_lock_path.as_deref(), &record) {
+        if let Some(guard) = release_guard.as_mut() {
+            guard.abort_before_worker_start();
+        }
         abort_pre_gate(
             watchdog,
             gate_write,
@@ -1067,6 +1386,9 @@ where
 
     // 8. Run pre-release hook OUTSIDE `SpawnGate` mutex (so test hooks can synchronize with Stop).
     if let Err(abort) = before_release(&record) {
+        if let Some(guard) = release_guard.as_mut() {
+            guard.abort_before_worker_start();
+        }
         abort_pre_gate(
             watchdog,
             gate_write,
@@ -1101,6 +1423,9 @@ where
     let gate_write_res = match gate_commit_res {
         Ok(res) => res,
         Err(fence) => {
+            if let Some(guard) = release_guard.as_mut() {
+                guard.abort_before_worker_start();
+            }
             abort_pre_gate(
                 watchdog,
                 gate_write,
@@ -1125,6 +1450,9 @@ where
     };
     drop(gate_write);
     if let Err(write_err) = &gate_write_res {
+        if let Some(guard) = release_guard.as_mut() {
+            guard.abort_before_worker_start();
+        }
         kill_unix_group_now(pgid);
         let _ = spawn_thread.join();
         watchdog.stop_cleanly();
@@ -1140,6 +1468,9 @@ where
     let child = match spawn_thread.join() {
         Ok(Ok(child)) => child,
         Ok(Err(exec_err)) => {
+            if let Some(guard) = release_guard.as_mut() {
+                guard.abort_before_worker_start();
+            }
             // `execve()` itself failed -> the target worker binary never ran (`NotDelivered`).
             kill_unix_group_now(pgid);
             watchdog.stop_cleanly();
@@ -1155,6 +1486,9 @@ where
             });
         }
         Err(_) => {
+            if let Some(guard) = release_guard.as_mut() {
+                guard.abort_before_worker_start();
+            }
             kill_unix_group_now(pgid);
             watchdog.stop_cleanly();
             let err = if gate_write_res.is_ok() {
@@ -1190,6 +1524,7 @@ where
         session_lock_path: spec.session_lock_path,
         parent_liveness_write: Mutex::new(Some(liveness_write)),
         watchdog: Mutex::new(Some(watchdog)),
+        release_guard: Mutex::new(release_guard),
     });
 
     Ok(SupervisedWorker { child, kill, record })
@@ -1268,6 +1603,7 @@ where
 
     let record_id = format!("dw-{}", uuid::Uuid::new_v4().simple());
     let record = OwnedDesktopProcessRecord {
+        release_pending: false,
         record_id: record_id.clone(),
         pid,
         pgid,
@@ -2007,6 +2343,15 @@ where
                 }
             }
 
+            // An empty worker group does not prove all held events were balanced.
+            // If the host died before committing the guard receipt, keep both local
+            // and cross-home admission fenced until a verified OS restart.
+            if rec.release_pending {
+                errors.push(
+                    "Desktop input release could not be verified. Restart the computer before rearming.".to_owned(),
+                );
+                keep_record = true;
+            }
             if keep_record {
                 remaining.push(rec);
             } else {
@@ -2698,6 +3043,7 @@ mod unix_sys {
     /// 4. Writes `getpid()` (4 bytes) to `pid_write_fd` and closes it.
     /// 5. Blocks reading 1 byte from `gate_read_fd` BEFORE `execve()` runs; proceeds ONLY if `b'G'`
     ///    is received, otherwise returns `Err(EPIPE)` so `execve()` NEVER runs!
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn pre_exec_start_gate(
         liveness_read_fd: c_int,
         liveness_write_fd: c_int,
@@ -2706,11 +3052,19 @@ mod unix_sys {
         gate_read_fd: c_int,
         gate_write_fd: c_int,
         watchdog_stdin_fd: c_int,
+        guard_req_write_fd: c_int,
+        guard_ack_read_fd: c_int,
     ) -> std::io::Result<()> {
         enter_private_group()?;
         // SAFETY: `fcntl(fd, F_SETFD, 0)` is async-signal-safe; clears `FD_CLOEXEC` solely on
-        // `liveness_read_fd`.
+        // the explicit inherited descriptors (`liveness_read_fd` and optional guard pipes).
         if unsafe { fcntl(liveness_read_fd, F_SETFD, 0 as c_int) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if guard_req_write_fd >= 0 && unsafe { fcntl(guard_req_write_fd, F_SETFD, 0 as c_int) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if guard_ack_read_fd >= 0 && unsafe { fcntl(guard_ack_read_fd, F_SETFD, 0 as c_int) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
 
@@ -2789,6 +3143,21 @@ mod unix_sys {
             return Err(err);
         }
     }
+
+    pub(super) fn pre_exec_release_guard(
+        req_read_fd: c_int,
+        ack_write_fd: c_int,
+        status_write_fd: c_int,
+        host_read_fd: c_int,
+    ) -> std::io::Result<()> {
+        enter_private_group()?;
+        for fd in [req_read_fd, ack_write_fd, status_write_fd, host_read_fd] {
+            if fd < 0 || unsafe { fcntl(fd, F_SETFD, 0 as c_int) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -2851,6 +3220,7 @@ exit 0
             ad_home: ad_home.clone(),
             session_lock_path: None,
             spawn_gate: None,
+            use_release_guard: false,
         })
         .unwrap();
 
@@ -2888,6 +3258,7 @@ exit 0
                 ad_home: ad_home.clone(),
                 session_lock_path: None,
                 spawn_gate: None,
+                use_release_guard: false,
             },
             |record| {
                 // At pre-gate time, the manifest is ALREADY persisted on disk!
@@ -2938,6 +3309,7 @@ exit 0
             ad_home: ad_home.clone(),
             session_lock_path: None,
             spawn_gate: None,
+            use_release_guard: false,
         })
         .unwrap();
 
@@ -3006,6 +3378,7 @@ printf '%s %s\n' "$$" "$GRAND_PID" > '{}'
             ad_home: ad_home.clone(),
             session_lock_path: None,
             spawn_gate: None,
+            use_release_guard: false,
         })
         .unwrap();
 
@@ -3061,6 +3434,7 @@ printf '%s %s\n' "$$" "$GRAND_PID" > '{}'
             ad_home: stale_ad_home.clone(),
             session_lock_path: None,
             spawn_gate: None,
+            use_release_guard: false,
         })
         .unwrap();
         let confirmed_pid = confirmed_stale.record.pid;
@@ -3088,6 +3462,7 @@ printf '%s %s\n' "$$" "$GRAND_PID" > '{}'
         record_owned_process(
             &state_root,
             &OwnedDesktopProcessRecord {
+                release_pending: false,
                 record_id: "dw-mismatched".into(),
                 pid: unrelated_pid,
                 pgid: unrelated_pid,
@@ -3151,6 +3526,7 @@ printf '%s %s\n' "$$" "$GRAND_PID" > '{}'
         record_owned_process(
             &boot_root,
             &OwnedDesktopProcessRecord {
+                release_pending: false,
                 record_id: "dw-no-boot".into(),
                 pid: live_pid,
                 pgid: live_pid,
@@ -3184,6 +3560,7 @@ printf '%s %s\n' "$$" "$GRAND_PID" > '{}'
         record_owned_process(
             &id_root,
             &OwnedDesktopProcessRecord {
+                release_pending: false,
                 record_id: "dw-no-identity".into(),
                 pid: live_pid,
                 pgid: live_pid,
@@ -3310,6 +3687,7 @@ printf '%s %s\n' "$$" "$GRAND_PID" > '{}'
         //    helper: a same-boot record with `started_at`, no `owner_host`, and `None` job count
         //    MUST fail closed (and never signal any replacement process!) on BOTH branches!
         let rec_no_owner = OwnedDesktopProcessRecord {
+            release_pending: false,
             record_id: "dw-win-exited".into(),
             pid: 4242,
             pgid: 4242,
@@ -3326,6 +3704,7 @@ printf '%s %s\n' "$$" "$GRAND_PID" > '{}'
             created_at_ms: 1_000,
         };
         let rec_with_owner = OwnedDesktopProcessRecord {
+            release_pending: false,
             owner_host: Some(OwnerHostIdentity { pid: 9001, start_unique: 333, start_version: 444 }),
             ..rec_no_owner.clone()
         };
@@ -3419,6 +3798,7 @@ printf '%s %s\n' "$$" "$GRAND_PID" > '{}'
         record_owned_process(
             &state_root,
             &OwnedDesktopProcessRecord {
+                release_pending: false,
                 record_id: "dw-leaderless".into(),
                 pid: 999_999,
                 pgid: 999_999,
@@ -3487,6 +3867,7 @@ printf '%s %s\n' "$$" "$GRAND_PID" > '{}'
             record_into_manifest_path(
                 &shared_manifest,
                 &OwnedDesktopProcessRecord {
+                    release_pending: false,
                     record_id: id.into(),
                     pid: 999_991,
                     pgid: 999_991,
@@ -3527,6 +3908,7 @@ printf '%s %s\n' "$$" "$GRAND_PID" > '{}'
         record_owned_process(
             &local_root,
             &OwnedDesktopProcessRecord {
+                release_pending: false,
                 record_id: "dw-bad-local".into(),
                 pid: 999_992,
                 pgid: 999_992,
@@ -3572,6 +3954,7 @@ printf '%s %s\n' "$$" "$GRAND_PID" > '{}'
                 ad_home: ad_home.clone(),
                 session_lock_path: None,
                 spawn_gate: None,
+                use_release_guard: false,
             })
             .err()
             .expect("non-absolute program must fail closed");
@@ -3649,6 +4032,7 @@ exit 0
         record_owned_process(
             &state_root,
             &OwnedDesktopProcessRecord {
+                release_pending: false,
                 record_id: "dw-macos-leaderless".into(),
                 pid: leader_pid,
                 pgid: leader_pid,
@@ -3731,5 +4115,121 @@ exit 0
             classify_windows_open_probe(WindowsOpenProbe::Failed { last_error: 1450 }),
             LiveProcessProbe::Unreadable(_)
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn independent_release_guard_survives_worker_sigkill_and_fails_closed_when_unconfirmed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state_root = tmp.path().join("state");
+        let state_dir = state_root.join("lease-g");
+        let ad_home = state_dir.join("ad-home");
+        ensure_private_dir(&ad_home).unwrap();
+        let released_log = tmp.path().join("released.log");
+        let armed_flag = tmp.path().join("armed.flag");
+        let script = tmp.path().join("fake-guarded-helper.sh");
+
+        let body = format!(
+            r#"#!/bin/sh
+if [ "${{CF4_DESKTOP_RELEASE_GUARD:-0}}" = "1" ]; then
+    req_fd="$CF4_DESKTOP_GUARD_REQ_FD"
+    ack_fd="$CF4_DESKTOP_GUARD_ACK_FD"
+    st_fd="$CF4_DESKTOP_GUARD_STATUS_FD"
+    IFS= read -r line < "/dev/fd/$req_fd"
+    printf '{{"ok":true}}\n' > "/dev/fd/$ack_fd"
+    while IFS= read -r _; do :; done < "/dev/fd/$req_fd"
+    printf 'RELEASED:%s\n' "$line" >> "{log}"
+    if [ "${{FAIL_CLEAR:-0}}" = "1" ]; then
+        printf '{{"cleared":false}}\n' > "/dev/fd/$st_fd"
+    else
+        printf '{{"cleared":true,"released":1}}\n' > "/dev/fd/$st_fd"
+    fi
+    exit 0
+fi
+req_fd="$CF4_DESKTOP_GUARD_REQ_FD"
+ack_fd="$CF4_DESKTOP_GUARD_ACK_FD"
+printf '{{"cmd":"arm","kind":"mouse_left"}}\n' > "/dev/fd/$req_fd"
+IFS= read -r _ack < "/dev/fd/$ack_fd"
+touch "{armed}"
+sleep 60
+"#,
+            log = released_log.display(),
+            armed = armed_flag.display(),
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut worker = spawn_desktop_worker(DesktopWorkerSpawn {
+            program: script.clone(),
+            args: Vec::new(),
+            env: vec![(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))],
+            pipe_stdin: false,
+            host_id: "host-g".into(),
+            state_root: state_root.clone(),
+            state_dir: state_dir.clone(),
+            ad_home: ad_home.clone(),
+            session_lock_path: Some(tmp.path().join("test-session.lock")),
+            spawn_gate: None,
+            use_release_guard: true,
+        })
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !armed_flag.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(armed_flag.exists(), "worker must arm guard before kill");
+
+        worker.kill.kill_now();
+        let _ = worker.child.wait();
+        worker
+            .kill
+            .verify_tree_empty(Duration::from_secs(2))
+            .expect("guard must survive worker SIGKILL and prove cleared");
+        worker.kill.finalize_confirmed_exit(true).unwrap();
+
+        let log_text = std::fs::read_to_string(&released_log).unwrap();
+        assert!(log_text.contains("RELEASED:"), "guard must execute release after worker SIGKILL: {log_text}");
+
+        let _ = std::fs::remove_file(&armed_flag);
+        ensure_private_dir(&ad_home).unwrap();
+        let mut worker2 = spawn_desktop_worker(DesktopWorkerSpawn {
+            program: script,
+            args: Vec::new(),
+            env: vec![
+                (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+                (OsString::from("FAIL_CLEAR"), OsString::from("1")),
+            ],
+            pipe_stdin: false,
+            host_id: "host-g".into(),
+            state_root: state_root.clone(),
+            state_dir,
+            ad_home,
+            session_lock_path: Some(tmp.path().join("test-session.lock")),
+            spawn_gate: None,
+            use_release_guard: true,
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !armed_flag.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        worker2.kill.kill_now();
+        let _ = worker2.child.wait();
+        assert!(
+            worker2.kill.verify_tree_empty(Duration::from_secs(2)).is_err(),
+            "unconfirmed release guard must fail closed into CleanupPending"
+        );
+        let env = isolated_env(tmp.path());
+        // The pending receipt fences an unrelated home even after the
+        // emitter and guard have exited and the OS lock itself is free.
+        let peer = tmp.path().join("peer-state");
+        ensure_private_dir(&peer).unwrap();
+        for home in [&peer, &state_root, &peer] {
+            let err = reconcile_owned_leftovers(&env, home).unwrap_err();
+            assert!(err.contains("input release could not be verified"), "{err}");
+        }
     }
 }

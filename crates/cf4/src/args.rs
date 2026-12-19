@@ -95,14 +95,9 @@ For an agent on the team
                                       for the host's owner to sign in and returns at once; a board note
                                       follows when sign-in completes, is dismissed, or expires (then
                                       verify access with open and inspect; not on blind tasks)
-  cf4 desktop list-apps
-  cf4 desktop list-windows [--app <name>]
-  cf4 desktop inspect-window|inspect <window-handle> [--max-depth <n>] [--max-nodes <n>]
-  cf4 desktop invoke-control|invoke <element-handle>
-  cf4 desktop set-text <element-handle> (<text>|--text <text>|-) [--mode replace|insert]
-  cf4 desktop scroll <element-handle> <up|down|left|right> [--amount <n>]
-  cf4 desktop status
-  cf4 desktop done
+  cf4 desktop status                  the desktop lease, and the actions this host runs now: how each
+                                      is written and the choices it takes
+  cf4 desktop done                    release the desktop
                                       control this host's interactive desktop session under the host
                                       desktop lease (when Computer Use is set to ConsensFlow; not Counsel
                                       or blind; never accepts --machine, CF4_MACHINE, or --socket)
@@ -454,7 +449,23 @@ pub enum Command {
     SpecBatch {
         calls: Vec<BoardCall>,
     },
+    /// `cf4 desktop screenshot <window> --png`: the frame's PNG bytes to stdout, never a terminal,
+    /// with its handle and size on stderr (`T-1929` §3.4).
+    DesktopPng {
+        window_handle: String,
+    },
     Call(BoardCall),
+}
+
+impl Command {
+    /// Whether it drives this host's desktop: run strictly on the terminal's own local host.
+    pub fn is_desktop(&self) -> bool {
+        matches!(
+            self,
+            Self::DesktopPng { .. }
+                | Self::Call(BoardCall::DesktopRun { .. } | BoardCall::DesktopStatus | BoardCall::DesktopDone)
+        )
+    }
 }
 
 /// One block of the person's global rules, as `cf4 rules` names it: `all`, for every role, or a
@@ -636,9 +647,18 @@ fn desktop_shape(verb: &[&str]) -> Shape {
         desktop_cmd::DESKTOP_COMMANDS.iter().copied().find(|command| *command == written).unwrap_or("desktop");
     let shape = match said_as {
         "desktop list-windows" => Shape { values: &["--app"], ..Shape::default() },
-        "desktop inspect-window" => Shape { values: &["--max-depth", "--max-nodes"], ..Shape::default() },
+        "desktop inspect-window" => {
+            Shape { values: &["--surface", "--root", "--max-depth", "--max-nodes"], ..Shape::default() }
+        }
+        "desktop find" => Shape {
+            values: &["--surface", "--root", "--role", "--name", "--limit"],
+            switches: &["--exact"],
+            ..Shape::default()
+        },
         "desktop set-text" => Shape { values: &["--text", "--mode"], ..Shape::default() },
         "desktop scroll" => Shape { values: &["--amount"], ..Shape::default() },
+        "desktop screenshot" => Shape { switches: &["--png"], ..Shape::default() },
+        "desktop pointer" => Shape { values: &["--to-x", "--to-y"], ..Shape::default() },
         _ => Shape::default(),
     };
     Shape { said_as: Some(said_as), ..shape }
@@ -1176,10 +1196,13 @@ fn browser_commands() -> String {
     commands.collect::<Vec<_>>().join(", ")
 }
 
-/// What `cf4 desktop` takes after its name.
-fn desktop_commands() -> String {
-    let commands = desktop_cmd::DESKTOP_COMMANDS.iter().map(|command| command.trim_start_matches("desktop "));
-    commands.collect::<Vec<_>>().join(", ")
+/// What `cf4 desktop` without one of its actions is told: where this host's are said, never a list
+/// that could name one this host does not run (`T-1929` §4.2).
+const DESKTOP_ACTIONS_ARE_SAID: &str = "cf4 desktop status says the actions this host runs now and how each is written";
+
+/// A desktop action as the command line sends it, once its fields keep their rules together.
+fn desktop_run(op: DesktopOp) -> Result<Command, String> {
+    Ok(Command::Call(BoardCall::DesktopRun { op: desktop_cmd::checked(op)? }))
 }
 
 /// The spec a `cf4 spec` command names after its verb.
@@ -2292,29 +2315,56 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         ["browser", _] => {
             return Err(format!("cf4 browser has no such command. It takes one of: {}", browser_commands()))
         }
-        ["desktop"] => return Err(format!("cf4 desktop takes one of: {}", desktop_commands())),
+        ["desktop"] => return Err(format!("cf4 desktop takes an action: {DESKTOP_ACTIONS_ARE_SAID}")),
         ["desktop", "list-apps"] => {
             no_more_of_a_spec(&all, 2, &written)?;
-            Command::Call(BoardCall::DesktopRun { op: DesktopOp::ListApps })
+            desktop_run(DesktopOp::ListApps)?
         }
         ["desktop", "list-windows"] => {
             no_more_of_a_spec(&all, 2, &written)?;
             let app = line.option("--app").map(|w| desktop_cmd::app_of(&w)).transpose()?;
-            Command::Call(BoardCall::DesktopRun { op: DesktopOp::ListWindows { app } })
+            desktop_run(DesktopOp::ListWindows { app })?
         }
         ["desktop", "inspect-window"] => {
             no_more_of_a_spec(&all, 3, &written)?;
-            let window_handle = desktop_cmd::handle_of(one(&all, 2, "the window handle")?, "a window handle")?;
-            let max_depth = line.option("--max-depth").map(|w| desktop_cmd::max_depth_of(&w)).transpose()?;
-            let max_nodes = line.option("--max-nodes").map(|w| desktop_cmd::max_nodes_of(&w)).transpose()?;
-            Command::Call(BoardCall::DesktopRun {
-                op: DesktopOp::InspectWindow { window_handle, max_depth, max_nodes },
-            })
+            // Neither scope is sent unless given: a plain inspection is one every host takes.
+            desktop_run(DesktopOp::InspectWindow {
+                window_handle: desktop_cmd::handle_of(one(&all, 2, "the window handle")?, "a window handle")?,
+                max_depth: line
+                    .option("--max-depth")
+                    .map(|w| desktop_cmd::number_of(&w, "--max-depth", desktop_cmd::MAX_DEPTH))
+                    .transpose()?,
+                max_nodes: line
+                    .option("--max-nodes")
+                    .map(|w| desktop_cmd::number_of(&w, "--max-nodes", desktop_cmd::MAX_NODES))
+                    .transpose()?,
+                root_handle: line.option("--root").map(|w| desktop_cmd::handle_of(&w, "a root handle")).transpose()?,
+                surface: line.option("--surface").map(|w| desktop_cmd::surface_of(&w)).transpose()?,
+            })?
         }
-        ["desktop", "invoke-control"] => {
+        ["desktop", "find"] => {
+            no_more_of_a_spec(&all, 3, &written)?;
+            desktop_run(DesktopOp::Find {
+                window_handle: desktop_cmd::handle_of(one(&all, 2, "the window handle")?, "a window handle")?,
+                root_handle: line.option("--root").map(|w| desktop_cmd::handle_of(&w, "a root handle")).transpose()?,
+                surface: line.option("--surface").map(|w| desktop_cmd::surface_of(&w)).transpose()?,
+                role: line.option("--role").map(|w| desktop_cmd::role_of(&w)).transpose()?,
+                name: line.option("--name").map(|w| desktop_cmd::name_of(&w)).transpose()?,
+                exact: line.switch("--exact").then_some(true),
+                limit: line
+                    .option("--limit")
+                    .map(|w| desktop_cmd::number_of(&w, "--limit", desktop_cmd::FIND_LIMIT))
+                    .transpose()?,
+            })?
+        }
+        ["desktop", "invoke-control" | "focus-control"] => {
             no_more_of_a_spec(&all, 3, &written)?;
             let element_handle = desktop_cmd::handle_of(one(&all, 2, "the element handle")?, "an element handle")?;
-            Command::Call(BoardCall::DesktopRun { op: DesktopOp::InvokeControl { element_handle } })
+            desktop_run(if verb[1] == "invoke-control" {
+                DesktopOp::InvokeControl { element_handle }
+            } else {
+                DesktopOp::FocusControl { element_handle }
+            })?
         }
         ["desktop", "set-text"] => {
             let mode = line.option("--mode").map(|w| desktop_cmd::text_mode_of(&w)).transpose()?.unwrap_or_default();
@@ -2341,15 +2391,66 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                     return Err("the text to set is missing".to_owned());
                 }
             };
-            Command::Call(BoardCall::DesktopRun { op: DesktopOp::SetText { element_handle, text, mode } })
+            desktop_run(DesktopOp::SetText { element_handle, text, mode })?
         }
         ["desktop", "scroll"] => {
             no_more_of_a_spec(&all, 4, &written)?;
             let element_handle = desktop_cmd::handle_of(one(&all, 2, "the element handle")?, "an element handle")?;
             let direction =
                 desktop_cmd::direction_of(one(&all, 3, "the scroll direction (up, down, left, or right)")?)?;
-            let amount = line.option("--amount").map(|w| desktop_cmd::scroll_amount_of(&w)).transpose()?;
-            Command::Call(BoardCall::DesktopRun { op: DesktopOp::Scroll { element_handle, direction, amount } })
+            let amount = line
+                .option("--amount")
+                .map(|w| desktop_cmd::number_of(&w, "--amount", desktop_cmd::SCROLL_AMOUNT))
+                .transpose()?;
+            desktop_run(DesktopOp::Scroll { element_handle, direction, amount })?
+        }
+        ["desktop", "focus-window"] => {
+            no_more_of_a_spec(&all, 3, &written)?;
+            let window_handle = desktop_cmd::handle_of(one(&all, 2, "the window handle")?, "a window handle")?;
+            desktop_run(DesktopOp::FocusWindow { window_handle })?
+        }
+        ["desktop", "press-key"] => {
+            no_more_of_a_spec(&all, 4, &written)?;
+            let window_handle = desktop_cmd::handle_of(one(&all, 2, "the window handle")?, "a window handle")?;
+            let key = desktop_cmd::key_of(one(&all, 3, "the key")?)?;
+            desktop_run(DesktopOp::PressKey { window_handle, key })?
+        }
+        ["desktop", "hotkey"] => {
+            no_more_of_a_spec(&all, 4, &written)?;
+            let window_handle = desktop_cmd::handle_of(one(&all, 2, "the window handle")?, "a window handle")?;
+            let (modifiers, key) = desktop_cmd::chord_of(one(&all, 3, "the hotkey (<modifier>+<key>)")?)?;
+            desktop_run(DesktopOp::Hotkey { window_handle, modifiers, key })?
+        }
+        // An image is never written where it would be read as text: the bytes to a file or a
+        // pipe (`--png`), or the reply as JSON (`--json`); refused with neither, before it is sent.
+        ["desktop", "screenshot"] => {
+            no_more_of_a_spec(&all, 3, &written)?;
+            let window_handle = desktop_cmd::handle_of(one(&all, 2, "the window handle")?, "a window handle")?;
+            match (line.switch("--png"), json) {
+                (true, true) => return Err("cf4 desktop screenshot takes --png or --json, not both".to_owned()),
+                (true, false) => Command::DesktopPng { window_handle },
+                (false, true) => desktop_run(DesktopOp::Screenshot { window_handle })?,
+                (false, false) => {
+                    return Err("cf4 desktop screenshot needs --png (binary PNG to a file or a pipe) or the reply \
+                                as JSON: cf4 --json desktop screenshot <window>"
+                        .to_owned())
+                }
+            }
+        }
+        ["desktop", "pointer"] => {
+            no_more_of_a_spec(&all, 7, &written)?;
+            let coordinate = |raw: Option<String>, what: &str| {
+                raw.map(|w| desktop_cmd::number_of(&w, what, desktop_cmd::COORDINATE)).transpose()
+            };
+            desktop_run(DesktopOp::Pointer {
+                window_handle: desktop_cmd::handle_of(one(&all, 2, "the window handle")?, "a window handle")?,
+                frame_handle: desktop_cmd::handle_of(one(&all, 3, "the frame handle")?, "a frame handle")?,
+                gesture: desktop_cmd::gesture_of(one(&all, 4, "the gesture")?)?,
+                x: desktop_cmd::number_of(one(&all, 5, "the x coordinate")?, "x", desktop_cmd::COORDINATE)?,
+                y: desktop_cmd::number_of(one(&all, 6, "the y coordinate")?, "y", desktop_cmd::COORDINATE)?,
+                to_x: coordinate(line.option("--to-x"), "--to-x")?,
+                to_y: coordinate(line.option("--to-y"), "--to-y")?,
+            })?
         }
         ["desktop", "status"] => {
             no_more_of_a_spec(&all, 2, &written)?;
@@ -2359,9 +2460,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             no_more_of_a_spec(&all, 2, &written)?;
             Command::Call(BoardCall::DesktopDone)
         }
-        ["desktop", _] => {
-            return Err(format!("cf4 desktop has no such command. It takes one of: {}", desktop_commands()))
-        }
+        ["desktop", _] => return Err(format!("cf4 desktop has no such action: {DESKTOP_ACTIONS_ARE_SAID}")),
         other => return Err(format!("cf4 has no command {:?}", other.join(" "))),
     };
     // Every option a command lists is taken above. One left here is a slip in this file,
@@ -4442,17 +4541,23 @@ mod tests {
         }
     }
 
-    /// `[BCU-09]`: every `cf4 desktop` subcommand parses, and `inspect` and `invoke` as the very
-    /// calls of `inspect-window` and `invoke-control`, their options too. Refusals never echo what
-    /// was given: not a handle, an unknown subcommand, an option's value, or an unknown option.
+    /// `[BCU-09]`, `T-1929` §4.2: every `cf4 desktop` subcommand parses, and `inspect` and
+    /// `invoke` as the very calls of `inspect-window` and `invoke-control`, their options too.
+    /// Refusals never echo what was given: not a handle, a role, a name, a key, an unknown
+    /// subcommand, an option's value, or an unknown option; and never list actions.
     #[test]
     fn desktop_commands_and_their_aliases_parse_alike_and_never_echo_inputs() {
-        use cf_proto::{DesktopOp, DesktopScrollDirection, DesktopTextMode};
+        use cf_proto::{
+            DesktopGesture, DesktopKey, DesktopModifier, DesktopOp, DesktopScrollDirection, DesktopSurface,
+            DesktopTextMode,
+        };
         let run = |op| BoardCall::DesktopRun { op };
         let inspect = run(DesktopOp::InspectWindow {
             window_handle: "win-1".to_owned(),
             max_depth: Some(4),
             max_nodes: Some(50),
+            root_handle: None,
+            surface: None,
         });
         let invoke = run(DesktopOp::InvokeControl { element_handle: "el-2".to_owned() });
         for (line, expected) in [
@@ -4463,8 +4568,56 @@ mod tests {
             ),
             (&["desktop", "inspect-window", "win-1", "--max-depth", "4", "--max-nodes", "50"], inspect.clone()),
             (&["desktop", "inspect", "win-1", "--max-depth", "4", "--max-nodes", "50"], inspect),
+            (
+                &["desktop", "inspect", "win-1", "--surface", "menubar", "--root", "el-9", "--max-depth", "32"],
+                run(DesktopOp::InspectWindow {
+                    window_handle: "win-1".to_owned(),
+                    max_depth: Some(32),
+                    max_nodes: None,
+                    root_handle: Some("el-9".to_owned()),
+                    surface: Some(DesktopSurface::Menubar),
+                }),
+            ),
+            (
+                &["desktop", "find", "win-1", "--role", "button", "--name", "Model Quota", "--exact", "--limit", "5"],
+                run(DesktopOp::Find {
+                    window_handle: "win-1".to_owned(),
+                    root_handle: None,
+                    surface: None,
+                    role: Some("button".to_owned()),
+                    name: Some("Model Quota".to_owned()),
+                    exact: Some(true),
+                    limit: Some(5),
+                }),
+            ),
+            // A name to match exactly goes exactly as written, its spaces kept.
+            (
+                &["desktop", "find", "win-1", "--name", " Model  Quota ", "--exact"],
+                run(DesktopOp::Find {
+                    window_handle: "win-1".to_owned(),
+                    root_handle: None,
+                    surface: None,
+                    role: None,
+                    name: Some(" Model  Quota ".to_owned()),
+                    exact: Some(true),
+                    limit: None,
+                }),
+            ),
+            (
+                &["desktop", "find", "win-1", "--name", "Usage", "--surface", "menu", "--root", "el-1"],
+                run(DesktopOp::Find {
+                    window_handle: "win-1".to_owned(),
+                    root_handle: Some("el-1".to_owned()),
+                    surface: Some(DesktopSurface::Menu),
+                    role: None,
+                    name: Some("Usage".to_owned()),
+                    exact: None,
+                    limit: None,
+                }),
+            ),
             (&["desktop", "invoke-control", "el-2"], invoke.clone()),
             (&["desktop", "invoke", "el-2"], invoke),
+            (&["desktop", "focus-control", "el-2"], run(DesktopOp::FocusControl { element_handle: "el-2".to_owned() })),
             (
                 &["desktop", "set-text", "el-3", "hello", "--mode", "insert"],
                 run(DesktopOp::SetText {
@@ -4481,22 +4634,83 @@ mod tests {
                     amount: Some(3),
                 }),
             ),
+            (&["desktop", "focus-window", "win-1"], run(DesktopOp::FocusWindow { window_handle: "win-1".to_owned() })),
+            (
+                &["desktop", "press-key", "win-1", "escape"],
+                run(DesktopOp::PressKey { window_handle: "win-1".to_owned(), key: DesktopKey::Escape }),
+            ),
+            (
+                &["desktop", "hotkey", "win-1", "cmd+comma"],
+                run(DesktopOp::Hotkey {
+                    window_handle: "win-1".to_owned(),
+                    modifiers: vec![DesktopModifier::Cmd],
+                    key: DesktopKey::Comma,
+                }),
+            ),
+            (
+                &["desktop", "hotkey", "win-1", "shift+cmd+digit1"],
+                run(DesktopOp::Hotkey {
+                    window_handle: "win-1".to_owned(),
+                    modifiers: vec![DesktopModifier::Cmd, DesktopModifier::Shift],
+                    key: DesktopKey::Digit1,
+                }),
+            ),
+            (
+                &["--json", "desktop", "screenshot", "win-1"],
+                run(DesktopOp::Screenshot { window_handle: "win-1".to_owned() }),
+            ),
+            (
+                &["desktop", "pointer", "win-1", "f-1", "doubleClick", "0", "16383"],
+                run(DesktopOp::Pointer {
+                    window_handle: "win-1".to_owned(),
+                    frame_handle: "f-1".to_owned(),
+                    gesture: DesktopGesture::DoubleClick,
+                    x: 0,
+                    y: 16_383,
+                    to_x: None,
+                    to_y: None,
+                }),
+            ),
+            (
+                &["desktop", "pointer", "win-1", "f-1", "drag", "10", "20", "--to-x", "30", "--to-y", "40"],
+                run(DesktopOp::Pointer {
+                    window_handle: "win-1".to_owned(),
+                    frame_handle: "f-1".to_owned(),
+                    gesture: DesktopGesture::Drag,
+                    x: 10,
+                    y: 20,
+                    to_x: Some(30),
+                    to_y: Some(40),
+                }),
+            ),
             (&["desktop", "status"], BoardCall::DesktopStatus),
             (&["desktop", "done"], BoardCall::DesktopDone),
         ] {
             assert_eq!(call(line), expected, "{line:?}");
         }
+        // `--png`: the frame's bytes, for a file or a pipe; the call is the very screenshot.
+        let png = parsed(&["desktop", "screenshot", "win-1", "--png"]).unwrap();
+        assert_eq!(png.command, Command::DesktopPng { window_handle: "win-1".to_owned() });
+        assert!(png.command.is_desktop() && !png.json);
         for line in [
             &["desktop", "-h"][..],
             &["desktop", "inspect", "--help"],
             &["desktop", "invoke", "-h"],
             &["desktop", "invoke-control", "-h"],
             &["desktop", "status", "-h"],
+            &["desktop", "screenshot", "-h"],
         ] {
             assert_eq!(parsed(line).unwrap().command, Command::Help, "{line:?}");
         }
 
+        // A screenshot with no output named is refused before anything is sent; so is one with two.
+        let bare = parsed(&["desktop", "screenshot", "win-1"]).unwrap_err();
+        assert!(bare.contains("--png") && bare.contains("--json"), "{bare}");
+        assert!(parsed(&["--json", "desktop", "screenshot", "win-1", "--png"]).is_err());
+
         const CANARY: &str = "SECRET_DESKTOP_CANARY";
+        // Past the 256 bytes a name may take.
+        let long_name = CANARY.repeat(13);
         for line in [
             &["desktop"][..],
             &["desktop", CANARY],
@@ -4504,28 +4718,81 @@ mod tests {
             &["desktop", "inspect", "win-1", CANARY],
             &["desktop", "inspect", "bad SECRET_DESKTOP_CANARY"],
             &["desktop", "inspect", "win-1", "--max-depth", CANARY],
+            &["desktop", "inspect", "win-1", "--max-depth", "33"],
+            &["desktop", "inspect", "win-1", "--max-nodes", "513"],
+            &["desktop", "inspect", "win-1", "--surface", CANARY],
+            &["desktop", "inspect", "win-1", "--root", "bad SECRET_DESKTOP_CANARY"],
             &["desktop", "inspect", "win-1", "--SECRET_DESKTOP_CANARY=1"],
             &["desktop", "invoke"],
             &["desktop", "invoke", "el-1", CANARY],
             &["desktop", "invoke", "bad SECRET_DESKTOP_CANARY"],
             &["desktop", "invoke", "el-1", "--max-depth", CANARY],
+            &["desktop", "focus-control", "el-1", CANARY],
             &["desktop", "list-windows", "--app", "bad\u{7}SECRET_DESKTOP_CANARY"],
             &["desktop", "set-text", "el-1", CANARY, "extra"],
             &["desktop", "set-text", "el-1", CANARY, "--mode", CANARY],
             &["desktop", "scroll", "el-1", CANARY],
+            &["desktop", "scroll", "el-1", "up", "--amount", "101"],
             &["desktop", "status", CANARY],
+            &["desktop", "find", "win-1"],
+            &["desktop", "find", "win-1", "--exact", "--limit", "3"],
+            &["desktop", "find", "win-1", "--role", "bad\u{1b}SECRET_DESKTOP_CANARY"],
+            &["desktop", "find", "win-1", "--name", long_name.as_str()],
+            &["desktop", "find", "win-1", "--name", "   "],
+            &["desktop", "find", "win-1", "--name", "SECRET_DESKTOP_CANARY\n"],
+            &["desktop", "find", "win-1", "--role", "\tSECRET_DESKTOP_CANARY"],
+            &["desktop", "find", "win-1", "--name", "x", "--limit", "51"],
+            &["desktop", "find", "win-1", "--name", "x", "--limit", "0"],
+            &["desktop", "find", "win-1", CANARY, "--name", "x"],
+            &["desktop", "focus-window", "bad SECRET_DESKTOP_CANARY"],
+            &["desktop", "press-key", "win-1", CANARY],
+            &["desktop", "press-key", "win-1", "comma"],
+            &["desktop", "press-key", "win-1"],
+            &["desktop", "hotkey", "win-1", "cmd"],
+            &["desktop", "hotkey", "win-1", "tab"],
+            &["desktop", "hotkey", "win-1", "cmd+cmd+tab"],
+            &["desktop", "hotkey", "win-1", "cmd+ctrl+alt+shift+tab"],
+            &["desktop", "hotkey", "win-1", "SECRET_DESKTOP_CANARY+tab"],
+            &["desktop", "hotkey", "win-1", "cmd+SECRET_DESKTOP_CANARY"],
+            &["desktop", "screenshot", "win-1", CANARY, "--png"],
+            &["desktop", "screenshot", "bad SECRET_DESKTOP_CANARY", "--png"],
+            &["desktop", "pointer", "win-1", "f-1", "drag", "1", "2"],
+            &["desktop", "pointer", "win-1", "f-1", "drag", "1", "2", "--to-x", "3"],
+            &["desktop", "pointer", "win-1", "f-1", "click", "1", "2", "--to-x", "3", "--to-y", "4"],
+            &["desktop", "pointer", "win-1", "f-1", "click", "16384", "2"],
+            &["desktop", "pointer", "win-1", "f-1", "click", "-1", "2"],
+            &["desktop", "pointer", "win-1", "f-1", CANARY, "1", "2"],
+            &["desktop", "pointer", "win-1", "f-1", "click", CANARY, "2"],
+            &["desktop", "pointer", "win-1", "f-1", "click", "1"],
+            &["desktop", "pointer", "win-1", "f-1", "click", "1", "2", CANARY],
         ] {
             let why = parsed(line).unwrap_err();
             assert!(!why.contains(CANARY), "{line:?} echoed canary: {why}");
+            // No list of actions: only the command given, when it is one, is named back.
+            for action in ["list-apps", "list-windows ", "screenshot W", "menubar", "rightClick", "pageUp"] {
+                assert!(!why.contains(action), "{line:?} lists {action}: {why}");
+            }
+        }
+        for line in [&["desktop"][..], &["desktop", CANARY]] {
+            let why = parsed(line).unwrap_err();
+            assert!(why.contains("cf4 desktop status says the actions this host runs now"), "{line:?}: {why}");
+            assert!(!why.contains("cf4 help"), "{line:?}: {why}");
         }
 
-        // Every subcommand is in USAGE, each alias beside the subcommand it stands for.
+        // `T-1929` §4.2: static help names no action, which a host may not run; it points to
+        // `status`, which says them, and `done`, with where the desktop may be driven from.
         let usage = USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
-        for cmd in desktop_cmd::DESKTOP_COMMANDS {
-            assert!(usage.contains(&format!("cf4 {cmd}")), "USAGE lacks `cf4 {cmd}`");
+        for cmd in ["desktop status", "desktop done"] {
+            assert!(usage.contains(&format!("cf4 {cmd} ")), "USAGE lacks `cf4 {cmd}`");
         }
-        for alias in ["inspect-window|inspect", "invoke-control|invoke"] {
-            assert!(usage.contains(&format!("cf4 desktop {alias}")), "USAGE lacks `{alias}`");
+        assert!(usage.contains("never accepts --machine, CF4_MACHINE, or --socket"), "{usage}");
+        let actions =
+            desktop_cmd::DESKTOP_COMMANDS.iter().filter(|cmd| !cmd.ends_with(" status") && !cmd.ends_with(" done"));
+        for cmd in actions.copied().chain(["desktop inspect", "desktop invoke"]) {
+            assert!(!usage.contains(&format!("cf4 {cmd}")), "USAGE names `cf4 {cmd}`");
+        }
+        for word in ["screenshot", "pointer", "hotkey", "press-key", "set-text", "--png", "--to-x", "--surface"] {
+            assert!(!usage.contains(word), "USAGE says {word}");
         }
     }
 }

@@ -12,6 +12,10 @@
 //!    zero-stray-events, oversized tree replies, unconfirmable teardown failures, and real
 //!    `SIGKILL` forced host death via independent Unix EOF watchdog).
 
+#[cfg(target_os = "macos")]
+#[path = "live_tests.rs"]
+mod live_tests;
+
 use std::future::Future as _;
 use std::path::Path;
 #[cfg(unix)]
@@ -132,6 +136,7 @@ impl Desktop for FakeDesktopAdapter {
                 semantic_supported: true,
                 image_supported: false,
                 input_supported: true,
+                availability: None,
                 accessibility_granted: Some(true),
                 screen_recording_granted: Some(false),
                 responsible_app: Some("ConsensFlow".to_owned()),
@@ -196,10 +201,18 @@ impl Desktop for FakeDesktopAdapter {
                     Some(self.handles.resolve(&scope, HandleKind::Window, window_handle)?)
                 }
                 DesktopOp::InvokeControl { element_handle }
+                | DesktopOp::FocusControl { element_handle }
                 | DesktopOp::SetText { element_handle, .. }
                 | DesktopOp::Scroll { element_handle, .. } => {
-                    self.handles.resolve(&scope, HandleKind::Element, element_handle)?;
-                    None
+                    Some(self.handles.resolve(&scope, HandleKind::Element, element_handle)?)
+                }
+                DesktopOp::Find { window_handle, .. }
+                | DesktopOp::FocusWindow { window_handle }
+                | DesktopOp::PressKey { window_handle, .. }
+                | DesktopOp::Hotkey { window_handle, .. }
+                | DesktopOp::Screenshot { window_handle }
+                | DesktopOp::Pointer { window_handle, .. } => {
+                    Some(self.handles.resolve(&scope, HandleKind::Window, window_handle)?)
                 }
             };
 
@@ -242,6 +255,12 @@ impl Desktop for FakeDesktopAdapter {
                 }
             }
             let _active = ActiveGuard(&self.active_calls);
+
+            if mutating {
+                if let Some(target) = bound_win.as_ref() {
+                    self.handles.invalidate_window_observations(&scope, &target.pid_birth_tag, &target.window_id);
+                }
+            }
 
             match mode {
                 FakeMode::Blocking { started, unreapable } => {
@@ -335,6 +354,9 @@ impl Desktop for FakeDesktopAdapter {
                         }],
                         windows: Vec::new(),
                         root: None,
+                        matches: None,
+                        frame: None,
+                        image: None,
                         truncated: false,
                         incomplete_reason: None,
                         message: "Listed apps.".into(),
@@ -366,6 +388,9 @@ impl Desktop for FakeDesktopAdapter {
                             minimized: false,
                         }],
                         root: None,
+                        matches: None,
+                        frame: None,
+                        image: None,
                         truncated: false,
                         incomplete_reason: None,
                         message: "Listed windows.".into(),
@@ -424,6 +449,9 @@ impl Desktop for FakeDesktopAdapter {
                                 children,
                             }),
                             truncated: false,
+                            matches: None,
+                            frame: None,
+                            image: None,
                             incomplete_reason: None,
                             message: "Inspected oversized window.".into(),
                             error_code: None,
@@ -494,6 +522,9 @@ impl Desktop for FakeDesktopAdapter {
                             ],
                         }),
                         truncated: false,
+                        matches: None,
+                        frame: None,
+                        image: None,
                         incomplete_reason: None,
                         message: "Inspected window.".into(),
                         error_code: None,
@@ -508,6 +539,9 @@ impl Desktop for FakeDesktopAdapter {
                         apps: Vec::new(),
                         windows: Vec::new(),
                         root: None,
+                        matches: None,
+                        frame: None,
+                        image: None,
                         truncated: false,
                         incomplete_reason: None,
                         message: "Invoked control.".into(),
@@ -528,6 +562,9 @@ impl Desktop for FakeDesktopAdapter {
                         apps: Vec::new(),
                         windows: Vec::new(),
                         root: None,
+                        matches: None,
+                        frame: None,
+                        image: None,
                         truncated: false,
                         incomplete_reason: None,
                         message: "Updated text.".into(),
@@ -546,12 +583,22 @@ impl Desktop for FakeDesktopAdapter {
                         apps: Vec::new(),
                         windows: Vec::new(),
                         root: None,
+                        matches: None,
+                        frame: None,
+                        image: None,
                         truncated: false,
                         incomplete_reason: None,
                         message: "Scrolled.".into(),
                         error_code: None,
                     })
                 }
+                DesktopOp::Find { .. }
+                | DesktopOp::FocusControl { .. }
+                | DesktopOp::FocusWindow { .. }
+                | DesktopOp::PressKey { .. }
+                | DesktopOp::Hotkey { .. }
+                | DesktopOp::Screenshot { .. }
+                | DesktopOp::Pointer { .. } => Err(DesktopEngineError::unsupported("unsupported in fake")),
             }
         })
     }
@@ -818,12 +865,20 @@ impl MockAgentDesktopBackend {
         let mock_os = std::env::consts::OS;
         let mock_arch = std::env::consts::ARCH;
         let bin_path = dir.join("mock-agent-desktop");
+        let revision = super::policy::REVIEWED_PATCH_REVISION;
+        let features = serde_json::json!(super::policy::ALL_REVIEWED_FEATURES);
         let script = format!(
             r#"#!/bin/sh
 # Reviewed mock speaking the exact `agent-desktop v1.4.1` CLI/JSON protocol for all 6 typed ops,
 # `version` self-test, qualified positional `@<snapshot_id>:eN` refs, stdin-only `set-value`/`type`,
 # password redaction, grandchild process-group spawning, held-input event streaming (without
 # reading stdin), and oversized tree replies.
+if [ "$CF4_DESKTOP_RELEASE_GUARD" = 1 ]; then
+  # The mock never emits physical input. Confirm an empty ledger at worker EOF.
+  while IFS= read -r _; do :; done < "/dev/fd/$CF4_DESKTOP_GUARD_REQ_FD"
+  printf '{{"cleared":true,"released":0}}\n' > "/dev/fd/$CF4_DESKTOP_GUARD_STATUS_FD"
+  exit 0
+fi
 printf '%s\n' "$*" >> '{argv_log}'
 env > '{env_log}'
 MODE=$(cat '{mode_file}' 2>/dev/null || printf 'normal')
@@ -847,7 +902,7 @@ CMD="$1"
 shift
 
 if [ "$CMD" = "version" ]; then
-  printf '{{"version":"2.7","ok":true,"command":"version","data":{{"os":"{mock_os}","target":"{mock_arch}","version":"1.4.1"}}}}\n'
+  printf '{{"version":"2.7","ok":true,"command":"version","data":{{"os":"{mock_os}","target":"{mock_arch}","version":"1.4.1","cf4PatchRevision":{revision},"cf4Features":{features}}}}}\n'
   exit 0
 fi
 
@@ -919,7 +974,7 @@ case "$CMD" in
     printf '{{"version":"2.7","ok":true,"command":"list-apps","data":{{"apps":[{{"name":"Notes","pid":101,"process_instance":"macos-proc-v1:1000:1","bundle_id":"com.example.Notes"}}]}}}}\n'
     ;;
   list-windows)
-    printf '{{"version":"2.7","ok":true,"command":"list-windows","data":[{{"id":"w-101","app_name":"Notes","title":"Scratchpad","pid":101,"process_instance":"macos-proc-v1:1000:1","is_focused":true,"minimized":null,"accessible":true,"visible":true}}]}}\n'
+    printf '{{"version":"2.7","ok":true,"command":"list-windows","data":[{{"id":"w-101","app_name":"Notes","title":"Scratchpad","pid":101,"process_instance":"macos-proc-v1:1000:1","is_focused":true,"bounds":{{"x":10,"y":12,"width":200,"height":120}},"scale_factor":2,"minimized":null,"accessible":true,"visible":true}}]}}\n'
     ;;
   snapshot)
     require_arg "--window-id" "$@"
@@ -982,7 +1037,11 @@ esac
         std::fs::write(&bin_path, script).unwrap();
         std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
         // Write genuine sibling `.manifest.json` with verified SHA-256 (`Blocker #8`).
-        write_reviewed_manifest(&bin_path);
+        let manifest = write_reviewed_manifest(&bin_path);
+        let mut data: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        data["cf4PatchRevision"] = revision.into();
+        data["features"] = features;
+        std::fs::write(manifest, serde_json::to_vec(&data).unwrap()).unwrap();
 
         let simulate_cleanup_failure = Arc::new(AtomicBool::new(false));
         let pre_gate_armed = Arc::new(AtomicBool::new(false));
@@ -1213,7 +1272,7 @@ impl ContractBackend for MockAgentDesktopBackend {
         assert!(!argv_got.contains(expected_secret), "SetText payload MUST NEVER appear in argv: {argv_got}");
         assert!(argv_got.contains("snapshot --window-id w-101"), "snapshot --window-id arg missing: {argv_got}");
         assert!(
-            argv_got.contains("set-value @helper-snap-1:e2 --stdin"),
+            argv_got.contains("set-value @helper-snap-2:e2 --stdin"),
             "qualified set-value --stdin arg missing: {argv_got}"
         );
         let env_got = std::fs::read_to_string(&self.env_log).unwrap();
@@ -1314,7 +1373,13 @@ async fn discover_handles(
     let tree = svc
         .execute_desktop_run(
             ctx_maker(),
-            DesktopOp::InspectWindow { window_handle: win_handle.clone(), max_depth: Some(6), max_nodes: Some(64) },
+            DesktopOp::InspectWindow {
+                window_handle: win_handle.clone(),
+                max_depth: Some(6),
+                max_nodes: Some(64),
+                root_handle: None,
+                surface: None,
+            },
         )
         .await
         .unwrap();
@@ -1380,7 +1445,7 @@ async fn run_shared_desktop_contract_suite(backend: &dyn ContractBackend) {
     backend.set_normal();
     svc.controller().supervise_arm(1, Some("host-a"), Some("boot-a"), Some(15_000)).unwrap();
 
-    let (win_h, btn_h, text_h, scroll_h) = discover_handles(&svc, || make_ctx(1, "alpha", 10, "w1", 1, 0)).await;
+    let (win_h, btn_h, old_text, _) = discover_handles(&svc, || make_ctx(1, "alpha", 10, "w1", 1, 0)).await;
 
     let inv = svc
         .execute_desktop_run(
@@ -1391,6 +1456,17 @@ async fn run_shared_desktop_contract_suite(backend: &dyn ContractBackend) {
         .unwrap();
     assert!(inv.ok && inv.disposition == DesktopActionDisposition::DeliveredVerified);
 
+    let after_invoke = backend.total_invocations();
+    let stale = svc
+        .execute_desktop_run(
+            make_ctx(1, "alpha", 10, "w1", 1, 0),
+            DesktopOp::SetText { element_handle: old_text, text: "stale".into(), mode: DesktopTextMode::Replace },
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale.error_code, Some(DesktopErrorCode::StaleTarget));
+    assert_eq!(backend.total_invocations(), after_invoke);
+    let (_, _, text_h, _) = discover_handles(&svc, || make_ctx(1, "alpha", 10, "w1", 1, 0)).await;
     let typed = svc
         .execute_desktop_run(
             make_ctx(1, "alpha", 10, "w1", 1, 0),
@@ -1407,6 +1483,7 @@ async fn run_shared_desktop_contract_suite(backend: &dyn ContractBackend) {
     assert!(!typed_json.contains(SECRET_SETTEXT_CANARY), "SetText secret must never echo into reply");
     backend.assert_stdin_set_text_and_no_argv_secret(SECRET_SETTEXT_CANARY);
 
+    let (_, _, _, scroll_h) = discover_handles(&svc, || make_ctx(1, "alpha", 10, "w1", 1, 0)).await;
     let scrolled = svc
         .execute_desktop_run(
             make_ctx(1, "alpha", 10, "w1", 1, 0),
@@ -1419,10 +1496,17 @@ async fn run_shared_desktop_contract_suite(backend: &dyn ContractBackend) {
     // Blocker #12: a SECOND `InspectWindow` on the SAME window within the SAME lease reusing `@e1`
     // MUST immediately invalidate the prior snapshot's `btn_h` (`StaleTarget`, `NotDelivered`,
     // zero worker spawn!) while the fresh snapshot's handle succeeds!
+    let (_, btn_h, _, _) = discover_handles(&svc, || make_ctx(1, "alpha", 10, "w1", 1, 0)).await;
     let snap2 = svc
         .execute_desktop_run(
             make_ctx(1, "alpha", 10, "w1", 1, 0),
-            DesktopOp::InspectWindow { window_handle: win_h.clone(), max_depth: Some(6), max_nodes: Some(64) },
+            DesktopOp::InspectWindow {
+                window_handle: win_h.clone(),
+                max_depth: Some(6),
+                max_nodes: Some(64),
+                root_handle: None,
+                surface: None,
+            },
         )
         .await
         .unwrap();
@@ -1462,7 +1546,13 @@ async fn run_shared_desktop_contract_suite(backend: &dyn ContractBackend) {
         DesktopOp::InvokeControl { element_handle: "@e1".into() },
         DesktopOp::InvokeControl { element_handle: "cfel_9999_deadbeef".into() },
         DesktopOp::InvokeControl { element_handle: win_h.clone() },
-        DesktopOp::InspectWindow { window_handle: btn_h_snap2.clone(), max_depth: None, max_nodes: None },
+        DesktopOp::InspectWindow {
+            window_handle: btn_h_snap2.clone(),
+            max_depth: None,
+            max_nodes: None,
+            root_handle: None,
+            surface: None,
+        },
     ] {
         let bad = svc.execute_desktop_run(make_ctx(1, "alpha", 10, "w1", 1, 0), bad_op).await.unwrap();
         assert!(!bad.ok);
@@ -1476,7 +1566,13 @@ async fn run_shared_desktop_contract_suite(backend: &dyn ContractBackend) {
     let big = svc
         .execute_desktop_run(
             make_ctx(1, "alpha", 10, "w1", 1, 0),
-            DesktopOp::InspectWindow { window_handle: win_h.clone(), max_depth: Some(8), max_nodes: Some(500) },
+            DesktopOp::InspectWindow {
+                window_handle: win_h.clone(),
+                max_depth: Some(8),
+                max_nodes: Some(500),
+                root_handle: None,
+                surface: None,
+            },
         )
         .await
         .unwrap();
@@ -2162,6 +2258,7 @@ printf '%s %s\n' "$$" "$GRAND_PID" > '{}'
         ad_home,
         session_lock_path: None,
         spawn_gate: None,
+        use_release_guard: false,
     })
     .unwrap();
 
@@ -2311,6 +2408,7 @@ printf '%s %s\n' "$$" "$GRAND_PID" > '{}'
         ad_home: ad_home.clone(),
         session_lock_path: None,
         spawn_gate: None,
+        use_release_guard: false,
     })
     .unwrap();
 
@@ -2357,6 +2455,7 @@ printf '%s %s\n' "$$" "$GRAND_PID" > '{}'
     super::process::record_owned_process(
         &state_root,
         &OwnedDesktopProcessRecord {
+            release_pending: false,
             record_id: "dw-unrelated".into(),
             pid: unrelated_pid,
             pgid: unrelated_pid,
@@ -2585,7 +2684,13 @@ async fn idle_expiry_on_demand_recovery_rejects_stale_handles_and_requires_fresh
     let stale_win_reply = svc
         .execute_desktop_run(
             make_ctx(1, "alpha", 10, "w1", 1, 0),
-            DesktopOp::InspectWindow { window_handle: stale_win, max_depth: None, max_nodes: None },
+            DesktopOp::InspectWindow {
+                window_handle: stale_win,
+                max_depth: None,
+                max_nodes: None,
+                root_handle: None,
+                surface: None,
+            },
         )
         .await
         .unwrap();

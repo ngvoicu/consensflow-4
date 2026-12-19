@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use super::sanitize::verify_path_under_root;
 use super::{BrowserShutdownState, CleanExitStatus};
+use crate::desktop::session_lock::SignInInterlock;
 
 /// Filename of the non-secret host-restart recovery manifest under `<browser_root>/`.
 pub const OWNED_PROCESSES_FILE: &str = "owned-processes.json";
@@ -214,11 +215,27 @@ pub struct TrackedChild {
 /// group (`process_group(0)`), captures exact OS start identity (`cf_process::identity::of` +
 /// `cf_process::tree::known`), and atomically records non-secret recovery metadata in
 /// `<browser_root>/owned-processes.json`.
+pub fn spawn_tracked(spec: TrackedSpawn) -> std::io::Result<TrackedChild> {
+    spawn_recorded(spec, format!("bp-{}", uuid::Uuid::new_v4().simple())).map_err(|error| match error {
+        SpawnError::NotStarted(err) | SpawnError::AfterStart(err) => err,
+    })
+}
+
+/// Only a failure returned by the OS spawn call proves no browser started.
+/// Once we own a child, even a failed record write must retain the fence.
+#[derive(Debug)]
+pub(super) enum SpawnError {
+    NotStarted(std::io::Error),
+    AfterStart(std::io::Error),
+}
+
+/// Manual sign-in reserves the record ID before spawn. A host crash in the
+/// spawn-to-manifest gap then leaves an unmatched marker, never a false close.
 #[allow(
     clippy::disallowed_methods,
     reason = "single browser subprocess spawner requiring process_group(0), null stdio, and PID identity tracking under cf_process::while_starting"
 )]
-pub fn spawn_tracked(spec: TrackedSpawn) -> std::io::Result<TrackedChild> {
+pub(super) fn spawn_recorded(spec: TrackedSpawn, record_id: String) -> Result<TrackedChild, SpawnError> {
     let mut cmd = std::process::Command::new(&spec.program);
     cmd.args(&spec.args);
     if let Some(dir) = &spec.cwd {
@@ -264,12 +281,19 @@ pub fn spawn_tracked(spec: TrackedSpawn) -> std::io::Result<TrackedChild> {
         cmd.creation_flags(flags);
     }
 
-    let mut child = cf_process::while_starting(|| cmd.spawn())?;
+    let child = cf_process::while_starting(|| cmd.spawn()).map_err(SpawnError::NotStarted)?;
+    record_child(child, spec, record_id).map_err(SpawnError::AfterStart)
+}
+
+fn record_child(mut child: Child, spec: TrackedSpawn, record_id: String) -> std::io::Result<TrackedChild> {
+    #[cfg(all(test, unix))]
+    if spec.kind == OwnedProcessKind::ManualBrowser {
+        super::tests::manual_spawn_barrier();
+    }
     let pid = child.id();
     let identity = cf_process::identity::of(pid);
     let tree_root = cf_process::tree::known_contained(pid);
     let boot_id = cf_process::identity::boot();
-    let record_id = format!("bp-{}", uuid::Uuid::new_v4().simple());
 
     // Fail closed on Windows whenever owned Job Object containment or process creation identity
     // cannot be established, terminating the still-suspended child before any helper can spawn.
@@ -475,6 +499,8 @@ pub(crate) fn stop_tracked_child_until(
     } else {
         tree_end_confirmed.unwrap_or(already_exited && identity_gone)
     };
+
+    let tree_confirmed = tree_confirmed && manual_group_closed(&tracked.record);
 
     // 5. Remove ephemeral temp root ONLY when process AND descendant tree exit are confirmed!
     //    Never delete `owned_temp_root` while process/tree teardown is still unconfirmed.
@@ -819,11 +845,34 @@ fn check_tracked_child_clean_exit_with_cap(
     #[cfg(not(any(unix, windows)))]
     let tree_gone = identity_gone;
 
-    if identity_gone && tree_gone {
+    if identity_gone && tree_gone && manual_group_closed(&tracked.record) {
         unrecord_owned_process(&tracked.browser_root, &tracked.record.record_id);
         CleanExitStatus::CleanZero
     } else {
         CleanExitStatus::StillRunning
+    }
+}
+
+/// A manual Unix browser leads its own group. A dead, reused or
+/// uninspectable PID alone cannot prove that the window and helpers exited.
+/// Windows normal shutdown already requires an empty, owned Job Object.
+fn manual_group_closed(record: &OwnedProcessRecord) -> bool {
+    if record.kind != OwnedProcessKind::ManualBrowser {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if record.group != record.pid || record.pid <= 1 {
+            return false;
+        }
+        let Some(group) = i32::try_from(record.group).ok().and_then(rustix::process::Pid::from_raw) else {
+            return false;
+        };
+        matches!(rustix::process::test_kill_process_group(group), Err(rustix::io::Errno::SRCH))
+    }
+    #[cfg(windows)]
+    {
+        true
     }
 }
 
@@ -888,14 +937,24 @@ pub fn is_same_live_process(pid: u32, expected_unique: Option<u64>, expected_ver
 /// processes, cleans safe ephemeral temp dirs, and rewrites the manifest. Returns the count of
 /// confirmed stale processes reaped.
 pub fn reconcile_orphans(data_dir: &Path) -> usize {
-    reconcile_orphans_with_linux_inspector(data_dir, cf_process::identity::inspect_linux_recorded_leader)
+    reconcile_with_sign_in(data_dir, None)
 }
 
+pub(super) fn reconcile_with_sign_in(data_dir: &Path, interlock: Option<&mut SignInInterlock>) -> usize {
+    reconcile_orphans_with_inspectors(
+        data_dir,
+        cf_process::identity::inspect_linux_recorded_leader,
+        inspect_legacy_leader,
+        interlock,
+    )
+}
+
+#[cfg(test)]
 pub(super) fn reconcile_orphans_with_linux_inspector<F>(data_dir: &Path, inspect_linux_leader: F) -> usize
 where
     F: FnMut(u32, u32, u64, u32, bool) -> cf_process::identity::LinuxRecordedLeaderState,
 {
-    reconcile_orphans_with_inspectors(data_dir, inspect_linux_leader, inspect_legacy_leader)
+    reconcile_orphans_with_inspectors(data_dir, inspect_linux_leader, inspect_legacy_leader, None)
 }
 
 /// What a legacy record's leader is now, for a record with `started_at` alone and no
@@ -996,6 +1055,7 @@ fn reconcile_orphans_with_inspectors<F, G>(
     data_dir: &Path,
     mut inspect_linux_leader: F,
     mut inspect_legacy_leader: G,
+    mut interlock: Option<&mut SignInInterlock>,
 ) -> usize
 where
     F: FnMut(u32, u32, u64, u32, bool) -> cf_process::identity::LinuxRecordedLeaderState,
@@ -1035,6 +1095,32 @@ where
             }
             _ => false,
         };
+
+        // Never learn a signalling target from shared state. Only the
+        // owner's private record may identify the tree. A missing, different
+        // or ambiguous launch cannot acknowledge the shared reservation.
+        let manual = rec.kind == OwnedProcessKind::ManualBrowser && rec.record_id.starts_with("manual-");
+        if manual {
+            let matching = interlock.as_ref().and_then(|lock| lock.pending()).is_some_and(|marker| {
+                confirmed_same_boot
+                    && rec.record_id == marker.record_id
+                    && rec.boot_id.as_ref() == Some(&marker.os_boot)
+                    && rec.start_unique.is_some()
+                    && rec.start_version.is_some()
+                    && rec.started_at.as_ref().is_some_and(|start| !start.is_empty())
+                    && rec.pid > 1
+                    && rec.pid != me
+                    && rec.owned_temp_root.is_none()
+                    && (!cfg!(unix) || rec.group == rec.pid)
+            });
+            // The recovery path must positively identify a live owner
+            // and end its tree. A missing leader, even with no visible
+            // group members, is not a recorded whole-tree shutdown.
+            if !matching {
+                remaining.push(rec);
+                continue;
+            }
+        }
 
         if rec.pid <= 1 || rec.pid == me {
             if let Some(temp) = rec.owned_temp_root.as_deref() {
@@ -1081,6 +1167,10 @@ where
                     reaped += 1;
                     tree_confirmed = tree_res.unwrap_or(!cfg!(windows));
                 }
+            } else if manual {
+                // A race with owner exit cannot substitute for teardown proof.
+                remaining.push(rec);
+                continue;
             } else {
                 use cf_process::identity::LinuxRecordedLeaderState;
                 match inspect_linux_leader(rec.pid, rec.group, unique, version, confirmed_same_boot) {
@@ -1213,6 +1303,17 @@ where
 
         if still_alive || !tree_confirmed {
             remaining.push(rec);
+        } else if manual {
+            // A successful Unix group probe complements the existing tree
+            // teardown. A lost Windows job cannot be attested by PID absence.
+            let cleared = cfg!(unix)
+                && manual_group_closed(&rec)
+                && interlock.as_mut().is_some_and(|lock| {
+                    lock.pending().cloned().is_some_and(|marker| lock.clear_verified(&marker).is_ok())
+                });
+            if !cleared {
+                remaining.push(rec);
+            }
         } else if let Some(temp) = rec.owned_temp_root.as_deref() {
             if let Err(err) = remove_owned_temp_dir(&browser_root, temp) {
                 tracing::warn!(error = %err, "failed to remove ephemeral temp dir during orphan reconciliation");
@@ -1932,6 +2033,7 @@ mod tests {
                     );
                     None
                 },
+                None,
             );
             assert_eq!((reaped, inspected), (0, 1));
             assert!(matches!(leader.child.try_wait(), Ok(None)), "the leader must not be signalled");

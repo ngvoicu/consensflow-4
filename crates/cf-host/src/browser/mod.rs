@@ -42,6 +42,7 @@ pub use playwright::{PlaywrightEngineConfig, PlaywrightLibraryEngine, PINNED_PLA
 
 use crate::board::BoardRuntime;
 use crate::capabilities::{auth_browser_supported, is_headless};
+use crate::desktop::session_lock::{DesktopSessionLock, SignInInterlock};
 use crate::server::HostIdentity;
 
 use auth::{
@@ -155,6 +156,9 @@ pub enum BrowserEngineError {
     SessionClosed(String),
     #[error("browser engine error: {0}")]
     Internal(String),
+    /// A manual spawn was attempted but no handle could confirm cleanup.
+    #[error("manual browser launch requires recovery")]
+    ManualLaunchUnconfirmed,
 }
 
 /// Typed failure returned by [`BrowserEngine::provision_in_env`] /
@@ -395,7 +399,9 @@ pub trait BrowserEngine: Send + Sync {
 
     /// Launches one owned browser session evaluated strictly against `env` and an optional display
     /// override (e.g. headless Linux `Xvnc` `DISPLAY`). Defaults to [`BrowserEngine::start`] so
-    /// minimal/mock engines need only implement `start`.
+    /// minimal/mock engines need only implement `start`. For ManualOnly,
+    /// Unavailable and Refused attest no spawn. Once a child has started
+    /// or its launch is uncertain, preserve the fence (ManualLaunchUnconfirmed).
     fn start_in_env(
         &self,
         launch: BrowserLaunchRequest,
@@ -469,7 +475,15 @@ struct BrowserCore {
     login_notifier: Mutex<Option<LoginNotifyCallback>>,
     /// Host-level mutex serializing owner auth/viewer lifecycle transitions (`AuthOpen`,
     /// `AuthResume`, `AuthStop`, `AuthClear`, `ViewerStart`, disconnect/watchdog teardown).
-    auth_op_lock: Mutex<()>,
+    /// The guard stays here across transitions until all manual handles close.
+    auth_op_lock: Mutex<Option<SignInInterlock>>,
+    #[cfg(test)]
+    test_session: tempfile::TempDir,
+    // Desktop workers register under auth_op_lock. Notify them before any sign-in
+    // launch, even one that fails or closes before the next public status update.
+    desktop_interrupt: broadcast::Sender<()>,
+    desktop_workers: Mutex<usize>,
+    desktop_drained: Condvar,
     /// Serializes fresh [`BrowserAuthSessionView`] snapshot computation and `auth_events`
     /// broadcast publication so concurrent auth transitions and login-request mutations never emit
     /// an older snapshot after a newer one.
@@ -491,7 +505,61 @@ struct BrowserCore {
     last_viewer_owner: Mutex<Option<ViewerOwner>>,
 }
 
+/// Release the session interlock only after the authoritative cleanup result
+/// is installed, while local desktop admission is still excluded.
+struct AuthTransition<'a> {
+    auth: &'a AuthRegistry,
+    sign_in: std::sync::MutexGuard<'a, Option<SignInInterlock>>,
+}
+
+impl AuthTransition<'_> {
+    /// The caller has drained and confirmed all previous handles. Bind the
+    /// next ManualOnly process record to a fresh durable reservation.
+    fn reserve_manual(&mut self) -> Result<String, BrowserEngineError> {
+        let lock = self.sign_in.as_mut().ok_or(BrowserEngineError::ManualLaunchUnconfirmed)?;
+        if let Some(previous) = lock.pending().cloned() {
+            lock.clear_verified(&previous).map_err(|_| BrowserEngineError::ManualLaunchUnconfirmed)?;
+        }
+        lock.reserve().map_err(|_| BrowserEngineError::ManualLaunchUnconfirmed)
+    }
+}
+
+impl Drop for AuthTransition<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.sign_in.take(); // The durable marker stays pending.
+        } else if self.sign_in.is_some() && self.auth.can_release_sign_in() {
+            if let Some(mut lock) = self.sign_in.take() {
+                if let Some(launch) = lock.pending().cloned() {
+                    // A failed removal leaves the marker in place for every home.
+                    let _ = lock.clear_verified(&launch);
+                }
+            }
+        }
+    }
+}
+
 impl BrowserCore {
+    fn auth_transition(&self) -> AuthTransition<'_> {
+        AuthTransition {
+            auth: &self.auth,
+            sign_in: self.auth_op_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        }
+    }
+
+    fn session_lock(&self) -> DesktopSessionLock {
+        let env = self.effective_env();
+        #[cfg(test)]
+        if env.text(crate::desktop::session_lock::DESKTOP_LOCK_PATH_ENV).is_none() {
+            return DesktopSessionLock::at(self.test_session.path().join("desktop.lock"));
+        }
+        DesktopSessionLock::from_env(&env)
+    }
+
+    fn try_sign_in_interlock(&self) -> Option<SignInInterlock> {
+        self.session_lock().try_sign_in_interlock().filter(|lock| lock.pending().is_none())
+    }
+
     fn now_ms(&self) -> u64 {
         let clock = Arc::clone(&self.clock.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         clock.now_ms()
@@ -619,7 +687,7 @@ impl BrowserCore {
         {
             return false;
         }
-        let _auth_guard = self.auth_op_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _auth_guard = self.auth_transition();
         if self.viewer_manager.has_active_viewer()
             || !abandoned_origins.iter().any(|origin| self.auth.should_close_manual_for_login_origin(origin))
         {
@@ -777,7 +845,7 @@ impl BrowserCore {
             return 0;
         }
         {
-            let _auth_guard = self.auth_op_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _auth_guard = self.auth_transition();
             if self.viewer_manager.has_active_viewer() {
                 return 0;
             }
@@ -820,7 +888,7 @@ impl BrowserCore {
     /// when its owning client disconnects cleanly or unexpectedly.
     fn teardown_host_on_viewer_disconnect(&self) {
         {
-            let _auth_guard = self.auth_op_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _auth_guard = self.auth_transition();
             let now_ms = self.now_ms();
             self.start_gate.bump_host_auth();
             let (_, sessions) = self.auth.fence_and_detach_for_cleanup(Some(BrowserAuthState::Stopped), now_ms);
@@ -940,6 +1008,24 @@ pub struct BrowserService {
     reaper: BackgroundReaper,
 }
 
+/// Owned by the adapter task through cleanup, independent of caller cancellation.
+pub(crate) struct DesktopWorker {
+    core: Arc<BrowserCore>,
+    interlock: Option<SignInInterlock>,
+}
+
+impl Drop for DesktopWorker {
+    fn drop(&mut self) {
+        // Release before waking the waiting same-host sign-in handler.
+        self.interlock.take();
+        let mut count = self.core.desktop_workers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *count -= 1;
+        if *count == 0 {
+            self.core.desktop_drained.notify_all();
+        }
+    }
+}
+
 impl Default for BrowserService {
     fn default() -> Self {
         Self::new()
@@ -977,7 +1063,12 @@ impl BrowserService {
                 auth: AuthRegistry::default(),
                 auth_events,
                 login_notifier: Mutex::new(None),
-                auth_op_lock: Mutex::new(()),
+                auth_op_lock: Mutex::new(None),
+                #[cfg(test)]
+                test_session: tempfile::tempdir().unwrap(),
+                desktop_interrupt: broadcast::channel(1).0,
+                desktop_workers: Mutex::new(0),
+                desktop_drained: Condvar::new(),
                 auth_publish_lock: Mutex::new(()),
                 disposable_sessions: Mutex::new(HashMap::new()),
                 pending_disposable_cleanup: Mutex::new(Vec::new()),
@@ -1016,6 +1107,43 @@ impl BrowserService {
     pub fn with_host_label(self, label: impl Into<String>) -> Self {
         *self.core.host_label.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(label.into());
         self
+    }
+
+    pub(crate) fn desktop_allowed(&self) -> bool {
+        let Ok(_transition) = self.core.auth_op_lock.try_lock() else { return false };
+        self.core.auth.permits_desktop() && self.core.session_lock().sign_in_clear()
+    }
+
+    pub(crate) fn try_desktop_worker(&self) -> Option<(DesktopWorker, broadcast::Receiver<()>)> {
+        let _transition = self.core.auth_op_lock.try_lock().ok()?;
+        if !self.core.auth.permits_desktop() {
+            return None;
+        }
+        let interlock = self.core.try_sign_in_interlock()?;
+        *self.core.desktop_workers.try_lock().ok()? += 1;
+        let worker = DesktopWorker { core: Arc::clone(&self.core), interlock: Some(interlock) };
+        Some((worker, self.core.desktop_interrupt.subscribe()))
+    }
+
+    // Only the blocking browser handler waits. Holding auth_op_lock prevents
+    // new admissions. A worker retiring during sign-in never needs that lock.
+    fn interrupt_desktop_before_login(&self, transition: &mut AuthTransition<'_>) -> bool {
+        let _ = self.core.desktop_interrupt.send(());
+        let Ok(count) = self.core.desktop_workers.lock() else { return false };
+        if !self
+            .core
+            .desktop_drained
+            .wait_timeout_while(count, START_DRAIN_WAIT, |n| *n != 0)
+            .is_ok_and(|(count, _)| *count == 0)
+        {
+            return false;
+        }
+        // A worker in a different CF4 home cannot be interrupted through
+        // this BrowserCore. Refuse before launch until its OS guard clears.
+        if transition.sign_in.is_none() {
+            *transition.sign_in = self.core.try_sign_in_interlock();
+        }
+        transition.sign_in.is_some()
     }
 
     /// Subscribes to Person-only host-wide [`BrowserAuthSessionView`] updates (`HostEvent::BrowserAuthChanged`).
@@ -1441,9 +1569,12 @@ impl BrowserService {
             stopped += 1;
         }
 
-        for session in self.core.auth.detach_all() {
-            let _ = session.close(MANUAL_CLOSE_DEADLINE_MS);
-            stopped += 1;
+        {
+            let _transition = self.core.auth_transition();
+            let sessions = self.core.auth.detach_all();
+            stopped += sessions.len();
+            let (unclosed, _) = close_all_and_partition(sessions, MANUAL_CLOSE_DEADLINE_MS);
+            self.core.auth.retain_pending_cleanup(unclosed, self.core.now_ms());
         }
 
         stopped += self.core.diagnostics.stop_all(DIAG_CLOSE_DEADLINE_MS, &self.core.start_gate);
@@ -1463,7 +1594,9 @@ impl BrowserService {
     /// Reaps confirmed stale owned browser/viewer processes recorded in `data_dir` from an earlier
     /// crashed host run using PID + start-identity verification (never kills unrelated processes).
     pub fn reconcile_orphans(&self, data_dir: &Path) -> usize {
-        process::reconcile_orphans(data_dir)
+        let _transition = self.core.auth_transition();
+        let mut interlock = self.core.session_lock().try_sign_in_interlock();
+        process::reconcile_with_sign_in(data_dir, interlock.as_mut())
     }
 
     /// Registers an owner-scoped viewer session so frames stream strictly to `owner.event_tx` and
@@ -1647,6 +1780,7 @@ impl BrowserService {
     #[allow(clippy::too_many_arguments)]
     fn launch_manual_browser_locked(
         &self,
+        transition: &mut AuthTransition<'_>,
         browser_root: &Path,
         env: &Env,
         host_os: &str,
@@ -1655,6 +1789,15 @@ impl BrowserService {
         owner_conn_id: Option<u64>,
         expected_login: Option<&auth::ExpectedLoginRequest>,
     ) -> Result<(), (String, String, bool)> {
+        // Every launch, including an agent's automatic request, must exclude desktop workers
+        // before changing the current browser session or reserving a new process.
+        if !self.interrupt_desktop_before_login(transition) {
+            return Err((
+                "browser-cleanup-pending".to_owned(),
+                "Desktop work is still stopping. Retry sign-in after cleanup.".to_owned(),
+                false,
+            ));
+        }
         let headless = is_headless(host_os, env);
         // Step 1: Atomically fence & drain all active controlled/manual/pending sessions,
         // host diagnostics, and in-flight `HostAuth` starts FIRST, then re-sweep.
@@ -1737,17 +1880,24 @@ impl BrowserService {
         // Step 4: Reserve StartGate (`HostAuth`, host-scoped) and launch standalone ManualOnly
         // browser (no driver, no debug pipe/port, no capture).
         let manual_reservation = self.core.start_gate.reserve(StartScope::HostAuth, None, None, None);
-        let launch = BrowserLaunchRequest {
-            mode: BrowserLaunchMode::ManualOnly,
-            session_key: format!("manual-host-{generation}"),
-            profile_dir: Some(profile_dir),
-            url: validated_url,
-        };
-        let sess = match self.core.engine.start_in_env(launch, env, display_for_manual.as_deref()) {
+        let started = transition.reserve_manual().and_then(|session_key| {
+            let launch = BrowserLaunchRequest {
+                mode: BrowserLaunchMode::ManualOnly,
+                session_key,
+                profile_dir: Some(profile_dir),
+                url: validated_url,
+            };
+            self.core.engine.start_in_env(launch, env, display_for_manual.as_deref())
+        });
+        let sess = match started {
             Ok(sess) => sess,
             Err(err) => {
                 drop(manual_reservation);
-                if !was_already_interrupted {
+                // Only a confirmed no-spawn may roll back. After an ambiguous spawn leave
+                // both recovery markers intact.
+                if !matches!(err, BrowserEngineError::Unavailable(_) | BrowserEngineError::Refused(_)) {
+                    transition.sign_in.take();
+                } else if !was_already_interrupted {
                     self.core.auth.clear_handover_interrupted(browser_root);
                 }
                 // ALWAYS tear down any prior active viewer & Xvnc display on failed reopen so
@@ -1904,7 +2054,7 @@ impl BrowserService {
                 let (err_resp, changed) = {
                     // Serialize all host owner lifecycle transitions so Clear/Resume/Stop never
                     // overtake an in-flight ManualOnly launch.
-                    let _auth_guard = self.core.auth_op_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut transition = self.core.auth_transition();
 
                     let owner_conn_id = viewer_owner.as_ref().map(|o| o.conn_id);
                     if let Err(message) = self.core.auth.check_auth_open_owner(owner_conn_id) {
@@ -1963,6 +2113,7 @@ impl BrowserService {
                                 (None, true)
                             } else {
                                 match self.launch_manual_browser_locked(
+                                    &mut transition,
                                     &browser_root,
                                     env,
                                     &identity.os,
@@ -1993,6 +2144,7 @@ impl BrowserService {
                         }
                     } else {
                         match self.launch_manual_browser_locked(
+                            &mut transition,
                             &browser_root,
                             env,
                             &identity.os,
@@ -2035,7 +2187,7 @@ impl BrowserService {
                 let _ = self.core.reap_expired_login_requests();
 
                 let (err_resp, changed, resolved) = {
-                    let _auth_guard = self.core.auth_op_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _auth_guard = self.core.auth_transition();
 
                     let caller_conn_id = viewer_owner.as_ref().map(|o| o.conn_id);
                     if let Err(message) = self.core.auth.check_active_awaiting_login_owner(caller_conn_id) {
@@ -2240,7 +2392,7 @@ impl BrowserService {
                 let _ = self.core.reap_expired_login_requests();
 
                 let (err_resp, changed) = {
-                    let _auth_guard = self.core.auth_op_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _auth_guard = self.core.auth_transition();
 
                     let caller_conn_id = viewer_owner.as_ref().map(|o| o.conn_id);
                     if let Err(message) = self.core.auth.check_active_awaiting_login_owner(caller_conn_id) {
@@ -2279,7 +2431,7 @@ impl BrowserService {
                 let _ = self.core.reap_expired_login_requests();
 
                 let (err_resp, changed, cleared) = {
-                    let _auth_guard = self.core.auth_op_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _auth_guard = self.core.auth_transition();
 
                     let caller_conn_id = viewer_owner.as_ref().map(|o| o.conn_id);
                     if let Err(message) = self.core.auth.check_active_awaiting_login_owner(caller_conn_id) {
@@ -2365,7 +2517,7 @@ impl BrowserService {
                 let _ = self.core.reap_expired_login_requests();
                 let caller_conn_id = viewer_owner.as_ref().map(|o| o.conn_id);
                 let (err_resp, dismissed) = {
-                    let _auth_guard = self.core.auth_op_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _auth_guard = self.core.auth_transition();
                     if let Some(origin) = self.core.auth.pending_login_origin(trimmed) {
                         let closes_manual = self.core.auth.should_close_manual_for_login_origin(&origin);
                         if closes_manual {
@@ -2424,7 +2576,7 @@ impl BrowserService {
                 };
 
                 let (resp, started) = {
-                    let _auth_guard = self.core.auth_op_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _auth_guard = self.core.auth_transition();
 
                     // 1. NEVER allow pre-attaching/spawning Xvnc on Idle/Authenticated/Stopped/Expired,
                     //    and reject foreign connections with `viewer-busy` BEFORE checking OS/Xvnc!
@@ -2750,7 +2902,7 @@ impl BrowserService {
                     );
                     AutoOpenOutcome::Failed(clean_msg)
                 } else {
-                    let _auth_guard = self.core.auth_op_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut transition = self.core.auth_transition();
                     // Atomically claim `AwaitingLogin` ONLY while `controlled == Vacant` AND
                     // `req_id` itself is still pending BEFORE probing readiness or draining, so no
                     // concurrent agent can reserve `ControlledPersistent` during the probe and a
@@ -2794,6 +2946,7 @@ impl BrowserService {
                                 // so same-origin replacement (new ID) or recomputed surviving URL
                                 // never launches a dead tenant path (`T-1965`).
                                 match self.launch_manual_browser_locked(
+                                    &mut transition,
                                     browser_root,
                                     env,
                                     &host_os,
@@ -2813,7 +2966,14 @@ impl BrowserService {
                                     Err((code, _msg, _)) if code == "login-request-cancelled" => {
                                         AutoOpenOutcome::AlreadyOpenSameOrigin
                                     }
-                                    Err((_code, msg, _)) => {
+                                    Err((_code, msg, changed)) => {
+                                        if !changed {
+                                            self.core.auth.rollback_auto_open_claim(
+                                                claim_generation,
+                                                prior_state,
+                                                self.core.now_ms(),
+                                            );
+                                        }
                                         let clean_msg = sanitize_error_message(&msg);
                                         let _ = self.core.auth.set_login_request_open_error_by_id(
                                             &req_id,
@@ -3409,7 +3569,9 @@ fn safe_authenticated_engine_error(err: &BrowserEngineError) -> &'static str {
         BrowserEngineError::Timeout(_) => "authenticated browser session timed out",
         BrowserEngineError::Cancelled(_) => "authenticated browser session was stopped",
         BrowserEngineError::SessionClosed(_) => "authenticated browser session exited unexpectedly",
-        BrowserEngineError::Internal(_) => "authenticated browser action failed",
+        BrowserEngineError::Internal(_) | BrowserEngineError::ManualLaunchUnconfirmed => {
+            "authenticated browser action failed"
+        }
     }
 }
 

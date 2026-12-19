@@ -1830,6 +1830,8 @@ impl BoardRuntime {
         browser.set_login_notifier(Arc::new(move |requests, resolution| {
             login_notifier.notify(requests, resolution);
         }));
+        // Direct BoardRuntime callers also share the host's manual sign-in fence.
+        desktop.set_browser(&browser);
 
         // Wire per-host Computer Use enable/disable persistence (`app_settings['desktop_control_enabled']`)
         // using a weak board handle so `DesktopService` never keeps `Board` alive past shutdown,

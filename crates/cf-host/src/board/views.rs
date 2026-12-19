@@ -937,7 +937,7 @@ fn scope_reply_non_diagnostic(reply: BoardReply) -> BoardReply {
         BoardReply::BrowserAction { result } => BoardReply::BrowserAction { result },
         BoardReply::BrowserDiagnostic { result } => BoardReply::BrowserDiagnostic { result },
         BoardReply::DesktopRun { result } => BoardReply::DesktopRun { result },
-        BoardReply::DesktopStatus { snapshot } => BoardReply::DesktopStatus { snapshot },
+        BoardReply::DesktopStatus { snapshot, availability } => BoardReply::DesktopStatus { snapshot, availability },
         BoardReply::DesktopDone { snapshot } => BoardReply::DesktopDone { snapshot },
         BoardReply::NativeSpecs { specs } => BoardReply::NativeSpecs { specs },
         BoardReply::NativeSpec { spec } => BoardReply::NativeSpec { spec },

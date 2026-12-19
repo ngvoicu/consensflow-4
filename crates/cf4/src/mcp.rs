@@ -64,6 +64,31 @@ impl<'a> SessionKeys<'a> {
     }
 }
 
+/// What a tool call answers with: its words, and an image beside them when its reply carries one
+/// (a desktop screenshot's PNG, `T-1929` §3.4), sent as MCP's own image content, never as text.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ToolOutput {
+    pub text: String,
+    pub image: Option<cf_proto::DesktopImage>,
+}
+
+impl From<String> for ToolOutput {
+    fn from(text: String) -> Self {
+        Self { text, image: None }
+    }
+}
+
+impl ToolOutput {
+    /// Its MCP content blocks: the words, then the image, if any.
+    fn content(self) -> Value {
+        let mut content = vec![json!({ "type": "text", "text": self.text })];
+        if let Some(image) = self.image {
+            content.push(json!({ "type": "image", "data": image.data_base64, "mimeType": image.mime_type.as_str() }));
+        }
+        Value::Array(content)
+    }
+}
+
 /// Serves until stdin ends. `role` says whose tools are offered. `board` makes one call and
 /// gives back its reply as text, or why it was refused.
 pub fn serve(
@@ -84,7 +109,7 @@ pub fn serve_as(
     board: &mut dyn FnMut(BoardCall, Option<String>) -> Result<String, String>,
 ) -> u8 {
     serve_typed(input, out, served, &mut |call, session| {
-        board(call, session).map_err(|why| CatalogError::new(CatalogError::BOARD_REFUSED, why))
+        board(call, session).map(ToolOutput::from).map_err(|why| CatalogError::new(CatalogError::BOARD_REFUSED, why))
     })
 }
 
@@ -94,12 +119,12 @@ pub fn serve_typed(
     input: &mut dyn BufRead,
     out: &mut dyn Write,
     served: &Served<'_>,
-    board: &mut dyn FnMut(BoardCall, Option<String>) -> Result<String, CatalogError>,
+    board: &mut dyn FnMut(BoardCall, Option<String>) -> Result<ToolOutput, CatalogError>,
 ) -> u8 {
     /// The plain server's board: every call goes, and the handshake is answered alone.
-    struct Plain<'b>(&'b mut dyn FnMut(BoardCall, Option<String>) -> Result<String, CatalogError>);
+    struct Plain<'b>(&'b mut dyn FnMut(BoardCall, Option<String>) -> Result<ToolOutput, CatalogError>);
     impl Board for Plain<'_> {
-        fn call(&mut self, call: BoardCall, session: Option<String>) -> Result<String, CatalogError> {
+        fn call(&mut self, call: BoardCall, session: Option<String>) -> Result<ToolOutput, CatalogError> {
             (self.0)(call, session)
         }
     }
@@ -129,8 +154,9 @@ pub enum Handshake {
 /// What a server does with the board: the tool calls it makes, and, for a team member's own
 /// server, what it does as the client's handshake comes and whether a call may go at all.
 pub trait Board {
-    /// Makes one call, and gives back its reply as text, or why it failed, typed.
-    fn call(&mut self, call: BoardCall, session: Option<String>) -> Result<String, CatalogError>;
+    /// Makes one call, and gives back its reply as text (with an image, when it carries one), or
+    /// why it failed, typed.
+    fn call(&mut self, call: BoardCall, session: Option<String>) -> Result<ToolOutput, CatalogError>;
 
     /// Told of the client's handshake, as it comes ([`Handshake`]). Nothing by default. Never
     /// told of a ping, a line that is not one request, a message out of order, or an answer
@@ -314,7 +340,7 @@ pub fn serve_board_with_capabilities(
                     }
                 };
                 match outcome {
-                    Ok(text) => Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": false })),
+                    Ok(output) => Ok(json!({ "content": output.content(), "isError": false })),
                     Err(err) => {
                         let mut meta = json!({ "errorCode": err.code });
                         if let Some(host_code) = err.host_code {
@@ -914,9 +940,9 @@ mod tests {
         }
         struct Recording(Rc<RefCell<Told>>);
         impl Board for Recording {
-            fn call(&mut self, call: BoardCall, _: Option<String>) -> Result<String, CatalogError> {
+            fn call(&mut self, call: BoardCall, _: Option<String>) -> Result<ToolOutput, CatalogError> {
                 self.0.borrow_mut().calls.push(call);
-                Ok("done".to_owned())
+                Ok("done".to_owned().into())
             }
             fn handshake(&mut self, reached: Handshake) {
                 let mut told = self.0.borrow_mut();
@@ -1112,7 +1138,7 @@ mod tests {
         let mut out = Vec::new();
         struct Open;
         impl Board for Open {
-            fn call(&mut self, _: BoardCall, _: Option<String>) -> Result<String, CatalogError> {
+            fn call(&mut self, _: BoardCall, _: Option<String>) -> Result<ToolOutput, CatalogError> {
                 panic!("no call goes with no role")
             }
         }
@@ -1520,7 +1546,7 @@ mod tests {
             let served = Served { role, browser_use, ..Served::default() };
             serve_typed(&mut input.as_bytes(), &mut out, &served, &mut |call, _| {
                 seen.push(call);
-                Ok("ok".to_owned())
+                Ok("ok".to_owned().into())
             });
             let answers =
                 String::from_utf8(out).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
@@ -1576,5 +1602,49 @@ mod tests {
                 "{role:?}"
             );
         }
+    }
+
+    /// `T-1929` §3.4: a reply carrying an image is answered with its words, then MCP's own image
+    /// block holding the PNG; the words never hold its bytes. A reply with none is its words
+    /// alone, as ever.
+    #[test]
+    fn an_image_goes_as_its_own_block_beside_the_words_never_as_text() {
+        const DATA: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
+        let call = |id: i64, op: &str, extra: Value| {
+            let mut arguments = json!({ "op": op });
+            arguments.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"desktop","arguments":arguments}})
+        };
+        let lines = [call(1, "screenshot", json!({ "windowHandle": "win-1" })), call(2, "status", json!({}))];
+        let input: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let mut out = Vec::new();
+        let served = Served { role: MemberRole::Worker, computer_use: true, ..Served::default() };
+        serve_typed(&mut input.as_bytes(), &mut out, &served, &mut |call, _| match call {
+            BoardCall::DesktopRun { op: cf_proto::DesktopOp::Screenshot { .. } } => Ok(ToolOutput {
+                text: "Frame: f-1 (1x1, image/png attached)\n".to_owned(),
+                image: Some(cf_proto::DesktopImage {
+                    mime_type: cf_proto::DesktopImageMime::ImagePng,
+                    data_base64: DATA.to_owned(),
+                }),
+            }),
+            other => Ok(format!("{other:?}").into()),
+        });
+        let answers: Vec<Value> =
+            String::from_utf8(out).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(
+            answers[0]["result"],
+            json!({
+                "content": [
+                    { "type": "text", "text": "Frame: f-1 (1x1, image/png attached)\n" },
+                    { "type": "image", "data": DATA, "mimeType": "image/png" }
+                ],
+                "isError": false
+            })
+        );
+        assert_eq!(answers[0]["result"]["content"].to_string().matches(DATA).count(), 1);
+        assert_eq!(
+            answers[1]["result"],
+            json!({ "content": [{ "type": "text", "text": "DesktopStatus" }], "isError": false })
+        );
     }
 }

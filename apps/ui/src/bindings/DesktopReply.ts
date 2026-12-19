@@ -2,10 +2,12 @@
 import type { DesktopActionDisposition } from "./DesktopActionDisposition";
 import type { DesktopAppView } from "./DesktopAppView";
 import type { DesktopErrorCode } from "./DesktopErrorCode";
+import type { DesktopFrame } from "./DesktopFrame";
+import type { DesktopImage } from "./DesktopImage";
 import type { DesktopNodeView } from "./DesktopNodeView";
 import type { DesktopWindowView } from "./DesktopWindowView";
 
 /**
  * Bounded typed reply returned by `BoardCall::DesktopRun`.
  */
-export type DesktopReply = { ok: boolean, targetLabel: string, disposition: DesktopActionDisposition, apps: Array<DesktopAppView>, windows: Array<DesktopWindowView>, root?: DesktopNodeView, truncated: boolean, incompleteReason?: string, message: string, errorCode?: DesktopErrorCode, };
+export type DesktopReply = { ok: boolean, targetLabel: string, disposition: DesktopActionDisposition, apps: Array<DesktopAppView>, windows: Array<DesktopWindowView>, root?: DesktopNodeView, matches?: Array<DesktopNodeView>, frame?: DesktopFrame, image?: DesktopImage, truncated: boolean, incompleteReason?: string, message: string, errorCode?: DesktopErrorCode, };
