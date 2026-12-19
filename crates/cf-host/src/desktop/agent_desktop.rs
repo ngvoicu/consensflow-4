@@ -2399,6 +2399,11 @@ fn parse_worker_reply(
                 verify_focus_receipt(bound_target, payload, positive_disposition)?;
             }
             let disposition = require_positive_mutation_disposition(positive_disposition)?;
+            if let DesktopOp::Pointer { gesture, x, y, .. } = op {
+                if matches!(gesture, DesktopGesture::Click | DesktopGesture::RightClick | DesktopGesture::DoubleClick) {
+                    verify_click_receipt(bound_target, payload, *gesture, *x, *y, disposition)?;
+                }
+            }
             let message = match op {
                 DesktopOp::InvokeControl { .. } => "Invoked desktop control.".to_owned(),
                 DesktopOp::FocusControl { .. } => "Focused desktop control.".to_owned(),
@@ -2567,6 +2572,56 @@ fn reject_negative_read_disposition(
         )),
         _ => Ok(()),
     }
+}
+
+/// A semantic press or a PID click without a cursor move cannot satisfy a
+/// visible click. A conflicting post-dispatch receipt is never retryable.
+fn verify_click_receipt(
+    target: Option<&BoundHandle>,
+    payload: &Value,
+    gesture: DesktopGesture,
+    x: u16,
+    y: u16,
+    disposition: DesktopActionDisposition,
+) -> Result<(), DesktopEngineError> {
+    let uncertain = || {
+        DesktopEngineError::new(
+            DesktopErrorCode::InvalidRequest,
+            DesktopActionDisposition::Unknown,
+            "The helper did not confirm a visible click on the requested window.",
+        )
+    };
+    let bound = target.ok_or_else(uncertain)?;
+    let frame = bound.frame_meta.as_ref().ok_or_else(uncertain)?;
+    let (sx, sy) = policy::frame_pixel_to_screen_point(frame, x, y).map_err(|_| uncertain())?;
+    let (pid, instance) = bound.pid_birth_tag.split_once(':').ok_or_else(uncertain)?;
+    let reported = &payload["target"];
+    let count = if gesture == DesktopGesture::DoubleClick { 2 } else { 1 };
+    let physical = |step: &Value, label: &str| {
+        step["label"] == label
+            && step["outcome"] == "succeeded"
+            && step["mechanism"] == "physical_synthetic"
+            && step["verified"] == false
+    };
+    let Some([moved, clicked]) = payload["steps"].as_array().map(Vec::as_slice) else {
+        return Err(uncertain());
+    };
+    if disposition != DesktopActionDisposition::DeliveredUnverified
+        || payload["action"] != "mouse-click"
+        || !physical(moved, "CGEventPostCursorMove")
+        || !physical(clicked, "CGEventPostToPid")
+        || reported["kind"] != "window"
+        || reported["id"] != bound.window_id
+        || reported["process"]["pid"] != pid.parse::<u32>().map_err(|_| uncertain())?
+        || reported["process"]["instance"] != instance
+        || payload["window_id"] != bound.window_id
+        || payload["count"] != count
+        || payload["window_x"].as_f64().is_none_or(|v| (v - (sx - frame.window_x)).abs() > 1e-6)
+        || payload["window_y"].as_f64().is_none_or(|v| (v - (sy - frame.window_y)).abs() > 1e-6)
+    {
+        return Err(uncertain());
+    }
+    Ok(())
 }
 
 /// The pinned helper reports an already-focused window with a verified
@@ -3347,6 +3402,41 @@ mod tests {
             assert_eq!(target["windowId"], "w-7");
             assert_eq!(target["point"], serde_json::json!({"x": -69.75, "y":100.25}));
             assert!(prepare_command(&handles, &scope, &op, true).is_err());
+
+            let receipt = serde_json::json!({
+                "action":"mouse-click", "count":count.parse::<u32>().unwrap(),
+                "window_id":"w-7", "window_x":50.25, "window_y":40.25,
+                "target":{"kind":"window", "id":"w-7", "process":{"pid":10,"instance":"macos-proc-v1:200:100"}},
+                "steps":[
+                    {"label":"CGEventPostCursorMove", "mechanism":"physical_synthetic", "outcome":"succeeded", "verified":false},
+                    {"label":"CGEventPostToPid", "mechanism":"physical_synthetic", "outcome":"succeeded", "verified":false}
+                ]
+            });
+            let check = |v: &Value| {
+                verify_click_receipt(
+                    prepared.bound_target.as_ref(),
+                    v,
+                    gesture,
+                    100,
+                    80,
+                    DesktopActionDisposition::DeliveredUnverified,
+                )
+            };
+            check(&receipt).unwrap();
+            for (path, bad) in [
+                ("/steps", serde_json::json!([receipt["steps"][1]])),
+                ("/steps/1/label", Value::from("AXPress")),
+                ("/steps/0/mechanism", Value::from("semantic_api")),
+                ("/steps/0/outcome", Value::from("skipped")),
+                ("/target/process/instance", Value::from("other")),
+                ("/target/id", Value::from("w-8")),
+                ("/count", Value::from(3)),
+                ("/window_x", Value::from(-69.75)),
+            ] {
+                let mut other = receipt.clone();
+                *other.pointer_mut(path).unwrap() = bad;
+                assert_eq!(check(&other).unwrap_err().disposition, DesktopActionDisposition::Unknown);
+            }
         }
     }
 
