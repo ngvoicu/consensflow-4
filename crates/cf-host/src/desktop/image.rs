@@ -193,9 +193,12 @@ mod tests {
         let too_wide = synthetic_png(1601, 600, None);
         assert!(validate_png_bytes(&too_wide).is_err());
 
-        // Reject metadata chunk (`tEXt`)
-        let with_meta = synthetic_png(400, 300, Some((b"tEXt", b"Author\0secret")));
-        assert!(validate_png_bytes(&with_meta).is_err());
+        // ImageIO can emit an EXIF block even when no properties were supplied.
+        // Generate real PNG chunks with valid CRCs, including an empty TIFF directory.
+        let text = synthetic_png(400, 300, Some((b"tEXt", b"Author\0secret")));
+        assert!(validate_png_bytes(&text).is_err());
+        let exif = synthetic_png(400, 300, Some((b"eXIf", b"II*\0\x08\0\0\0\0\0\0\0\0\0")));
+        assert!(validate_png_bytes(&exif).is_err());
 
         // Reject animated multi-frame PNG (`acTL`)
         let animated = synthetic_png(400, 300, Some((b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0])));

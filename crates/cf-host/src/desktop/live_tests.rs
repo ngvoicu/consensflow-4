@@ -337,7 +337,9 @@ async fn live_menu_and_semantic_invoke() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires an idle disposable macOS session and exact-window Screen Recording"]
-async fn live_bounded_capture_and_frame() {
+async fn live_capture_refuses_secure_sibling() {
+    // The control has the same layout, owner checks and grants. The only
+    // change in the second instance is the synthetic unfocused secure field.
     let fixture = Fixture::open(true).await;
     let reply = fixture.run(fixture.screenshot()).await;
     let frame = reply.frame.unwrap();
@@ -345,16 +347,20 @@ async fn live_bounded_capture_and_frame() {
     assert!((1..=1600).contains(&frame.width) && (1..=1600).contains(&frame.height));
     assert!((1..=436_908).contains(&reply.image.unwrap().data_base64.len()));
     fixture.stop().await;
-}
+    drop(fixture);
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires an idle disposable macOS session and exact-window Screen Recording"]
-async fn live_capture_refuses_secure_sibling() {
     let fixture = Fixture::open_mode(true, Some("--protected")).await;
     assert!(fixture.events().lines().any(|e| e == "unfocused-secure"));
+    // A real capture child would stop at the same barrier used in the
+    // Stop/SIGKILL test. The field-specific refusal must precede it.
+    fixture.controls.pause.store(true, Ordering::SeqCst);
     let reply = fixture.svc.execute_desktop_run(context(), fixture.screenshot()).await.unwrap();
     assert!(!reply.ok && reply.image.is_none() && reply.frame.is_none());
     assert_eq!(reply.error_code, Some(DesktopErrorCode::StaleTarget));
+    assert_eq!(reply.disposition, DesktopActionDisposition::NotDelivered);
+    assert!(fixture.controls.secure_field_refused_before_capture.load(Ordering::SeqCst));
+    let public = serde_json::to_string(&reply).unwrap();
+    assert!(!["protected", "synthetic-canary", "cf4_target"].iter().any(|s| public.contains(s)));
     fixture.stop().await;
 }
 

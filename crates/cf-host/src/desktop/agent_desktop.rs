@@ -165,6 +165,29 @@ impl std::fmt::Debug for AgentDesktopConfig {
 pub(super) struct FixtureControls {
     pub window: std::sync::OnceLock<(u32, String)>,
     pub pause: std::sync::atomic::AtomicBool,
+    pub secure_field_refused_before_capture: std::sync::atomic::AtomicBool,
+}
+
+// The pinned helper uses the same reason for a non-shareable window and a
+// secure AX field. Match its fixed diagnostic privately, before ad-home
+// cleanup removes the post-spawn marker. Never retain or log the receipt.
+#[cfg(all(test, target_os = "macos"))]
+fn secure_field_refused_before_capture(tmp: &Path, stdout: &[u8]) -> bool {
+    if !tmp.is_dir() || !matches!(tmp.join("capture-paused").try_exists(), Ok(false)) {
+        return false;
+    }
+    let Ok(receipt) = serde_json::from_slice::<Value>(stdout) else {
+        return false;
+    };
+    let error = &receipt["error"];
+    receipt["command"] == "screenshot"
+        && receipt["ok"] == false
+        && receipt.get("data").is_none()
+        && error["code"] == "STALE_TARGET"
+        && error["details"]["kind"] == "cf4_target"
+        && error["details"]["reason"] == "protected"
+        && error["message"] == "The target window shows a protected text field"
+        && error["disposition"]["delivery"] == "not_delivered"
 }
 
 /// Swappable `agent-desktop` one-shot subprocess adapter implementing [`Desktop`].
@@ -947,6 +970,18 @@ impl Desktop for AgentDesktopEngine {
                         }
                     };
 
+                    #[cfg(all(test, target_os = "macos"))]
+                    if let Some(fixture) = &self.fixture {
+                        if matches!(op, DesktopOp::Screenshot { .. })
+                            && fixture.pause.load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            fixture.secure_field_refused_before_capture.store(
+                                !io.stdout_exceeded
+                                    && secure_field_refused_before_capture(&ad_home.join("tmp"), &io.stdout),
+                                std::sync::atomic::Ordering::SeqCst,
+                            );
+                        }
+                    }
                     let target_label = format_target_label(&cx.host_label, cx.session_label.as_deref());
                     let parsed = parse_worker_reply(
                         &self.handles,
@@ -3186,6 +3221,33 @@ pub(super) fn clamp_chars(raw: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn secure_field_proof_excludes_other_stale_errors_and_any_spawned_capture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let receipt = serde_json::json!({
+            "ok": false, "command": "screenshot",
+            "error": {
+                "code": "STALE_TARGET",
+                "details": {"kind":"cf4_target", "reason":"protected"},
+                "message":"The target window shows a protected text field",
+                "disposition": {"delivery":"not_delivered", "retry":"safe"}
+            }
+        });
+        let proves = |v: &Value| secure_field_refused_before_capture(tmp.path(), &serde_json::to_vec(v).unwrap());
+        assert!(proves(&receipt));
+        for other in ["frontmost", "bounds", "protected_unproven"] {
+            let mut denied = receipt.clone();
+            denied["error"]["details"]["reason"] = other.into();
+            assert!(!proves(&denied));
+        }
+        let mut sharing = receipt.clone();
+        sharing["error"]["message"] = "The target window content is protected".into();
+        assert!(!proves(&sharing));
+        std::fs::write(tmp.path().join("capture-paused"), "123").unwrap();
+        assert!(!proves(&receipt));
+    }
 
     #[test]
     fn focus_receipt_requires_same_process_and_exact_key_window() {
