@@ -53,7 +53,8 @@ jobs:
       - name: Verify single ring TLS crypto in workspace (zero aws-lc-rs)
         run: |
           set -eu
-          if cargo tree --workspace | grep -q "aws-lc"; then
+          cargo tree --workspace > "$RUNNER_TEMP/workspace-deps.txt"
+          if grep -q "aws-lc" "$RUNNER_TEMP/workspace-deps.txt"; then
             echo "ERROR: aws-lc-rs found in workspace dependency graph" >&2
             exit 1
           fi
@@ -145,7 +146,8 @@ jobs:
       - name: Verify single ring TLS crypto in desktop (zero aws-lc-rs)
         run: |
           set -eu
-          if (cd apps/desktop && cargo tree --features pages-inside | grep -q "aws-lc"); then
+          cargo tree --manifest-path apps/desktop/Cargo.toml --features pages-inside > "$RUNNER_TEMP/desktop-deps.txt"
+          if grep -q "aws-lc" "$RUNNER_TEMP/desktop-deps.txt"; then
             echo "ERROR: aws-lc-rs found in desktop dependency graph" >&2
             exit 1
           fi
@@ -192,7 +194,8 @@ jobs:
         shell: bash
         run: |
           set -eu
-          if (cd apps/desktop && cargo tree --features pages-inside | grep -q "aws-lc"); then
+          cargo tree --manifest-path apps/desktop/Cargo.toml --features pages-inside > "$RUNNER_TEMP/desktop-deps.txt"
+          if grep -q "aws-lc" "$RUNNER_TEMP/desktop-deps.txt"; then
             echo "ERROR: aws-lc-rs found in desktop dependency graph" >&2
             exit 1
           fi

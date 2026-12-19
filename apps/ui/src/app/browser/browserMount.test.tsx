@@ -1058,32 +1058,20 @@ describe("Settings manual CF4 browser maintenance", () => {
 
   it("keeps cleanup-pending Dismiss warnings visible in the persistent App banner even when browserAuthChanged unmounts the strip first", async () => {
     const host = windowHost(BROWSER_HOST, "desktop", ACTIVE_DESKTOP);
-    let releaseDismiss: ((resp: HostResponse) => void) | null = null;
-    const baseRequest = host.link.request.bind(host.link);
-    host.link.request = async (req) => {
-      if (req.op === "browserLoginDismiss") {
-        // Host publishes strip removal BEFORE returning `browser-cleanup-pending` error.
-        await host.push({ state: "stopped", activeLoginOrigin: undefined }, []);
-        return new Promise<HostResponse>((resolve) => {
-          releaseDismiss = resolve;
-        });
-      }
-      return baseRequest(req);
-    };
+    const cleanupMsg = "Sign-in request dismissed, but stopping the CF4 browser is still pending: helper still exiting";
+    const releaseDismiss = host.hold("browserLoginDismiss");
+    host.refuseNext("browserLoginDismiss", cleanupMsg, "browser-cleanup-pending");
 
     const page = await mount(<App link={host.link} />);
     expect(stripsOf(page)).toHaveLength(1);
+    await press(button(stripOf(page), "Dismiss"));
+    expect(host.of("browserLoginDismiss")).toHaveLength(1);
 
-    const dismissPromise = press(button(stripOf(page), "Dismiss"));
-    // Strip already unmounted by `browserAuthChanged` before RPC resolves!
-    await settle();
+    // Remove the strip before the request returns. The warning belongs to App.
+    await host.push({ state: "stopped", activeLoginOrigin: undefined }, []);
     expect(stripsOf(page)).toEqual([]);
-
-    const cleanupMsg = "Sign-in request dismissed, but stopping the CF4 browser is still pending: helper still exiting";
-    await act(async () => {
-      releaseDismiss?.({ kind: "error", code: "browser-cleanup-pending", message: cleanupMsg });
-    });
-    await dismissPromise;
+    releaseDismiss();
+    await settle();
 
     const banner = page.querySelector<HTMLElement>(".browser-auth-banner");
     expect(banner?.getAttribute("role")).toBe("alert");
